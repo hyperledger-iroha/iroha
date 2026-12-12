@@ -11,7 +11,7 @@ plugins {
     `maven-publish`
 }
 
-val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0-SNAPSHOT")
+val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0")
 val jvmArtifactId = "iroha-android"
 
 group = "org.hyperledger.iroha"
@@ -81,9 +81,9 @@ dependencies {
     implementation(project(":core"))
     testImplementation(project(":core"))
     testImplementation("junit:junit:4.13.2")
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
-    testImplementation("com.squareup.okhttp3:okhttp:4.12.0")
-    testImplementation("com.squareup.okio:okio:3.6.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
+    testImplementation("com.squareup.okhttp3:okhttp:5.5.1")
+    testImplementation("com.squareup.okio:okio:3.18.2")
 }
 
 val coreMain =
@@ -314,6 +314,7 @@ publishing {
 }
 
 tasks.withType<PublishToMavenRepository>().configureEach {
+    dependsOn(":core:publish")
     if (hasCycloneDx) {
         dependsOn(jvmDependencyManifest, tasks.named("cyclonedxBom"), "writeJvmRuntimeManifest")
     } else {
@@ -322,6 +323,7 @@ tasks.withType<PublishToMavenRepository>().configureEach {
 }
 
 tasks.withType<PublishToMavenLocal>().configureEach {
+    dependsOn(":core:publishToMavenLocal")
     if (hasCycloneDx) {
         dependsOn(jvmDependencyManifest, tasks.named("cyclonedxBom"), "writeJvmRuntimeManifest")
     } else {

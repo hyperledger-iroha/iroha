@@ -1,41 +1,29 @@
 //! Validate TLV hash verification for pointer-ABI values (single ABI).
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
 use iroha_core::smartcontracts::ivm::host::CoreHost;
-use iroha_data_model::prelude::*;
-use ivm::{IVM, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use iroha_model_base::name::Name;
+use iroha_test_samples::ALICE_ID;
+use ivm::{IVM, ProgramMetadata, encoding, syscalls as ivm_sys};
+use ivm_abi::error::VmTrap;
 use norito::to_bytes;
-
-fn fixture_account(hex_public_key: &str) -> AccountId {
-    let public_key = hex_public_key.parse().expect("public key");
-    AccountId::new(public_key)
-}
-
 fn build_program() -> Vec<u8> {
     // Program: SCALL SET_ACCOUNT_DETAIL; HALT
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL).unwrap(),
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-
     let meta = ProgramMetadata {
         version_major: 1,
-        version_minor: 0,
+        version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let mut out = meta.encode();
     out.extend_from_slice(&code);
     out
 }
-
 fn tlv_envelope(type_id: u16, payload: &[u8], hash: Option<[u8; 32]>) -> Vec<u8> {
     let mut blob = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
     blob.extend_from_slice(&type_id.to_be_bytes());
@@ -48,17 +36,14 @@ fn tlv_envelope(type_id: u16, payload: &[u8], hash: Option<[u8; 32]>) -> Vec<u8>
     }
     blob
 }
-
 #[test]
 fn tlv_zero_hash_rejected() {
     // Pointers point to TLV with zero hash; single ABI requires valid hash.
     let program = build_program();
     let mut vm = IVM::new(u64::MAX);
     // Build host with authority (used as fallback in tests only)
-    let authority =
-        fixture_account("ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority.clone()));
-
     // Prepare TLV envelopes for (AccountId, Name, Json)
     let acc_payload = to_bytes(&authority).expect("encode account");
     let name: Name = "cursor".parse().unwrap();
@@ -76,11 +61,9 @@ fn tlv_zero_hash_rejected() {
     .expect("serialize query envelope");
     let json: iroha_primitives::json::Json = json_value.into();
     let json_payload = to_bytes(&json).expect("encode json");
-
     let acc_tlv = tlv_envelope(1, &acc_payload, None);
     let name_tlv = tlv_envelope(3, &name_payload, None);
     let json_tlv = tlv_envelope(4, &json_payload, None);
-
     // Place into INPUT region
     let off_acc = 0u64;
     let off_name = 256u64;
@@ -94,28 +77,27 @@ fn tlv_zero_hash_rejected() {
     vm.memory
         .preload_input(off_json, &json_tlv)
         .expect("preload input");
-
     // Set arg registers
     vm.set_register(10, ivm::Memory::INPUT_START + off_acc);
     vm.set_register(11, ivm::Memory::INPUT_START + off_name);
     vm.set_register(12, ivm::Memory::INPUT_START + off_json);
-
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     // Should fail under single ABI
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }
-
 #[test]
 fn tlv_valid_hash_accepted() {
     // TLV with valid hash is accepted in single ABI
     let program = build_program();
     let mut vm = IVM::new(u64::MAX);
-
-    let authority =
-        fixture_account("ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority.clone()));
-
     // TLVs with valid hashes
     let acc_payload = to_bytes(&authority).expect("encode account");
     let name: Name = "cursor".parse().unwrap();
@@ -139,7 +121,6 @@ fn tlv_valid_hash_accepted() {
     let acc_tlv = tlv_envelope(1, &acc_payload, Some(*acc_hash.as_ref()));
     let name_tlv = tlv_envelope(3, &name_payload, Some(*name_hash.as_ref()));
     let json_tlv = tlv_envelope(4, &json_payload, Some(*json_hash.as_ref()));
-
     let off_acc = 0u64;
     let off_name = 256u64;
     let off_json = 512u64;
@@ -152,12 +133,15 @@ fn tlv_valid_hash_accepted() {
     vm.memory
         .preload_input(off_json, &json_tlv)
         .expect("preload input");
-
     vm.set_register(10, ivm::Memory::INPUT_START + off_acc);
     vm.set_register(11, ivm::Memory::INPUT_START + off_name);
     vm.set_register(12, ivm::Memory::INPUT_START + off_json);
-
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     vm.run()
         .expect("execution should succeed with valid TLV digests");
 }

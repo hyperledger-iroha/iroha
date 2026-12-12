@@ -1,3 +1,4 @@
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Transactions;
@@ -9,6 +10,7 @@ public sealed class SignedIterableQueryBuilder
     private const byte SignedQueryVersion = 1;
     private const ulong MaxFetchSize = 10_000;
 
+    private readonly byte[] networkIdBytes;
     private RequestMode? requestMode;
     private ManagedIterableQueryKind? iterableQueryKind;
     private string? accountId;
@@ -21,13 +23,18 @@ public sealed class SignedIterableQueryBuilder
     private ulong? fetchSize;
     private string? sortByMetadataKey;
     private bool descendingSort;
+    private string? entrypointHashHex;
 
-    public SignedIterableQueryBuilder(string authorityAccountId)
+    public SignedIterableQueryBuilder(string authorityAccountId, NetworkId networkId)
     {
-        AuthorityAccountId = NormalizeRequiredValue(authorityAccountId, nameof(authorityAccountId));
+        AuthorityAccountId = NormalizeAccountId(authorityAccountId, nameof(authorityAccountId));
+        NetworkId = networkId ?? throw new ArgumentNullException(nameof(networkId));
+        networkIdBytes = NetworkId.ToBytes();
     }
 
     public string AuthorityAccountId { get; }
+
+    public NetworkId NetworkId { get; }
 
     public SignedIterableQueryBuilder FindDomains()
     {
@@ -93,6 +100,19 @@ public sealed class SignedIterableQueryBuilder
         return this;
     }
 
+    /// <summary>Selects the exact canonical <c>FindTransactions</c> query accepted by the
+    /// authorized transaction-details endpoint.</summary>
+    /// <remarks>The predicate binds exactly one entrypoint hash. Projection, pagination,
+    /// sorting, and continuation parameters remain at their canonical defaults.</remarks>
+    public SignedIterableQueryBuilder FindTransactionDetails(string entrypointHashHex)
+    {
+        Reset();
+        requestMode = RequestMode.Start;
+        iterableQueryKind = ManagedIterableQueryKind.FindTransactions;
+        this.entrypointHashHex = NormalizeEntrypointHash(entrypointHashHex, nameof(entrypointHashHex));
+        return this;
+    }
+
     public SignedIterableQueryBuilder FindRoles()
     {
         Reset();
@@ -147,7 +167,7 @@ public sealed class SignedIterableQueryBuilder
         Reset();
         requestMode = RequestMode.Start;
         iterableQueryKind = ManagedIterableQueryKind.FindPermissionsByAccountId;
-        this.accountId = NormalizeRequiredValue(accountId, nameof(accountId));
+        this.accountId = NormalizeAccountId(accountId, nameof(accountId));
         return this;
     }
 
@@ -156,7 +176,7 @@ public sealed class SignedIterableQueryBuilder
         Reset();
         requestMode = RequestMode.Start;
         iterableQueryKind = ManagedIterableQueryKind.FindRolesByAccountId;
-        this.accountId = NormalizeRequiredValue(accountId, nameof(accountId));
+        this.accountId = NormalizeAccountId(accountId, nameof(accountId));
         return this;
     }
 
@@ -184,11 +204,21 @@ public sealed class SignedIterableQueryBuilder
         return this;
     }
 
+    /// <summary>Selects a continuation of an earlier iterable query.</summary>
+    /// <remarks>
+    /// A continuation carries only the query id, cursor and optional gas budget; the limit,
+    /// offset, fetch size and sorting of the original start request stay in effect on the server.
+    /// </remarks>
     public SignedIterableQueryBuilder Continue(string queryId, ulong cursor, ulong? gasBudget = null)
     {
         if (cursor == 0)
         {
             throw new ArgumentOutOfRangeException(nameof(cursor), "Query cursor must be non-zero.");
+        }
+
+        if (gasBudget == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(gasBudget), "Continue query gas budget must be positive when provided.");
         }
 
         Reset();
@@ -248,6 +278,20 @@ public sealed class SignedIterableQueryBuilder
 
     public SignedQueryEnvelope BuildSigned(ReadOnlySpan<byte> privateKeySeed)
     {
+        var (creationTimeMilliseconds, nonce) = SignedQueryRequestContext.CreateFresh();
+        return BuildSigned(
+            privateKeySeed,
+            creationTimeMilliseconds,
+            SignedQueryRequestContext.DefaultTimeToLiveMilliseconds,
+            nonce);
+    }
+
+    public SignedQueryEnvelope BuildSigned(
+        ReadOnlySpan<byte> privateKeySeed,
+        ulong creationTimeMilliseconds,
+        ulong timeToLiveMilliseconds,
+        ReadOnlySpan<byte> nonce)
+    {
         if (!requestMode.HasValue)
         {
             throw new InvalidOperationException("Iterable queries must select a start or continue request before signing.");
@@ -256,11 +300,15 @@ public sealed class SignedIterableQueryBuilder
         var context = new TransactionEncodingContext(AuthorityAccountId);
         context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
 
-        var payloadBytes = EncodeQueryRequestWithAuthority(context);
+        var payloadBytes = EncodeQueryRequestWithAuthority(
+            context,
+            creationTimeMilliseconds,
+            timeToLiveMilliseconds,
+            nonce);
         var payloadHash = IrohaHash.Hash(payloadBytes);
         var signatureBytes = Ed25519Signer.Sign(payloadHash, privateKeySeed);
 
-        var signedQuery = new OfflineNoritoWriter();
+        var signedQuery = new CanonicalNoritoWriter();
         signedQuery.WriteField(context.EncodeConstVec(signatureBytes));
         signedQuery.WriteField(payloadBytes);
         var signedQueryBytes = signedQuery.ToArray();
@@ -272,12 +320,20 @@ public sealed class SignedIterableQueryBuilder
         return new SignedQueryEnvelope(versionedNoritoBytes, signedQueryBytes, payloadBytes, signatureBytes);
     }
 
-    private byte[] EncodeQueryRequestWithAuthority(TransactionEncodingContext context)
+    private byte[] EncodeQueryRequestWithAuthority(
+        TransactionEncodingContext context,
+        ulong creationTimeMilliseconds,
+        ulong timeToLiveMilliseconds,
+        ReadOnlySpan<byte> nonce)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(context.EncodeAccountId(AuthorityAccountId));
-        writer.WriteField(EncodeQueryRequest(context));
-        return writer.ToArray();
+        return SignedQueryRequestContext.EncodePayload(
+            context,
+            networkIdBytes,
+            AuthorityAccountId,
+            creationTimeMilliseconds,
+            timeToLiveMilliseconds,
+            nonce,
+            EncodeQueryRequest(context));
     }
 
     private byte[] EncodeQueryRequest(TransactionEncodingContext context)
@@ -296,15 +352,41 @@ public sealed class SignedIterableQueryBuilder
         {
             throw new InvalidOperationException("Iterable start requests must select a query before signing.");
         }
+        if (entrypointHashHex is not null
+            && (limit.HasValue
+                || offset != 0
+                || fetchSize.HasValue
+                || sortByMetadataKey is not null
+                || descendingSort))
+        {
+            throw new InvalidOperationException(
+                "Transaction-details queries require canonical default query parameters.");
+        }
 
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteField(Array.Empty<byte>());
         writer.WriteField(EncodeByteVector(EncodeIterableQueryPayload(context)));
         writer.WriteField(EncodeFieldlessEnumVariant(GetQueryItemKindDiscriminant(iterableQueryKind.Value)));
-        writer.WriteField(EncodeByteVector(EncodeFieldlessEnumVariant(0)));
+        writer.WriteField(EncodeByteVector(EncodePredicate()));
         writer.WriteField(EncodeByteVector(Array.Empty<byte>()));
         writer.WriteField(EncodeQueryParams(context));
         return writer.ToArray();
+    }
+
+    private byte[] EncodePredicate()
+    {
+        if (entrypointHashHex is null)
+        {
+            return EncodeFieldlessEnumVariant(0);
+        }
+
+        // CompoundPredicateWire::TxPredicate(CommittedTxPredicate::EntryEq(hash)).
+        const uint compoundTransactionPredicateDiscriminant = 2;
+        const uint entrypointEqualsDiscriminant = 21;
+        var entrypointEquals = EncodeEnumVariant(
+            entrypointEqualsDiscriminant,
+            Convert.FromHexString(entrypointHashHex));
+        return EncodeEnumVariant(compoundTransactionPredicateDiscriminant, entrypointEquals);
     }
 
     private byte[] EncodeIterableQueryPayload(TransactionEncodingContext context)
@@ -324,9 +406,12 @@ public sealed class SignedIterableQueryBuilder
             ManagedIterableQueryKind.FindPeers => Array.Empty<byte>(),
             ManagedIterableQueryKind.FindActiveTriggerIds => Array.Empty<byte>(),
             ManagedIterableQueryKind.FindTriggers => Array.Empty<byte>(),
-            ManagedIterableQueryKind.FindAccountsWithAsset => EncodeSingleFieldStruct(context.EncodeAssetDefinitionId(assetDefinitionId!)),
-            ManagedIterableQueryKind.FindPermissionsByAccountId => EncodeSingleFieldStruct(context.EncodeAccountId(accountId!)),
-            ManagedIterableQueryKind.FindRolesByAccountId => EncodeSingleFieldStruct(context.EncodeAccountId(accountId!)),
+            ManagedIterableQueryKind.FindAccountsWithAsset => EncodeSingleFieldStruct(
+                context.EncodeAssetDefinitionId(RequireSelected(assetDefinitionId, nameof(assetDefinitionId)))),
+            ManagedIterableQueryKind.FindPermissionsByAccountId => EncodeSingleFieldStruct(
+                context.EncodeAccountId(RequireSelected(accountId, nameof(accountId)))),
+            ManagedIterableQueryKind.FindRolesByAccountId => EncodeSingleFieldStruct(
+                context.EncodeAccountId(RequireSelected(accountId, nameof(accountId)))),
             ManagedIterableQueryKind.FindBlocks => Array.Empty<byte>(),
             ManagedIterableQueryKind.FindBlockHeaders => Array.Empty<byte>(),
             ManagedIterableQueryKind.FindProofRecords => Array.Empty<byte>(),
@@ -336,7 +421,7 @@ public sealed class SignedIterableQueryBuilder
 
     private byte[] EncodeQueryParams(TransactionEncodingContext context)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteField(EncodePagination(context));
         writer.WriteField(EncodeSorting(context));
         writer.WriteField(EncodeFetchSize(context));
@@ -345,7 +430,7 @@ public sealed class SignedIterableQueryBuilder
 
     private byte[] EncodePagination(TransactionEncodingContext context)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteField(context.EncodeOption(limit, context.EncodeUInt64));
         writer.WriteField(context.EncodeUInt64(offset));
         return writer.ToArray();
@@ -353,7 +438,7 @@ public sealed class SignedIterableQueryBuilder
 
     private byte[] EncodeSorting(TransactionEncodingContext context)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteField(context.EncodeOptionalString(sortByMetadataKey));
         writer.WriteField(sortByMetadataKey is null || !descendingSort
             ? new byte[] { 0 }
@@ -363,20 +448,29 @@ public sealed class SignedIterableQueryBuilder
 
     private byte[] EncodeFetchSize(TransactionEncodingContext context)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteField(context.EncodeOption(fetchSize, context.EncodeUInt64));
         return writer.ToArray();
     }
 
     private byte[] EncodeForwardCursor(TransactionEncodingContext context)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(context.EncodeString(continueQueryId!));
+        var writer = new CanonicalNoritoWriter();
+        writer.WriteField(context.EncodeString(RequireSelected(continueQueryId, nameof(continueQueryId))));
         writer.WriteField(context.EncodeUInt64(continueCursor));
         writer.WriteField(context.EncodeOption(continueGasBudget, context.EncodeUInt64));
         return writer.ToArray();
     }
 
+    private static string RequireSelected(string? value, string field)
+    {
+        return value ?? throw new InvalidOperationException($"{field} must be selected before encoding.");
+    }
+
+    /// <summary>
+    /// Clears the selected request (query kind, its arguments and any continuation) while keeping
+    /// limit, offset, fetch size and sorting, so they apply regardless of call order.
+    /// </summary>
     private void Reset()
     {
         requestMode = null;
@@ -386,26 +480,52 @@ public sealed class SignedIterableQueryBuilder
         continueQueryId = null;
         continueCursor = 0;
         continueGasBudget = null;
-        limit = null;
-        offset = 0;
-        fetchSize = null;
-        sortByMetadataKey = null;
-        descendingSort = false;
+        entrypointHashHex = null;
+    }
+
+    private static string NormalizeEntrypointHash(string value, string paramName)
+    {
+        if (value is null)
+        {
+            throw new ArgumentNullException(paramName);
+        }
+        if (value.Length != 64 || value.Any(character => character is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')))
+        {
+            throw new ArgumentException(
+                "Entrypoint hash must be an exact lowercase 32-byte hexadecimal string.",
+                paramName);
+        }
+        return value;
     }
 
     private static string NormalizeRequiredValue(string value, string paramName)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        if (string.IsNullOrEmpty(value))
         {
-            throw new ArgumentException("Value cannot be null or whitespace.", paramName);
+            throw new ArgumentException("Value cannot be null or empty.", paramName);
+        }
+        if (value.Any(char.IsWhiteSpace))
+        {
+            throw new ArgumentException("Value must not contain whitespace.", paramName);
+        }
+        if (value.Any(char.IsControl))
+        {
+            throw new ArgumentException("Value must not contain control characters.", paramName);
         }
 
-        return value.Trim();
+        return value;
+    }
+
+    private static string NormalizeAccountId(string value, string paramName)
+    {
+        var exact = NormalizeRequiredValue(value, paramName);
+        _ = AccountIdCodec.RequireCanonical(exact, paramName);
+        return exact;
     }
 
     private static byte[] EncodeSingleFieldStruct(byte[] field)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteField(field);
         return writer.ToArray();
     }
@@ -417,7 +537,7 @@ public sealed class SignedIterableQueryBuilder
 
     private static byte[] EncodeEnumVariant(uint discriminant, params byte[][] fields)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = new CanonicalNoritoWriter();
         writer.WriteUInt32LittleEndian(discriminant);
         foreach (var field in fields)
         {
@@ -429,8 +549,8 @@ public sealed class SignedIterableQueryBuilder
 
     private static byte[] EncodeByteVector(ReadOnlySpan<byte> bytes)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteLength((ulong)bytes.Length);
+        var writer = new CanonicalNoritoWriter();
+        writer.WriteSequenceLength((ulong)bytes.Length);
         writer.WriteBytes(bytes);
         return writer.ToArray();
     }

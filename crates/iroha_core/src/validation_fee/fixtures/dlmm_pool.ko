@@ -1,0 +1,1060 @@
+// Production DLMM pool for one base/quote pair.
+//
+// Financial values use Kotodama V1 `quantity`; prices and fee growth use
+// `decimal`. Bins are held in a bounded sorted linked index, so swaps traverse
+// initialized liquidity rather than scanning the numeric bin-id space.
+seiyaku DlmmPool {
+    permission SwapQuotePublic;
+    permission Admin;
+    permission AssetOps;
+    permission OperatePool;
+    error enum DlmmPoolError {
+        IdenticalAssets = 1,
+        InvalidFeePips = 2,
+        InvalidBinStep = 3,
+        InvalidBinId = 4,
+        InvalidImpactCap = 5,
+        InvalidMaxBinsPerSwap = 6,
+        BinCapBelowBaseFloor = 7,
+        BinCapBelowQuoteFloor = 8,
+        PoolOwnerMismatch = 9,
+        TooManyBins = 11,
+        BinIndexCorrupt = 12,
+        NoExecutableLiquidity = 13,
+        ZeroLiquidity = 14,
+        BaseReserveCap = 15,
+        QuoteReserveCap = 16,
+        PositionNotFound = 17,
+        PositionOwnerMismatch = 18,
+        PositionBinMismatch = 19,
+        InvalidShares = 20,
+        InsufficientPositionShares = 21,
+        InsufficientSharesOut = 22,
+        ZeroRemoval = 23,
+        AssetNotInPool = 28,
+        InsufficientInputUsed = 29,
+        PartialFill = 30,
+        Slippage = 31,
+        InvalidCadence = 32,
+        InvalidDrift = 33,
+        InvalidEnabled = 34,
+        UnexpectedRecipient = 35,
+        InvalidAmount = 36,
+        AdminAlreadyRenounced = 37,
+        AdminRenounced = 38,
+        AssetDefinitionMissing = 39,
+        InvalidAssetPrecision = 40,
+        WrongSide = 43,
+        CustodySelfTransfer = 44,
+    }
+
+    state int PoolInitialized;
+    state AccountId PoolOwner;
+    state int AdminRenounced;
+    state AssetDefinitionId BaseAsset;
+    state AssetDefinitionId QuoteAsset;
+    state AccountId VaultAccount;
+    state int FeePips;
+    state int BinStep;
+    state int ActiveBin;
+    state decimal InitialPrice;
+    state int ImpactCapBps;
+    state quantity MinReserveBase;
+    state quantity MinReserveQuote;
+    state int MaxBinsPerSwap;
+    state quantity BinLiquidityCap;
+    state int IndexedBinCount;
+    state int FirstIndexedBin;
+    state StateMap<int, int> PreviousIndexedBin;
+    state StateMap<int, int> NextIndexedBin;
+    state StateMap<int, decimal> BinPrice;
+    state StateMap<int, (quantity, decimal)> BinFeePotBase;
+    state StateMap<int, (quantity, decimal)> BinFeePotQuote;
+    state StateMap<int, quantity> BinReserveBase;
+    state StateMap<int, quantity> BinReserveQuote;
+    state StateMap<int, quantity> BinShareSupply;
+    struct Position {
+        AccountId owner;
+        int bin;
+        quantity shares;
+        decimal debt_base;
+        decimal debt_quote;
+        quantity credit_base;
+        quantity credit_quote;
+    }
+    state StateMap<Name, Position> Positions;
+    state int RangeGovernorEnabled;
+    state int RangeGovernorCadenceSlots;
+    state int RangeGovernorNextSlot;
+    state int RangeGovernorMaxFeePips;
+    state int RangeGovernorTargetActiveBin;
+    state int RangeGovernorMaxActiveBinDrift;
+    state int RangeGovernorLastSlot;
+    state int RangeGovernorLastAction;
+    trigger soraswap_range_governor_tick -> native_range_governor_tick {
+        on time pre_commit;
+        repeats indefinitely;
+        metadata {
+            "tag": "soraswap";
+            "module": "dlmm.dlmm_pool";
+            "__enabled": false;
+        }
+    }
+
+    // Precision is native ledger state, never an argument or mutable pool setting.
+    // An unconstrained definition permits the numeric domain's full 28 places.
+    fn asset_scale(AssetDefinitionId _ asset) -> int {
+        let definition = ledger::query::asset_definition(asset).expect(
+            DlmmPoolError::AssetDefinitionMissing,
+        );
+        return definition.numeric_scale.unwrap_or(28);
+    }
+
+    fn floor_asset_amount(quantity amount, int scale) -> quantity {
+        return amount.div_round(divisor: 1.0, scale: scale, mode: Rounding::floor);
+    }
+
+    fn zero_quantity() -> quantity {
+        let quantity zero = 0;
+        return zero;
+    }
+
+    fn zero_decimal() -> decimal {
+        let decimal zero = 0;
+        return zero;
+    }
+
+    fn abs_int(int _ value) -> int {
+        if value < 0 {
+            return 0 - value;
+        }
+        return value;
+    }
+
+    fn min_quantity(quantity left, quantity right) -> quantity {
+        if left <= right {
+            return left;
+        }
+        return right;
+    }
+
+    fn assert_valid_fee(int _ fee_pips) {
+        require(fee_pips >= 0, DlmmPoolError::InvalidFeePips);
+        require(fee_pips < 1_000_000, DlmmPoolError::InvalidFeePips);
+    }
+
+    fn assert_valid_bin_step(int _ bin_step) {
+        require(bin_step > 0, DlmmPoolError::InvalidBinStep);
+        require(bin_step <= 100_000, DlmmPoolError::InvalidBinStep);
+    }
+
+    fn assert_valid_bin_id(int _ bin_id) {
+        require(bin_id >= -200_000 && bin_id <= 200_000, DlmmPoolError::InvalidBinId);
+    }
+
+    fn assert_pool_owner() {
+        require(AdminRenounced == 0, DlmmPoolError::AdminRenounced);
+        require(PoolOwner == context::authority(), DlmmPoolError::PoolOwnerMismatch);
+    }
+
+    fn renounce_admin_impl() {
+        require(AdminRenounced == 0, DlmmPoolError::AdminAlreadyRenounced);
+        require(PoolOwner == context::authority(), DlmmPoolError::PoolOwnerMismatch);
+        RangeGovernorEnabled = 0;
+        RangeGovernorNextSlot = 0;
+        AdminRenounced = 1;
+    }
+
+    fn fee_multiplier(int _ fee_pips) -> decimal {
+        let decimal scale = 1_000_000;
+        let fee = decimal::from_int(fee_pips);
+        return (scale - fee) / scale;
+    }
+
+    fn fee_adjusted_amount(quantity amount_in, int fee_pips) -> quantity {
+        return amount_in.mul_div_round(
+            multiplier: fee_multiplier(fee_pips),
+            divisor: 1.0,
+            scale: 28,
+            mode: Rounding::floor,
+        );
+    }
+
+    fn bin_price(int bin_id, int bin_step) -> decimal {
+        assert_valid_bin_id(bin_id);
+        assert_valid_bin_step(bin_step);
+        let decimal scale = 1_000_000;
+        var factor = (scale + decimal::from_int(bin_step)) / scale;
+        var n = abs_int(bin_id);
+        var decimal power = 1;
+        for _bit in range(18) {
+            if n == 0 { break; }
+            if n % 2 == 1 {
+                power = power.mul_div_round(multiplier: factor, divisor: 1.0, scale: 28, mode: Rounding::floor);
+                require(power <= 20_000, DlmmPoolError::InvalidBinId);
+            }
+            n = n / 2;
+            if n > 0 {
+                factor = factor.mul_div_round(multiplier: factor, divisor: 1.0, scale: 28, mode: Rounding::floor);
+                require(factor <= 20_000, DlmmPoolError::InvalidBinId);
+            }
+        }
+        let decimal one = 1;
+        if bin_id < 0 { return one.div_round(divisor: power, scale: 28, mode: Rounding::floor); }
+        return power;
+    }
+
+    fn validate_configured_bin(int _ id) {
+        if !BinPrice.contains(id) { bin_price(bin_id: id, bin_step: BinStep); }
+    }
+
+    fn price_impact_bps(decimal start_price, decimal current_price) -> int {
+        var delta = current_price - start_price;
+        if delta < 0 {
+            delta = 0 - delta;
+        }
+        let ratio = delta.div_round(divisor: start_price, scale: 12, mode: Rounding::ceil);
+        return decimal::to_int_round(ratio * 10_000, mode: Rounding::ceil);
+    }
+
+    fn bin_reserve_base_value(int _ bin_id) -> quantity {
+        return BinReserveBase.get(bin_id).unwrap_or(zero_quantity());
+    }
+
+    fn bin_reserve_quote_value(int _ bin_id) -> quantity {
+        return BinReserveQuote.get(bin_id).unwrap_or(zero_quantity());
+    }
+
+    fn bin_share_supply_value(int _ bin_id) -> quantity {
+        return BinShareSupply.get(bin_id).unwrap_or(zero_quantity());
+    }
+
+    fn fees_base(int _ bin_id) -> (quantity, decimal) {
+        return BinFeePotBase.get(bin_id).unwrap_or((zero_quantity(), zero_decimal()));
+    }
+
+    fn fees_quote(int _ bin_id) -> (quantity, decimal) {
+        return BinFeePotQuote.get(bin_id).unwrap_or((zero_quantity(), zero_decimal()));
+    }
+
+    fn empty_position(AccountId _ owner, int _ bin) -> Position {
+        return Position { owner: owner, bin: bin, shares: zero_quantity(),
+            debt_base: zero_decimal(), debt_quote: zero_decimal(),
+            credit_base: zero_quantity(), credit_quote: zero_quantity() };
+    }
+
+    fn move_asset_if_needed(
+        AccountId source,
+        AccountId destination,
+        AssetDefinitionId asset,
+        quantity amount,
+    ) {
+        if amount > zero_quantity() {
+            require(source != destination, DlmmPoolError::CustodySelfTransfer);
+            ledger::asset::transfer(
+                source: source,
+                destination: destination,
+                asset_definition: asset,
+                amount: amount,
+            );
+        }
+    }
+
+    fn transfer_pair(AccountId _ source, AccountId _ destination, quantity _ base, quantity _ quote) {
+        move_asset_if_needed(source: source, destination: destination, asset: BaseAsset, amount: base);
+        move_asset_if_needed(source: source, destination: destination, asset: QuoteAsset, amount: quote);
+    }
+
+    fn ensure_bin_indexed(int _ bin_id) {
+        if BinPrice.contains(bin_id) { return; }
+        require(IndexedBinCount < 64, DlmmPoolError::TooManyBins);
+        BinPrice[bin_id] = bin_price(bin_id: bin_id, bin_step: BinStep);
+        var next = IndexedBinCount == 0 ? 200_001 : FirstIndexedBin;
+        var previous = -200_001;
+        for _index_step in range(64) {
+            if next >= bin_id { break; }
+            previous = next;
+            next = adjacent_bin(next, 0);
+        }
+        if previous >= -200_000 {
+            NextIndexedBin[previous] = bin_id;
+            PreviousIndexedBin[bin_id] = previous;
+        } else {
+            FirstIndexedBin = bin_id;
+        }
+        if next <= 200_000 {
+            PreviousIndexedBin[next] = bin_id;
+            NextIndexedBin[bin_id] = next;
+        }
+        if !BinPrice.contains(ActiveBin) {
+            if bin_id < ActiveBin && bin_id > adjacent_bin(ActiveBin, 1) { PreviousIndexedBin[ActiveBin] = bin_id; }
+            if bin_id > ActiveBin && bin_id < adjacent_bin(ActiveBin, 0) { NextIndexedBin[ActiveBin] = bin_id; }
+        }
+        IndexedBinCount = IndexedBinCount + 1;
+    }
+
+    fn proportional_amount(quantity _ amount, quantity _ part, quantity _ total, int _ scale) -> quantity {
+        return amount.mul_div_round(multiplier: decimal::from_quantity(part),
+            divisor: decimal::from_quantity(total), scale: scale, mode: Rounding::floor);
+    }
+
+    // Both weights are integral so this value keeps all price digits.
+    fn weighted_value(quantity _ base, quantity _ quote, decimal _ base_weight, decimal _ quote_weight) -> quantity {
+        return base * base_weight + quote * quote_weight;
+    }
+
+    fn composition_fee(quantity _ amount, quantity _ retained, int _ scale) -> quantity {
+        if retained >= amount { return zero_quantity(); }
+        let fee = decimal::from_int(FeePips);
+        let charge = (amount - retained).mul_div_round(multiplier: fee,
+            divisor: 1_000_000.0 - fee, scale: scale, mode: Rounding::ceil);
+        return min_quantity(left: amount, right: charge);
+    }
+
+    // Compute both the preliminary entitlement and the final mint against the
+    // same exact quote-value ratio. Floor only when issuing share ticks.
+    fn deposit_terms(int _ bin_id, quantity _ base, quantity _ quote) -> (quantity, quantity, quantity) {
+        require((base == zero_quantity() || bin_id >= ActiveBin)
+            && (quote == zero_quantity() || bin_id <= ActiveBin), DlmmPoolError::WrongSide);
+        let base_scale = asset_scale(BaseAsset);
+        let quote_scale = asset_scale(QuoteAsset);
+        require(floor_asset_amount(amount: base, scale: base_scale) == base
+            && floor_asset_amount(amount: quote, scale: quote_scale) == quote, DlmmPoolError::InvalidAmount);
+        let price = BinPrice.get(bin_id).expect(DlmmPoolError::BinIndexCorrupt);
+        let supply = bin_share_supply_value(bin_id);
+        let rb = bin_reserve_base_value(bin_id);
+        let rq = bin_reserve_quote_value(bin_id);
+        let decimal unit = 10_000_000_000_000_000_000_000_000_000;
+        let base_weight = price * unit;
+        let contribution = weighted_value(base, quote, base_weight, unit);
+        var minted = zero_quantity();
+        var fb = zero_quantity();
+        var fq = zero_quantity();
+        if supply > zero_quantity() {
+            let value = weighted_value(rb, rq, base_weight, unit);
+            require(value > zero_quantity(), DlmmPoolError::ZeroLiquidity);
+            minted = proportional_amount(supply, contribution, value, 28);
+            let cb = proportional_amount(rb + base, minted, supply + minted, base_scale);
+            let cq = proportional_amount(rq + quote, minted, supply + minted, quote_scale);
+            if cb > base {
+                fq = composition_fee(quote, cq, quote_scale);
+            } else if cq > quote {
+                fb = composition_fee(base, cb, base_scale);
+            }
+            if fb > zero_quantity() || fq > zero_quantity() {
+                minted = proportional_amount(supply, weighted_value(base - fb, quote - fq, base_weight, unit), value, 28);
+            }
+        } else {
+            minted = contribution.div_round(divisor: unit, scale: 28, mode: Rounding::floor);
+        }
+        require(minted > zero_quantity(), DlmmPoolError::ZeroLiquidity);
+        if BinLiquidityCap > zero_quantity() {
+            require(rb + (base - fb) <= BinLiquidityCap, DlmmPoolError::BaseReserveCap);
+            require(rq + (quote - fq) <= BinLiquidityCap, DlmmPoolError::QuoteReserveCap);
+        }
+        return (minted, fb, fq);
+    }
+
+    fn credit_bin_fee(int _ id, quantity _ fee, int _ base_input) {
+        if fee == zero_quantity() { return; }
+        let growth = fee.ratio_round(divisor: bin_share_supply_value(id), scale: 28, mode: Rounding::floor);
+        if base_input == 1 {
+            let old = fees_base(id);
+            BinFeePotBase[id] = (old.0 + fee, old.1 + growth);
+        } else {
+            let old = fees_quote(id);
+            BinFeePotQuote[id] = (old.0 + fee, old.1 + growth);
+        }
+    }
+
+    fn settled(Position _ position) -> Position {
+        var p = position;
+        let gb = fees_base(p.bin).1;
+        let gq = fees_quote(p.bin).1;
+        p.credit_base = p.credit_base + p.shares.mul_div_round(multiplier: gb - p.debt_base,
+            divisor: 1.0, scale: 28, mode: Rounding::floor);
+        p.credit_quote = p.credit_quote + p.shares.mul_div_round(multiplier: gq - p.debt_quote,
+            divisor: 1.0, scale: 28, mode: Rounding::floor);
+        p.debt_base = gb;
+        p.debt_quote = gq;
+        return p;
+    }
+
+    fn payable_credit(quantity _ base, quantity _ quote) -> (quantity, quantity) {
+        return (floor_asset_amount(amount: base, scale: asset_scale(BaseAsset)),
+                floor_asset_amount(amount: quote, scale: asset_scale(QuoteAsset)));
+    }
+
+    fn available_output(quantity _ reserve, quantity _ minimum, int _ scale) -> quantity {
+        if reserve <= minimum { return zero_quantity(); }
+        return floor_asset_amount(amount: reserve - minimum, scale: scale);
+    }
+
+    // Out-of-domain link sentinel. A lookup of index metadata loads no reserves.
+    fn adjacent_bin(int _ bin_id, int _ descending) -> int {
+        if descending == 1 {
+            let previous = PreviousIndexedBin.get(bin_id).unwrap_or(-200_001);
+            require(previous < bin_id, DlmmPoolError::BinIndexCorrupt);
+            return previous;
+        }
+        let next = NextIndexedBin.get(bin_id).unwrap_or(200_001);
+        require(next > bin_id, DlmmPoolError::BinIndexCorrupt);
+        return next;
+    }
+
+    hajimari(
+        AssetDefinitionId base_asset,
+        AssetDefinitionId quote_asset,
+        AccountId vault_account,
+        int fee_pips,
+        int bin_step,
+        int active_bin,
+        int impact_cap_bps,
+        quantity min_reserve_base,
+        quantity min_reserve_quote,
+        int max_bins_per_swap,
+        quantity bin_liquidity_cap,
+    ) {
+        require(base_asset != quote_asset, DlmmPoolError::IdenticalAssets);
+        assert_valid_fee(fee_pips);
+        InitialPrice = bin_price(bin_id: active_bin, bin_step: bin_step);
+        require(impact_cap_bps >= 0, DlmmPoolError::InvalidImpactCap);
+        require(max_bins_per_swap > 0, DlmmPoolError::InvalidMaxBinsPerSwap);
+        require(max_bins_per_swap <= 64, DlmmPoolError::InvalidMaxBinsPerSwap);
+        if bin_liquidity_cap > zero_quantity() {
+            require(bin_liquidity_cap >= min_reserve_base, DlmmPoolError::BinCapBelowBaseFloor);
+            require(bin_liquidity_cap >= min_reserve_quote, DlmmPoolError::BinCapBelowQuoteFloor);
+        }
+        PoolInitialized = 1;
+        PoolOwner = context::authority();
+        AdminRenounced = 0;
+        BaseAsset = base_asset;
+        QuoteAsset = quote_asset;
+        VaultAccount = vault_account;
+        FeePips = fee_pips;
+        BinStep = bin_step;
+        ActiveBin = active_bin;
+        ImpactCapBps = impact_cap_bps;
+        MinReserveBase = min_reserve_base;
+        MinReserveQuote = min_reserve_quote;
+        MaxBinsPerSwap = max_bins_per_swap;
+        BinLiquidityCap = bin_liquidity_cap;
+        IndexedBinCount = 0;
+        FirstIndexedBin = active_bin;
+        RangeGovernorEnabled = 0;
+        RangeGovernorCadenceSlots = 0;
+        RangeGovernorNextSlot = 0;
+        RangeGovernorMaxFeePips = fee_pips;
+        RangeGovernorTargetActiveBin = active_bin;
+        RangeGovernorMaxActiveBinDrift = 0;
+        RangeGovernorLastSlot = 0;
+        RangeGovernorLastAction = 0;
+    }
+
+    view fn main() authorize(anyone) -> int {
+        return ActiveBin;
+    }
+
+    kotoage fn add_position_liquidity(
+        Name position_id,
+        int bin_id,
+        quantity base_amount,
+        quantity quote_amount,
+        quantity min_shares_out,
+    ) authorize(OperatePool) -> quantity {
+        return add_position_liquidity_impl(
+            position_id: position_id,
+            provider: context::authority(),
+            bin_id: bin_id,
+            base_amount: base_amount,
+            quote_amount: quote_amount,
+            min_shares_out: min_shares_out,
+        );
+    }
+
+    // Bootstrap and launchpad seeding is represented by an owned position so
+    // shares and earned fees can never become anonymous or permanently trapped.
+    kotoage fn seed_bin(
+        Name position_id,
+        int bin_id,
+        quantity base_amount,
+        quantity quote_amount,
+    ) authorize(OperatePool) -> quantity {
+        return add_position_liquidity_impl(
+            position_id: position_id,
+            provider: context::authority(),
+            bin_id: bin_id,
+            base_amount: base_amount,
+            quote_amount: quote_amount,
+            min_shares_out: zero_quantity(),
+        );
+    }
+
+    kotoage fn seed_bin_c2c(
+        Name position_id,
+        int bin_id,
+        quantity base_amount,
+        quantity quote_amount,
+    ) authorize(AssetOps) -> quantity {
+        return add_position_liquidity_impl(
+            position_id: position_id,
+            provider: context::authority(),
+            bin_id: bin_id,
+            base_amount: base_amount,
+            quote_amount: quote_amount,
+            min_shares_out: zero_quantity(),
+        );
+    }
+
+    fn add_position_liquidity_impl(
+        Name position_id,
+        AccountId provider,
+        int bin_id,
+        quantity base_amount,
+        quantity quote_amount,
+        quantity min_shares_out,
+    ) -> quantity {
+        ensure_bin_indexed(bin_id);
+        let terms = deposit_terms(bin_id, base_amount, quote_amount);
+        let minted = terms.0;
+        credit_bin_fee(bin_id, terms.1, 1);
+        credit_bin_fee(bin_id, terms.2, 0);
+        require(minted >= min_shares_out, DlmmPoolError::InsufficientSharesOut);
+        var p = Positions.get(position_id).unwrap_or(empty_position(provider, bin_id));
+        require(p.owner == provider, DlmmPoolError::PositionOwnerMismatch);
+        require(p.bin == bin_id, DlmmPoolError::PositionBinMismatch);
+        p = settled(p);
+        transfer_pair(provider, VaultAccount, base_amount, quote_amount);
+        BinReserveBase[bin_id] = bin_reserve_base_value(bin_id) + (base_amount - terms.1);
+        BinReserveQuote[bin_id] = bin_reserve_quote_value(bin_id) + (quote_amount - terms.2);
+        BinShareSupply[bin_id] = bin_share_supply_value(bin_id) + minted;
+        p.shares = p.shares + minted;
+        Positions[position_id] = p;
+        return minted;
+    }
+
+    kotoage fn remove_position_liquidity(
+        Name position_id,
+        quantity shares,
+    ) authorize(AssetOps) -> quantity {
+        let recipient = context::authority();
+        var p = settled(Positions.get(position_id).expect(DlmmPoolError::PositionNotFound));
+        require(recipient == p.owner, DlmmPoolError::UnexpectedRecipient);
+        let bin_id = p.bin;
+        let owned_shares = p.shares;
+        let supply = bin_share_supply_value(bin_id);
+        require(shares > zero_quantity(), DlmmPoolError::InvalidShares);
+        require(shares <= owned_shares, DlmmPoolError::InsufficientPositionShares);
+        require(shares <= supply, DlmmPoolError::BinIndexCorrupt);
+        let reserve_base = bin_reserve_base_value(bin_id);
+        let reserve_quote = bin_reserve_quote_value(bin_id);
+        let base_out = proportional_amount(reserve_base, shares, supply, asset_scale(BaseAsset));
+        let quote_out = proportional_amount(reserve_quote, shares, supply, asset_scale(QuoteAsset));
+        require(
+            base_out > zero_quantity() || quote_out > zero_quantity(),
+            DlmmPoolError::ZeroRemoval,
+        );
+        p.shares = owned_shares - shares;
+        Positions[position_id] = p;
+        BinShareSupply[bin_id] = supply - shares;
+        BinReserveBase[bin_id] = reserve_base - base_out;
+        BinReserveQuote[bin_id] = reserve_quote - quote_out;
+        transfer_pair(VaultAccount, recipient, base_out, quote_out);
+        return base_out + quote_out;
+    }
+
+    kotoage fn collect_position_fees(Name position_id) authorize(AssetOps) -> quantity {
+        let recipient = context::authority();
+        var p = settled(Positions.get(position_id).expect(DlmmPoolError::PositionNotFound));
+        require(recipient == p.owner, DlmmPoolError::UnexpectedRecipient);
+        let bin_id = p.bin;
+        let payout = payable_credit(p.credit_base, p.credit_quote);
+        let payout_base = payout.0;
+        let payout_quote = payout.1;
+        // Keep fractional earnings on the existing checkpoint until payable.
+        if payout_base == zero_quantity() && payout_quote == zero_quantity() { return zero_quantity(); }
+        p.credit_base = p.credit_base - payout_base;
+        p.credit_quote = p.credit_quote - payout_quote;
+        Positions[position_id] = p;
+        let pot_base = fees_base(bin_id);
+        BinFeePotBase[bin_id] = (pot_base.0 - payout_base, pot_base.1);
+        let pot_quote = fees_quote(bin_id);
+        BinFeePotQuote[bin_id] = (pot_quote.0 - payout_quote, pot_quote.1);
+        transfer_pair(VaultAccount, recipient, payout_base, payout_quote);
+        return payout_base + payout_quote;
+    }
+
+    // The two private directions share traversal/custody logic while keeping
+    // their inverse price operations and exact floor/ceil policies explicit.
+    fn swap_output_from_gross(
+        quantity gross,
+        int fee_pips,
+        decimal price,
+        int output_scale,
+        int base_input,
+    ) -> quantity {
+        let net = fee_adjusted_amount(amount_in: gross, fee_pips: fee_pips);
+        if base_input == 1 {
+            return net.mul_div_round(
+                multiplier: price,
+                divisor: 1.0,
+                scale: output_scale,
+                mode: Rounding::floor,
+            );
+        }
+        return net.div_round(divisor: price, scale: output_scale, mode: Rounding::floor);
+    }
+
+    fn swap_net_for_available(quantity available, decimal price, int base_input) -> quantity {
+        if base_input == 1 {
+            return available.div_round(divisor: price, scale: 28, mode: Rounding::ceil);
+        }
+        return available.mul_div_round(
+            multiplier: price,
+            divisor: 1.0,
+            scale: 28,
+            mode: Rounding::ceil,
+        );
+    }
+
+    fn swap_plan(quantity _ amount_in, quantity _ min_out, int _ require_full_fill, int _ base_input)
+        -> (quantity, quantity, List<(int, quantity, quantity, quantity), 64>) {
+        let input_asset = base_input == 1 ? BaseAsset : QuoteAsset;
+        let input_scale = asset_scale(input_asset);
+        let output_asset = base_input == 1 ? QuoteAsset : BaseAsset;
+        let output_scale = asset_scale(output_asset);
+        require(
+            floor_asset_amount(amount: amount_in, scale: input_scale) == amount_in,
+            DlmmPoolError::InvalidAmount,
+        );
+        let fee_pips = FeePips;
+        let start_price = BinPrice.get(ActiveBin).unwrap_or(InitialPrice);
+        var current_bin = ActiveBin;
+        if !BinPrice.contains(current_bin) {
+            current_bin = adjacent_bin(current_bin, base_input);
+        }
+        require(abs_int(current_bin) <= 200_000, DlmmPoolError::NoExecutableLiquidity);
+        var List<(int, quantity, quantity, quantity), 64> fills = [];
+        var amount_remaining = amount_in;
+        var amount_out = zero_quantity();
+        var bins_visited = 0;
+        for _index_step in range(64) {
+            let price = BinPrice.get(current_bin).expect(DlmmPoolError::BinIndexCorrupt);
+            if ImpactCapBps > 0
+                && price_impact_bps(start_price: start_price, current_price: price) > ImpactCapBps
+            {
+                break;
+            }
+            let reserve_base = bin_reserve_base_value(current_bin);
+            let reserve_quote = bin_reserve_quote_value(current_bin);
+            let reserve_in = base_input == 1 ? reserve_base : reserve_quote;
+            let reserve_out = base_input == 1 ? reserve_quote : reserve_base;
+            let floor_out = base_input == 1 ? MinReserveQuote : MinReserveBase;
+            let available = available_output(reserve_out, floor_out, output_scale);
+            var output = zero_quantity();
+            if available > zero_quantity() {
+                var gross_limit = amount_remaining;
+                if BinLiquidityCap > zero_quantity() {
+                    gross_limit = min_quantity(left: amount_remaining,
+                        right: available_output(BinLiquidityCap, reserve_in, input_scale));
+                }
+                var gross_used = gross_limit;
+                output = swap_output_from_gross(
+                    gross: gross_limit,
+                    fee_pips: fee_pips,
+                    price: price,
+                    output_scale: output_scale,
+                    base_input: base_input,
+                );
+                if output >= available {
+                    let net_needed = swap_net_for_available(
+                        available: available,
+                        price: price,
+                        base_input: base_input,
+                    );
+                    gross_used = min_quantity(
+                        left: gross_limit,
+                        right: net_needed.div_round(divisor: fee_multiplier(fee_pips), scale: input_scale, mode: Rounding::ceil),
+                    );
+                    // Both inverse steps ceil. The input limit already produced
+                    // at least this payable amount, so this exact debit covers it.
+                    output = available;
+                }
+                if gross_used > zero_quantity() && output > zero_quantity() {
+                    let net_used = fee_adjusted_amount(amount_in: gross_used, fee_pips: fee_pips);
+                    let next_in = reserve_in + net_used;
+                    let next_out = reserve_out - output;
+                    fills.try_push((current_bin,
+                        base_input == 1 ? next_in : next_out, base_input == 1 ? next_out : next_in,
+                        gross_used - net_used)).expect(DlmmPoolError::BinIndexCorrupt);
+                    amount_remaining = amount_remaining - gross_used;
+                    amount_out = amount_out + output;
+                }
+            }
+            bins_visited = bins_visited + 1;
+            if amount_remaining == zero_quantity() || output < available || bins_visited >= MaxBinsPerSwap {
+                break;
+            }
+            current_bin = adjacent_bin(current_bin, base_input);
+            if abs_int(current_bin) > 200_000 { break; }
+        }
+        let amount_used = amount_in - amount_remaining;
+        require(amount_used > zero_quantity(), DlmmPoolError::InsufficientInputUsed);
+        if require_full_fill == 1 {
+            require(amount_used == amount_in, DlmmPoolError::PartialFill);
+        }
+        require(amount_out >= min_out, DlmmPoolError::Slippage);
+        return (amount_used, amount_out, fills);
+    }
+
+    fn swap_direction(
+        AccountId trader, AccountId recipient, quantity amount_in, quantity min_out,
+        int require_full_fill, int base_input,
+    ) -> quantity {
+        let plan = swap_plan(amount_in, min_out, require_full_fill, base_input);
+        var last_traded = ActiveBin;
+        for fill in plan.2 {
+            let id = fill.0;
+            BinReserveBase[id] = fill.1;
+            BinReserveQuote[id] = fill.2;
+            credit_bin_fee(id, fill.3, base_input);
+            last_traded = id;
+        }
+        ActiveBin = last_traded;
+        let amount_used = plan.0;
+        let amount_out = plan.1;
+        let input_asset = base_input == 1 ? BaseAsset : QuoteAsset;
+        let output_asset = base_input == 1 ? QuoteAsset : BaseAsset;
+        move_asset_if_needed(
+            source: trader,
+            destination: VaultAccount,
+            asset: input_asset,
+            amount: amount_used,
+        );
+        move_asset_if_needed(
+            source: VaultAccount,
+            destination: recipient,
+            asset: output_asset,
+            amount: amount_out,
+        );
+        return amount_out;
+    }
+
+    fn swap_exact_in_impl(
+        AccountId trader,
+        AccountId recipient,
+        AssetDefinitionId input_asset,
+        quantity amount_in,
+        quantity min_out,
+        int require_full_fill,
+    ) -> quantity {
+        let base_input = input_asset == BaseAsset ? 1 : 0;
+        if base_input == 0 {
+            require(input_asset == QuoteAsset, DlmmPoolError::AssetNotInPool);
+        }
+        return swap_direction(
+            trader: trader,
+            recipient: recipient,
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: require_full_fill,
+            base_input: base_input,
+        );
+    }
+
+    kotoage fn swap_exact_in(
+        AssetDefinitionId input_asset,
+        quantity amount_in,
+        quantity min_out,
+    ) authorize(AssetOps) -> quantity {
+        return swap_exact_in_impl(
+            trader: context::authority(),
+            recipient: context::authority(),
+            input_asset: input_asset,
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: 0,
+        );
+    }
+
+    kotoage fn swap_exact_in_base(
+        quantity amount_in,
+        quantity min_out,
+    ) authorize(AssetOps) -> quantity {
+        return swap_direction(
+            trader: context::authority(),
+            recipient: context::authority(),
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: 0,
+            base_input: 1,
+        );
+    }
+
+    kotoage fn swap_exact_in_quote(
+        quantity amount_in,
+        quantity min_out,
+    ) authorize(AssetOps) -> quantity {
+        return swap_direction(
+            trader: context::authority(),
+            recipient: context::authority(),
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: 0,
+            base_input: 0,
+        );
+    }
+
+    // This selector has its own instance permission, `SwapQuotePublic`.
+    // Its exact address-and-name grant is held by the caller. The surface deliberately has no
+    // trader or recipient parameter: the caller funds the complete quote-asset
+    // input and receives the base-asset output.
+    kotoage fn swap_exact_in_quote_public(
+        quantity amount_in,
+        quantity min_out,
+    ) authorize(SwapQuotePublic) -> quantity {
+        require(amount_in > zero_quantity(), DlmmPoolError::InvalidAmount);
+        return swap_direction(
+            trader: context::authority(),
+            recipient: context::authority(),
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: 1,
+            base_input: 0,
+        );
+    }
+
+    kotoage fn swap_exact_in_base_for(
+        AccountId recipient,
+        quantity amount_in,
+        quantity min_out,
+    ) authorize(AssetOps) -> quantity {
+        return swap_direction(
+            trader: context::authority(),
+            recipient: recipient,
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: 1,
+            base_input: 1,
+        );
+    }
+
+    kotoage fn swap_exact_in_quote_for(
+        AccountId recipient,
+        quantity amount_in,
+        quantity min_out,
+    ) authorize(AssetOps) -> quantity {
+        return swap_direction(
+            trader: context::authority(),
+            recipient: recipient,
+            amount_in: amount_in,
+            min_out: min_out,
+            require_full_fill: 1,
+            base_input: 0,
+        );
+    }
+
+    view fn quote_exact_in(
+        quantity amount_in, int input_is_base, quantity min_out, bool require_full_fill,
+    ) authorize(anyone) -> quantity {
+        require(input_is_base == 0 || input_is_base == 1, DlmmPoolError::AssetNotInPool);
+        return swap_plan(amount_in, min_out, require_full_fill ? 1 : 0, input_is_base).1;
+    }
+
+    // Permanently freezes every owner-controlled pool setting. The pool has no
+    // `kaizen`, owner rotation, or recovery entrypoint, so this transition
+    // cannot be reversed by contract code.
+    kotoage fn renounce_admin() authorize(OperatePool) {
+        renounce_admin_impl();
+    }
+
+    kotoage fn configure_range_governor(
+        int cadence_slots,
+        int max_fee_pips,
+        int target_active_bin,
+        int max_active_bin_drift,
+        int enabled,
+    ) authorize(Admin) {
+        assert_pool_owner();
+        require(cadence_slots >= 0, DlmmPoolError::InvalidCadence);
+        assert_valid_fee(max_fee_pips);
+        validate_configured_bin(target_active_bin);
+        require(max_active_bin_drift >= 0, DlmmPoolError::InvalidDrift);
+        require(enabled == 0 || enabled == 1, DlmmPoolError::InvalidEnabled);
+        RangeGovernorCadenceSlots = cadence_slots;
+        RangeGovernorMaxFeePips = max_fee_pips;
+        RangeGovernorTargetActiveBin = target_active_bin;
+        RangeGovernorMaxActiveBinDrift = max_active_bin_drift;
+        RangeGovernorEnabled = enabled;
+        RangeGovernorNextSlot = context::block_height() + cadence_slots;
+        ledger::trigger::set_enabled(
+            trigger: Name::parse("soraswap_range_governor_tick"),
+            enabled: enabled == 1,
+        );
+    }
+
+    fn governor_move_allowed(int _ target) -> bool {
+        if !BinPrice.contains(target) { return false; }
+        let down = target < ActiveBin ? 1 : 0;
+        let scale = asset_scale(down == 1 ? QuoteAsset : BaseAsset);
+        let minimum = down == 1 ? MinReserveQuote : MinReserveBase;
+        var cursor = target;
+        for _index_step in range(64) {
+            cursor = adjacent_bin(cursor, 1 - down);
+            if (down == 1 && cursor > ActiveBin) || (down == 0 && cursor < ActiveBin) { return true; }
+            let reserve = down == 1 ? bin_reserve_quote_value(cursor) : bin_reserve_base_value(cursor);
+            if available_output(reserve, minimum, scale) > zero_quantity() { return false; }
+        }
+        return false;
+    }
+
+    kotoage fn native_range_governor_tick() authorize(Admin) {
+        if RangeGovernorEnabled == 0 {
+            return;
+        }
+        let current_slot = context::block_height();
+        if RangeGovernorNextSlot > 0 && current_slot < RangeGovernorNextSlot {
+            return;
+        }
+        var action = 0;
+        if FeePips > RangeGovernorMaxFeePips {
+            FeePips = RangeGovernorMaxFeePips;
+            action = 1;
+        }
+        let drift = abs_int(ActiveBin - RangeGovernorTargetActiveBin);
+        if RangeGovernorMaxActiveBinDrift > 0 && drift > RangeGovernorMaxActiveBinDrift {
+            if governor_move_allowed(RangeGovernorTargetActiveBin) {
+                ActiveBin = RangeGovernorTargetActiveBin;
+                action = action + 2;
+            } else {
+                action = action + 4;
+            }
+        }
+        RangeGovernorLastSlot = current_slot;
+        RangeGovernorLastAction = action;
+        RangeGovernorNextSlot = current_slot + RangeGovernorCadenceSlots;
+    }
+
+    view fn mirror_state() authorize(anyone) -> (
+        int,
+        int,
+        int,
+        int,
+        quantity,
+        quantity,
+        quantity,
+        quantity,
+        int,
+        quantity,
+        quantity,
+        int,
+        quantity
+    ) {
+        let reserve_base = bin_reserve_base_value(ActiveBin);
+        let reserve_quote = bin_reserve_quote_value(ActiveBin);
+        return (
+            PoolInitialized,
+            ActiveBin,
+            FeePips,
+            BinStep,
+            reserve_base,
+            reserve_quote,
+            reserve_base + reserve_quote,
+            bin_share_supply_value(ActiveBin),
+            ImpactCapBps,
+            MinReserveBase,
+            MinReserveQuote,
+            MaxBinsPerSwap,
+            BinLiquidityCap
+        );
+    }
+
+    view fn pool_config() authorize(anyone) -> (
+        AssetDefinitionId,
+        AssetDefinitionId,
+        AccountId,
+        int,
+        int,
+        int
+    ) {
+        return (BaseAsset, QuoteAsset, VaultAccount, FeePips, BinStep, ActiveBin);
+    }
+
+    view fn configured_base_asset() authorize(anyone) -> AssetDefinitionId {
+        return BaseAsset;
+    }
+
+    view fn configured_quote_asset() authorize(anyone) -> AssetDefinitionId {
+        return QuoteAsset;
+    }
+
+    view fn configured_vault_account() authorize(anyone) -> AccountId {
+        return VaultAccount;
+    }
+
+    view fn custody_account() authorize(anyone) -> AccountId {
+        return VaultAccount;
+    }
+
+    view fn risk_config() authorize(anyone) -> (int, quantity, quantity, int, quantity) {
+        return (ImpactCapBps, MinReserveBase, MinReserveQuote, MaxBinsPerSwap, BinLiquidityCap);
+    }
+
+    view fn mirror_bin(
+        int bin_id,
+    ) authorize(anyone) -> (quantity, quantity, quantity, decimal, decimal, quantity, quantity) {
+        validate_configured_bin(bin_id);
+        let base_fees = fees_base(bin_id);
+        let quote_fees = fees_quote(bin_id);
+        return (
+            bin_reserve_base_value(bin_id),
+            bin_reserve_quote_value(bin_id),
+            bin_share_supply_value(bin_id),
+            base_fees.1,
+            quote_fees.1,
+            base_fees.0,
+            quote_fees.0
+        );
+    }
+
+    view fn mirror_bin_index(int bin_id) authorize(anyone) -> (int, int, int, int) {
+        validate_configured_bin(bin_id);
+        let registered = BinPrice.contains(bin_id) ? 1 : 0;
+        return (
+            registered,
+            PreviousIndexedBin.get(bin_id).unwrap_or(bin_id),
+            NextIndexedBin.get(bin_id).unwrap_or(bin_id),
+            IndexedBinCount
+        );
+    }
+
+    view fn mirror_position(
+        Name position_id,
+    ) authorize(anyone) -> (int, int, quantity, decimal, decimal, quantity, quantity) {
+        let registered = Positions.contains(position_id) ? 1 : 0;
+        let p = Positions.get(position_id).unwrap_or(empty_position(context::authority(), ActiveBin));
+        return (registered, p.bin, p.shares, p.debt_base, p.debt_quote, p.credit_base, p.credit_quote);
+    }
+
+    view fn quote_position_fees(Name position_id) authorize(anyone) -> (quantity, quantity) {
+        let p = settled(Positions.get(position_id).expect(DlmmPoolError::PositionNotFound));
+        return payable_credit(p.credit_base, p.credit_quote);
+    }
+
+    view fn range_governor_state() authorize(anyone) -> (int, int, int, int, int, int, int, int) {
+        return (
+            RangeGovernorEnabled,
+            RangeGovernorCadenceSlots,
+            RangeGovernorNextSlot,
+            RangeGovernorMaxFeePips,
+            RangeGovernorTargetActiveBin,
+            RangeGovernorMaxActiveBinDrift,
+            RangeGovernorLastSlot,
+            RangeGovernorLastAction
+        );
+    }
+
+    view fn admin_state() authorize(anyone) -> (AccountId, int) {
+        return (PoolOwner, AdminRenounced);
+    }
+}

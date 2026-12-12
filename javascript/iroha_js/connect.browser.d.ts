@@ -1,3 +1,53 @@
+import type { CanonicalJsonRequestSignerInput } from "./canonical-request.js";
+import { NetworkId } from "./index.js";
+import type { NativeAccountIdentity } from "./index.js";
+
+export { NetworkId };
+
+/** Wallet policy domain for exact Torii canonical-request message bytes. */
+export const TORII_CANONICAL_REQUEST_DOMAIN_TAG: "iroha:torii:canonical-request:v1";
+
+/** Purpose codes of the off-chain signing envelope (`specs/account_signing_keys.md`). */
+export const OffchainSignaturePurposeV1: Readonly<{
+  CONNECT_RAW: 1;
+  TORII_CANONICAL_REQUEST: 2;
+}>;
+
+/** An account's off-chain signing key, read from Torii committed state. */
+export interface AccountSigningKey {
+  readonly publicKey: Uint8Array;
+  readonly generation: number;
+}
+
+/** The JSON body of Torii `GET /v1/accounts/{account_id}/signing-key`, or decoded bytes. */
+export type AccountSigningKeyInput =
+  | { public_key: string; generation: number }
+  | { publicKey: Uint8Array; generation: number };
+
+export interface OffchainSigningMessageInput {
+  purpose: 1 | 2;
+  networkId: NetworkId;
+  /** I105 account literal, parsed by the native codec when `accountCanonicalBytes` is absent. */
+  accountId?: string;
+  /** Canonical account-address bytes from a trusted source, such as a Torii native identity. */
+  accountCanonicalBytes?: BrowserConnectBinaryLike;
+  generation: number;
+  domainTag: string;
+  bytes: BrowserConnectBinaryLike;
+}
+
+/** The message an account's signing key signs off chain; never a 32-byte hash. */
+export function buildOffchainSigningMessageV1(input: OffchainSigningMessageInput): Uint8Array;
+/** The purpose a wallet signs a Connect raw request with `domainTag` under. */
+export function offchainPurposeForConnectRawTag(domainTag: string): 1 | 2;
+export function normalizeAccountSigningKey(value: AccountSigningKeyInput): AccountSigningKey;
+export function verifyOffchainSignatureV1(
+  input: Omit<OffchainSigningMessageInput, "generation"> & {
+    signingKey: AccountSigningKeyInput;
+    signature: BrowserConnectBinaryLike;
+  },
+): boolean;
+
 export interface BrowserConnectKeyPair {
   publicKey: Uint8Array;
   privateKey: Uint8Array;
@@ -17,7 +67,7 @@ export type BrowserConnectBinaryLike =
   | string;
 
 export interface BrowserConnectSessionPreviewOptions {
-  chainId: string;
+  networkId: NetworkId;
   node?: string | null;
   nonce?: BrowserConnectBinaryLike | null;
   appKeyPair?: {
@@ -27,7 +77,7 @@ export interface BrowserConnectSessionPreviewOptions {
 }
 
 export interface BrowserConnectSessionPreview {
-  chainId: string;
+  networkId: NetworkId;
   node: string | null;
   sidBytes: Uint8Array;
   sidBase64Url: string;
@@ -41,6 +91,9 @@ export interface BrowserConnectSessionPreview {
 
 export interface BrowserConnectSessionResponse {
   sid: string;
+  network_id: string;
+  app_pk: string;
+  nonce: string;
   wallet_uri: string;
   app_uri: string;
   token_app: string;
@@ -84,17 +137,35 @@ export interface BrowserConnectAppMeta {
 }
 
 export interface BrowserConnectApproval {
-  accountId: string;
-  walletPublicKey: Uint8Array;
-  signature: Uint8Array;
+  readonly accountId: string;
+  /** Exact network the session and every off-chain envelope are bound to. */
+  readonly networkId: NetworkId;
+  readonly nativeIdentity?: NativeAccountIdentity;
+  /** Ed25519 key cryptographically bound to `accountId` by wallet approval. */
+  readonly signingPublicKey: Uint8Array;
+  /** ML-KEM-768 ciphertext used only for the encrypted Connect transport. */
+  readonly walletCiphertext: Uint8Array;
+  readonly signature: Uint8Array;
 }
 
 export interface BrowserConnectAppSessionOptions extends BrowserConnectSocketOptions {
   baseUrl: string;
+  /** Required in browsers; native runtimes can use their local Rust address admission. */
+  inspectAccountIdentity?: (accountId: string, options: { signal: AbortSignal }) => Promise<NativeAccountIdentity>;
   preview: BrowserConnectSessionPreview;
   session: Pick<BrowserConnectSessionResponse, "sid" | "token_app" | "token_relay">;
   permissions?: BrowserConnectPermissions | null;
   appMeta?: BrowserConnectAppMeta | null;
+  /**
+   * Reads the approved account's off-chain signing key from committed state;
+   * resolves `null` when it has none. Defaults to Torii
+   * `GET {baseUrl}/v1/accounts/{account_id}/signing-key` through `fetchImpl`.
+   */
+  resolveAccountSigningKey?: (
+    accountId: string,
+    options: { signal: AbortSignal },
+  ) => Promise<AccountSigningKeyInput | null>;
+  fetchImpl?: typeof fetch;
 }
 
 export interface BrowserConnectAppSession {
@@ -102,7 +173,27 @@ export interface BrowserConnectAppSession {
   readonly approvedAccountId: string | null;
   waitForApproval(): Promise<BrowserConnectApproval>;
   signTransaction(unsignedTxBytes: BrowserConnectBinaryLike): Promise<Uint8Array>;
-  close(reason?: string): void;
+  /**
+   * Requires the corresponding `sign_raw` permission to be granted by the wallet.
+   * Resolves only with a signature of the account's off-chain signing key over the
+   * off-chain envelope of `domainTag` and `bytes`; never a transaction-key signature.
+   */
+  signRaw(
+    domainTag: string,
+    bytes: BrowserConnectBinaryLike,
+  ): Promise<Uint8Array>;
+  /** The approved account's off-chain signing key; rejects with `SIGNING_KEY_REQUIRED` without one. */
+  accountSigningKey(): Promise<AccountSigningKey>;
+  /** Ends local use immediately. Resolves on peer transport teardown or after the bounded delivery wait. */
+  close(reason?: string): Promise<void>;
+}
+
+export interface BrowserConnectCanonicalRequestAuth {
+  readonly authAccountId: string;
+  readonly nativeIdentity?: NativeAccountIdentity;
+  readonly sign: (
+    input: CanonicalJsonRequestSignerInput,
+  ) => Promise<Uint8Array>;
 }
 
 export class ConnectApprovalRejectedError extends Error {
@@ -134,7 +225,7 @@ export function createConnectSessionPreview(
 ): BrowserConnectSessionPreview;
 export function registerConnectSession(
   baseUrl: string,
-  sid: string,
+  preview: BrowserConnectSessionPreview,
   options?: BrowserConnectRegisterOptions,
 ): Promise<BrowserConnectSessionResponse>;
 export function deleteConnectSession(
@@ -150,9 +241,15 @@ export function resolveConnectLaunchUri(
 ): string;
 export function rewriteConnectUriProtocol(uri: string, protocol?: string): string;
 export function resolveConnectLaunchUriForProtocol(
-  role: "app" | "wallet",
-  preview?: Pick<BrowserConnectSessionPreview, "walletUri" | "appUri"> | null,
-  session?: Pick<BrowserConnectSessionResponse, "wallet_uri" | "app_uri"> | null,
+  role: "wallet",
+  preview?: Pick<BrowserConnectSessionPreview, "walletUri"> | null,
+  session?: Pick<BrowserConnectSessionResponse, "wallet_uri"> | null,
+  protocol?: string,
+): string;
+export function resolveConnectLaunchUriForProtocol(
+  role: "app",
+  preview?: Pick<BrowserConnectSessionPreview, "appUri"> | null,
+  session?: Pick<BrowserConnectSessionResponse, "app_uri"> | null,
   protocol?: string,
 ): string;
 export function openConnectWebSocket(
@@ -171,3 +268,10 @@ export function openConnectWebSocket(options: BrowserConnectSocketOptions & {
 export function createConnectAppSession(
   options: BrowserConnectAppSessionOptions,
 ): BrowserConnectAppSession;
+export function createConnectCanonicalRequestAuth(
+  session: Pick<BrowserConnectAppSession, "waitForApproval" | "signRaw" | "accountSigningKey">,
+): Promise<BrowserConnectCanonicalRequestAuth>;
+/** Exact current binary transaction-request framing and AEAD overhead. */
+export const CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1: number;
+/** Checks endpoint-reported WebSocket and buffer bounds, not wallet capability or authenticated finality. */
+export function validateConnectTransactionTransportStatus(status: unknown, payloadLength: number): Readonly<{ frameBytes: number; frameMaxBytes: number; sessionBufferMaxBytes: number }>;

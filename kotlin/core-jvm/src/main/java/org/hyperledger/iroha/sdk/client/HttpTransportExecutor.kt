@@ -10,18 +10,21 @@ import java.util.concurrent.CompletableFuture
  *
  * The interface is intentionally expressed in terms of `TransportRequest` and
  * `TransportResponse` to avoid leaking JVM-specific HTTP client types into Android binaries.
+ * Implementations must inspect [TransportRequest.replayPolicy]. A `ONE_SHOT` request permits one
+ * underlying network dispatch only: redirects, authentication follow-ups, connection retries, and
+ * application retries are forbidden even when no response was received. The original failure must
+ * be surfaced so the caller can reconcile by transaction hash or create a freshly signed request.
+ * Executors handling exact signed-response paths must also populate the returned
+ * [TransportResponse.finalUri] and [TransportResponse.redirected] provenance; those callers reject
+ * responses with missing, redirected, or mismatched provenance.
  */
-interface HttpTransportExecutor : TransportExecutor {
+interface HttpTransportExecutor : TransportExecutor, AutoCloseable {
 
     override fun execute(request: TransportRequest): CompletableFuture<TransportResponse>
 
-    /** Returns true when this executor can surface an underlying HTTP client for reuse. */
-    fun supportsClientUnwrap(): Boolean = false
-
     /**
-     * Cancels in-flight requests and releases any underlying resources when supported by the transport.
-     *
-     * Default implementation is a no-op so executors without lifecycle hooks are unaffected.
+     * Permanently closes this executor's calls and open streams. Borrowed scheduling/client
+     * resources remain owned by the application. Stateless implementations have nothing to close.
      */
-    fun invalidateAndCancel() {}
+    override fun close() {}
 }

@@ -1,28 +1,39 @@
 //! Minimal metrics tracking for the relay daemon.
-
+use crate::{config::RelayMode, scheduler::CellClass};
+use iroha_crypto::soranet::handshake::HandshakeSuite;
+use iroha_data_model::soranet::vpn::VpnSessionReceiptV1;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
-
-use iroha_crypto::soranet::handshake::HandshakeSuite;
-use iroha_data_model::soranet::vpn::VpnSessionReceiptV1;
-
-use crate::{config::RelayMode, scheduler::CellClass};
-
+/// Maximum retained dynamic label series for each first-release metric family.
+const DYNAMIC_METRIC_SERIES_MAX_V1: usize = 256;
+/// Maximum bytes inspected while normalizing an untrusted metric label.
+const DYNAMIC_METRIC_LABEL_INPUT_MAX_BYTES_V1: usize = 512;
+/// Maximum bytes retained in one normalized metric label.
+const DYNAMIC_METRIC_LABEL_MAX_BYTES_V1: usize = 64;
+const DYNAMIC_METRIC_OVERFLOW_LABEL: &str = "other";
 fn store_f64(atom: &AtomicU64, value: f64) {
     atom.store(value.to_bits(), Ordering::Relaxed);
 }
-
 fn load_f64(atom: &AtomicU64) -> f64 {
     f64::from_bits(atom.load(Ordering::Relaxed))
 }
-
+fn saturating_add(atom: &AtomicU64, value: u64) {
+    let _ = atom.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(value))
+    });
+}
+fn recover_metrics_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 /// Key used for per-issuer token verification outcomes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TokenOutcomeKey {
@@ -33,7 +44,6 @@ pub struct TokenOutcomeKey {
     /// Outcome label (e.g., ok, expired, replayed).
     pub outcome: String,
 }
-
 /// Runtime status for the VPN tunnel overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VpnRuntimeState {
@@ -41,7 +51,6 @@ pub enum VpnRuntimeState {
     Active = 1,
     Stubbed = 2,
 }
-
 impl VpnRuntimeState {
     /// Return a human-readable label for the runtime state.
     pub fn as_label(self) -> &'static str {
@@ -51,7 +60,6 @@ impl VpnRuntimeState {
             Self::Stubbed => "stubbed",
         }
     }
-
     /// Decode a runtime state from a stored u8 sentinel.
     fn from_u8(value: u8) -> Self {
         match value {
@@ -61,7 +69,6 @@ impl VpnRuntimeState {
         }
     }
 }
-
 /// Mutable counters shared across async tasks.
 #[derive(Debug)]
 pub struct Metrics {
@@ -71,12 +78,9 @@ pub struct Metrics {
     capacity_reject: AtomicU64,
     pow_difficulty: AtomicU64,
     throttled_remote_quota: AtomicU64,
-    throttled_descriptor_quota: AtomicU64,
-    throttled_descriptor_replay: AtomicU64,
     throttled_cooldown: AtomicU64,
     throttled_emergency: AtomicU64,
     active_remote_cooldowns: AtomicU64,
-    active_descriptor_cooldowns: AtomicU64,
     handshake_mode_counts: [AtomicU64; 2],
     handshake_bytes: AtomicU64,
     puzzle_solve_count: AtomicU64,
@@ -86,7 +90,6 @@ pub struct Metrics {
     padding_throttled: AtomicU64,
     token_outcomes: Mutex<BTreeMap<TokenOutcomeKey, u64>>,
     descriptor_commit: Mutex<Option<String>>,
-    ml_kem_public: Mutex<Option<String>>,
     downgrade_counts: Mutex<BTreeMap<String, u64>>,
     constant_rate_profile: Mutex<Option<String>>,
     constant_rate_neighbors: AtomicU64,
@@ -138,7 +141,6 @@ pub struct Metrics {
     vpn_receipt_cover_bytes: AtomicU64,
     vpn_receipt_uptime_secs: AtomicU64,
 }
-
 impl Default for Metrics {
     fn default() -> Self {
         Self {
@@ -148,12 +150,9 @@ impl Default for Metrics {
             capacity_reject: AtomicU64::new(0),
             pow_difficulty: AtomicU64::new(0),
             throttled_remote_quota: AtomicU64::new(0),
-            throttled_descriptor_quota: AtomicU64::new(0),
-            throttled_descriptor_replay: AtomicU64::new(0),
             throttled_cooldown: AtomicU64::new(0),
             throttled_emergency: AtomicU64::new(0),
             active_remote_cooldowns: AtomicU64::new(0),
-            active_descriptor_cooldowns: AtomicU64::new(0),
             handshake_mode_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             handshake_bytes: AtomicU64::new(0),
             puzzle_solve_count: AtomicU64::new(0),
@@ -163,7 +162,6 @@ impl Default for Metrics {
             padding_throttled: AtomicU64::new(0),
             token_outcomes: Mutex::new(BTreeMap::new()),
             descriptor_commit: Mutex::new(None),
-            ml_kem_public: Mutex::new(None),
             downgrade_counts: Mutex::new(BTreeMap::new()),
             constant_rate_profile: Mutex::new(None),
             constant_rate_neighbors: AtomicU64::new(0),
@@ -217,81 +215,43 @@ impl Default for Metrics {
         }
     }
 }
-
 impl Metrics {
     /// Construct a metrics registry with zeroed counters.
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn record_success(&self) {
         self.success.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_failure(&self) {
         self.failure.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_throttled(&self) {
         self.throttled.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_capacity_reject(&self) {
         self.capacity_reject.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn set_pow_difficulty(&self, difficulty: u8) {
         self.pow_difficulty
             .store(difficulty as u64, Ordering::Relaxed);
     }
-
     pub fn record_remote_quota_throttle(&self) {
         self.throttled_remote_quota.fetch_add(1, Ordering::Relaxed);
     }
-
-    pub fn record_descriptor_quota_throttle(&self) {
-        self.throttled_descriptor_quota
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_descriptor_replay_throttle(&self) {
-        self.throttled_descriptor_replay
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn record_handshake_cooldown_throttle(&self) {
         self.throttled_cooldown.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_emergency_throttle(&self) {
         self.throttled_emergency.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn set_active_remote_cooldowns(&self, count: u64) {
         self.active_remote_cooldowns.store(count, Ordering::Relaxed);
     }
-
-    pub fn set_active_descriptor_cooldowns(&self, count: u64) {
-        self.active_descriptor_cooldowns
-            .store(count, Ordering::Relaxed);
-    }
-
     pub fn set_descriptor_commit_hex(&self, commit: Option<String>) {
-        let mut guard = self
-            .descriptor_commit
-            .lock()
-            .expect("metrics descriptor commit mutex poisoned");
+        let mut guard = recover_metrics_lock(&self.descriptor_commit);
         *guard = commit;
     }
-
-    pub fn set_ml_kem_public_hex(&self, key: Option<String>) {
-        let mut guard = self
-            .ml_kem_public
-            .lock()
-            .expect("metrics ml-kem public mutex poisoned");
-        *guard = key;
-    }
-
     pub fn set_constant_rate_profile(
         &self,
         profile: &str,
@@ -300,10 +260,7 @@ impl Metrics {
         dummy_floor: u64,
     ) {
         {
-            let mut guard = self
-                .constant_rate_profile
-                .lock()
-                .expect("metrics constant-rate profile mutex poisoned");
+            let mut guard = recover_metrics_lock(&self.constant_rate_profile);
             *guard = Some(profile.to_string());
         }
         self.constant_rate_neighbors
@@ -323,17 +280,14 @@ impl Metrics {
         );
         self.constant_rate_degraded.store(false, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_active_neighbors(&self, count: u64) {
         self.constant_rate_active_neighbors
             .store(count, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_queue_depth(&self, depth: u64) {
         self.constant_rate_queue_depth
             .store(depth, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_queue_depths(&self, control: u64, interactive: u64, bulk: u64) {
         self.constant_rate_queue_control
             .store(control, Ordering::Relaxed);
@@ -341,54 +295,43 @@ impl Metrics {
             .store(interactive, Ordering::Relaxed);
         self.constant_rate_queue_bulk.store(bulk, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_saturation_percent(&self, percent: u64) {
         self.constant_rate_saturation_percent
             .store(percent, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_dummy_lanes(&self, lanes: u64) {
         self.constant_rate_dummy_lanes
             .store(lanes, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_dummy_ratio(&self, ratio: f64) {
         store_f64(&self.constant_rate_dummy_ratio, ratio.clamp(0.0, 1.0));
     }
-
     pub fn record_constant_rate_low_dummy(&self) {
         self.constant_rate_low_dummy_events
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn set_constant_rate_degraded(&self, degraded: bool) {
         self.constant_rate_degraded
             .store(degraded, Ordering::Relaxed);
     }
-
     pub fn record_constant_rate_ceiling_hit(&self) {
         self.constant_rate_ceiling_hits
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_constant_rate_congestion_event(&self, _buffer_space_bytes: u64) {
         self.constant_rate_congestion_events
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_constant_rate_congestion_drop(&self, _class: CellClass) {
         self.constant_rate_congestion_drops
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn set_vpn_runtime_state(&self, state: VpnRuntimeState) {
         self.vpn_runtime_state.store(state as u8, Ordering::Relaxed);
     }
-
     pub fn vpn_runtime_state(&self) -> VpnRuntimeState {
         VpnRuntimeState::from_u8(self.vpn_runtime_state.load(Ordering::Relaxed))
     }
-
     pub fn record_handshake_mode(&self, suite: HandshakeSuite) {
         let idx = match suite {
             HandshakeSuite::Nk2Hybrid => 0,
@@ -396,176 +339,156 @@ impl Metrics {
         };
         self.handshake_mode_counts[idx].fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_downgrade(&self, reason: &str) {
         let normalized = normalize_downgrade_reason(reason);
-        let mut guard = self
-            .downgrade_counts
-            .lock()
-            .expect("metrics downgrade mutex poisoned");
-        *guard.entry(normalized).or_insert(0) += 1;
+        let mut guard = recover_metrics_lock(&self.downgrade_counts);
+        if let Some(count) = guard.get_mut(&normalized) {
+            *count = count.saturating_add(1);
+            return;
+        }
+        let retained = if guard.len() < DYNAMIC_METRIC_SERIES_MAX_V1 {
+            normalized
+        } else {
+            DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned()
+        };
+        let count = guard.entry(retained).or_insert(0);
+        *count = count.saturating_add(1);
     }
-
     pub fn record_handshake_bytes(&self, bytes: u64) {
         self.handshake_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
-
     pub fn record_puzzle_verify(&self, duration: Duration) {
         let micros = duration.as_micros().min(u128::from(u64::MAX)) as u64;
         self.puzzle_solve_count.fetch_add(1, Ordering::Relaxed);
         self.puzzle_solve_micros
             .fetch_add(micros, Ordering::Relaxed);
     }
-
     pub fn record_padding_cell_sent(&self, bytes: u64) {
         self.padding_cells.fetch_add(1, Ordering::Relaxed);
         self.padding_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
-
     pub fn record_padding_cell_throttled(&self) {
         self.padding_throttled.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_token_outcome(&self, issuer_hex: &str, relay_hex: &str, outcome: &str) {
-        let mut guard = self
-            .token_outcomes
-            .lock()
-            .expect("token outcomes mutex poisoned");
+        let mut guard = recover_metrics_lock(&self.token_outcomes);
         let key = TokenOutcomeKey {
-            issuer: issuer_hex.trim().to_owned(),
-            relay: relay_hex.trim().to_owned(),
-            outcome: outcome.trim().to_owned(),
+            issuer: bounded_metric_label(issuer_hex),
+            relay: bounded_metric_label(relay_hex),
+            outcome: bounded_metric_label(outcome),
         };
-        *guard.entry(key).or_insert(0) += 1;
+        if let Some(count) = guard.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return;
+        }
+        let retained = if guard.len() < DYNAMIC_METRIC_SERIES_MAX_V1 {
+            key
+        } else {
+            TokenOutcomeKey {
+                issuer: DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned(),
+                relay: DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned(),
+                outcome: DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned(),
+            }
+        };
+        let count = guard.entry(retained).or_insert(0);
+        *count = count.saturating_add(1);
     }
-
     pub fn set_vpn_meter_labels(&self, session_label: &str, byte_label: &str) {
-        let mut session = self
-            .vpn_session_meter_label
-            .lock()
-            .expect("vpn session meter mutex poisoned");
-        let mut bytes = self
-            .vpn_byte_meter_label
-            .lock()
-            .expect("vpn byte meter mutex poisoned");
+        let mut session = recover_metrics_lock(&self.vpn_session_meter_label);
+        let mut bytes = recover_metrics_lock(&self.vpn_byte_meter_label);
         *session = Some(session_label.trim().to_owned());
         *bytes = Some(byte_label.trim().to_owned());
     }
-
     pub fn record_vpn_session(&self) {
-        self.vpn_sessions.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.vpn_sessions, 1);
     }
-
     pub fn record_vpn_frame_ingress(&self, is_cover: bool) {
         self.record_vpn_frame_ingress_count(1, is_cover);
     }
-
     pub fn record_vpn_frame_egress(&self, is_cover: bool) {
         self.record_vpn_frame_egress_count(1, is_cover);
     }
-
     pub fn record_vpn_frame_ingress_count(&self, frames: u64, is_cover: bool) {
         if frames == 0 {
             return;
         }
-        self.vpn_frames.fetch_add(frames, Ordering::Relaxed);
-        self.vpn_ingress_frames.fetch_add(frames, Ordering::Relaxed);
+        saturating_add(&self.vpn_frames, frames);
+        saturating_add(&self.vpn_ingress_frames, frames);
         if is_cover {
-            self.vpn_cover_frames.fetch_add(frames, Ordering::Relaxed);
-            self.vpn_cover_ingress_frames
-                .fetch_add(frames, Ordering::Relaxed);
+            saturating_add(&self.vpn_cover_frames, frames);
+            saturating_add(&self.vpn_cover_ingress_frames, frames);
         } else {
-            self.vpn_data_frames.fetch_add(frames, Ordering::Relaxed);
-            self.vpn_data_ingress_frames
-                .fetch_add(frames, Ordering::Relaxed);
+            saturating_add(&self.vpn_data_frames, frames);
+            saturating_add(&self.vpn_data_ingress_frames, frames);
         }
     }
-
     pub fn record_vpn_frame_egress_count(&self, frames: u64, is_cover: bool) {
         if frames == 0 {
             return;
         }
-        self.vpn_frames.fetch_add(frames, Ordering::Relaxed);
-        self.vpn_egress_frames.fetch_add(frames, Ordering::Relaxed);
+        saturating_add(&self.vpn_frames, frames);
+        saturating_add(&self.vpn_egress_frames, frames);
         if is_cover {
-            self.vpn_cover_frames.fetch_add(frames, Ordering::Relaxed);
-            self.vpn_cover_egress_frames
-                .fetch_add(frames, Ordering::Relaxed);
+            saturating_add(&self.vpn_cover_frames, frames);
+            saturating_add(&self.vpn_cover_egress_frames, frames);
         } else {
-            self.vpn_data_frames.fetch_add(frames, Ordering::Relaxed);
-            self.vpn_data_egress_frames
-                .fetch_add(frames, Ordering::Relaxed);
+            saturating_add(&self.vpn_data_frames, frames);
+            saturating_add(&self.vpn_data_egress_frames, frames);
         }
     }
-
     pub fn record_vpn_bytes(&self, bytes: u64) {
-        self.vpn_bytes.fetch_add(bytes, Ordering::Relaxed);
+        saturating_add(&self.vpn_bytes, bytes);
     }
-
     pub fn record_vpn_ingress(&self, bytes: u64, is_cover: bool) {
-        self.vpn_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.vpn_ingress_bytes.fetch_add(bytes, Ordering::Relaxed);
+        saturating_add(&self.vpn_bytes, bytes);
+        saturating_add(&self.vpn_ingress_bytes, bytes);
         if is_cover {
-            self.vpn_cover_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.vpn_cover_ingress_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
+            saturating_add(&self.vpn_cover_bytes, bytes);
+            saturating_add(&self.vpn_cover_ingress_bytes, bytes);
         } else {
-            self.vpn_data_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.vpn_data_ingress_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
+            saturating_add(&self.vpn_data_bytes, bytes);
+            saturating_add(&self.vpn_data_ingress_bytes, bytes);
         }
     }
-
     pub fn record_vpn_egress(&self, bytes: u64, is_cover: bool) {
-        self.vpn_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.vpn_egress_bytes.fetch_add(bytes, Ordering::Relaxed);
+        saturating_add(&self.vpn_bytes, bytes);
+        saturating_add(&self.vpn_egress_bytes, bytes);
         if is_cover {
-            self.vpn_cover_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.vpn_cover_egress_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
+            saturating_add(&self.vpn_cover_bytes, bytes);
+            saturating_add(&self.vpn_cover_egress_bytes, bytes);
         } else {
-            self.vpn_data_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.vpn_data_egress_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
+            saturating_add(&self.vpn_data_bytes, bytes);
+            saturating_add(&self.vpn_data_egress_bytes, bytes);
         }
     }
-
     pub fn record_vpn_control_ingress(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        self.vpn_control_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.vpn_control_ingress_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.vpn_control_frames.fetch_add(1, Ordering::Relaxed);
-        self.vpn_control_ingress_frames
-            .fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.vpn_control_bytes, bytes);
+        saturating_add(&self.vpn_control_ingress_bytes, bytes);
+        saturating_add(&self.vpn_control_frames, 1);
+        saturating_add(&self.vpn_control_ingress_frames, 1);
     }
-
     pub fn record_vpn_control_egress(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        self.vpn_control_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.vpn_control_egress_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.vpn_control_frames.fetch_add(1, Ordering::Relaxed);
-        self.vpn_control_egress_frames
-            .fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.vpn_control_bytes, bytes);
+        saturating_add(&self.vpn_control_egress_bytes, bytes);
+        saturating_add(&self.vpn_control_frames, 1);
+        saturating_add(&self.vpn_control_egress_frames, 1);
     }
-
     pub fn record_vpn_receipt(&self, receipt: &VpnSessionReceiptV1) {
-        self.vpn_session_receipts.fetch_add(1, Ordering::Relaxed);
-        self.vpn_receipt_ingress_bytes
-            .fetch_add(receipt.ingress_bytes, Ordering::Relaxed);
-        self.vpn_receipt_egress_bytes
-            .fetch_add(receipt.egress_bytes, Ordering::Relaxed);
-        self.vpn_receipt_cover_bytes
-            .fetch_add(receipt.cover_bytes, Ordering::Relaxed);
-        self.vpn_receipt_uptime_secs
-            .fetch_add(u64::from(receipt.uptime_secs), Ordering::Relaxed);
+        saturating_add(&self.vpn_session_receipts, 1);
+        saturating_add(&self.vpn_receipt_ingress_bytes, receipt.ingress_bytes);
+        saturating_add(&self.vpn_receipt_egress_bytes, receipt.egress_bytes);
+        saturating_add(&self.vpn_receipt_cover_bytes, receipt.cover_bytes);
+        saturating_add(
+            &self.vpn_receipt_uptime_secs,
+            u64::from(receipt.uptime_secs),
+        );
     }
-
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             success: self.success.load(Ordering::Relaxed),
@@ -574,12 +497,9 @@ impl Metrics {
             capacity_reject: self.capacity_reject.load(Ordering::Relaxed),
             pow_difficulty: self.pow_difficulty.load(Ordering::Relaxed),
             throttled_remote_quota: self.throttled_remote_quota.load(Ordering::Relaxed),
-            throttled_descriptor_quota: self.throttled_descriptor_quota.load(Ordering::Relaxed),
-            throttled_descriptor_replay: self.throttled_descriptor_replay.load(Ordering::Relaxed),
             throttled_cooldown: self.throttled_cooldown.load(Ordering::Relaxed),
             throttled_emergency: self.throttled_emergency.load(Ordering::Relaxed),
             active_remote_cooldowns: self.active_remote_cooldowns.load(Ordering::Relaxed),
-            active_descriptor_cooldowns: self.active_descriptor_cooldowns.load(Ordering::Relaxed),
             handshake_mode_counts: [
                 self.handshake_mode_counts[0].load(Ordering::Relaxed),
                 self.handshake_mode_counts[1].load(Ordering::Relaxed),
@@ -590,32 +510,11 @@ impl Metrics {
             padding_cells: self.padding_cells.load(Ordering::Relaxed),
             padding_bytes: self.padding_bytes.load(Ordering::Relaxed),
             padding_throttled: self.padding_throttled.load(Ordering::Relaxed),
-            token_outcomes: self
-                .token_outcomes
-                .lock()
-                .expect("token outcomes mutex poisoned")
-                .clone(),
-            downgrade_counts: self
-                .downgrade_counts
-                .lock()
-                .expect("metrics downgrade mutex poisoned")
-                .clone(),
+            token_outcomes: recover_metrics_lock(&self.token_outcomes).clone(),
+            downgrade_counts: recover_metrics_lock(&self.downgrade_counts).clone(),
             vpn_runtime_state: self.vpn_runtime_state(),
-            descriptor_commit: self
-                .descriptor_commit
-                .lock()
-                .expect("metrics descriptor commit mutex poisoned")
-                .clone(),
-            ml_kem_public: self
-                .ml_kem_public
-                .lock()
-                .expect("metrics ml-kem public mutex poisoned")
-                .clone(),
-            constant_rate_profile: self
-                .constant_rate_profile
-                .lock()
-                .expect("metrics constant-rate profile mutex poisoned")
-                .clone(),
+            descriptor_commit: recover_metrics_lock(&self.descriptor_commit).clone(),
+            constant_rate_profile: recover_metrics_lock(&self.constant_rate_profile).clone(),
             constant_rate_neighbors: self.constant_rate_neighbors.load(Ordering::Relaxed),
             constant_rate_active_neighbors: self
                 .constant_rate_active_neighbors
@@ -643,16 +542,8 @@ impl Metrics {
                 .constant_rate_congestion_drops
                 .load(Ordering::Relaxed),
             constant_rate_degraded: self.constant_rate_degraded.load(Ordering::Relaxed),
-            vpn_session_meter_label: self
-                .vpn_session_meter_label
-                .lock()
-                .expect("vpn session meter mutex poisoned")
-                .clone(),
-            vpn_byte_meter_label: self
-                .vpn_byte_meter_label
-                .lock()
-                .expect("vpn byte meter mutex poisoned")
-                .clone(),
+            vpn_session_meter_label: recover_metrics_lock(&self.vpn_session_meter_label).clone(),
+            vpn_byte_meter_label: recover_metrics_lock(&self.vpn_byte_meter_label).clone(),
             vpn_sessions: self.vpn_sessions.load(Ordering::Relaxed),
             vpn_bytes: self.vpn_bytes.load(Ordering::Relaxed),
             vpn_ingress_bytes: self.vpn_ingress_bytes.load(Ordering::Relaxed),
@@ -685,7 +576,6 @@ impl Metrics {
             vpn_receipt_uptime_secs: self.vpn_receipt_uptime_secs.load(Ordering::Relaxed),
         }
     }
-
     pub fn render_prometheus(&self, mode: RelayMode, proxy_queue_depth: u64) -> String {
         let snapshot = self.snapshot();
         let profile_label = snapshot
@@ -701,20 +591,17 @@ impl Metrics {
         );
         let labels = base_labels.as_str();
         let mut output = String::new();
-
         macro_rules! help_and_type {
             ($help:expr, $typ:expr) => {{
                 let _ = writeln!(output, $help);
                 let _ = writeln!(output, $typ);
             }};
         }
-
         macro_rules! metric_line {
             ($fmt:expr, $($arg:tt)*) => {{
                 let _ = writeln!(output, $fmt, $($arg)*);
             }};
         }
-
         help_and_type!(
             "# HELP soranet_handshake_success_total Total successful SoraNet relay handshakes.",
             "# TYPE soranet_handshake_success_total counter"
@@ -724,7 +611,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.success
         );
-
         help_and_type!(
             "# HELP soranet_handshake_failure_total Total failed SoraNet relay handshakes.",
             "# TYPE soranet_handshake_failure_total counter"
@@ -734,7 +620,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.failure
         );
-
         help_and_type!(
             "# HELP soranet_handshake_throttled_total Handshake attempts throttled by cooldown.",
             "# TYPE soranet_handshake_throttled_total counter"
@@ -744,7 +629,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.throttled
         );
-
         help_and_type!(
             "# HELP soranet_handshake_capacity_reject_total Handshake attempts rejected due to circuit limits.",
             "# TYPE soranet_handshake_capacity_reject_total counter"
@@ -754,7 +638,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.capacity_reject
         );
-
         help_and_type!(
             "# HELP soranet_constant_rate_active_neighbors Active constant-rate circuits permitted by the relay.",
             "# TYPE soranet_constant_rate_active_neighbors gauge"
@@ -873,7 +756,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.constant_rate_congestion_drops
         );
-
         let vpn_session_label = snapshot
             .vpn_session_meter_label
             .as_deref()
@@ -911,7 +793,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_sessions
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_bytes_total VPN bytes observed by the relay.",
                 "# TYPE soranet_vpn_bytes_total counter"
@@ -921,7 +802,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_ingress_bytes_total VPN ingress bytes observed by the relay.",
                 "# TYPE soranet_vpn_ingress_bytes_total counter"
@@ -931,7 +811,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_ingress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_egress_bytes_total VPN egress bytes observed by the relay.",
                 "# TYPE soranet_vpn_egress_bytes_total counter"
@@ -941,7 +820,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_egress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_data_bytes_total VPN data bytes observed by the relay.",
                 "# TYPE soranet_vpn_data_bytes_total counter"
@@ -951,7 +829,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_data_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_data_ingress_bytes_total VPN data ingress bytes observed by the relay.",
                 "# TYPE soranet_vpn_data_ingress_bytes_total counter"
@@ -961,7 +838,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_data_ingress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_data_egress_bytes_total VPN data egress bytes observed by the relay.",
                 "# TYPE soranet_vpn_data_egress_bytes_total counter"
@@ -971,7 +847,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_data_egress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_cover_bytes_total VPN cover bytes observed by the relay.",
                 "# TYPE soranet_vpn_cover_bytes_total counter"
@@ -981,7 +856,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_cover_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_cover_ingress_bytes_total VPN cover ingress bytes observed by the relay.",
                 "# TYPE soranet_vpn_cover_ingress_bytes_total counter"
@@ -991,7 +865,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_cover_ingress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_cover_egress_bytes_total VPN cover egress bytes observed by the relay.",
                 "# TYPE soranet_vpn_cover_egress_bytes_total counter"
@@ -1001,7 +874,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_cover_egress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_control_bytes_total VPN control-plane bytes observed by the relay.",
                 "# TYPE soranet_vpn_control_bytes_total counter"
@@ -1011,7 +883,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_control_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_control_ingress_bytes_total VPN control-plane ingress bytes observed by the relay.",
                 "# TYPE soranet_vpn_control_ingress_bytes_total counter"
@@ -1021,7 +892,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_control_ingress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_control_egress_bytes_total VPN control-plane egress bytes observed by the relay.",
                 "# TYPE soranet_vpn_control_egress_bytes_total counter"
@@ -1031,7 +901,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_control_egress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_frames_total VPN frames observed by the relay.",
                 "# TYPE soranet_vpn_frames_total counter"
@@ -1041,7 +910,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_ingress_frames_total VPN ingress frames observed by the relay.",
                 "# TYPE soranet_vpn_ingress_frames_total counter"
@@ -1051,7 +919,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_ingress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_egress_frames_total VPN egress frames observed by the relay.",
                 "# TYPE soranet_vpn_egress_frames_total counter"
@@ -1061,7 +928,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_egress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_data_frames_total VPN data frames observed by the relay.",
                 "# TYPE soranet_vpn_data_frames_total counter"
@@ -1071,7 +937,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_data_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_data_ingress_frames_total VPN data ingress frames observed by the relay.",
                 "# TYPE soranet_vpn_data_ingress_frames_total counter"
@@ -1081,7 +946,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_data_ingress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_data_egress_frames_total VPN data egress frames observed by the relay.",
                 "# TYPE soranet_vpn_data_egress_frames_total counter"
@@ -1091,7 +955,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_data_egress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_cover_frames_total VPN cover frames observed by the relay.",
                 "# TYPE soranet_vpn_cover_frames_total counter"
@@ -1101,7 +964,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_cover_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_cover_ingress_frames_total VPN cover ingress frames observed by the relay.",
                 "# TYPE soranet_vpn_cover_ingress_frames_total counter"
@@ -1111,7 +973,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_cover_ingress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_cover_egress_frames_total VPN cover egress frames observed by the relay.",
                 "# TYPE soranet_vpn_cover_egress_frames_total counter"
@@ -1121,7 +982,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_cover_egress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_control_frames_total VPN control-plane frames observed by the relay.",
                 "# TYPE soranet_vpn_control_frames_total counter"
@@ -1131,7 +991,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_control_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_control_ingress_frames_total VPN control-plane ingress frames observed by the relay.",
                 "# TYPE soranet_vpn_control_ingress_frames_total counter"
@@ -1141,7 +1000,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_control_ingress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_control_egress_frames_total VPN control-plane egress frames observed by the relay.",
                 "# TYPE soranet_vpn_control_egress_frames_total counter"
@@ -1151,7 +1009,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_control_egress_frames
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_session_receipts_total VPN session receipts emitted by the relay.",
                 "# TYPE soranet_vpn_session_receipts_total counter"
@@ -1161,7 +1018,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_session_receipts
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_receipt_ingress_bytes_total VPN ingress bytes captured in receipts.",
                 "# TYPE soranet_vpn_receipt_ingress_bytes_total counter"
@@ -1171,7 +1027,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_receipt_ingress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_receipt_egress_bytes_total VPN egress bytes captured in receipts.",
                 "# TYPE soranet_vpn_receipt_egress_bytes_total counter"
@@ -1181,7 +1036,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_receipt_egress_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_receipt_cover_bytes_total VPN cover bytes captured in receipts.",
                 "# TYPE soranet_vpn_receipt_cover_bytes_total counter"
@@ -1191,7 +1045,6 @@ impl Metrics {
                 labels = vpn_labels,
                 value = snapshot.vpn_receipt_cover_bytes
             );
-
             help_and_type!(
                 "# HELP soranet_vpn_receipt_uptime_seconds_total VPN session uptime captured in receipts (seconds).",
                 "# TYPE soranet_vpn_receipt_uptime_seconds_total counter"
@@ -1202,7 +1055,6 @@ impl Metrics {
                 value = snapshot.vpn_receipt_uptime_secs
             );
         }
-
         help_and_type!(
             "# HELP soranet_padding_cells_sent_total Padding cells emitted by the relay.",
             "# TYPE soranet_padding_cells_sent_total counter"
@@ -1212,7 +1064,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.padding_cells
         );
-
         help_and_type!(
             "# HELP soranet_padding_bytes_sent_total Padding bytes emitted by the relay.",
             "# TYPE soranet_padding_bytes_sent_total counter"
@@ -1222,7 +1073,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.padding_bytes
         );
-
         help_and_type!(
             "# HELP soranet_padding_cells_throttled_total Padding cells skipped due to the global padding budget.",
             "# TYPE soranet_padding_cells_throttled_total counter"
@@ -1232,7 +1082,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.padding_throttled
         );
-
         if !snapshot.token_outcomes.is_empty() {
             help_and_type!(
                 "# HELP soranet_token_verify_total Admission token verification outcomes.",
@@ -1253,7 +1102,6 @@ impl Metrics {
                 );
             }
         }
-
         help_and_type!(
             "# HELP soranet_handshake_pow_difficulty Current PoW difficulty required by the relay.",
             "# TYPE soranet_handshake_pow_difficulty gauge"
@@ -1263,7 +1111,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.pow_difficulty
         );
-
         help_and_type!(
             "# HELP soranet_handshake_throttled_remote_quota_total Handshake attempts throttled by per-remote quotas.",
             "# TYPE soranet_handshake_throttled_remote_quota_total counter"
@@ -1273,27 +1120,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.throttled_remote_quota
         );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_descriptor_quota_total Handshake attempts throttled by per-descriptor quotas.",
-            "# TYPE soranet_handshake_throttled_descriptor_quota_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_descriptor_quota_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_descriptor_quota
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_descriptor_replay_total Handshake attempts throttled by descriptor replay filter.",
-            "# TYPE soranet_handshake_throttled_descriptor_replay_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_descriptor_replay_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_descriptor_replay
-        );
-
         help_and_type!(
             "# HELP soranet_handshake_throttled_cooldown_total Handshake attempts throttled by the congestion cooldown.",
             "# TYPE soranet_handshake_throttled_cooldown_total counter"
@@ -1303,7 +1129,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.throttled_cooldown
         );
-
         help_and_type!(
             "# HELP soranet_handshake_throttled_emergency_total Handshake attempts throttled by consensus emergency policy.",
             "# TYPE soranet_handshake_throttled_emergency_total counter"
@@ -1313,7 +1138,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.throttled_emergency
         );
-
         help_and_type!(
             "# HELP soranet_abuse_remote_cooldowns Active remote cooldown entries enforced by the relay.",
             "# TYPE soranet_abuse_remote_cooldowns gauge"
@@ -1323,17 +1147,6 @@ impl Metrics {
             labels = labels,
             value = snapshot.active_remote_cooldowns
         );
-
-        help_and_type!(
-            "# HELP soranet_abuse_descriptor_cooldowns Active descriptor cooldown entries enforced by the relay.",
-            "# TYPE soranet_abuse_descriptor_cooldowns gauge"
-        );
-        metric_line!(
-            "soranet_abuse_descriptor_cooldowns{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.active_descriptor_cooldowns
-        );
-
         help_and_type!(
             "# HELP soranet_proxy_policy_queue_depth Downgrade events queued for proxy remediation.",
             "# TYPE soranet_proxy_policy_queue_depth gauge"
@@ -1343,7 +1156,6 @@ impl Metrics {
             labels = labels,
             value = proxy_queue_depth
         );
-
         const HANDSHAKE_LABELS: [&str; 2] = ["nk2", "nk3"];
         help_and_type!(
             "# HELP sn16_handshake_mode_total Count of negotiated SoraNet handshake suites.",
@@ -1358,7 +1170,6 @@ impl Metrics {
                 count = count
             );
         }
-
         help_and_type!(
             "# HELP sn16_handshake_bytes_total Total bytes transferred during SoraNet handshakes.",
             "# TYPE sn16_handshake_bytes_total counter"
@@ -1368,7 +1179,6 @@ impl Metrics {
             labels = labels,
             bytes = snapshot.handshake_bytes
         );
-
         help_and_type!(
             "# HELP sn16_puzzle_verify_seconds Duration of Argon2 ticket verification at the relay.",
             "# TYPE sn16_puzzle_verify_seconds summary"
@@ -1384,7 +1194,6 @@ impl Metrics {
             labels = labels,
             sum = sum_seconds
         );
-
         if !snapshot.downgrade_counts.is_empty() {
             help_and_type!(
                 "# HELP sn16_handshake_downgrade_total Downgrade detections grouped by reason.",
@@ -1399,7 +1208,6 @@ impl Metrics {
                 );
             }
         }
-
         if let Some(commit) = snapshot.descriptor_commit {
             help_and_type!(
                 "# HELP soranet_guard_descriptor_commit Relay descriptor commitment for guard pinning.",
@@ -1411,24 +1219,11 @@ impl Metrics {
                 commit = commit,
             );
         }
-        if let Some(kem) = snapshot.ml_kem_public {
-            help_and_type!(
-                "# HELP soranet_guard_mlkem_public Relay ML-KEM key advertised for guard pinning.",
-                "# TYPE soranet_guard_mlkem_public gauge"
-            );
-            metric_line!(
-                "soranet_guard_mlkem_public{{{labels},key=\"{kem}\"}} 1",
-                labels = labels,
-                kem = kem,
-            );
-        }
-
         output
     }
 }
-
 pub(crate) fn normalize_downgrade_reason(input: &str) -> String {
-    let trimmed = input.trim();
+    let trimmed = bounded_utf8_prefix(input.trim(), DYNAMIC_METRIC_LABEL_INPUT_MAX_BYTES_V1);
     if trimmed.is_empty() {
         return "unknown".to_string();
     }
@@ -1459,9 +1254,8 @@ pub(crate) fn normalize_downgrade_reason(input: &str) -> String {
     }
     sanitize_reason(trimmed)
 }
-
 fn sanitize_reason(input: &str) -> String {
-    let mut slug = String::with_capacity(input.len().min(64));
+    let mut slug = String::with_capacity(input.len().min(DYNAMIC_METRIC_LABEL_MAX_BYTES_V1));
     let mut last_was_sep = false;
     for ch in input.chars() {
         let mapped = match ch {
@@ -1475,12 +1269,12 @@ fn sanitize_reason(input: &str) -> String {
             }
             last_was_sep = true;
         } else {
-            if slug.len() < 64 {
+            if slug.len() < DYNAMIC_METRIC_LABEL_MAX_BYTES_V1 {
                 slug.push(mapped);
             }
             last_was_sep = false;
         }
-        if slug.len() >= 64 {
+        if slug.len() >= DYNAMIC_METRIC_LABEL_MAX_BYTES_V1 {
             break;
         }
     }
@@ -1493,7 +1287,25 @@ fn sanitize_reason(input: &str) -> String {
         slug
     }
 }
-
+fn bounded_metric_label(input: &str) -> String {
+    let trimmed = input.trim();
+    let bounded = bounded_utf8_prefix(trimmed, DYNAMIC_METRIC_LABEL_MAX_BYTES_V1);
+    if bounded.is_empty() {
+        DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+fn bounded_utf8_prefix(input: &str, maximum_bytes: usize) -> &str {
+    if input.len() <= maximum_bytes {
+        return input;
+    }
+    let mut end = maximum_bytes;
+    while !input.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    &input[..end]
+}
 /// Snapshot of counters for logging or telemetry export.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricsSnapshot {
@@ -1509,18 +1321,12 @@ pub struct MetricsSnapshot {
     pub pow_difficulty: u64,
     /// Requests throttled by remote quota.
     pub throttled_remote_quota: u64,
-    /// Requests throttled by descriptor quota.
-    pub throttled_descriptor_quota: u64,
-    /// Requests throttled by descriptor replay filter.
-    pub throttled_descriptor_replay: u64,
     /// Requests throttled due to handshake cooldown.
     pub throttled_cooldown: u64,
     /// Requests throttled due to emergency limits.
     pub throttled_emergency: u64,
     /// Active cooldowns keyed by remote.
     pub active_remote_cooldowns: u64,
-    /// Active cooldowns keyed by descriptor.
-    pub active_descriptor_cooldowns: u64,
     /// Handshake mode counts (entry/middle/exit).
     pub handshake_mode_counts: [u64; 2],
     /// Bytes consumed during handshakes.
@@ -1541,8 +1347,6 @@ pub struct MetricsSnapshot {
     pub downgrade_counts: BTreeMap<String, u64>,
     /// Optional descriptor commit advertised to clients.
     pub descriptor_commit: Option<String>,
-    /// Optional ML-KEM public key advertised to clients.
-    pub ml_kem_public: Option<String>,
     /// Current constant-rate profile name.
     pub constant_rate_profile: Option<String>,
     /// Neighbors detected for constant-rate lanes.
@@ -1642,10 +1446,47 @@ pub struct MetricsSnapshot {
     /// Session uptime recorded in receipts (seconds).
     pub vpn_receipt_uptime_secs: u64,
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_primitives::numeric::Quantity;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn poison<T>(mutex: &Mutex<T>) {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = mutex.lock().expect("unpoisoned fixture mutex");
+            panic!("poison observability fixture mutex");
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn poisoned_observability_locks_recover_without_panicking() {
+        let metrics = Metrics::new();
+        poison(&metrics.token_outcomes);
+        poison(&metrics.descriptor_commit);
+        poison(&metrics.downgrade_counts);
+        poison(&metrics.constant_rate_profile);
+        poison(&metrics.vpn_session_meter_label);
+        poison(&metrics.vpn_byte_meter_label);
+
+        metrics.record_token_outcome("issuer", "relay", "accepted");
+        metrics.set_descriptor_commit_hex(Some("commit".to_owned()));
+        metrics.record_downgrade("no overlapping handshake suite");
+        metrics.set_constant_rate_profile("core", 8, 5.0, 4);
+        metrics.set_vpn_meter_labels("vpn.session", "vpn.bytes");
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.descriptor_commit.as_deref(), Some("commit"));
+        assert_eq!(snapshot.constant_rate_profile.as_deref(), Some("core"));
+        assert_eq!(
+            snapshot.vpn_session_meter_label.as_deref(),
+            Some("vpn.session")
+        );
+        assert_eq!(snapshot.vpn_byte_meter_label.as_deref(), Some("vpn.bytes"));
+        assert_eq!(snapshot.token_outcomes.values().sum::<u64>(), 1);
+        assert_eq!(snapshot.downgrade_counts.values().sum::<u64>(), 1);
+    }
 
     #[test]
     fn normalize_maps_known_patterns() {
@@ -1680,32 +1521,53 @@ mod tests {
             "constant_rate_capability_missing_on_hop"
         );
     }
-
     #[test]
     fn normalize_falls_back_to_sanitized_slug() {
         assert_eq!(
             normalize_downgrade_reason("Unexpected reason: Foo Bar"),
             "unexpected_reason_foo_bar"
         );
+        let unicode = "界".repeat(DYNAMIC_METRIC_LABEL_INPUT_MAX_BYTES_V1);
+        assert_eq!(normalize_downgrade_reason(&unicode), "unknown");
+        assert!(
+            normalize_downgrade_reason(&format!(
+                "{} no overlapping handshake suite",
+                "x".repeat(DYNAMIC_METRIC_LABEL_INPUT_MAX_BYTES_V1)
+            ))
+            .len()
+                <= DYNAMIC_METRIC_LABEL_MAX_BYTES_V1
+        );
     }
-
+    #[test]
+    fn dynamic_downgrade_series_roll_over_at_first_release_limit() {
+        let metrics = Metrics::new();
+        for index in 0..DYNAMIC_METRIC_SERIES_MAX_V1 + 8 {
+            metrics.record_downgrade(&format!("dynamic downgrade {index}"));
+        }
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            snapshot.downgrade_counts.len(),
+            DYNAMIC_METRIC_SERIES_MAX_V1 + 1
+        );
+        assert_eq!(
+            snapshot.downgrade_counts.get(DYNAMIC_METRIC_OVERFLOW_LABEL),
+            Some(&8)
+        );
+    }
     #[test]
     fn record_handshake_mode_maps_to_expected_slots() {
         let metrics = Metrics::new();
         metrics.record_handshake_mode(HandshakeSuite::Nk2Hybrid);
         metrics.record_handshake_mode(HandshakeSuite::Nk3PqForwardSecure);
-
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.handshake_mode_counts[0], 1);
         assert_eq!(snapshot.handshake_mode_counts[1], 1);
     }
-
     #[test]
     fn vpn_control_metrics_track_ingress_and_egress() {
         let metrics = Metrics::new();
         metrics.record_vpn_control_ingress(10);
         metrics.record_vpn_control_egress(20);
-
         let snapshot = metrics.snapshot();
         assert_eq!(30, snapshot.vpn_control_bytes);
         assert_eq!(10, snapshot.vpn_control_ingress_bytes);
@@ -1714,7 +1576,20 @@ mod tests {
         assert_eq!(1, snapshot.vpn_control_ingress_frames);
         assert_eq!(1, snapshot.vpn_control_egress_frames);
     }
-
+    #[test]
+    fn vpn_metrics_saturate_instead_of_wrapping() {
+        let metrics = Metrics::new();
+        metrics.record_vpn_bytes(u64::MAX);
+        metrics.record_vpn_bytes(1);
+        metrics.record_vpn_frame_ingress_count(u64::MAX, false);
+        metrics.record_vpn_frame_ingress(false);
+        let snapshot = metrics.snapshot();
+        assert_eq!(u64::MAX, snapshot.vpn_bytes);
+        assert_eq!(u64::MAX, snapshot.vpn_frames);
+        assert_eq!(u64::MAX, snapshot.vpn_ingress_frames);
+        assert_eq!(u64::MAX, snapshot.vpn_data_frames);
+        assert_eq!(u64::MAX, snapshot.vpn_data_ingress_frames);
+    }
     #[test]
     fn render_prometheus_output() {
         let metrics = Metrics::new();
@@ -1724,15 +1599,11 @@ mod tests {
         metrics.record_throttled();
         metrics.record_capacity_reject();
         metrics.set_descriptor_commit_hex(Some("deadbeef".to_string()));
-        metrics.set_ml_kem_public_hex(Some("cafebabe".to_string()));
         metrics.set_pow_difficulty(12);
         metrics.record_remote_quota_throttle();
-        metrics.record_descriptor_quota_throttle();
-        metrics.record_descriptor_replay_throttle();
         metrics.record_handshake_cooldown_throttle();
         metrics.record_emergency_throttle();
         metrics.set_active_remote_cooldowns(3);
-        metrics.set_active_descriptor_cooldowns(2);
         metrics.record_padding_cell_sent(512);
         metrics.record_padding_cell_sent(256);
         metrics.record_padding_cell_throttled();
@@ -1760,15 +1631,23 @@ mod tests {
         metrics.record_vpn_frame_egress_count(3, true);
         metrics.record_vpn_receipt(&iroha_data_model::soranet::vpn::VpnSessionReceiptV1 {
             session_id: [0xAA; 16],
+            quote_id: [0xBB; 32],
+            payment_tx_hash: [0xCC; 32],
+            account_hash: [0xDD; 32],
+            relay_id: [0xEE; 32],
             ingress_bytes: 10,
             egress_bytes: 20,
             cover_bytes: 5,
             uptime_secs: 3,
+            started_at_ms: 1_000,
+            ended_at_ms: 4_000,
             exit_class: iroha_data_model::soranet::vpn::VpnExitClassV1::Standard,
             meter_hash: [0x11; 32],
+            earned_fee: Quantity::zero(),
+            highest_voucher_sequence: 0,
+            client_voucher_hash: [0x22; 32],
         });
         metrics.record_token_outcome("deadbeef", "cafebabe", "accepted");
-
         let rendered = metrics.render_prometheus(RelayMode::Middle, 2);
         let label_block =
             "mode=\"middle\",constant_rate_profile=\"core\",constant_rate_neighbors=\"8\"";
@@ -1833,12 +1712,6 @@ mod tests {
             "soranet_handshake_throttled_remote_quota_total{{{label_block}}} 1"
         )));
         assert!(rendered.contains(&format!(
-            "soranet_handshake_throttled_descriptor_quota_total{{{label_block}}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_handshake_throttled_descriptor_replay_total{{{label_block}}} 1"
-        )));
-        assert!(rendered.contains(&format!(
             "soranet_handshake_throttled_cooldown_total{{{label_block}}} 1"
         )));
         assert!(rendered.contains(&format!(
@@ -1857,16 +1730,10 @@ mod tests {
             "soranet_abuse_remote_cooldowns{{{label_block}}} 3"
         )));
         assert!(rendered.contains(&format!(
-            "soranet_abuse_descriptor_cooldowns{{{label_block}}} 2"
-        )));
-        assert!(rendered.contains(&format!(
             "soranet_proxy_policy_queue_depth{{{label_block}}} 2"
         )));
         assert!(rendered.contains(&format!(
             "soranet_guard_descriptor_commit{{{label_block},commit=\"deadbeef\"}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_guard_mlkem_public{{{label_block},key=\"cafebabe\"}} 1"
         )));
         assert!(rendered.contains("soranet_vpn_sessions_total"));
         assert!(rendered.contains("vpn_session_meter=\"vpn.session\""));
@@ -1950,14 +1817,12 @@ mod tests {
             "soranet_token_verify_total{{{label_block},issuer=\"deadbeef\",relay=\"cafebabe\",outcome=\"accepted\"}} 1"
         )));
     }
-
     #[test]
     fn token_outcome_metrics_accumulate() {
         let metrics = Metrics::new();
         metrics.record_token_outcome("issuer_hex", "relay_hex", "accepted");
         metrics.record_token_outcome("issuer_hex", "relay_hex", "accepted");
         metrics.record_token_outcome("issuer_hex", "relay_hex", "replay");
-
         let snapshot = metrics.snapshot();
         let accepted_key = TokenOutcomeKey {
             issuer: "issuer_hex".to_string(),
@@ -1972,7 +1837,30 @@ mod tests {
         assert_eq!(snapshot.token_outcomes.get(&accepted_key), Some(&2));
         assert_eq!(snapshot.token_outcomes.get(&replay_key), Some(&1));
     }
-
+    #[test]
+    fn token_outcome_series_and_labels_are_bounded() {
+        let metrics = Metrics::new();
+        for index in 0..DYNAMIC_METRIC_SERIES_MAX_V1 + 8 {
+            metrics.record_token_outcome(&format!("issuer-{index}"), "relay", "accepted");
+        }
+        metrics.record_token_outcome(&"界".repeat(128), "relay", "accepted");
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            snapshot.token_outcomes.len(),
+            DYNAMIC_METRIC_SERIES_MAX_V1 + 1
+        );
+        let overflow = TokenOutcomeKey {
+            issuer: DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned(),
+            relay: DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned(),
+            outcome: DYNAMIC_METRIC_OVERFLOW_LABEL.to_owned(),
+        };
+        assert_eq!(snapshot.token_outcomes.get(&overflow), Some(&9));
+        assert!(snapshot.token_outcomes.keys().all(|key| {
+            key.issuer.len() <= DYNAMIC_METRIC_LABEL_MAX_BYTES_V1
+                && key.relay.len() <= DYNAMIC_METRIC_LABEL_MAX_BYTES_V1
+                && key.outcome.len() <= DYNAMIC_METRIC_LABEL_MAX_BYTES_V1
+        }));
+    }
     #[test]
     fn sanitize_reason_normalizes_labels() {
         assert_eq!(sanitize_reason("Hello World!"), "hello_world");

@@ -1,73 +1,90 @@
-import { Buffer } from "node:buffer";
-import { createHash, randomBytes } from "node:crypto";
+import { Buffer } from "buffer";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import {
+  canonicalAuthAccountHeaderValue,
+  requireCanonicalAuthAccount,
+} from "./canonicalAccount.js";
+import {
+  canonicalRequestMessage,
+  CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
+  CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+  CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
+  CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
+  canonicalQueryString,
+} from "./canonicalMessage.js";
+import {
+  CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
+  CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1,
+  CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1,
+} from "./canonicalLimits.js";
+import {
+  CANONICAL_REQUEST_PUBLIC_KEY_HEADER,
+  canonicalRequestPublicKeyHeaderValue,
+} from "./canonicalPublicKeyHeader.js";
+import { preparedTransportQuery } from "./canonicalTransport.js";
+import { randomBytes } from "./cryptoHash.js";
+import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import { signEd25519 } from "./crypto.js";
+import { NetworkId, networkIdBytes } from "./networkId.js";
+
+export { NetworkId };
+export {
+  withCanonicalReadRetry,
+  CANONICAL_READ_ATTEMPT_TIMEOUT_MS,
+  CANONICAL_READ_TOTAL_TIMEOUT_MS,
+} from "./canonicalReadRetry.js";
+export {
+  canonicalRequestMessage,
+  CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
+  CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+  CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
+  CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
+  canonicalQueryString,
+};
+export {
+  CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
+  CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1,
+  CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1,
+};
 
 const DEFAULT_JSON_HEADERS = Object.freeze({
   "Content-Type": "application/json",
   Accept: "application/json",
 });
 
-function compareUtf8(left, right) {
-  if (left === right) {
-    return 0;
+const CANONICAL_REQUEST_NETWORK_DOMAIN = Buffer.from(
+  "iroha.app.request.network.v1\0",
+  "utf8",
+);
+
+function requireExactNonBlankString(value, field, context) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${field} is required for ${context}`);
   }
-  const a = Buffer.from(String(left), "utf8");
-  const b = Buffer.from(String(right), "utf8");
-  const min = Math.min(a.length, b.length);
-  for (let index = 0; index < min; index += 1) {
-    const diff = a[index] - b[index];
-    if (diff !== 0) {
-      return diff;
-    }
+  if (value.trim() !== value) {
+    throw new Error(`${field} must not contain surrounding whitespace for ${context}`);
   }
-  return a.length - b.length;
+  if (
+    field === "nonce" &&
+    (Buffer.byteLength(value, "utf8") > 256 ||
+      !Array.from(value).every((character) => {
+        const code = character.codePointAt(0);
+        return code >= 0x21 && code <= 0x7e;
+      }))
+  ) {
+    throw new Error(`nonce must contain 1...256 non-whitespace ASCII bytes for ${context}`);
+  }
+  return value;
 }
 
 /**
- * Canonicalise a raw query string by decoding, sorting, and re-encoding.
- * @param {string | URLSearchParams | undefined | null} raw
- * @returns {string}
- */
-export function canonicalQueryString(raw) {
-  if (raw === undefined || raw === null) {
-    return "";
-  }
-  const params = raw instanceof URLSearchParams ? raw : new URLSearchParams(String(raw));
-  const pairs = Array.from(params.entries()).map(([k, v]) => [k, v]);
-  pairs.sort((a, b) => {
-    const keyOrder = compareUtf8(a[0], b[0]);
-    if (keyOrder !== 0) {
-      return keyOrder;
-    }
-    return compareUtf8(a[1], b[1]);
-  });
-  const serializer = new URLSearchParams();
-  for (const [key, value] of pairs) {
-    serializer.append(key, value);
-  }
-  return serializer.toString();
-}
-
-/**
- * Build canonical request bytes for signing.
- * @param {{method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string}} params
- * @returns {Buffer}
- */
-export function canonicalRequestMessage({ method, path, query, body }) {
-  const upperMethod = String(method ?? "").toUpperCase();
-  const canonicalQuery = canonicalQueryString(query);
-  const bodyBuffer = body === undefined ? Buffer.alloc(0) : Buffer.from(body);
-  const bodyHash = createHash("sha256").update(bodyBuffer).digest("hex");
-  const rendered = `${upperMethod}\n${path}\n${canonicalQuery}\n${bodyHash}`;
-  return Buffer.from(rendered, "utf8");
-}
-
-/**
- * Build canonical request bytes for signature verification with freshness metadata.
- * @param {{method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, timestampMs: number, nonce: string}} params
+ * Build canonical request bytes for signature verification, bound to one exact
+ * genesis-derived network and freshness metadata.
+ * @param {{networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, timestampMs: number, nonce: string}} params
  * @returns {Buffer}
  */
 export function canonicalRequestSignatureMessage({
+  networkId,
   method,
   path,
   query,
@@ -75,56 +92,105 @@ export function canonicalRequestSignatureMessage({
   timestampMs,
   nonce,
 }) {
-  const base = canonicalRequestMessage({ method, path, query, body });
-  return Buffer.from(
-    `${base.toString("utf8")}\n${String(timestampMs)}\n${String(nonce)}`,
-    "utf8",
+  if (!Number.isSafeInteger(timestampMs) || timestampMs < 0) {
+    throw new RangeError("timestampMs must be a non-negative safe integer");
+  }
+  const checkedNonce = requireExactNonBlankString(
+    nonce,
+    "nonce",
+    "canonical exact-network signatures",
   );
+  const network = Buffer.from(networkIdBytes(networkId, "networkId"));
+  const base = canonicalRequestMessage({ method, path, query, body });
+  return Buffer.concat([
+    CANONICAL_REQUEST_NETWORK_DOMAIN,
+    network,
+    base,
+    Buffer.from(`\n${String(timestampMs)}\n${checkedNonce}`, "utf8"),
+  ]);
 }
 
 /**
  * Build canonical signing headers for app-facing Torii endpoints.
- * @param {{accountId: string, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
- * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string }}
+ * `accountId` is an exact canonical I105 account or active canonical ASCII
+ * alias. I105 is rendered as lowercase canonical hex in `X-Iroha-Account`;
+ * ASCII aliases are carried unchanged.
+ *
+ * `includePublicKeyHeader: true` also sends `X-Iroha-Public-Key`, the signing
+ * key's canonical bytes (`specs/account_id_commitment.md` section 6.3). The
+ * header names the key and is not signed; every other header and the signature
+ * are the same with and without it. It is off by default.
+ *
+ * TODO(account-id cutover): browser entry points leave the switch off. The
+ * deployed Taira edge's CORS allow-list (`configs/soranexus/taira/config.toml`,
+ * `configs/soranexus/taira/taira-explorer.nginx.conf`,
+ * `scripts/render_taira_edge_nginx_conf.py`) does not name the header yet, so a
+ * browser preflight would refuse the request. Once that allow-list is deployed,
+ * the header is sent unconditionally and the switch is removed.
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, includePublicKeyHeader?: boolean, timestampMs?: number, nonce?: string}} params
+ * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string, "X-Iroha-Public-Key"?: string }}
  */
 export function buildCanonicalRequestHeaders({
   accountId,
+  networkId,
   method,
   path,
   query,
   body,
   privateKey,
+  includePublicKeyHeader = false,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
-  if (!accountId) {
-    throw new Error("accountId is required for canonical headers");
-  }
+  const checkedAccount = requireCanonicalAuthAccount(
+    accountId,
+    "accountId",
+  );
   if (!privateKey) {
     throw new Error("privateKey is required for canonical headers");
   }
-  if (!Number.isFinite(timestampMs)) {
-    throw new Error("timestampMs must be a finite number");
+  if (typeof includePublicKeyHeader !== "boolean") {
+    throw new TypeError("includePublicKeyHeader must be a boolean");
   }
-  if (!nonce || typeof nonce !== "string") {
-    throw new Error("nonce is required for canonical headers");
-  }
-  const normalizedTimestampMs = Math.trunc(timestampMs);
-  const message = canonicalRequestSignatureMessage({
+  const checkedNonce = requireExactNonBlankString(nonce, "nonce", "canonical headers");
+  const signatureInput = {
     method,
     path,
-    query,
+    query: preparedTransportQuery(query),
     body,
-    timestampMs: normalizedTimestampMs,
-    nonce,
-  });
-  const signature = signEd25519(message, privateKey);
-  return {
-    "X-Iroha-Account": String(accountId),
-    "X-Iroha-Signature": Buffer.from(signature).toString("base64"),
-    "X-Iroha-Timestamp-Ms": String(normalizedTimestampMs),
-    "X-Iroha-Nonce": nonce,
+    timestampMs,
+    nonce: checkedNonce,
   };
+  const message = canonicalRequestSignatureMessage({ networkId, ...signatureInput });
+  const signature = signEd25519(message, privateKey);
+  const headers = {
+    "X-Iroha-Account": canonicalAuthAccountHeaderValue(checkedAccount),
+    "X-Iroha-Signature": Buffer.from(signature).toString("base64"),
+    "X-Iroha-Timestamp-Ms": String(timestampMs),
+    "X-Iroha-Nonce": checkedNonce,
+  };
+  if (includePublicKeyHeader) {
+    headers[CANONICAL_REQUEST_PUBLIC_KEY_HEADER] = canonicalRequestPublicKeyHeaderValue(
+      ed25519SigningPublicKey(privateKey),
+    );
+  }
+  return headers;
+}
+
+/**
+ * The public key of an Ed25519 private key that `signEd25519` has just used:
+ * a 32-byte seed, or a 64-byte seed and public key whose halves it checked.
+ */
+function ed25519SigningPublicKey(privateKey) {
+  let bytes;
+  if (typeof privateKey === "string") {
+    bytes = Buffer.from(privateKey, "utf8");
+  } else if (ArrayBuffer.isView(privateKey)) {
+    bytes = Buffer.from(privateKey.buffer, privateKey.byteOffset, privateKey.byteLength);
+  } else {
+    bytes = Buffer.from(privateKey);
+  }
+  return ed25519.getPublicKey(Uint8Array.from(bytes.subarray(0, 32)));
 }
 
 function normalizeHeadersInit(headers) {
@@ -162,21 +228,61 @@ function normalizeHeadersInit(headers) {
 }
 
 function normalizeSignatureBase64(signature, context = "signature") {
-  if (typeof signature === "string") {
-    const trimmed = signature.trim();
-    if (!trimmed) {
-      throw new Error(`${context} must not be empty`);
-    }
-    return trimmed;
-  }
   if (signature === undefined || signature === null) {
     throw new Error(`${context} must be returned by the canonical request signer`);
   }
-  return Buffer.from(signature).toString("base64");
+  let payload;
+  let canonical;
+  if (typeof signature === "string") {
+    if (
+      !signature ||
+      signature.length > 4 * Math.ceil(CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 / 3) ||
+      signature.length % 4 !== 0 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(
+        signature,
+      )
+    ) {
+      throw new Error(`${context} must be exact padded standard-base64`);
+    }
+    payload = Buffer.from(signature, "base64");
+    canonical = payload.toString("base64");
+    if (canonical !== signature) {
+      throw new Error(`${context} must be exact padded standard-base64`);
+    }
+  } else {
+    const byteLength = ArrayBuffer.isView(signature)
+      ? signature.byteLength
+      : signature instanceof ArrayBuffer
+        ? signature.byteLength
+        : null;
+    if (byteLength === null) {
+      throw new TypeError(`${context} must be bytes or exact padded standard-base64`);
+    }
+    if (byteLength > CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1) {
+      throw new RangeError(`${context} exceeds the canonical V1 signature limit`);
+    }
+    payload = ArrayBuffer.isView(signature)
+      ? Buffer.from(signature.buffer, signature.byteOffset, signature.byteLength)
+      : Buffer.from(signature);
+    canonical = payload.toString("base64");
+  }
+  if (
+    payload.length === 0 ||
+    payload.length > CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 ||
+    payload.every((byte) => byte === 0)
+  ) {
+    throw new RangeError(
+      `${context} must contain 1...${CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1} non-zero signature bytes`,
+    );
+  }
+  return canonical;
 }
 
 function splitPathAndQuery(path, query) {
   const pathText = String(path);
+  if (pathText.includes("#")) {
+    throw new TypeError("canonical request targets must not contain a URL fragment");
+  }
   const queryIndex = pathText.indexOf("?");
   if (query !== undefined && query !== null) {
     return {
@@ -194,13 +300,18 @@ function splitPathAndQuery(path, query) {
 }
 
 function canonicalTargetFromPath({ path, query, baseUrl }) {
+  const pathText = String(path);
   const absoluteUrlPattern = /^[a-z][a-z0-9+.-]*:\/\//i;
-  if (absoluteUrlPattern.test(String(path))) {
-    const url = new URL(String(path));
-    return splitPathAndQuery(url.pathname + url.search, query);
+  if (absoluteUrlPattern.test(pathText)) {
+    throw new TypeError(
+      "canonical JSON request path must be root-relative; use baseUrl for the origin",
+    );
+  }
+  if (!pathText.startsWith("/") || pathText.startsWith("//")) {
+    throw new TypeError("canonical JSON request path must be exact root-relative text");
   }
 
-  const target = splitPathAndQuery(path, query);
+  const target = splitPathAndQuery(pathText, query);
   if (!baseUrl) {
     return target;
   }
@@ -221,49 +332,58 @@ function canonicalTargetFromPath({ path, query, baseUrl }) {
  * The returned body string is the exact JSON payload covered by the signature.
  * Callers with private key bytes can pass `privateKey`; browser keystores can
  * pass an async `sign` callback and keep private keys out of application code.
+ * `accountId` must be the exact canonical I105 account or active canonical
+ * ASCII alias used as the auth header.
  *
- * @param {{accountId: string, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, timestampMs?: number, nonce?: string}} params
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, timestampMs?: number, nonce?: string}} params
  * @returns {Promise<{method: string, headers: Record<string, string>, body: string}>}
  */
 export async function buildCanonicalJsonRequest({
   accountId,
+  nativeIdentity,
+  networkId,
   method = "POST",
   path,
   baseUrl,
   query,
-  body = {},
+  body,
+  bodyText,
   headers,
   privateKey,
   sign,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
-  if (!accountId) {
-    throw new Error("accountId is required for canonical JSON requests");
-  }
+  const inspected = nativeIdentity === undefined ? null : requireToriiNativeIdentity(
+    nativeIdentity, { accountId, networkId, baseUrl },
+  );
+  const checkedAccount = inspected?.accountId ?? requireCanonicalAuthAccount(accountId, "accountId");
   if (!path) {
     throw new Error("path is required for canonical JSON requests");
   }
-  if (!Number.isFinite(timestampMs)) {
-    throw new Error("timestampMs must be a finite number");
-  }
-  if (!nonce || typeof nonce !== "string") {
-    throw new Error("nonce is required for canonical JSON requests");
-  }
+  const checkedNonce = requireExactNonBlankString(
+    nonce,
+    "nonce",
+    "canonical JSON requests",
+  );
   if (!privateKey && typeof sign !== "function") {
     throw new Error("privateKey or sign is required for canonical JSON requests");
   }
   const methodUpper = String(method).toUpperCase();
-  const normalizedTimestampMs = Math.trunc(timestampMs);
   const canonicalTarget = canonicalTargetFromPath({ path, query, baseUrl });
-  const bodyJson = JSON.stringify(body);
+  canonicalTarget.query = preparedTransportQuery(canonicalTarget.query);
+  if (bodyText !== undefined && (typeof bodyText !== "string" || body !== undefined)) {
+    throw new TypeError("bodyText must be a pre-serialized JSON string and cannot be combined with body");
+  }
+  const bodyJson = bodyText ?? (body === undefined ? "" : JSON.stringify(body));
   const message = canonicalRequestSignatureMessage({
+    networkId,
     method: methodUpper,
     path: canonicalTarget.path,
     query: canonicalTarget.query,
     body: bodyJson,
-    timestampMs: normalizedTimestampMs,
-    nonce,
+    timestampMs,
+    nonce: checkedNonce,
   });
   const signatureBase64 = privateKey
     ? Buffer.from(signEd25519(message, privateKey)).toString("base64")
@@ -271,12 +391,13 @@ export async function buildCanonicalJsonRequest({
         await sign({
           message,
           messageBase64: message.toString("base64"),
+          networkId,
           method: methodUpper,
           path: canonicalTarget.path,
           query: canonicalTarget.query,
           body: bodyJson,
-          timestampMs: normalizedTimestampMs,
-          nonce,
+          timestampMs,
+          nonce: checkedNonce,
         }),
       );
   return {
@@ -284,10 +405,10 @@ export async function buildCanonicalJsonRequest({
     headers: {
       ...DEFAULT_JSON_HEADERS,
       ...normalizeHeadersInit(headers),
-      "X-Iroha-Account": String(accountId),
+      "X-Iroha-Account": inspected?.canonicalHex ?? canonicalAuthAccountHeaderValue(checkedAccount),
       "X-Iroha-Signature": signatureBase64,
-      "X-Iroha-Timestamp-Ms": String(normalizedTimestampMs),
-      "X-Iroha-Nonce": nonce,
+      "X-Iroha-Timestamp-Ms": String(timestampMs),
+      "X-Iroha-Nonce": checkedNonce,
     },
     body: bodyJson,
   };

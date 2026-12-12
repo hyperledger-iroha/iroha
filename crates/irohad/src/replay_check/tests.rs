@@ -1,0 +1,469 @@
+//! `--check-replay` store handling, report and flag tests. Replay of genuine certified copies
+//! (match, divergence, missing history, snapshot start, upgrade checkpoint) is covered by
+//! `iroha_core`'s `sumeragi::node::replay::check` tests.
+
+use super::*;
+use crate::config_tests::minimal_config_table;
+use iroha_config::base::toml::TomlSource;
+use iroha_core::sumeragi::{
+    node::replay_check::{ComponentDifference, ReplayDivergence, ResultComponent},
+    test_chain::{CertifiedTestChain, TestChainConfig},
+};
+use std::{collections::BTreeMap, time::SystemTime};
+
+/// A minimal configuration whose Kura and snapshot roots live under `root`.
+pub(super) fn store_config(root: &Path) -> Config {
+    let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
+        .expect("minimal config parses");
+    config.kura.store_dir = WithOrigin::inline(root.join("kura"));
+    // The minimal fixture's 4 KiB budget cannot hold Kura's fixed baseline.
+    config.kura.max_disk_usage_bytes = iroha_config::base::util::Bytes(0);
+    // Publish the commit marker with every fixture append, as a committed node store has it.
+    config.kura.fsync_mode = iroha_config::kura::FsyncMode::Always;
+    config.snapshot.store_dir = WithOrigin::inline(root.join("snapshot"));
+    config
+}
+
+/// Persist original signed genesis and certified successors of a chain the configuration does
+/// not trust into a Strict Kura.
+pub(super) fn populate_store(config: &Config, blocks: u64) {
+    let (kura, _) = Kura::new_with_configured_lane_catalog(
+        &config.kura,
+        &config.nexus.lane_config,
+        &config.nexus.configured_lane_catalog,
+    )
+    .expect("initialize Strict Kura");
+    let mut chain =
+        CertifiedTestChain::start(TestChainConfig::new(iroha_core::state::World::new(), 1_000))
+            .expect("execute original signed genesis");
+    for height in 1..=blocks {
+        if height > 1 {
+            chain.commit(Vec::new());
+        }
+        kura.persist_block_immediate_for_bench(chain.committed(height).block())
+            .expect("persist fixture block");
+    }
+    drop(kura);
+}
+
+/// Every file under `root` with its bytes and modification time.
+pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            let metadata = std::fs::symlink_metadata(&path).expect("entry metadata");
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                files.insert(
+                    path.clone(),
+                    (
+                        std::fs::read(&path).expect("read store file"),
+                        metadata.modified().expect("modification time"),
+                    ),
+                );
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn configuration_template_keeps_original_funding_without_claiming_executed_history() {
+    let root = tempfile::tempdir().unwrap();
+    let config = store_config(root.path());
+    let (kura, _) = Kura::new_with_configured_lane_catalog(
+        &config.kura,
+        &config.nexus.lane_config,
+        &config.nexus.configured_lane_catalog,
+    )
+    .unwrap();
+    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let committed = chain.committed(1);
+    let genesis = committed.block();
+    kura.persist_block_immediate_for_bench(genesis).unwrap();
+    let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
+    let before = tree(root.path());
+    let template =
+        state_configuration_template(&config, &kura, &budget, genesis, chain.network_id()).unwrap();
+    assert!(template.ivm_execution_budget().same_pool(&budget));
+    assert_eq!(template.committed_height(), 0);
+    assert!(template.view().native_execution_tip().is_none());
+    assert_eq!(kura.exact_durable_blocks_count().unwrap(), 1);
+    assert_eq!(tree(root.path()), before);
+}
+
+#[test]
+fn repair_continuation_never_runs_without_authenticated_replay() {
+    let root = tempfile::tempdir().expect("temporary store root");
+    let mut called = false;
+    let report = check_replay_then(&store_config(root.path()), |_| {
+        called = true;
+        Ok(())
+    })
+    .expect("missing store remains an ordinary empty replay report");
+    assert!(!report.is_ok());
+    assert!(
+        !called,
+        "an unstarted replay cannot grant a repair execution context"
+    );
+    assert!(!root.path().join("kura").exists());
+}
+
+#[test]
+fn check_replay_reports_a_missing_store_as_nothing_to_replay() {
+    let root = tempfile::tempdir().expect("temporary store root");
+    let report = check_replay(&store_config(root.path())).expect("inspect missing store");
+    assert_eq!(
+        report,
+        ReplayCheckReportV1 {
+            tip_height: 0,
+            start: ReplayStartV1 {
+                height: 0,
+                source: START_NONE.to_owned(),
+            },
+            replayed_to: 0,
+            outcome: OUTCOME_EMPTY.to_owned(),
+            divergence: None,
+            missing_height: None,
+            kagemusha_suffix_rows: None,
+            sorafs_authority_inventory: None,
+        }
+    );
+    assert!(
+        !report.is_ok(),
+        "a store with nothing to replay qualifies no build"
+    );
+    assert!(report.failure_summary().contains("holds no blocks"));
+    assert!(
+        !root.path().join("kura").exists(),
+        "the check never creates a store"
+    );
+}
+
+#[test]
+fn check_replay_reads_an_empty_store_without_writing() {
+    let root = tempfile::tempdir().expect("temporary store root");
+    let config = store_config(root.path());
+    populate_store(&config, 0);
+    let before = tree(root.path());
+    let report = check_replay(&config).expect("inspect empty store");
+    assert_eq!(report, ReplayCheckReportV1::unstarted(0, None));
+    assert_eq!(report.outcome, OUTCOME_EMPTY);
+    assert!(!report.is_ok(), "an empty store qualifies no build");
+    assert_eq!(
+        tree(root.path()),
+        before,
+        "the check never writes the store"
+    );
+}
+
+#[test]
+fn check_replay_refuses_a_store_owned_by_a_running_node() {
+    let root = tempfile::tempdir().expect("temporary store root");
+    let config = store_config(root.path());
+    populate_store(&config, 0);
+    let (owner, _) = Kura::new_with_configured_lane_catalog(
+        &config.kura,
+        &config.nexus.lane_config,
+        &config.nexus.configured_lane_catalog,
+    )
+    .expect("a node owns the store");
+    let error = check_replay(&config).expect_err("a locked store is refused");
+    assert!(matches!(error.current_context(), MainError::CheckReplay));
+    assert!(
+        format!("{error:?}").contains("cannot open Kura store"),
+        "{error:?}"
+    );
+    drop(owner);
+    check_replay(&config).expect("the released store opens");
+}
+
+#[test]
+fn check_replay_authenticates_signed_genesis_before_replay_and_never_writes() {
+    let root = tempfile::tempdir().expect("temporary store root");
+    let config = store_config(root.path());
+    populate_store(&config, 3);
+    let before = tree(root.path());
+    let error = check_replay(&config).expect_err("a genesis the configuration does not trust");
+    assert!(matches!(error.current_context(), MainError::CheckReplay));
+    let rendered = format!("{error:?}");
+    assert!(rendered.contains("genesis"), "{rendered}");
+    assert_eq!(
+        tree(root.path()),
+        before,
+        "the check never writes the store"
+    );
+}
+
+#[test]
+fn reports_project_the_core_verdict_and_roundtrip_through_norito_json() {
+    let diverged = ReplayCheckReportV1::from_core(
+        9,
+        &ReplayCheckReport {
+            start: ReplayCheckStart::Snapshot(5),
+            replayed_to: 7,
+            outcome: ReplayCheckOutcome::Diverged(Box::new(ReplayDivergence {
+                height: 8,
+                first: ComponentDifference {
+                    component: ResultComponent::WorldStateRoot,
+                    expected: "aa".repeat(32),
+                    actual: "bb".repeat(32),
+                },
+                components: vec![ResultComponent::WorldStateRoot, ResultComponent::Schedule],
+            })),
+        },
+    );
+    assert_eq!(
+        diverged,
+        ReplayCheckReportV1 {
+            tip_height: 9,
+            start: ReplayStartV1 {
+                height: 5,
+                source: START_SNAPSHOT.to_owned(),
+            },
+            replayed_to: 7,
+            outcome: OUTCOME_DIVERGED.to_owned(),
+            divergence: Some(ReplayDivergenceV1 {
+                height: 8,
+                component: "world_state_root".to_owned(),
+                expected: "aa".repeat(32),
+                actual: "bb".repeat(32),
+                differing_components: vec!["world_state_root".to_owned(), "schedule".to_owned()],
+            }),
+            missing_height: None,
+            kagemusha_suffix_rows: None,
+            sorafs_authority_inventory: None,
+        }
+    );
+    assert!(!diverged.is_ok());
+    let summary = diverged.failure_summary();
+    assert!(
+        summary.contains("block 8") && summary.contains("world_state_root"),
+        "{summary}"
+    );
+    let json = norito::json::to_json(&diverged).expect("encode replay report");
+    assert_eq!(
+        norito::json::from_str::<ReplayCheckReportV1>(&json).expect("decode replay report"),
+        diverged
+    );
+    assert!(
+        norito::json::from_str::<ReplayCheckReportV1>(&json.replacen('{', "{\"unexpected\":1,", 1))
+            .is_err(),
+        "unknown fields are rejected"
+    );
+
+    let missing = ReplayCheckReportV1::from_core(
+        9,
+        &ReplayCheckReport {
+            start: ReplayCheckStart::Genesis,
+            replayed_to: 6,
+            outcome: ReplayCheckOutcome::MissingHistory { height: 7 },
+        },
+    );
+    assert_eq!(missing.outcome, OUTCOME_MISSING_HISTORY);
+    assert_eq!(missing.missing_height, Some(7));
+    assert_eq!(missing.divergence, None);
+    assert_eq!(
+        missing.start,
+        ReplayStartV1 {
+            height: 0,
+            source: START_GENESIS.to_owned(),
+        }
+    );
+    assert!(!missing.is_ok());
+    assert!(missing.failure_summary().contains("height 7"));
+
+    let matched = ReplayCheckReportV1::from_core(
+        9,
+        &ReplayCheckReport {
+            start: ReplayCheckStart::Genesis,
+            replayed_to: 9,
+            outcome: ReplayCheckOutcome::Matched,
+        },
+    );
+    assert!(matched.is_ok());
+    assert_eq!(matched.replayed_to, 9);
+
+    let unstarted = ReplayCheckReportV1::unstarted(4, Some(1));
+    assert_eq!(unstarted.outcome, OUTCOME_MISSING_HISTORY);
+    assert_eq!(unstarted.start.source, START_NONE);
+    assert!(!unstarted.is_ok());
+}
+
+#[test]
+fn check_replay_flag_excludes_the_other_offline_checks() {
+    let args = crate::Args::try_parse_from(["iroha3d", "--check-replay"]).expect("flag parses");
+    assert!(args.startup.check_replay);
+    for other in ["--check-storage", "--check-config"] {
+        assert!(
+            crate::Args::try_parse_from(["iroha3d", "--check-replay", other]).is_err(),
+            "--check-replay with {other}"
+        );
+    }
+}
+
+#[test]
+fn check_replay_error_is_described() {
+    let message = MainError::CheckReplay.to_string();
+    assert!(message.contains("replay"), "{message}");
+}
+
+#[test]
+fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_refusal() {
+    use iroha_data_model::{
+        isi::{Grant, Register},
+        permission::Permission,
+        role::Role,
+    };
+    use iroha_executor_data_model::permission::sorafs::CanSetSorafsReservePolicy;
+
+    // The stores and States here are genuine certified disposable chains at H2. This control
+    // checks Core's at-tip matched/cold-capture path; it does not claim a replayed suffix.
+    for protected in 0..3 {
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        let authority = AccountId::new(config.genesis_key.public_key().clone());
+        match protected {
+            0 => {}
+            1 => config.genesis_instructions.push(
+                Grant::account_permission(Permission::from(CanSetSorafsReservePolicy), authority)
+                    .into(),
+            ),
+            2 => config.genesis_instructions.push(
+                Register::role(Role::new(
+                    "sorafs_gateway_compliance_operator".parse().unwrap(),
+                    authority,
+                ))
+                .into(),
+            ),
+            _ => unreachable!(),
+        }
+        let mut chain = CertifiedTestChain::start(config).expect("real original signed genesis");
+        chain.commit(Vec::new()); // Genuine clock input supplies the retained H2 successor.
+        let state = Arc::clone(chain.state());
+        let selection = state.view().world().runtime_selection().id().unwrap();
+        let tip = chain.height();
+        let core = replay_check::check_replay(
+            ReplayCheckInputs {
+                state: Arc::clone(&state),
+                source_lanes: chain.kura().store_root().join("lanes"),
+                genesis_account: chain.genesis_account().clone(),
+                consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+            },
+            &mut |_, _| panic!("the State already owns the fixture's complete certified tip"),
+        )
+        .expect("actual Core replay check of the original temporary State");
+        assert!(matches!(core.outcome, ReplayCheckOutcome::Matched));
+        let mut report = ReplayCheckReportV1::from_core(tip, &core);
+        assert_eq!(
+            report.sorafs_authority_inventory, None,
+            "verdict projection alone has no inventory"
+        );
+        report.sorafs_authority_inventory =
+            inventory_after_matched_replay(tip, &core, &state).expect("same final State view");
+        let inventory = report.sorafs_authority_inventory.as_ref().unwrap();
+        assert_eq!(inventory.height, tip);
+        assert_eq!(inventory.selection_id, hex::encode(selection.0));
+        assert_eq!(inventory.inventory_clear, protected == 0);
+        let exact_native_reason =
+            iroha_core::runtime::validate_sorafs_authority_activation_inventory(
+                state.view().world(),
+            )
+            .err();
+        assert_eq!(inventory.failure_reason, exact_native_reason);
+        if protected == 1 {
+            assert_eq!(
+                inventory.failure_reason.as_deref(),
+                Some("SoraFS authority activation requires no preexisting protected direct grants")
+            );
+        } else if protected == 2 {
+            assert_eq!(
+                inventory.failure_reason.as_deref(),
+                Some(
+                    "SoraFS authority activation requires no protected role grants and an absent compliance role"
+                )
+            );
+        }
+        assert!(
+            report.is_ok(),
+            "an inventory refusal must not change the replay verdict/exit"
+        );
+        assert_eq!(report.outcome, OUTCOME_MATCHED);
+        assert_eq!(state.committed_height() as u64, tip);
+        assert_eq!(
+            state.view().world().runtime_selection().id().unwrap(),
+            selection
+        );
+        let json = norito::json::to_json(&report).unwrap();
+        assert_eq!(
+            norito::json::from_str::<ReplayCheckReportV1>(&json).unwrap(),
+            report
+        );
+    }
+}
+
+#[test]
+fn inventory_observation_requires_a_matched_nonempty_exact_final_cut() {
+    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000))
+        .expect("real original signed genesis");
+    let state = chain.state();
+    let tip = chain.height();
+    let matched = ReplayCheckReport {
+        start: ReplayCheckStart::Snapshot(tip),
+        replayed_to: tip,
+        outcome: ReplayCheckOutcome::Matched,
+    };
+    let missing = ReplayCheckReport {
+        outcome: ReplayCheckOutcome::MissingHistory { height: tip + 1 },
+        ..matched.clone()
+    };
+    let diverged = ReplayCheckReport {
+        outcome: ReplayCheckOutcome::Diverged(Box::new(ReplayDivergence {
+            height: tip,
+            first: ComponentDifference {
+                component: ResultComponent::WorldStateRoot,
+                expected: "aa".repeat(32),
+                actual: "bb".repeat(32),
+            },
+            components: vec![ResultComponent::WorldStateRoot],
+        })),
+        ..matched.clone()
+    };
+    for report in [&missing, &diverged] {
+        assert_eq!(
+            inventory_after_matched_replay(tip, report, state).unwrap(),
+            None
+        );
+        assert_eq!(
+            ReplayCheckReportV1::from_core(tip, report).sorafs_authority_inventory,
+            None
+        );
+    }
+    assert_eq!(
+        inventory_after_matched_replay(0, &matched, state).unwrap(),
+        None
+    );
+    assert_eq!(
+        ReplayCheckReportV1::unstarted(0, None).sorafs_authority_inventory,
+        None
+    );
+    assert_eq!(
+        ReplayCheckReportV1::unstarted(tip, Some(1)).sorafs_authority_inventory,
+        None
+    );
+    assert!(inventory_after_matched_replay(tip + 1, &matched, state).is_err());
+    let foreign_height = ReplayCheckReport {
+        replayed_to: tip + 1,
+        ..matched
+    };
+    assert!(inventory_after_matched_replay(tip, &foreign_height, state).is_err());
+    assert!(
+        ReplayCheckReportV1::from_core(tip, &foreign_height).is_ok(),
+        "diagnostic inconsistency cannot overwrite the original Core verdict"
+    );
+}

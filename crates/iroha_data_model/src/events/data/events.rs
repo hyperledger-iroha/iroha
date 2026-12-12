@@ -1,17 +1,13 @@
 //! Data event definitions used across the Iroha ledger.
-
-use std::{string::String, vec::Vec};
-
-use getset::Getters;
-use iroha_data_model_derive::{EventSet, HasOrigin, model};
-use iroha_primitives::{json::Json, numeric::Numeric};
-#[allow(unused_imports)]
-#[cfg(feature = "json")]
-use norito::json::{self, JsonDeserialize, JsonSerialize};
-
 pub use self::model::*;
 use super::*;
-
+use getset::Getters;
+use iroha_data_model_derive::{EventSet, HasOrigin, model};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::name::Name;
+use iroha_primitives::{json::Json, numeric::Quantity};
+use norito::json::{self, JsonDeserialize, JsonSerialize};
+use std::{fmt, string::String, vec::Vec};
 macro_rules! data_event {
     ($(#[$meta:meta])* $vis:vis enum $name:ident { $($body:tt)* }) => {
         iroha_data_model_derive::model_single! {
@@ -26,87 +22,130 @@ macro_rules! data_event {
                 EventSet,
                 Decode,
                 Encode,
+                norito::NoritoSchema,
                 iroha_schema::IntoSchema,
             )]
-            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
             $(#[$meta])* $vis enum $name { $($body)* }
         }
 
-        #[cfg(feature = "json")]
         impl_json_via_norito_bytes!($name);
     };
 }
-
 // NOTE: if adding/editing events here, make sure to update the corresponding event filter in [`super::filter`]
-
 #[model]
 mod model {
     use super::*;
-
     /// Generic [`MetadataChanged`] struct.
     /// Contains the changed metadata (`(key, value)` pair), either inserted or removed, which is determined by the wrapping event.
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema, Getters)]
     #[getset(get = "pub")]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::events::data::events::model::MetadataChanged")]
     pub struct MetadataChanged<Id> {
         pub target: Id,
         pub key: Name,
         pub value: Json,
     }
-
-    /// Event
+    /// Ledger data event with feature-independent wire discriminants.
+    ///
+    /// Optional capabilities reserve their discriminants even when disabled.
     #[derive(
-        Debug, Clone, PartialEq, Eq, PartialOrd, Ord, FromVariant, Decode, Encode, IntoSchema,
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        FromVariant,
+        Decode,
+        Encode,
+        IntoSchema,
+        norito::NoritoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[norito_schema(name = "iroha_data_model::events::data::events::model::DataEvent")]
     pub enum DataEvent {
         /// Peer event
+        #[codec(index = 0)]
         Peer(peer::PeerEvent),
         /// Domain event
+        #[codec(index = 1)]
         Domain(domain::DomainEvent),
-        /// Asset-definition event whose origin does not map to a domain event.
-        AssetDefinitionStandalone(asset::StandaloneAssetDefinitionEvent),
+        /// Account event without fabricated domain routing context.
+        #[codec(index = 2)]
+        Account(account::AccountEvent),
+        /// Asset event without domain routing context.
+        #[codec(index = 3)]
+        Asset(asset::AssetEvent),
+        /// Asset-definition event without domain routing context.
+        #[codec(index = 4)]
+        AssetDefinition(asset::AssetDefinitionEvent),
         /// Trigger event
+        #[codec(index = 5)]
         Trigger(trigger::TriggerEvent),
         /// Role event
+        #[codec(index = 6)]
         Role(role::RoleEvent),
         /// Configuration event
+        #[codec(index = 7)]
         Configuration(config::ConfigurationEvent),
         /// Executor event
+        #[codec(index = 8)]
         Executor(executor::ExecutorEvent),
         /// Zero-knowledge proof verification event
+        #[codec(index = 9)]
         Proof(proof::ProofEvent),
-        /// Confidential asset lifecycle events
-        Confidential(super::confidential::ConfidentialEvent),
         /// Verifying key registry lifecycle events
+        #[codec(index = 10)]
         VerifyingKey(super::verifying_keys::VerifyingKeyEvent),
         /// Runtime upgrade lifecycle events
+        #[codec(index = 11)]
         RuntimeUpgrade(super::runtime_upgrade::RuntimeUpgradeEvent),
         /// Smart contract registry events
+        #[codec(index = 12)]
         SmartContract(super::smart_contract::SmartContractEvent),
         /// Resolver attestation directory governance events
+        #[codec(index = 13)]
         Soradns(super::soradns::SoradnsDirectoryEvent),
         /// `SoraFS` gateway compliance events
+        #[codec(index = 14)]
         Sorafs(super::sorafs::SorafsGatewayEvent),
-        /// Offline settlement lifecycle events
-        Offline(super::offline::OfflineNoteEvent),
+        /// Musubi package-registry and archive lifecycle events
+        #[codec(index = 15)]
+        Musubi(super::musubi::MusubiEvent),
         /// Space Directory manifest lifecycle events
+        #[codec(index = 16)]
         SpaceDirectory(super::space_directory::SpaceDirectoryEvent),
         /// Native asset escrow lifecycle events
+        #[codec(index = 17)]
         Escrow(super::escrow::EscrowEvent),
         /// Oracle feed aggregation lifecycle events
+        #[codec(index = 18)]
         Oracle(super::oracle::OracleEvent),
-        #[cfg(feature = "governance")]
         /// Governance lifecycle events
+        #[codec(index = 19)]
         Governance(super::governance::GovernanceEvent),
         /// Viral incentive lifecycle events
+        #[codec(index = 20)]
         Social(super::social::SocialEvent),
         /// Bridge event
+        #[codec(index = 21)]
         Bridge(bridge::BridgeEvent),
+        /// Native race lifecycle transition.
+        #[codec(index = 22)]
+        GameSession(super::game::GameSessionEventV1),
+        /// SCCP v1 cross-chain events (`specs/sccp.md` §4.17).
+        #[codec(index = 23)]
+        Sccp(crate::sccp::events::SccpEvent),
+        /// Successful ordinary Load execution. Finality comes from the
+        /// authenticated execution-result event commitment and its `CommitQC`.
+        #[codec(index = 24)]
+        KagemushaLoadCommitted(super::kagemusha::KagemushaLoadCommittedV1),
+        /// Native bond-servicing kernel events.
+        #[codec(index = 25)]
+        Bond(super::bond::BondEvent),
     }
 }
 
-#[cfg(feature = "json")]
 impl<Id> JsonSerialize for MetadataChanged<Id>
 where
     Id: JsonSerialize,
@@ -126,9 +165,27 @@ where
         <Json as JsonSerialize>::json_serialize(&self.value, out);
         out.push('}');
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push_str("{\"target\":")?;
+            <Id as JsonSerialize>::json_serialize_to(&self.target, out)?;
+            out.push_str(",\"key\":")?;
+            <Name as JsonSerialize>::json_serialize_to(&self.key, out)?;
+            out.push_str(",\"value\":")?;
+            <Json as JsonSerialize>::json_serialize_to(&self.value, out)?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result?;
+        Ok(())
+    }
 }
 
-#[cfg(feature = "json")]
 impl<Id> JsonDeserialize for MetadataChanged<Id>
 where
     Id: JsonDeserialize,
@@ -136,17 +193,14 @@ where
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         parser.skip_ws();
         parser.consume_char(b'{')?;
-
         let mut target: Option<Id> = None;
         let mut key: Option<Name> = None;
         let mut value: Option<Json> = None;
-
         loop {
             parser.skip_ws();
             if parser.try_consume_char(b'}')? {
                 break;
             }
-
             let field = parser.parse_key()?;
             match field.as_str() {
                 "target" => {
@@ -171,7 +225,6 @@ where
                     return Err(json::Error::unknown_field(other.to_owned()));
                 }
             }
-
             parser.skip_ws();
             if parser.try_consume_char(b',')? {
                 continue;
@@ -179,7 +232,6 @@ where
             parser.consume_char(b'}')?;
             break;
         }
-
         Ok(MetadataChanged {
             target: target.ok_or_else(|| json::Error::missing_field("target"))?,
             key: key.ok_or_else(|| json::Error::missing_field("key"))?,
@@ -188,193 +240,20 @@ where
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(DataEvent);
-
-pub mod confidential {
-    //! Confidential asset events (shield, transfer, unshield).
-
-    use iroha_data_model_derive::model;
-
-    pub use self::model::*;
-    use super::*;
-
-    data_event! {
-        #[has_origin(origin = AssetDefinition)]
-        /// Event emitted for confidential ledger operations.
-        pub enum ConfidentialEvent {
-            #[has_origin(shielded => &shielded.asset_definition)]
-            /// A confidential asset was shielded.
-            Shielded(ConfidentialShielded),
-            #[has_origin(transferred => &transferred.asset_definition)]
-            /// Confidential notes were transferred.
-            Transferred(ConfidentialTransferred),
-            #[has_origin(unshielded => &unshielded.asset_definition)]
-            /// Confidential notes were unshielded into a public balance.
-            Unshielded(ConfidentialUnshielded),
-        }
-    }
-
-    #[model]
-    mod model {
-        use super::*;
-        /// Event payload produced by confidential shield operations.
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
-        )]
-        pub struct ConfidentialShielded {
-            /// Asset definition whose confidential ledger was updated.
-            pub asset_definition: AssetDefinitionId,
-            /// Account that initiated the shield.
-            pub account: AccountId,
-            /// Note commitment appended to the shielded ledger.
-            #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
-            pub commitment: [u8; 32],
-            /// Merkle root before the shield (if any).
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub root_before: Option<[u8; 32]>,
-            /// Merkle root after the shield.
-            #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
-            pub root_after: [u8; 32],
-            /// Transaction call hash that produced the shield.
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub call_hash: Option<[u8; 32]>,
-        }
-
-        /// Event payload produced by confidential transfer operations.
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
-        )]
-        pub struct ConfidentialTransferred {
-            /// Asset definition whose confidential ledger was updated.
-            pub asset_definition: AssetDefinitionId,
-            /// Nullifiers consumed by the transfer.
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::vec")
-            )]
-            pub nullifiers: Vec<[u8; 32]>,
-            /// Output commitments appended to the ledger (sorted deterministically).
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::vec")
-            )]
-            pub outputs: Vec<[u8; 32]>,
-            /// Merkle root before the transfer (if any).
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub root_before: Option<[u8; 32]>,
-            /// Merkle root after the transfer.
-            #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
-            pub root_after: [u8; 32],
-            /// Blake2b-derived proof hash used for registry lookups.
-            #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
-            pub proof_hash: [u8; 32],
-            /// Optional hash of the verification envelope (Norito payload).
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub envelope_hash: Option<[u8; 32]>,
-            /// Transaction call hash associated with the transfer.
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub call_hash: Option<[u8; 32]>,
-        }
-
-        /// Event payload produced by confidential unshield operations.
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
-        )]
-        pub struct ConfidentialUnshielded {
-            /// Asset definition whose confidential ledger supplied the notes.
-            pub asset_definition: AssetDefinitionId,
-            /// Account credited with the transparent amount.
-            pub account: AccountId,
-            /// Public amount credited as part of the unshield.
-            pub public_amount: u128,
-            /// Nullifiers consumed by the unshield operation.
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::vec")
-            )]
-            pub nullifiers: Vec<[u8; 32]>,
-            /// Optional root hint supplied by the transaction.
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub root_hint: Option<[u8; 32]>,
-            /// Blake2b-derived proof hash used for registry lookups.
-            #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
-            pub proof_hash: [u8; 32],
-            /// Optional hash of the verification envelope (Norito payload).
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub envelope_hash: Option<[u8; 32]>,
-            /// Transaction call hash associated with the unshield.
-            #[cfg_attr(
-                feature = "json",
-                norito(with = "crate::json_helpers::fixed_bytes::option")
-            )]
-            pub call_hash: Option<[u8; 32]>,
-        }
-    }
-
-    /// Prelude exports for confidential events.
-    #[allow(unused_imports)]
-    pub mod prelude {
-        pub use super::{
-            ConfidentialEvent, ConfidentialEventSet, ConfidentialShielded, ConfidentialTransferred,
-            ConfidentialUnshielded,
-        };
-    }
-
-    impl ConfidentialEventSet {
-        /// Matches only shield events.
-        pub const fn only_shielded() -> Self {
-            Self::Shielded
-        }
-
-        /// Matches only transfer events.
-        pub const fn only_transferred() -> Self {
-            Self::Transferred
-        }
-
-        /// Matches only unshield events.
-        pub const fn only_unshielded() -> Self {
-            Self::Unshielded
-        }
-    }
-}
-
 mod asset {
     //! This module contains `AssetEvent`, `AssetDefinitionEvent` and its impls
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::*;
-
+    use iroha_data_model_derive::model;
     /// Metadata update associated with a specific asset instance.
     pub type AssetMetadataChanged = MetadataChanged<AssetId>;
     type AssetDefinitionMetadataChanged = MetadataChanged<AssetDefinitionId>;
-
     data_event! {
         #[has_origin(origin = Asset)]
         /// Event describing changes to an individual asset.
+        #[norito_schema(name = "iroha_data_model::events::data::events::asset::AssetEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::asset::AssetEventSet")]
         pub enum AssetEvent {
             #[has_origin(asset => asset.id())]
             /// Asset instance was created.
@@ -387,18 +266,25 @@ mod asset {
             #[has_origin(asset_changed => &asset_changed.asset)]
             /// Asset quantity decreased.
             Removed(AssetChanged),
+            #[has_origin(transfer => &transfer.source)]
+            /// Asset quantity moved between two accounts.
+            Transferred(AssetTransferred),
             #[has_origin(metadata_changed => &metadata_changed.target)]
             /// Metadata entry was inserted or updated.
             MetadataInserted(AssetMetadataChanged),
             #[has_origin(metadata_changed => &metadata_changed.target)]
             /// Metadata entry was removed.
             MetadataRemoved(AssetMetadataChanged),
+            #[has_origin(outcome => &outcome.asset)]
+            /// One ordered leg outcome from a native batch-transfer receipt.
+            BatchTransferOutcome(AssetBatchTransferOutcome),
         }
     }
-
     data_event! {
         #[has_origin(origin = AssetDefinition)]
         /// Event describing lifecycle of an asset definition.
+        #[norito_schema(name = "iroha_data_model::events::data::events::asset::AssetDefinitionEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::asset::AssetDefinitionEventSet")]
         pub enum AssetDefinitionEvent {
             #[has_origin(asset_definition => asset_definition.id())]
             /// Asset definition was registered.
@@ -413,7 +299,7 @@ mod asset {
             MetadataRemoved(AssetDefinitionMetadataChanged),
             /// Mintability flag toggled.
             MintabilityChanged(AssetDefinitionId),
-            /// Mintability flipped from `Once` to `Not` on first mint with details.
+            /// The final permitted mint exhausted a one-shot or limited allowance.
             #[has_origin(mintability_changed => &mintability_changed.asset_definition)]
             MintabilityChangedDetailed(AssetDefinitionMintabilityChanged),
             #[has_origin(total_quantity_changed => &total_quantity_changed.asset_definition)]
@@ -424,93 +310,222 @@ mod asset {
             OwnerChanged(AssetDefinitionOwnerChanged),
         }
     }
-
     #[model]
     mod model {
         use super::*;
-
         /// Depending on the wrapping event, [`Self`] represents the added or removed asset quantity.
         #[allow(clippy::ref_option)]
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
         #[getset(get = "pub")]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetChanged"
+        )]
         pub struct AssetChanged {
             pub asset: AssetId,
-            pub amount: Numeric,
+            pub amount: Quantity,
         }
-
+        /// One successful transparent asset movement between two account balances.
+        ///
+        /// Unlike [`AssetChanged`], this payload binds both sides of the movement,
+        /// so consumers can distinguish transfers from minting and burning without
+        /// inferring intent from separate balance-delta events.
+        #[derive(
+            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
+        )]
+        #[getset(get = "pub")]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetTransferred"
+        )]
+        pub struct AssetTransferred {
+            /// Debited asset balance.
+            pub source: AssetId,
+            /// Credited asset balance.
+            pub destination: AssetId,
+            /// Exact quantity moved.
+            pub amount: Quantity,
+        }
+        /// Stable rejection classification for one independently settled batch leg.
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
+        )]
+        #[norito(tag = "code", content = "value")]
+        #[repr(u8)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetBatchTransferRejectionCode"
+        )]
+        pub enum AssetBatchTransferRejectionCode {
+            /// The source balance cannot cover the requested quantity.
+            InsufficientFunds,
+            /// The destination balance would exceed its configured holding limit.
+            HoldingLimitExceeded,
+            /// Incoming asset movement is disabled for the destination account.
+            IncomingDisabled,
+            /// Outgoing asset movement is disabled for the source account.
+            OutgoingDisabled,
+            /// The source account is blacklisted for the asset.
+            Blacklisted,
+            /// Another deterministic business policy rejected the leg.
+            PolicyRejected,
+        }
+        /// Final status for one native batch-transfer leg.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
+        )]
+        #[norito(tag = "status", content = "value")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetBatchTransferLegStatus"
+        )]
+        pub enum AssetBatchTransferLegStatus {
+            /// The leg changed balances and committed.
+            Applied,
+            /// The leg made no state change.
+            Rejected(AssetBatchTransferRejection),
+        }
+        /// Stable rejection detail for one independent batch leg.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetBatchTransferRejection"
+        )]
+        pub struct AssetBatchTransferRejection {
+            /// Stable machine-readable rejection code.
+            pub code: AssetBatchTransferRejectionCode,
+            /// Deterministic human-readable detail.
+            pub message: String,
+        }
+        /// Consensus-bound receipt row for one ordered native batch-transfer leg.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetBatchTransferOutcome"
+        )]
+        pub struct AssetBatchTransferOutcome {
+            /// Zero-based position within the batch instruction.
+            pub leg_index: u32,
+            /// Caller-selected leg correlation identifier.
+            pub leg_id: String,
+            /// Source asset whose balance was evaluated.
+            pub asset: AssetId,
+            /// Destination account.
+            pub destination: AccountId,
+            /// Requested amount.
+            pub amount: Quantity,
+            /// Final leg status.
+            pub status: AssetBatchTransferLegStatus,
+        }
         /// [`Self`] represents updated total asset quantity.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetDefinitionTotalQuantityChanged"
+        )]
         pub struct AssetDefinitionTotalQuantityChanged {
             pub asset_definition: AssetDefinitionId,
-            pub total_amount: Numeric,
+            pub total_amount: Quantity,
         }
-
         /// [`Self`] represents updated total asset quantity.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetDefinitionOwnerChanged"
+        )]
         pub struct AssetDefinitionOwnerChanged {
             /// Id of asset definition being updated
             pub asset_definition: AssetDefinitionId,
             /// Id of new owning account
             pub new_owner: AccountId,
         }
-
-        /// Emitted together with [`AssetDefinitionEvent::MintabilityChanged`]
+        /// Emitted after the ordinary mint credit
         /// when a limited asset definition (either `Mintable::Once` or `Mintable::Limited`)
         /// exhausts its mintability budget and flips to `Mintable::Not`.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::asset::model::AssetDefinitionMintabilityChanged"
+        )]
         pub struct AssetDefinitionMintabilityChanged {
             /// Id of the asset definition that flipped to `Not`.
             pub asset_definition: AssetDefinitionId,
             /// Amount minted in the flipping transaction.
-            pub minted_amount: Numeric,
+            pub minted_amount: Quantity,
             /// Account that performed the mint.
             pub authority: AccountId,
-        }
-
-        /// Wrapper for asset-definition events that cannot be grouped under a domain event.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
-        #[repr(transparent)]
-        pub struct StandaloneAssetDefinitionEvent {
-            /// Asset-definition event payload.
-            pub event: AssetDefinitionEvent,
         }
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(
     AssetChanged,
     AssetDefinitionTotalQuantityChanged,
     AssetDefinitionOwnerChanged,
     AssetDefinitionMintabilityChanged,
 );
-
 pub mod bridge {
     //! Bridge events
-
     use super::*;
-    use crate::nexus::LaneId;
+    use iroha_model_base::topology::LaneId;
 
     data_event! {
         /// Bridge lane events
         #[has_origin(origin = LaneId)]
+        #[norito_schema(name = "iroha_data_model::events::data::events::bridge::BridgeEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::bridge::BridgeEventSet")]
         pub enum BridgeEvent {
             /// Emitted when a bridge receipt is recorded
             #[has_origin(receipt => &receipt.lane)]
@@ -518,21 +533,18 @@ pub mod bridge {
         }
     }
 }
-
 mod nft {
     //! This module contains `NftEvent` and its impls
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::*;
-
+    use iroha_data_model_derive::model;
     /// Metadata change captured for a specific NFT instance.
     type NftMetadataChanged = MetadataChanged<NftId>;
-
     data_event! {
         #[has_origin(origin = Nft)]
         /// Event describing lifecycle changes for a single NFT.
+        #[norito_schema(name = "iroha_data_model::events::data::events::nft::NftEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::nft::NftEventSet")]
         pub enum NftEvent {
             #[has_origin(nft => nft.id())]
             /// NFT was created.
@@ -550,16 +562,16 @@ mod nft {
             OwnerChanged(NftOwnerChanged),
         }
     }
-
     #[model]
     mod model {
         use super::*;
-
         /// Event indicates that owner of the [`Nft`] is changed
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::nft::model::NftOwnerChanged"
+        )]
         pub struct NftOwnerChanged {
             /// Id of NFT being updated
             pub nft: NftId,
@@ -569,23 +581,19 @@ mod nft {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(NftOwnerChanged);
-
 mod rwa {
     //! This module contains `RwaEvent` and its impls.
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::*;
-
+    use iroha_data_model_derive::model;
     /// Metadata change captured for a specific RWA lot.
     type RwaMetadataChanged = MetadataChanged<RwaId>;
-
     data_event! {
         #[has_origin(origin = Rwa)]
         /// Event describing lifecycle changes for a single RWA lot.
+        #[norito_schema(name = "iroha_data_model::events::data::events::rwa::RwaEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::rwa::RwaEventSet")]
         pub enum RwaEvent {
             #[has_origin(rwa => rwa.id())]
             /// Lot was created.
@@ -628,80 +636,81 @@ mod rwa {
             ControlsChanged(RwaControlsChanged),
         }
     }
-
     #[model]
     mod model {
         use super::*;
-
         /// Event emitted when full-lot ownership changes in place.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::rwa::model::RwaOwnerChanged"
+        )]
         pub struct RwaOwnerChanged {
             /// Lot whose owner changed.
             pub rwa: RwaId,
             /// New owner of the lot.
             pub new_owner: AccountId,
         }
-
         /// Event emitted when quantity is split out of a source lot into a child lot.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_data_model::events::data::events::rwa::model::RwaSplit")]
         pub struct RwaSplit {
             /// Source lot reduced in place.
             pub source: RwaId,
             /// New child lot receiving the transferred quantity.
             pub child: RwaId,
             /// Quantity moved into the child lot.
-            pub quantity: Numeric,
+            pub quantity: Quantity,
             /// Owner of the child lot.
             pub new_owner: AccountId,
         }
-
         /// Event emitted when a derived lot is created from parent contributions.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_data_model::events::data::events::rwa::model::RwaMerged")]
         pub struct RwaMerged {
             /// Child lot created by the merge.
             pub child: RwaId,
             /// Quantitative parent contributions.
             pub parents: Vec<RwaParentRef>,
         }
-
         /// Event emitted when lot quantity changes due to redemption.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::rwa::model::RwaQuantityChanged"
+        )]
         pub struct RwaQuantityChanged {
             /// Lot whose quantity changed.
             pub rwa: RwaId,
             /// Quantity affected by the operation.
-            pub quantity: Numeric,
+            pub quantity: Quantity,
         }
-
         /// Event emitted when held quantity changes.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::rwa::model::RwaHoldChanged"
+        )]
         pub struct RwaHoldChanged {
             /// Lot whose held quantity changed.
             pub rwa: RwaId,
             /// Quantity affected by the hold or release.
-            pub quantity: Numeric,
+            pub quantity: Quantity,
         }
-
         /// Event emitted when a lot's control policy changes.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::rwa::model::RwaControlsChanged"
+        )]
         pub struct RwaControlsChanged {
             /// Lot whose controls changed.
             pub rwa: RwaId,
@@ -711,7 +720,6 @@ mod rwa {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(
     RwaOwnerChanged,
     RwaSplit,
@@ -720,15 +728,15 @@ impl_json_via_norito_bytes!(
     RwaHoldChanged,
     RwaControlsChanged
 );
-
 mod peer {
     //! This module contains `PeerEvent` and its impls
-
     use super::*;
-
+    use iroha_model_base::peer::PeerId;
     data_event! {
         #[has_origin(origin = Peer)]
         /// Event emitted when peers join or leave the network view.
+        #[norito_schema(name = "iroha_data_model::events::data::events::peer::PeerEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::peer::PeerEventSet")]
         pub enum PeerEvent {
             /// A peer joined the topology.
             Added(PeerId),
@@ -737,18 +745,16 @@ mod peer {
         }
     }
 }
-
 mod role {
     //! This module contains `RoleEvent` and its impls
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::*;
-
+    use iroha_data_model_derive::model;
     data_event! {
         #[has_origin(origin = Role)]
         /// Event describing role lifecycle and permissions.
+        #[norito_schema(name = "iroha_data_model::events::data::events::role::RoleEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::role::RoleEventSet")]
         pub enum RoleEvent {
             #[has_origin(role => role.id())]
             /// Role was created.
@@ -763,64 +769,59 @@ mod role {
             PermissionRemoved(RolePermissionChanged),
         }
     }
-
     #[model]
     mod model {
         use super::*;
-
         /// Depending on the wrapping event, [`RolePermissionChanged`] role represents the added or removed role's permission
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::role::model::RolePermissionChanged"
+        )]
         pub struct RolePermissionChanged {
             pub role: RoleId,
-            // Getter derived via `getset` is skipped so the field remains opaque to FFI bindings.
             pub permission: Permission,
         }
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(RolePermissionChanged);
-
 impl RolePermissionChanged {
     /// Create a new [`RolePermissionChanged`] event payload.
     #[must_use]
     pub fn new(role: RoleId, permission: Permission) -> Self {
         Self { role, permission }
     }
-
     /// Permission that was added to or removed from the role.
     #[must_use]
     pub fn permission(&self) -> &Permission {
         &self.permission
     }
+    /// Role whose permission changed.
+    #[must_use]
+    pub fn role(&self) -> &RoleId {
+        &self.role
+    }
 }
-
 mod account {
     //! This module contains `AccountEvent` and its impls
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::{repo_account::RepoAccountEvent, *};
-
+    use iroha_data_model_derive::model;
     /// Metadata change associated with a specific account.
     type AccountMetadataChanged = MetadataChanged<AccountId>;
-
     data_event! {
         #[has_origin(origin = Account)]
         /// Event describing changes applied to an account.
+        #[norito_schema(name = "iroha_data_model::events::data::events::account::AccountEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::account::AccountEventSet")]
         pub enum AccountEvent {
             #[has_origin(account => account.account.id())]
             /// Account was created.
             Created(AccountCreated),
             /// Account was deleted.
             Deleted(AccountId),
-            #[has_origin(asset_event => &asset_event.origin().account)]
-            /// Nested asset event scoped to this account.
-            Asset(AssetEvent),
             #[has_origin(controller_replaced => &controller_replaced.account)]
             /// Account controller was replaced while preserving linked state.
             ControllerReplaced(AccountControllerReplaced),
@@ -850,10 +851,11 @@ mod account {
             Repo(RepoAccountEvent),
         }
     }
-
     data_event! {
         #[has_origin(origin = Account)]
         /// Account social-recovery lifecycle event.
+        #[norito_schema(name = "iroha_data_model::events::data::events::account::AccountRecoveryEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::account::AccountRecoveryEventSet")]
         pub enum AccountRecoveryEvent {
             #[has_origin(event => &event.account)]
             /// Recovery policy was set or replaced.
@@ -868,6 +870,9 @@ mod account {
             /// Recovery request approval was recorded.
             Approved(AccountRecoveryApproved),
             #[has_origin(event => &event.account)]
+            /// Independent guardian cancellation approval was recorded.
+            CancellationApproved(AccountRecoveryCancellationApproved),
+            #[has_origin(event => &event.account)]
             /// Recovery request was cancelled.
             Cancelled(AccountRecoveryCancelled),
             #[has_origin(event => &event.account)]
@@ -875,33 +880,55 @@ mod account {
             Finalized(AccountRecoveryFinalized),
         }
     }
-
     #[model]
     mod model {
         use super::*;
-
-        /// Account creation payload with explicit domain context.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        /// Account creation payload.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountCreated"
+        )]
         pub struct AccountCreated {
             pub account: Account,
-            pub domain: DomainId,
         }
-
         /// Depending on the wrapping event, [`AccountPermissionChanged`] role represents the added or removed account role
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountPermissionChanged"
+        )]
         pub struct AccountPermissionChanged {
             pub account: AccountId,
-            // Getter derived via `getset` is skipped so the field remains opaque to FFI bindings.
             pub permission: Permission,
         }
-
         /// Payload emitted when an account controller is replaced.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountControllerReplaced"
+        )]
         pub struct AccountControllerReplaced {
             /// New canonical account identifier after replacement.
             pub account: AccountId,
@@ -912,21 +939,24 @@ mod account {
             /// New controller attached to the account.
             pub new_controller: crate::account::AccountController,
         }
-
         /// Depending on the wrapping event, [`AccountRoleChanged`] represents the granted or revoked role
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRoleChanged"
+        )]
         pub struct AccountRoleChanged {
             pub account: AccountId,
             pub role: RoleId,
         }
-
         /// Recovery-policy update payload.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(no_fast_from_json))]
+        #[norito(no_fast_from_json)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryPolicySet"
+        )]
         pub struct AccountRecoveryPolicySet {
             /// Account whose stable alias policy was updated.
             pub account: AccountId,
@@ -935,21 +965,35 @@ mod account {
             /// Recovery policy that was persisted.
             pub policy: crate::account::AccountRecoveryPolicy,
         }
-
         /// Recovery-policy removal payload.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryPolicyCleared"
+        )]
         pub struct AccountRecoveryPolicyCleared {
             /// Account whose stable alias policy was cleared.
             pub account: AccountId,
             /// Stable alias whose policy was removed.
             pub alias: crate::account::AccountAlias,
         }
-
         /// Recovery-request proposal payload.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(no_fast_from_json))]
+        #[norito(no_fast_from_json)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryProposed"
+        )]
         pub struct AccountRecoveryProposed {
             /// Account currently active behind the alias.
             pub account: AccountId,
@@ -958,11 +1002,13 @@ mod account {
             /// Request persisted in world state.
             pub request: crate::account::AccountRecoveryRequest,
         }
-
         /// Recovery-request approval payload.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(no_fast_from_json))]
+        #[norito(no_fast_from_json)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryApproved"
+        )]
         pub struct AccountRecoveryApproved {
             /// Account currently active behind the alias.
             pub account: AccountId,
@@ -973,11 +1019,30 @@ mod account {
             /// Updated request after approval was recorded.
             pub request: crate::account::AccountRecoveryRequest,
         }
-
+        /// Recovery-request cancellation approval payload.
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+        #[norito(no_fast_from_json)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryCancellationApproved"
+        )]
+        pub struct AccountRecoveryCancellationApproved {
+            /// Account currently active behind the alias.
+            pub account: AccountId,
+            /// Stable alias targeted by the request.
+            pub alias: crate::account::AccountAlias,
+            /// Guardian that voted for cancellation.
+            pub approver: AccountId,
+            /// Pending request after the cancellation vote was recorded.
+            pub request: crate::account::AccountRecoveryRequest,
+        }
         /// Recovery-request cancellation payload.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(no_fast_from_json))]
+        #[norito(no_fast_from_json)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryCancelled"
+        )]
         pub struct AccountRecoveryCancelled {
             /// Account currently active behind the alias.
             pub account: AccountId,
@@ -988,11 +1053,13 @@ mod account {
             /// Updated request after cancellation.
             pub request: crate::account::AccountRecoveryRequest,
         }
-
         /// Recovery-request finalization payload.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(no_fast_from_json))]
+        #[norito(no_fast_from_json)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::account::model::AccountRecoveryFinalized"
+        )]
         pub struct AccountRecoveryFinalized {
             /// New account active behind the alias after finalization.
             pub account: AccountId,
@@ -1004,7 +1071,6 @@ mod account {
             pub request: crate::account::AccountRecoveryRequest,
         }
     }
-
     impl AccountPermissionChanged {
         /// Create a new [`AccountPermissionChanged`] event payload.
         #[must_use]
@@ -1014,70 +1080,48 @@ mod account {
                 permission,
             }
         }
-
         /// Permission that was added to or removed from the account.
         #[must_use]
         pub fn permission(&self) -> &Permission {
             &self.permission
         }
+        /// Account whose permission changed.
+        #[must_use]
+        pub fn account(&self) -> &AccountId {
+            &self.account
+        }
     }
-
     impl AccountCreated {
-        /// Construct a new account-created payload with explicit domain context.
+        /// Construct a new account-created payload.
         #[must_use]
-        pub fn new(account: Account, domain: DomainId) -> Self {
-            Self { account, domain }
+        pub fn new(account: Account) -> Self {
+            Self { account }
         }
     }
-
-    impl AccountEvent {
-        /// Return the explicit domain context carried by this event when wrapped as a [`DomainEvent`].
+    impl AccountControllerReplaced {
+        /// The event for replacing the controller of `previous_account` with
+        /// `new_controller` (`specs/account_id_commitment.md` sections 6.10 and
+        /// 7.3): the new account is `new_controller.account_id()`.
+        ///
+        /// TODO(account-id cutover): the event drops `previous_controller`,
+        /// whose value the record of `previous_account` keeps, and this stops
+        /// filling it. Until then it is the controller embedded in
+        /// `previous_account`.
         #[must_use]
-        pub fn origin_domain(&self) -> &DomainId {
-            match self {
-                Self::Created(created) => &created.domain,
-                Self::Asset(asset_event) => asset_event
-                    .origin()
-                    .definition
-                    .try_domain()
-                    .expect("domain event requires a domain-scoped asset definition id"),
-                other => {
-                    panic!("domain context is not embedded in account event variant {other:?}")
-                }
+        pub fn new(
+            previous_account: AccountId,
+            new_controller: crate::account::AccountController,
+        ) -> Self {
+            Self {
+                account: new_controller.account_id(),
+                previous_controller: previous_account.controller().clone(),
+                previous_account,
+                new_controller,
             }
-        }
-    }
-
-    impl AssetDefinitionEvent {
-        /// Return the domain context when the asset-definition origin is still domain-scoped.
-        #[must_use]
-        pub fn try_origin_domain(&self) -> Option<&DomainId> {
-            match self {
-                Self::Created(asset_definition) => asset_definition.id().try_domain(),
-                Self::Deleted(asset_definition_id)
-                | Self::MintabilityChanged(asset_definition_id) => asset_definition_id.try_domain(),
-                Self::MetadataInserted(metadata_changed)
-                | Self::MetadataRemoved(metadata_changed) => metadata_changed.target.try_domain(),
-                Self::MintabilityChangedDetailed(mintability_changed) => {
-                    mintability_changed.asset_definition.try_domain()
-                }
-                Self::TotalQuantityChanged(total_quantity_changed) => {
-                    total_quantity_changed.asset_definition.try_domain()
-                }
-                Self::OwnerChanged(owner_changed) => owner_changed.asset_definition.try_domain(),
-            }
-        }
-
-        /// Return the domain context required by [`DomainEvent::AssetDefinition`].
-        #[must_use]
-        pub fn origin_domain(&self) -> &DomainId {
-            self.try_origin_domain()
-                .expect("domain event requires a domain-scoped asset definition id")
         }
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(
     AccountPermissionChanged,
     AccountRoleChanged,
@@ -1086,25 +1130,24 @@ impl_json_via_norito_bytes!(
     AccountRecoveryPolicyCleared,
     AccountRecoveryProposed,
     AccountRecoveryApproved,
+    AccountRecoveryCancellationApproved,
     AccountRecoveryCancelled,
     AccountRecoveryFinalized
 );
-
 mod repo_account {
     //! Repo lifecycle events scoped to individual accounts.
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::*;
     use crate::{
         account::AccountId,
         repo::{RepoAgreement, RepoAgreementId, RepoCashLeg, RepoCollateralLeg},
     };
-
+    use iroha_data_model_derive::model;
     data_event! {
         #[has_origin(origin = Account)]
         /// Repo agreement lifecycle event emitted for a specific account perspective.
+        #[norito_schema(name = "iroha_data_model::events::data::events::repo_account::RepoAccountEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::repo_account::RepoAccountEventSet")]
         pub enum RepoAccountEvent {
             #[has_origin(initiated => &initiated.account)]
             /// The account participated in a newly initiated repo agreement.
@@ -1117,11 +1160,11 @@ mod repo_account {
             MarginCalled(RepoAccountMarginCalled),
         }
     }
-
     /// Role played by the account within a repo agreement lifecycle event.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
     /// Role carried by accounts participating in the repository subsystem.
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::events::data::events::repo_account::RepoAccountRole")]
     pub enum RepoAccountRole {
         /// Account initiated the agreement (borrower).
         Initiator,
@@ -1130,17 +1173,18 @@ mod repo_account {
         /// Account served as the collateral custodian in a tri-party agreement.
         Custodian,
     }
-
     #[model]
     mod model {
         use super::*;
-
         /// Repo initiation payload for a particular participant.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::repo_account::model::RepoAccountInitiated"
+        )]
         pub struct RepoAccountInitiated {
             /// Account receiving the event.
             pub account: AccountId,
@@ -1151,13 +1195,15 @@ mod repo_account {
             /// Whether the account initiated or accepted the agreement.
             pub role: RepoAccountRole,
         }
-
         /// Repo settlement payload for a particular participant.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::repo_account::model::RepoAccountSettled"
+        )]
         pub struct RepoAccountSettled {
             /// Account receiving the event.
             pub account: AccountId,
@@ -1174,13 +1220,15 @@ mod repo_account {
             /// Whether the account was the initiator or counterparty.
             pub role: RepoAccountRole,
         }
-
         /// Repo margin call payload for a particular participant.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::repo_account::model::RepoAccountMarginCalled"
+        )]
         pub struct RepoAccountMarginCalled {
             /// Account receiving the margin call event.
             pub account: AccountId,
@@ -1194,7 +1242,6 @@ mod repo_account {
             pub role: RepoAccountRole,
         }
     }
-
     impl RepoAccountInitiated {
         /// Create an account-scoped initiation payload.
         #[must_use]
@@ -1212,7 +1259,6 @@ mod repo_account {
             }
         }
     }
-
     impl RepoAccountSettled {
         /// Create an account-scoped settlement payload.
         #[allow(clippy::too_many_arguments)]
@@ -1237,7 +1283,6 @@ mod repo_account {
             }
         }
     }
-
     impl RepoAccountMarginCalled {
         /// Create an account-scoped margin call payload.
         #[must_use]
@@ -1259,42 +1304,42 @@ mod repo_account {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(
     repo_account::RepoAccountInitiated,
     repo_account::RepoAccountSettled
 );
-
 mod domain {
     //! This module contains `DomainEvent` and its impls
-
     pub use self::model::*;
     use super::*;
-
     /// Metadata change associated with a specific domain.
     type DomainMetadataChanged = MetadataChanged<DomainId>;
-
     data_event! {
         #[has_origin(origin = Domain)]
         /// Event describing changes within a domain.
+        #[norito_schema(name = "iroha_data_model::events::data::events::domain::DomainEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::domain::DomainEventSet")]
         pub enum DomainEvent {
             #[has_origin(domain => domain.id())]
             /// Domain was created.
             Created(Domain),
             /// Domain was deleted.
             Deleted(DomainId),
-            #[has_origin(asset_definition_event => asset_definition_event.origin_domain())]
+            #[has_origin(scoped => &scoped.domain)]
             /// Asset-definition event occurred in the domain scope.
-            AssetDefinition(AssetDefinitionEvent),
+            AssetDefinition(ScopedAssetDefinition),
+            #[has_origin(scoped => &scoped.domain)]
+            /// Asset event occurred in the domain scope.
+            Asset(ScopedAsset),
             #[has_origin(nft_event => &nft_event.origin().domain)]
             /// NFT event occurred in the domain scope.
             Nft(NftEvent),
             #[has_origin(rwa_event => &rwa_event.origin().domain)]
             /// RWA event occurred in the domain scope.
             Rwa(RwaEvent),
-            #[has_origin(account_event => account_event.origin_domain())]
+            #[has_origin(scoped => &scoped.domain)]
             /// Account event occurred in the domain scope.
-            Account(AccountEvent),
+            Account(ScopedAccount),
             #[has_origin(link_changed => &link_changed.domain)]
             /// Account subject was linked to the domain.
             AccountLinked(AccountDomainLinkChanged),
@@ -1322,7 +1367,7 @@ mod domain {
             #[has_origin(summary => &summary.call.domain_id)]
             /// Kaigi usage metrics recorded.
             KaigiUsageSummary(KaigiUsageSummary),
-            #[has_origin(summary => &summary.call.domain_id)]
+            #[has_origin(summary => &summary.domain)]
             /// Kaigi relay health status changed.
             KaigiRelayHealthUpdated(KaigiRelayHealthSummary),
             #[has_origin(ticket_ready => &ticket_ready.domain)]
@@ -1331,46 +1376,152 @@ mod domain {
             #[has_origin(ticket_revoked => &ticket_revoked.domain)]
             /// Privacy streaming ticket was revoked.
             StreamingTicketRevoked(StreamingTicketRevoked),
+            #[has_origin(summary => &summary.domain)]
+            /// Kaigi relay descriptor and retained feedback were removed.
+            KaigiRelayUnregistered(model::KaigiRelayUnregistrationSummary),
+            #[has_origin(summary => &summary.call.domain_id)]
+            /// Kaigi lifecycle status changed.
+            KaigiStatusChanged(model::KaigiStatusSummary),
         }
     }
-
     #[model]
     mod model {
+        use super::*;
+        use crate::{
+            account::AccountId,
+            kaigi::{KaigiId, KaigiPrivacyMode, KaigiRelayHealthStatus, KaigiStatus},
+            soranet::ticket::TicketEnvelopeV1,
+        };
         use iroha_crypto::Hash;
+        use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
         use norito::streaming::{
             Multiaddr, PrivacyCapabilities, PrivacyRelay, PrivacyRoute, SoranetAccessKind,
             SoranetChannelId, SoranetRoute, SoranetStreamTag,
         };
-
-        use super::*;
-        use crate::{
-            DataSpaceId, LaneId,
-            account::AccountId,
-            kaigi::{KaigiId, KaigiPrivacyMode, KaigiRelayHealthStatus},
-            soranet::ticket::TicketEnvelopeV1,
-        };
-
         /// Event indicate that owner of the [`Domain`] is changed
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::DomainOwnerChanged"
+        )]
         pub struct DomainOwnerChanged {
             pub domain: DomainId,
             pub new_owner: AccountId,
         }
-
+        /// Account event paired with an explicit, authoritative routing domain.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::ScopedAccount"
+        )]
+        pub struct ScopedAccount {
+            /// Authoritative domain routing context.
+            pub domain: DomainId,
+            /// Account event payload.
+            pub event: AccountEvent,
+        }
+        /// Asset event paired with an explicit, authoritative routing domain.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::ScopedAsset"
+        )]
+        pub struct ScopedAsset {
+            /// Authoritative asset-definition domain context.
+            pub domain: DomainId,
+            /// Asset event payload.
+            pub event: AssetEvent,
+        }
+        /// Asset-definition event paired with an explicit, authoritative routing domain.
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::ScopedAssetDefinition"
+        )]
+        pub struct ScopedAssetDefinition {
+            /// Authoritative asset-definition domain context.
+            pub domain: DomainId,
+            /// Asset-definition event payload.
+            pub event: AssetDefinitionEvent,
+        }
         /// Account-domain link payload emitted when membership links change.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::AccountDomainLinkChanged"
+        )]
         pub struct AccountDomainLinkChanged {
             /// Domain where the link mutation happened.
             pub domain: DomainId,
             /// Domainless account identifier whose membership link changed.
             pub account: AccountId,
         }
-
         /// Aggregated Kaigi roster counts without exposing individual identities.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiRosterSummary"
+        )]
         pub struct KaigiRosterSummary {
             /// Call identifier.
             pub call: KaigiId,
@@ -1385,7 +1536,6 @@ mod domain {
             /// Current roster Merkle root (only populated in privacy mode).
             pub roster_root: Option<Hash>,
         }
-
         impl KaigiRosterSummary {
             /// Construct a new roster summary payload.
             #[must_use]
@@ -1407,13 +1557,15 @@ mod domain {
                 }
             }
         }
-
         /// Registration snapshot for a Kaigi relay.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiRelayRegistrationSummary"
+        )]
         pub struct KaigiRelayRegistrationSummary {
             /// Domain where the relay registration was recorded.
             pub domain: DomainId,
@@ -1424,7 +1576,6 @@ mod domain {
             /// Fingerprint of the published HPKE public key.
             pub hpke_fingerprint: Hash,
         }
-
         impl KaigiRelayRegistrationSummary {
             /// Construct a new relay registration summary payload.
             #[must_use]
@@ -1442,13 +1593,65 @@ mod domain {
                 }
             }
         }
-
+        /// Compact identity of a removed Kaigi relay descriptor.
+        #[derive(
+            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
+        )]
+        #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiRelayUnregistrationSummary"
+        )]
+        pub struct KaigiRelayUnregistrationSummary {
+            /// Domain from which the relay descriptor was removed.
+            pub domain: DomainId,
+            /// Relay identifier whose descriptor was removed.
+            pub relay: AccountId,
+        }
+        impl KaigiRelayUnregistrationSummary {
+            /// Construct a relay unregistration summary payload.
+            #[must_use]
+            pub fn new(domain: DomainId, relay: AccountId) -> Self {
+                Self { domain, relay }
+            }
+        }
+        /// Compact Kaigi lifecycle status snapshot.
+        #[derive(
+            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
+        )]
+        #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiStatusSummary"
+        )]
+        pub struct KaigiStatusSummary {
+            /// Call identifier.
+            pub call: KaigiId,
+            /// Current lifecycle status.
+            pub status: KaigiStatus,
+            /// End timestamp in milliseconds, populated only after the call ends.
+            pub ended_at_ms: Option<u64>,
+        }
+        impl KaigiStatusSummary {
+            /// Construct a lifecycle status summary payload.
+            #[must_use]
+            pub fn new(call: KaigiId, status: KaigiStatus, ended_at_ms: Option<u64>) -> Self {
+                Self {
+                    call,
+                    status,
+                    ended_at_ms,
+                }
+            }
+        }
         /// Snapshot describing the active relay manifest.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiRelayManifestSummary"
+        )]
         pub struct KaigiRelayManifestSummary {
             /// Call identifier.
             pub call: KaigiId,
@@ -1457,7 +1660,6 @@ mod domain {
             /// Manifest expiry timestamp in milliseconds.
             pub expiry_ms: u64,
         }
-
         impl KaigiRelayManifestSummary {
             /// Construct a new relay manifest summary payload.
             #[must_use]
@@ -1469,11 +1671,25 @@ mod domain {
                 }
             }
         }
-
         /// Health update emitted when a relay status changes.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiRelayHealthSummary"
+        )]
         pub struct KaigiRelayHealthSummary {
+            /// Domain that owns the reported relay registration.
+            pub domain: DomainId,
             /// Call identifier where the health update originated.
             pub call: KaigiId,
             /// Relay account being reported.
@@ -1483,17 +1699,38 @@ mod domain {
             /// Timestamp (milliseconds since epoch) when the report was recorded.
             pub reported_at_ms: u64,
         }
-
         impl KaigiRelayHealthSummary {
+            /// Domain containing the relay health record.
+            #[must_use]
+            pub fn domain(&self) -> &DomainId {
+                &self.domain
+            }
+            /// Call associated with this health report.
+            #[must_use]
+            pub fn call(&self) -> &KaigiId {
+                &self.call
+            }
+            /// Relay whose health was reported.
+            #[must_use]
+            pub fn relay(&self) -> &AccountId {
+                &self.relay
+            }
+            /// Reported relay health status.
+            #[must_use]
+            pub fn status(&self) -> &KaigiRelayHealthStatus {
+                &self.status
+            }
             /// Construct a new relay health summary payload.
             #[must_use]
             pub fn new(
+                domain: DomainId,
                 call: KaigiId,
                 relay: AccountId,
                 status: KaigiRelayHealthStatus,
                 reported_at_ms: u64,
             ) -> Self {
                 Self {
+                    domain,
                     call,
                     relay,
                     status,
@@ -1501,10 +1738,22 @@ mod domain {
                 }
             }
         }
-
         /// Aggregated usage totals for a Kaigi session.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::KaigiUsageSummary"
+        )]
         pub struct KaigiUsageSummary {
             /// Call identifier.
             pub call: KaigiId,
@@ -1515,7 +1764,6 @@ mod domain {
             /// Number of segments recorded.
             pub segments_recorded: u32,
         }
-
         impl KaigiUsageSummary {
             /// Construct a new usage summary payload.
             #[must_use]
@@ -1533,17 +1781,28 @@ mod domain {
                 }
             }
         }
-
         /// Relay descriptor emitted alongside streaming ticket events.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingPrivacyRelay"
+        )]
         pub struct StreamingPrivacyRelay {
             pub relay_id: [u8; 32],
             pub endpoint: Multiaddr,
             pub key_fingerprint: [u8; 32],
             pub capabilities_bits: u32,
         }
-
         impl StreamingPrivacyRelay {
             /// Construct a new relay descriptor.
             #[must_use]
@@ -1561,7 +1820,6 @@ mod domain {
                 }
             }
         }
-
         impl From<PrivacyRelay> for StreamingPrivacyRelay {
             fn from(relay: PrivacyRelay) -> Self {
                 Self {
@@ -1572,7 +1830,6 @@ mod domain {
                 }
             }
         }
-
         impl From<&StreamingPrivacyRelay> for PrivacyRelay {
             fn from(relay: &StreamingPrivacyRelay) -> Self {
                 PrivacyRelay {
@@ -1583,22 +1840,19 @@ mod domain {
                 }
             }
         }
-
         /// Access posture advertised by `SoraNet` exit relays.
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(
-            feature = "json",
-            norito(transparent, reuse_archived, decode_from_slice)
+        #[norito(reuse_archived, decode_from_slice)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingSoranetAccessKind"
         )]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived, decode_from_slice))]
         pub enum StreamingSoranetAccessKind {
             ReadOnly,
             Authenticated,
         }
-
         impl From<SoranetAccessKind> for StreamingSoranetAccessKind {
             fn from(kind: SoranetAccessKind) -> Self {
                 match kind {
@@ -1607,7 +1861,6 @@ mod domain {
                 }
             }
         }
-
         impl From<StreamingSoranetAccessKind> for SoranetAccessKind {
             fn from(kind: StreamingSoranetAccessKind) -> Self {
                 match kind {
@@ -1616,23 +1869,20 @@ mod domain {
                 }
             }
         }
-
         /// Stream tags advertised by `SoraNet` relays for exit bridges.
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema, Default,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(
-            feature = "json",
-            norito(transparent, reuse_archived, decode_from_slice)
+        #[norito(reuse_archived, decode_from_slice)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingSoranetStreamTag"
         )]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived, decode_from_slice))]
         pub enum StreamingSoranetStreamTag {
             #[default]
             NoritoStream,
             Kaigi,
         }
-
         impl From<SoranetStreamTag> for StreamingSoranetStreamTag {
             fn from(tag: SoranetStreamTag) -> Self {
                 match tag {
@@ -1641,7 +1891,6 @@ mod domain {
                 }
             }
         }
-
         impl From<StreamingSoranetStreamTag> for SoranetStreamTag {
             fn from(tag: StreamingSoranetStreamTag) -> Self {
                 match tag {
@@ -1650,16 +1899,17 @@ mod domain {
                 }
             }
         }
-
         /// Privacy route metadata for `SoraNet` transport.
         #[allow(clippy::ref_option)]
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
         #[getset(get = "pub")]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(reuse_archived, decode_from_slice))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived, decode_from_slice))]
+        #[norito(reuse_archived, decode_from_slice)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingSoranetRoute"
+        )]
         pub struct StreamingSoranetRoute {
             pub channel_id: [u8; 32],
             pub exit_multiaddr: Multiaddr,
@@ -1669,7 +1919,6 @@ mod domain {
             #[getset(skip)]
             pub stream_tag: StreamingSoranetStreamTag,
         }
-
         impl StreamingSoranetRoute {
             /// Construct a new descriptor from raw fields.
             #[must_use]
@@ -1688,40 +1937,33 @@ mod domain {
                     stream_tag,
                 }
             }
-
             /// Returns optional padding budget (milliseconds).
             #[must_use]
             pub fn padding_budget_ms(&self) -> Option<u16> {
                 self.padding_budget_ms
             }
-
             /// Replace the padding budget (milliseconds).
             pub fn set_padding_budget_ms(&mut self, value: Option<u16>) {
                 self.padding_budget_ms = value;
             }
-
             /// Replace the exit relay multiaddr.
             pub fn set_exit_multiaddr(&mut self, exit: Multiaddr) {
                 self.exit_multiaddr = exit;
             }
-
             /// Replace the advertised access posture.
             pub fn set_access_kind(&mut self, access: StreamingSoranetAccessKind) {
                 self.access_kind = access;
             }
-
             /// Replace the advertised stream tag.
             pub fn set_stream_tag(&mut self, tag: StreamingSoranetStreamTag) {
                 self.stream_tag = tag;
             }
-
             /// Returns the stream tag advertised by the exit.
             #[must_use]
             pub fn stream_tag(&self) -> StreamingSoranetStreamTag {
                 self.stream_tag
             }
         }
-
         impl From<SoranetRoute> for StreamingSoranetRoute {
             fn from(route: SoranetRoute) -> Self {
                 Self {
@@ -1733,7 +1975,6 @@ mod domain {
                 }
             }
         }
-
         impl From<&StreamingSoranetRoute> for SoranetRoute {
             fn from(route: &StreamingSoranetRoute) -> Self {
                 Self {
@@ -1745,13 +1986,13 @@ mod domain {
                 }
             }
         }
-
         /// Privacy route description mirrored from the manifest schema.
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
-        )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingPrivacyRoute"
+        )]
         pub struct StreamingPrivacyRoute {
             pub route_id: [u8; 32],
             pub entry: StreamingPrivacyRelay,
@@ -1764,7 +2005,30 @@ mod domain {
             #[getset(skip)]
             pub ticket: Option<TicketEnvelopeV1>,
         }
-
+        impl fmt::Debug for StreamingPrivacyRoute {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter
+                    .debug_struct("StreamingPrivacyRoute")
+                    .field("route_id", &self.route_id)
+                    .field("entry", &self.entry)
+                    .field("exit", &self.exit)
+                    .field(
+                        "ticket_entry",
+                        &format_args!("<redacted:{} bytes>", self.ticket_entry.len()),
+                    )
+                    .field(
+                        "ticket_exit",
+                        &format_args!("<redacted:{} bytes>", self.ticket_exit.len()),
+                    )
+                    .field("expiry_segment", &self.expiry_segment)
+                    .field("soranet", &self.soranet)
+                    .field(
+                        "ticket",
+                        &self.ticket.as_ref().map(|_| "<redacted attached ticket>"),
+                    )
+                    .finish()
+            }
+        }
         impl StreamingPrivacyRoute {
             /// Construct a new relay path descriptor (no ticket attached).
             #[must_use]
@@ -1787,49 +2051,41 @@ mod domain {
                     ticket: None,
                 }
             }
-
             /// Attach a privacy ticket envelope to the route.
             #[must_use]
             pub fn with_ticket(mut self, ticket: TicketEnvelopeV1) -> Self {
                 self.ticket = Some(ticket);
                 self
             }
-
             /// Attach `SoraNet` metadata to the route.
             #[must_use]
             pub fn with_soranet(mut self, soranet: StreamingSoranetRoute) -> Self {
                 self.soranet = Some(soranet);
                 self
             }
-
             /// Returns the attached ticket envelope, if present.
             #[must_use]
             pub fn ticket_envelope(&self) -> Option<&TicketEnvelopeV1> {
                 self.ticket.as_ref()
             }
-
             /// Returns the attached `SoraNet` metadata, if present.
             #[must_use]
             pub fn soranet(&self) -> Option<&StreamingSoranetRoute> {
                 self.soranet.as_ref()
             }
-
             /// Replace the attached `SoraNet` metadata.
             pub fn set_soranet(&mut self, value: Option<StreamingSoranetRoute>) {
                 self.soranet = value;
             }
-
             /// Replace the attached ticket envelope.
             pub fn set_ticket(&mut self, value: Option<TicketEnvelopeV1>) {
                 self.ticket = value;
             }
-
             /// Construct a streaming route from a Norito privacy route and optional ticket.
             #[must_use]
             pub fn from_parts(route: PrivacyRoute, ticket: Option<TicketEnvelopeV1>) -> Self {
                 Self::from(route).with_optional_ticket(ticket)
             }
-
             /// Split the route into the Norito representation and an optional ticket envelope.
             #[must_use]
             pub fn into_parts(self) -> (PrivacyRoute, Option<TicketEnvelopeV1>) {
@@ -1843,7 +2099,6 @@ mod domain {
                     soranet,
                     ticket,
                 } = self;
-
                 let privacy_route = PrivacyRoute {
                     route_id,
                     entry: PrivacyRelay::from(&entry),
@@ -1853,16 +2108,13 @@ mod domain {
                     expiry_segment,
                     soranet: soranet.as_ref().map(SoranetRoute::from),
                 };
-
                 (privacy_route, ticket)
             }
-
             fn with_optional_ticket(mut self, ticket: Option<TicketEnvelopeV1>) -> Self {
                 self.ticket = ticket;
                 self
             }
         }
-
         impl From<PrivacyRoute> for StreamingPrivacyRoute {
             fn from(route: PrivacyRoute) -> Self {
                 Self {
@@ -1877,7 +2129,6 @@ mod domain {
                 }
             }
         }
-
         impl From<&StreamingPrivacyRoute> for PrivacyRoute {
             fn from(route: &StreamingPrivacyRoute) -> Self {
                 PrivacyRoute {
@@ -1891,13 +2142,15 @@ mod domain {
                 }
             }
         }
-
         /// Association between a privacy route and its provisioning window.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingRouteBinding"
+        )]
         pub struct StreamingRouteBinding {
             /// Route descriptor (entry/exit relays, HPKE tokens, expiry segment).
             pub route: StreamingPrivacyRoute,
@@ -1908,7 +2161,6 @@ mod domain {
             /// Whether the exit relay has acknowledged provisioning.
             pub acknowledged: bool,
         }
-
         impl StreamingRouteBinding {
             /// Construct a new route binding descriptor.
             #[must_use]
@@ -1925,22 +2177,22 @@ mod domain {
                     acknowledged,
                 }
             }
-
             /// Convert the route descriptor into the Norito representation.
             #[must_use]
             pub fn as_privacy_route(&self) -> PrivacyRoute {
                 PrivacyRoute::from(&self.route)
             }
         }
-
         /// Optional policy constraints embedded in streaming capability tickets.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-        #[cfg_attr(feature = "json", norito(reuse_archived, decode_from_slice))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived, decode_from_slice))]
+        #[norito(reuse_archived, decode_from_slice)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingTicketPolicy"
+        )]
         pub struct StreamingTicketPolicy {
             /// Maximum number of relays allowed to serve this ticket concurrently.
             pub max_relays: u16,
@@ -1950,7 +2202,6 @@ mod domain {
             #[getset(skip)]
             pub max_bandwidth_kbps: Option<u32>,
         }
-
         impl StreamingTicketPolicy {
             /// Construct a new streaming ticket policy descriptor.
             #[must_use]
@@ -1965,26 +2216,23 @@ mod domain {
                     max_bandwidth_kbps,
                 }
             }
-
             /// Returns the optional bandwidth ceiling in kilobits per second.
             #[must_use]
             pub fn max_bandwidth_kbps(&self) -> Option<u32> {
                 self.max_bandwidth_kbps
             }
         }
-
         /// Capability bitfield advertised by streaming tickets.
         #[derive(
             Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(
-            any(feature = "ffi_export", feature = "ffi_import"),
-            ffi_type(unsafe {robust})
+        #[repr(transparent)]
+        #[norito(reuse_archived)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingTicketCapabilities"
         )]
-        #[cfg_attr(feature = "json", norito(transparent, reuse_archived))]
-        #[cfg_attr(not(feature = "json"), norito(reuse_archived))]
         pub struct StreamingTicketCapabilities(u32);
-
         impl StreamingTicketCapabilities {
             /// Capability flag allowing live streaming access.
             pub const LIVE: u32 = 1 << 0;
@@ -1996,38 +2244,32 @@ mod domain {
             pub const HDR: u32 = 1 << 3;
             /// Capability flag enabling spatial audio playback.
             pub const SPATIAL_AUDIO: u32 = 1 << 4;
-
             /// Construct capabilities from raw bits.
             #[must_use]
             pub const fn from_bits(bits: u32) -> Self {
                 Self(bits)
             }
-
             /// Expose the underlying bit representation.
             #[must_use]
             pub const fn bits(self) -> u32 {
                 self.0
             }
-
             /// Check whether all bits in `mask` are present.
             #[must_use]
             pub const fn contains(self, mask: u32) -> bool {
                 (self.0 & mask) == mask
             }
-
             /// Return a new capability set with `mask` inserted.
             #[must_use]
             pub const fn insert(self, mask: u32) -> Self {
                 Self(self.0 | mask)
             }
-
             /// Return a new capability set with `mask` removed.
             #[must_use]
             pub const fn remove(self, mask: u32) -> Self {
                 Self(self.0 & !mask)
             }
         }
-
         impl<'a> norito::core::DecodeFromSlice<'a> for StreamingTicketCapabilities {
             fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
                 let (bits, used) =
@@ -2035,15 +2277,17 @@ mod domain {
                 Ok((StreamingTicketCapabilities::from_bits(bits), used))
             }
         }
-
         /// Streaming capability ticket metadata emitted with readiness events.
         #[allow(clippy::ref_option)]
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[norito(reuse_archived, decode_from_slice)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingTicketRecord"
+        )]
         pub struct StreamingTicketRecord {
             /// Capability ticket identifier.
             #[getset(skip)]
@@ -2089,7 +2333,6 @@ mod domain {
             /// Playback capabilities granted by the ticket.
             pub capabilities: StreamingTicketCapabilities,
         }
-
         impl StreamingTicketRecord {
             /// Construct a new ticket metadata record.
             #[allow(clippy::too_many_arguments)]
@@ -2139,26 +2382,26 @@ mod domain {
                     capabilities,
                 }
             }
-
             /// Hash of the nullifier associated with this ticket.
             #[must_use]
             pub fn nullifier(&self) -> &Hash {
                 &self.nullifier
             }
-
             /// Capability ticket identifier.
             #[must_use]
             pub fn ticket_id(&self) -> &Hash {
                 &self.ticket_id
             }
         }
-
         /// Event announcing that a streaming capability ticket is ready for use.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingTicketReady"
+        )]
         pub struct StreamingTicketReady {
             /// Domain identifier the stream belongs to.
             pub domain: DomainId,
@@ -2169,7 +2412,6 @@ mod domain {
             /// Provisioned privacy routes bundled with the ticket.
             pub routes: Vec<StreamingRouteBinding>,
         }
-
         impl StreamingTicketReady {
             /// Construct a new ticket readiness event payload.
             #[must_use]
@@ -2186,20 +2428,21 @@ mod domain {
                     routes,
                 }
             }
-
             /// Convenience accessor returning the ticket identifier.
             #[must_use]
             pub fn ticket_id(&self) -> &Hash {
                 self.ticket.ticket_id()
             }
         }
-
         /// Event indicating that a streaming capability ticket is no longer valid.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::domain::model::StreamingTicketRevoked"
+        )]
         pub struct StreamingTicketRevoked {
             /// Domain identifier the stream belongs to.
             pub domain: DomainId,
@@ -2215,7 +2458,6 @@ mod domain {
             /// Signature authorising the revocation.
             pub revocation_signature: [u8; 64],
         }
-
         impl StreamingTicketRevoked {
             /// Construct a new ticket revocation payload.
             #[must_use]
@@ -2236,7 +2478,6 @@ mod domain {
                     revocation_signature,
                 }
             }
-
             /// Returns the identifier of the revoked ticket.
             #[must_use]
             pub fn ticket_id(&self) -> &Hash {
@@ -2246,12 +2487,14 @@ mod domain {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(
     DomainOwnerChanged,
     domain::KaigiRosterSummary,
+    domain::KaigiRelayRegistrationSummary,
+    domain::KaigiRelayUnregistrationSummary,
     domain::KaigiRelayManifestSummary,
     domain::KaigiRelayHealthSummary,
+    domain::KaigiStatusSummary,
     domain::KaigiUsageSummary,
     domain::StreamingSoranetRoute,
     domain::StreamingPrivacyRelay,
@@ -2260,21 +2503,18 @@ impl_json_via_norito_bytes!(
     domain::StreamingTicketReady,
     domain::StreamingTicketRevoked
 );
-
 mod trigger {
     //! This module contains `TriggerEvent` and its impls
-
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
     use super::*;
-
+    use iroha_data_model_derive::model;
     /// Metadata change associated with a trigger instance.
     type TriggerMetadataChanged = MetadataChanged<TriggerId>;
-
     data_event! {
         #[has_origin(origin = Trigger)]
         /// Event describing trigger lifecycle updates.
+        #[norito_schema(name = "iroha_data_model::events::data::events::trigger::TriggerEvent")]
+        #[event_set(schema_name = "iroha_data_model::events::data::events::trigger::TriggerEventSet")]
         pub enum TriggerEvent {
             /// Trigger was created.
             Created(TriggerId),
@@ -2294,14 +2534,25 @@ mod trigger {
             MetadataRemoved(TriggerMetadataChanged),
         }
     }
-
     #[model]
     mod model {
         use super::*;
-
         /// Depending on the wrapping event, [`Self`] represents the increased or decreased number of event executions.
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::trigger::model::TriggerNumberOfExecutionsChanged"
+        )]
         pub struct TriggerNumberOfExecutionsChanged {
             pub trigger: TriggerId,
             pub by: u32,
@@ -2309,28 +2560,36 @@ mod trigger {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(TriggerNumberOfExecutionsChanged);
-
 mod config {
     pub use self::model::*;
     use super::*;
     use crate::parameter::Parameter;
-
     #[model]
     mod model {
         use super::*;
-
         /// Changed parameter event
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            norito::NoritoSchema,
+        )]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::config::model::ParameterChanged"
+        )]
         pub struct ParameterChanged {
             /// Previous value for the parameter
             pub old_value: Parameter,
             /// Next value for the parameter
             pub new_value: Parameter,
         }
-
         #[derive(
             Debug,
             Clone,
@@ -2344,8 +2603,14 @@ mod config {
             Encode,
             IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         /// Event emitted when a configuration parameter changes.
+        #[event_set(
+            schema_name = "iroha_data_model::events::data::events::config::model::ConfigurationEventSet"
+        )]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::config::model::ConfigurationEvent"
+        )]
         pub enum ConfigurationEvent {
             /// Configuration parameter value changed.
             Changed(ParameterChanged),
@@ -2353,27 +2618,18 @@ mod config {
     }
 }
 
-#[cfg(feature = "json")]
-impl_json_via_norito_bytes!(ParameterChanged, ConfigurationEvent);
-
+impl_json_via_norito_bytes!(ParameterChanged, ConfigurationEvent,);
 mod executor {
-    use iroha_data_model_derive::model;
-
     pub use self::model::*;
+    use iroha_data_model_derive::model;
     // Keep super-module imports available for generated code paths.
-    #[allow(unused)]
     use super::*;
-
     #[model]
     mod model {
-
         use iroha_data_model_derive::EventSet;
-
         // Keep super-module imports available for generated code paths.
-        #[allow(unused)]
         use super::*;
         use crate::executor::ExecutorDataModel;
-
         #[derive(
             Debug,
             Clone,
@@ -2386,22 +2642,29 @@ mod executor {
             iroha_schema::IntoSchema,
             EventSet,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
-        #[cfg_attr(feature = "json", norito(untagged))] // Norito equivalent of untagged
         #[repr(transparent)]
         /// Event emitted when the executor data model is upgraded.
+        #[event_set(
+            schema_name = "iroha_data_model::events::data::events::executor::model::ExecutorEventSet"
+        )]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::executor::model::ExecutorEvent"
+        )]
         pub enum ExecutorEvent {
             /// Executor data model was upgraded.
             Upgraded(ExecutorUpgrade),
         }
-
         /// Information about the updated executor data model.
         #[derive(
             Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema, Getters,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[repr(transparent)]
         #[getset(get = "pub")]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_data_model::events::data::events::executor::model::ExecutorUpgrade"
+        )]
         pub struct ExecutorUpgrade {
             /// Updated data model
             pub new_data_model: ExecutorDataModel,
@@ -2409,9 +2672,7 @@ mod executor {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(ExecutorEvent, ExecutorUpgrade);
-
 /// Trait for events originating from [`HasOrigin::Origin`].
 pub trait HasOrigin {
     /// Type of the origin.
@@ -2419,97 +2680,185 @@ pub trait HasOrigin {
     /// Identification of the origin.
     fn origin(&self) -> &<Self::Origin as Identifiable>::Id;
 }
-
-impl From<AccountEvent> for DataEvent {
-    fn from(value: AccountEvent) -> Self {
-        DomainEvent::Account(value).into()
-    }
-}
-
-impl From<AssetDefinitionEvent> for DataEvent {
-    fn from(value: AssetDefinitionEvent) -> Self {
-        if value.try_origin_domain().is_some() {
-            DomainEvent::AssetDefinition(value).into()
-        } else {
-            Self::AssetDefinitionStandalone(asset::StandaloneAssetDefinitionEvent { event: value })
-        }
-    }
-}
-
-impl From<AssetEvent> for DataEvent {
-    fn from(value: AssetEvent) -> Self {
-        AccountEvent::Asset(value).into()
-    }
-}
-
 impl From<NftEvent> for DataEvent {
     fn from(value: NftEvent) -> Self {
         DomainEvent::Nft(value).into()
     }
 }
-
 impl From<RwaEvent> for DataEvent {
     fn from(value: RwaEvent) -> Self {
         DomainEvent::Rwa(value).into()
     }
 }
-
 impl DataEvent {
+    /// Route an account event under a real domain context carried by the emitting operation.
+    #[must_use]
+    pub fn account_in_domain(event: AccountEvent, domain: DomainId) -> Self {
+        Self::Domain(DomainEvent::Account(domain::ScopedAccount {
+            domain,
+            event,
+        }))
+    }
+    /// Route an asset event using its authoritative persisted definition domain.
+    #[must_use]
+    pub fn asset(event: AssetEvent, domain: Option<DomainId>) -> Self {
+        match domain {
+            Some(domain) => Self::Domain(DomainEvent::Asset(domain::ScopedAsset { domain, event })),
+            None => event.into(),
+        }
+    }
+    /// Route an asset-definition event using its authoritative persisted domain.
+    #[must_use]
+    pub fn asset_definition(event: AssetDefinitionEvent, domain: Option<DomainId>) -> Self {
+        match domain {
+            Some(domain) => Self::Domain(DomainEvent::AssetDefinition(
+                domain::ScopedAssetDefinition { domain, event },
+            )),
+            None => event.into(),
+        }
+    }
     /// Return the domain id of [`DataEvent`]
     pub fn domain(&self) -> Option<&DomainId> {
         match self {
             Self::Domain(event) => Some(event.origin()),
-            Self::AssetDefinitionStandalone(event) => event.event.try_origin_domain(),
-            #[cfg(feature = "governance")]
-            Self::Governance(_) => None,
             _ => None,
         }
     }
 }
-
 #[cfg(test)]
 mod event_routing_tests {
     use super::{
         DataEvent,
-        asset::{AssetDefinitionEvent, StandaloneAssetDefinitionEvent},
-        domain::DomainEvent,
+        asset::{AssetChanged, AssetDefinitionEvent, AssetEvent},
+        domain::{DomainEvent, ScopedAsset, ScopedAssetDefinition},
     };
-    use crate::{asset::AssetDefinitionId, domain::DomainId};
-
+    use crate::{
+        PublicKey,
+        account::AccountId,
+        asset::{AssetDefinitionId, AssetId},
+    };
+    use iroha_model_base::domain::DomainId;
     #[test]
     fn opaque_asset_definition_events_route_without_domain_wrapper() {
         let domain_id: DomainId = DomainId::try_new("reward", "universal").expect("domain");
-        let scoped_definition =
-            AssetDefinitionId::new(domain_id.clone(), "fee".parse().expect("asset name"));
+        let scoped_definition = AssetDefinitionId::derive_from_components(
+            domain_id.clone(),
+            "fee".parse().expect("asset name"),
+        );
         let opaque_definition: AssetDefinitionId = scoped_definition
             .to_string()
             .parse()
             .expect("opaque canonical asset definition id");
-
         let opaque_event = AssetDefinitionEvent::Deleted(opaque_definition.clone());
-        assert!(opaque_event.try_origin_domain().is_none());
         assert!(matches!(
             DataEvent::from(opaque_event.clone()),
-            DataEvent::AssetDefinitionStandalone(StandaloneAssetDefinitionEvent {
-                event: AssetDefinitionEvent::Deleted(id),
-            }) if id == opaque_definition
+            DataEvent::AssetDefinition(AssetDefinitionEvent::Deleted(id))
+                if id == opaque_definition
         ));
         assert!(DataEvent::from(opaque_event).domain().is_none());
-
         let scoped_event = AssetDefinitionEvent::Deleted(scoped_definition);
         assert!(matches!(
-            DataEvent::from(scoped_event),
-            DataEvent::Domain(DomainEvent::AssetDefinition(_))
+            DataEvent::asset_definition(scoped_event, Some(domain_id.clone())),
+            DataEvent::Domain(DomainEvent::AssetDefinition(ScopedAssetDefinition {
+                domain,
+                ..
+            })) if domain == domain_id
         ));
     }
+    #[test]
+    fn opaque_asset_events_route_without_domain_wrapper() {
+        let domain_id: DomainId = DomainId::try_new("reward", "universal").expect("domain");
+        let scoped_definition = AssetDefinitionId::derive_from_components(
+            domain_id.clone(),
+            "fee".parse().expect("asset name"),
+        );
+        let opaque_definition: AssetDefinitionId = scoped_definition
+            .to_string()
+            .parse()
+            .expect("opaque canonical asset definition id");
+        let public_key: PublicKey =
+            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
+                .parse()
+                .expect("public key");
+        let account_id = AccountId::new(public_key);
+        let asset_id = AssetId::of(opaque_definition, account_id);
+        let opaque_event = AssetEvent::Added(AssetChanged {
+            asset: asset_id.clone(),
+            amount: 1_u32.into(),
+        });
+        assert!(matches!(
+            DataEvent::from(opaque_event.clone()),
+            DataEvent::Asset(AssetEvent::Added(change)) if change.asset == asset_id
+        ));
+        assert!(DataEvent::from(opaque_event).domain().is_none());
+        let scoped = DataEvent::asset(
+            AssetEvent::Added(AssetChanged {
+                asset: asset_id,
+                amount: 1_u32.into(),
+            }),
+            Some(domain_id.clone()),
+        );
+        assert!(matches!(
+            &scoped,
+            DataEvent::Domain(DomainEvent::Asset(ScopedAsset { domain, .. }))
+                if domain == &domain_id
+        ));
+        let encoded = norito::codec::Encode::encode(&scoped);
+        let decoded = <DataEvent as norito::codec::Decode>::decode(&mut encoded.as_slice())
+            .expect("decode explicitly scoped opaque asset event");
+        assert_eq!(decoded, scoped);
+        assert_eq!(decoded.domain(), Some(&domain_id));
+    }
+    #[test]
+    fn domainless_account_event_roundtrips_without_domain_wrapper() {
+        let public_key: PublicKey =
+            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
+                .parse()
+                .expect("public key");
+        let account_id = AccountId::new(public_key);
+        let event = DataEvent::from(super::account::AccountEvent::Deleted(account_id));
+        assert!(matches!(event, DataEvent::Account(_)));
+        assert!(event.domain().is_none());
+        let encoded = norito::codec::Encode::encode(&event);
+        let decoded = <DataEvent as norito::codec::Decode>::decode(&mut encoded.as_slice())
+            .expect("decode domainless account event");
+        assert_eq!(decoded, event);
+        assert!(decoded.domain().is_none());
+    }
 }
+#[cfg(test)]
+mod account_controller_replaced_tests {
+    use super::account::AccountControllerReplaced;
+    use crate::account::{AccountController, AccountId};
+    use iroha_crypto::{Algorithm, KeyPair};
 
-#[cfg(all(test, feature = "json"))]
+    #[test]
+    fn new_derives_both_accounts_from_their_controllers() {
+        let key = |seed: u8| {
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone()
+        };
+        let previous = AccountId::new(key(1));
+        let new_controller = AccountController::single(key(2));
+        let event = AccountControllerReplaced::new(previous.clone(), new_controller.clone());
+        assert_eq!(event.account, AccountId::new(key(2)));
+        assert_eq!(event.account, new_controller.account_id());
+        assert_eq!(event.previous_account, previous);
+        assert_eq!(event.previous_controller, AccountController::single(key(1)));
+        assert!(
+            event
+                .previous_account
+                .is_bound_to(&event.previous_controller)
+        );
+        assert_eq!(event.new_controller, new_controller);
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::MetadataChanged;
-    use crate::domain::DomainId;
+    use iroha_model_base::domain::DomainId;
     use iroha_primitives::json::Json;
-
     #[test]
     fn metadata_changed_json_roundtrip() {
         let changed = MetadataChanged {
@@ -2521,38 +2870,45 @@ mod tests {
         let decoded: MetadataChanged<DomainId> =
             norito::json::from_str(&json).expect("deserialize");
         assert_eq!(changed, decoded);
+        assert_eq!(
+            norito::json::to_json_bounded(&changed, json.len()).expect("serialize at exact bound"),
+            json
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&changed, json.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
     }
 }
-
-#[allow(unused_imports)]
 pub mod prelude {
+    pub use super::model::{DataEvent, MetadataChanged};
     pub use super::{
-        DataEvent, HasOrigin, MetadataChanged,
+        HasOrigin,
         account::{
             AccountControllerReplaced, AccountCreated, AccountEvent, AccountEventSet,
-            AccountPermissionChanged, AccountRecoveryApproved, AccountRecoveryCancelled,
-            AccountRecoveryEvent, AccountRecoveryEventSet, AccountRecoveryFinalized,
-            AccountRecoveryPolicyCleared, AccountRecoveryPolicySet, AccountRecoveryProposed,
-            AccountRoleChanged,
+            AccountPermissionChanged, AccountRecoveryApproved, AccountRecoveryCancellationApproved,
+            AccountRecoveryCancelled, AccountRecoveryEvent, AccountRecoveryEventSet,
+            AccountRecoveryFinalized, AccountRecoveryPolicyCleared, AccountRecoveryPolicySet,
+            AccountRecoveryProposed, AccountRoleChanged,
         },
         asset::{
-            AssetChanged, AssetDefinitionEvent, AssetDefinitionEventSet,
-            AssetDefinitionMintabilityChanged, AssetDefinitionOwnerChanged,
-            AssetDefinitionTotalQuantityChanged, AssetEvent, AssetEventSet, AssetMetadataChanged,
+            AssetBatchTransferLegStatus, AssetBatchTransferOutcome, AssetBatchTransferRejection,
+            AssetBatchTransferRejectionCode, AssetChanged, AssetDefinitionEvent,
+            AssetDefinitionEventSet, AssetDefinitionMintabilityChanged,
+            AssetDefinitionOwnerChanged, AssetDefinitionTotalQuantityChanged, AssetEvent,
+            AssetEventSet, AssetMetadataChanged, AssetTransferred,
         },
         bridge::{BridgeEvent, BridgeEventSet},
-        confidential::{
-            ConfidentialEvent, ConfidentialEventSet, ConfidentialShielded, ConfidentialTransferred,
-            ConfidentialUnshielded,
-        },
         config::{ConfigurationEvent, ConfigurationEventSet, ParameterChanged},
         domain::{
             AccountDomainLinkChanged, DomainEvent, DomainEventSet, DomainOwnerChanged,
             KaigiRelayHealthSummary, KaigiRelayManifestSummary, KaigiRelayRegistrationSummary,
-            KaigiRosterSummary, KaigiUsageSummary, StreamingPrivacyRelay, StreamingPrivacyRoute,
-            StreamingRouteBinding, StreamingSoranetAccessKind, StreamingSoranetRoute,
-            StreamingSoranetStreamTag, StreamingTicketCapabilities, StreamingTicketPolicy,
-            StreamingTicketReady, StreamingTicketRecord, StreamingTicketRevoked,
+            KaigiRelayUnregistrationSummary, KaigiRosterSummary, KaigiStatusSummary,
+            KaigiUsageSummary, ScopedAccount, ScopedAsset, ScopedAssetDefinition,
+            StreamingPrivacyRelay, StreamingPrivacyRoute, StreamingRouteBinding,
+            StreamingSoranetAccessKind, StreamingSoranetRoute, StreamingSoranetStreamTag,
+            StreamingTicketCapabilities, StreamingTicketPolicy, StreamingTicketReady,
+            StreamingTicketRecord, StreamingTicketRevoked,
         },
         executor::{ExecutorEvent, ExecutorEventSet, ExecutorUpgrade},
         nft::{NftEvent, NftEventSet, NftOwnerChanged},
@@ -2568,5 +2924,23 @@ pub mod prelude {
         },
         trigger::{TriggerEvent, TriggerEventSet, TriggerNumberOfExecutionsChanged},
     };
-    pub use crate::{DataSpaceId, LaneId};
+}
+
+#[cfg(test)]
+mod captured_event_boundary_identity_tests;
+
+#[cfg(test)]
+mod checked_container_cleanup_tests {
+    //! Original owning writer refusal and nested-depth controls.
+    use super::*;
+    use crate::checked_container_refusal_controls::{account, audit};
+
+    #[test]
+    fn original_metadata_event_checked_container_retains_borrowed_json_and_depth() {
+        audit(&MetadataChanged {
+            target: account(61),
+            key: "original".parse().unwrap(),
+            value: iroha_primitives::json::Json::new(vec![1_u64, 2]),
+        });
+    }
 }

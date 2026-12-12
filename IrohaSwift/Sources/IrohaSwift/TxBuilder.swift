@@ -1,84 +1,280 @@
 import Foundation
 
-public struct TransferRequest {
-    public let chainId: String
+/// Validation errors for mixed executable transaction authoring.
+public enum ExecutableBatchInputError: Error, LocalizedError, Equatable, Sendable {
+    case emptyBatch
+    case invalidInstructionWireName
+    case invalidInstructionFrame
+    case privacyExact12CapabilityAdmissionRequired
+    case invalidContractAddress
+    case invalidExpectedCodeHashLength(Int)
+    case invalidExpectedCodeHashMarker
+    case invalidEntrypoint
+    case contractArgumentsTooLarge(Int)
+    case missingGasLimit
+    case zeroTimeToLive
+    case zeroNonce
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyBatch:
+            return "An executable batch must contain at least one item."
+        case .invalidInstructionWireName:
+            return "Instruction wire name must be exact non-empty text."
+        case .invalidInstructionFrame:
+            return "Instruction payload must contain a valid Norito frame."
+        case .privacyExact12CapabilityAdmissionRequired:
+            return "SubmitPrivacyProofV1 must be constructed with an Exact12 capability admission."
+        case .invalidContractAddress:
+            return "Contract address must be a canonical lowercase V1 Bech32m literal."
+        case let .invalidExpectedCodeHashLength(length):
+            return "Expected contract code hash must be 32 bytes (received \(length))."
+        case .invalidExpectedCodeHashMarker:
+            return "Expected contract code hash must use Iroha's marked hash encoding."
+        case .invalidEntrypoint:
+            return "Contract entrypoint must be exact non-empty text without whitespace."
+        case let .contractArgumentsTooLarge(length):
+            return "Contract arguments exceed the 1048576-byte wire limit (received \(length))."
+        case .missingGasLimit:
+            return "A batch containing a contract call requires a signature-bound gas limit."
+        case .zeroTimeToLive:
+            return "Transaction time-to-live must be non-zero."
+        case .zeroNonce:
+            return "Transaction nonce must be non-zero."
+        }
+    }
+}
+
+/// Canonical dynamic instruction frame accepted by `InstructionBox`.
+public struct TransactionInstructionFrame: Equatable, Sendable {
+    public let wireName: String
+    public let framedPayload: Data
+    private let privacyProtocolId: PrivacyProtocolIdV1?
+    private let privacyAdmission: PrivacyExact12CapabilityTupleAdmissionV1?
+
+    public init(wireName: String, framedPayload: Data) throws {
+        guard !wireName.isEmpty,
+              wireName == wireName.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw ExecutableBatchInputError.invalidInstructionWireName
+        }
+        guard !PrivacyExact12FixtureCodecV1.isPrivacyInstructionWire(wireName) else {
+            throw ExecutableBatchInputError.privacyExact12CapabilityAdmissionRequired
+        }
+        guard noritoDecodeFrame(framedPayload) != nil else {
+            throw ExecutableBatchInputError.invalidInstructionFrame
+        }
+        self.wireName = wireName
+        self.framedPayload = Data(framedPayload)
+        privacyProtocolId = nil
+        privacyAdmission = nil
+    }
+
+    /// Construct the protocol's canonical privacy instruction only after fresh
+    /// committed/native Exact12 tuple admission. The token is revalidated here;
+    /// merely retaining a token from an older binary is insufficient.
+    public static func privacyExact12SubmitProof(
+        protocolId: PrivacyProtocolIdV1,
+        framedPayload: Data,
+        admission: PrivacyExact12CapabilityTupleAdmissionV1
+    ) throws -> TransactionInstructionFrame {
+        try PrivacyExact12CapabilityAdmissionV1.requireForConstruction(
+            admission,
+            protocolId: protocolId,
+            expectedNetworkId: admission.networkId,
+            submitProofInstructionNorito: framedPayload
+        )
+        return TransactionInstructionFrame(
+            admittedPrivacyWireName: PrivacyExact12FixtureCodecV1.instructionWireId(for: protocolId),
+            framedPayload: framedPayload,
+            protocolId: protocolId,
+            admission: admission
+        )
+    }
+
+    private init(
+        admittedPrivacyWireName: String,
+        framedPayload: Data,
+        protocolId: PrivacyProtocolIdV1,
+        admission: PrivacyExact12CapabilityTupleAdmissionV1
+    ) {
+        wireName = admittedPrivacyWireName
+        self.framedPayload = Data(framedPayload)
+        privacyProtocolId = protocolId
+        privacyAdmission = admission
+    }
+
+    /// Encode the dynamic `InstructionBox` pair under the V1 `COMPACT_LEN` layout.
+    /// Privacy frames require the final transaction's explicit expected network.
+    func compactInstructionBoxPayload(expectedNetworkId: NetworkId? = nil) throws -> Data {
+        if PrivacyExact12FixtureCodecV1.isPrivacyInstructionWire(wireName) {
+            guard let privacyProtocolId, let privacyAdmission, let expectedNetworkId,
+                  wireName == PrivacyExact12FixtureCodecV1.instructionWireId(for: privacyProtocolId) else {
+                throw ExecutableBatchInputError.privacyExact12CapabilityAdmissionRequired
+            }
+            // Re-run the native catalog getter+validator and the exact manifest/
+            // request/envelope tuple comparison at final encoding. A previously issued
+            // token cannot turn a missing or stale native artifact into authority.
+            try PrivacyExact12CapabilityAdmissionV1.requireForConstruction(
+                privacyAdmission,
+                protocolId: privacyProtocolId,
+                expectedNetworkId: expectedNetworkId,
+                submitProofInstructionNorito: framedPayload
+            )
+        } else if privacyProtocolId != nil || privacyAdmission != nil {
+            throw ExecutableBatchInputError.privacyExact12CapabilityAdmissionRequired
+        }
+        var framedBytes = CompactNoritoWriter()
+        // `COMPACT_LEN` changes field prefixes, not the `Vec<u8>` element count.
+        framedBytes.writeUInt64LE(UInt64(framedPayload.count))
+        framedBytes.writeBytes(framedPayload)
+
+        var instruction = CompactNoritoWriter()
+        instruction.writeField(CompactNorito.encodeString(wireName))
+        instruction.writeField(framedBytes.data)
+        return instruction.data
+    }
+
+    public static func == (
+        lhs: TransactionInstructionFrame,
+        rhs: TransactionInstructionFrame
+    ) -> Bool {
+        lhs.wireName == rhs.wireName
+            && lhs.framedPayload == rhs.framedPayload
+            && lhs.privacyProtocolId == rhs.privacyProtocolId
+            && lhs.privacyAdmission?.networkId == rhs.privacyAdmission?.networkId
+    }
+}
+
+/// Signature-bound invocation of one deployed contract revision.
+public struct TransactionContractInvocation: Equatable, Sendable {
+    public static let maximumArgumentsBytes = 1024 * 1024
+
+    public let contractAddress: String
+    public let expectedCodeHash: Data
+    public let entrypoint: String
+    public let arguments: Data?
+
+    public init(contractAddress: String,
+                expectedCodeHash: Data,
+                entrypoint: String,
+                arguments: Data? = nil) throws {
+        guard ContractAddressV1.isCanonical(contractAddress) else {
+            throw ExecutableBatchInputError.invalidContractAddress
+        }
+        guard expectedCodeHash.count == 32 else {
+            throw ExecutableBatchInputError.invalidExpectedCodeHashLength(expectedCodeHash.count)
+        }
+        guard let finalHashByte = expectedCodeHash.last, finalHashByte & 1 == 1 else {
+            throw ExecutableBatchInputError.invalidExpectedCodeHashMarker
+        }
+        guard !entrypoint.isEmpty,
+              entrypoint == entrypoint.trimmingCharacters(in: .whitespacesAndNewlines),
+              !entrypoint.contains(where: \.isWhitespace) else {
+            throw ExecutableBatchInputError.invalidEntrypoint
+        }
+        if let arguments, arguments.count > Self.maximumArgumentsBytes {
+            throw ExecutableBatchInputError.contractArgumentsTooLarge(arguments.count)
+        }
+        self.contractAddress = contractAddress
+        self.expectedCodeHash = expectedCodeHash
+        self.entrypoint = entrypoint
+        self.arguments = arguments
+    }
+}
+
+/// One ordered item in an atomic mixed executable batch.
+public enum TransactionBatchEntry: Equatable, Sendable {
+    case instruction(TransactionInstructionFrame)
+    case contractCall(TransactionContractInvocation)
+}
+
+public struct TransferRequest: Sendable {
+    public let networkId: NetworkId
     public let authority: String
     public let assetDefinitionId: String // e.g., "66owaQmAQMuHxPzxUN3bqZ6FJfDa"
     public let quantity: String         // decimal string
     public let destination: String      // i105 account id
+    /// Exact transfer memo stored as signed transaction metadata under `memo`.
+    /// Nil and empty descriptions omit that metadata entry.
     public let description: String?
-    public let feeSponsor: String?
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
     public let nonce: UInt32?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 assetDefinitionId: String,
                 quantity: String,
                 destination: String,
-                description: String?,
-                feeSponsor: String? = nil,
-                ttlMs: UInt64? = nil,
+                description: String? = nil,
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000,
                 nonce: UInt32? = nil) {
-        self.chainId = chainId
+        self.networkId = networkId
         self.authority = authority
         self.assetDefinitionId = assetDefinitionId
         self.quantity = quantity
         self.destination = destination
         self.description = description
-        self.feeSponsor = feeSponsor
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
         self.nonce = nonce
     }
 }
 
 public struct MintRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let assetDefinitionId: String
     public let quantity: String
     public let destination: String
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
     public let nonce: UInt32?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 assetDefinitionId: String,
                 quantity: String,
                 destination: String,
-                ttlMs: UInt64? = nil,
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000,
                 nonce: UInt32? = nil) {
-        self.chainId = chainId
+        self.networkId = networkId
         self.authority = authority
         self.assetDefinitionId = assetDefinitionId
         self.quantity = quantity
         self.destination = destination
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
         self.nonce = nonce
     }
 }
 
 public struct BurnRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let assetDefinitionId: String
     public let quantity: String
     public let destination: String
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
     public let nonce: UInt32?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 assetDefinitionId: String,
                 quantity: String,
                 destination: String,
-                ttlMs: UInt64? = nil,
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000,
                 nonce: UInt32? = nil) {
-        self.chainId = chainId
+        self.networkId = networkId
         self.authority = authority
         self.assetDefinitionId = assetDefinitionId
         self.quantity = quantity
         self.destination = destination
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
         self.nonce = nonce
     }
@@ -123,125 +319,145 @@ public enum MetadataTarget: Sendable {
 }
 
 public struct SetMetadataRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let target: MetadataTarget
     public let key: String
     public let value: NoritoJSON
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 target: MetadataTarget,
                 key: String,
                 value: NoritoJSON,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.target = target
         self.key = key
         self.value = value
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 target: MetadataTarget,
                 key: String,
                 value: ToriiJSONValue,
-                ttlMs: UInt64? = nil) throws {
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) throws {
         let encoded = try NoritoJSON(value)
-        self.init(chainId: chainId,
+        self.init(networkId: networkId,
                   authority: authority,
                   target: target,
                   key: key,
                   value: encoded,
+                  feePayment: feePayment,
                   ttlMs: ttlMs)
     }
 }
 
 public struct RemoveMetadataRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let target: MetadataTarget
     public let key: String
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 target: MetadataTarget,
                 key: String,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.target = target
         self.key = key
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
 
 public struct MultisigRegisterRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let accountId: String
     public let spec: MultisigSpecPayload
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 accountId: String,
                 spec: MultisigSpecPayload,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.accountId = accountId
         self.spec = spec
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
 
 public struct ClaimIdentifierRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let accountId: String
     public let receipt: ToriiIdentifierResolutionReceipt
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 accountId: String,
                 receipt: ToriiIdentifierResolutionReceipt,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.accountId = accountId
         self.receipt = receipt
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
 
-public struct SetPrimaryAccountAliasRequest {
-    public let chainId: String
+/// Inputs for the atomic nonce- and alias-CAS guarded contract deployment instruction.
+public struct CommitContractDeploymentRequest {
+    public let networkId: NetworkId
     public let authority: String
-    public let accountId: String
-    public let aliasDomain: String?
-    public let aliasDataspaceId: UInt64
-    public let alias: String
+    public let expectedDeployNonce: UInt64
+    public let contractAddress: String
+    public let codeHashHex: String
+    public let contractAlias: String
+    public let leaseExpiryMs: UInt64?
+    public let expectedPreviousContractAddress: String?
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
-                authority: String,
-                accountId: String,
-                aliasDomain: String? = nil,
-                aliasDataspaceId: UInt64,
-                alias: String,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+    public init(networkId: NetworkId, authority: String, expectedDeployNonce: UInt64,
+                contractAddress: String, codeHashHex: String, contractAlias: String,
+                leaseExpiryMs: UInt64? = nil,
+                expectedPreviousContractAddress: String? = nil,
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
-        self.accountId = accountId
-        self.aliasDomain = aliasDomain
-        self.aliasDataspaceId = aliasDataspaceId
-        self.alias = alias
+        self.expectedDeployNonce = expectedDeployNonce
+        self.contractAddress = contractAddress
+        self.codeHashHex = codeHashHex
+        self.contractAlias = contractAlias
+        self.leaseExpiryMs = leaseExpiryMs
+        self.expectedPreviousContractAddress = expectedPreviousContractAddress
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
@@ -250,6 +466,7 @@ public enum VerifyingKeyIdError: Error, LocalizedError, Equatable {
     case emptyBackend
     case emptyName
     case invalidSeparator
+    case surroundingWhitespace
 
     public var errorDescription: String? {
         switch self {
@@ -259,6 +476,8 @@ public enum VerifyingKeyIdError: Error, LocalizedError, Equatable {
             return "Verifying key name must not be empty."
         case .invalidSeparator:
             return "Verifying key backend and name must not contain ':' characters."
+        case .surroundingWhitespace:
+            return "Verifying key backend and name must not contain surrounding whitespace."
         }
     }
 }
@@ -274,6 +493,10 @@ public struct VerifyingKeyIdReference: Equatable, Sendable {
         guard !name.isEmpty else {
             throw VerifyingKeyIdError.emptyName
         }
+        guard backend.trimmingCharacters(in: .whitespacesAndNewlines) == backend,
+              name.trimmingCharacters(in: .whitespacesAndNewlines) == name else {
+            throw VerifyingKeyIdError.surroundingWhitespace
+        }
         guard !backend.contains(":"), !name.contains(":") else {
             throw VerifyingKeyIdError.invalidSeparator
         }
@@ -286,252 +509,27 @@ public struct VerifyingKeyIdReference: Equatable, Sendable {
     }
 }
 
-public enum ZkAssetMode: UInt8, Sendable {
-    case zkNative = 0
-    case hybrid = 1
-}
-
 public struct RegisterZkAssetRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let assetDefinitionId: String
-    public let mode: ZkAssetMode
-    public let allowShield: Bool
-    public let allowUnshield: Bool
-    public let transferVerifyingKey: VerifyingKeyIdReference?
     public let unshieldVerifyingKey: VerifyingKeyIdReference?
-    public let shieldVerifyingKey: VerifyingKeyIdReference?
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 assetDefinitionId: String,
-                mode: ZkAssetMode = .hybrid,
-                allowShield: Bool = true,
-                allowUnshield: Bool = true,
-                transferVerifyingKey: VerifyingKeyIdReference? = nil,
                 unshieldVerifyingKey: VerifyingKeyIdReference? = nil,
-                shieldVerifyingKey: VerifyingKeyIdReference? = nil,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.assetDefinitionId = assetDefinitionId
-        self.mode = mode
-        self.allowShield = allowShield
-        self.allowUnshield = allowUnshield
-        self.transferVerifyingKey = transferVerifyingKey
         self.unshieldVerifyingKey = unshieldVerifyingKey
-        self.shieldVerifyingKey = shieldVerifyingKey
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
-}
-
-public enum ShieldRequestError: Error, LocalizedError {
-    case invalidNoteCommitmentLength
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidNoteCommitmentLength:
-            return "Note commitment must be exactly 32 bytes."
-        }
-    }
-}
-
-public struct ShieldRequest {
-    public let chainId: String
-    public let authority: String
-    public let assetDefinitionId: String
-    public let fromAccountId: String
-    public let amount: String
-    public let noteCommitment: Data
-    public let payload: ConfidentialEncryptedPayload
-    public let ttlMs: UInt64?
-
-    public init(chainId: String,
-                authority: String,
-                assetDefinitionId: String,
-                fromAccountId: String,
-                amount: String,
-                noteCommitment: Data,
-                payload: ConfidentialEncryptedPayload,
-                ttlMs: UInt64? = nil) throws {
-        guard noteCommitment.count == 32 else {
-            throw ShieldRequestError.invalidNoteCommitmentLength
-        }
-        self.chainId = chainId
-        self.authority = authority
-        self.assetDefinitionId = assetDefinitionId
-        self.fromAccountId = fromAccountId
-        self.amount = amount
-        self.noteCommitment = noteCommitment
-        self.payload = payload
-        self.ttlMs = ttlMs
-    }
-}
-
-public enum UnshieldRequestError: Error, LocalizedError {
-    case inputsEmpty
-    case invalidNullifierLength(expected: Int, actual: Int)
-    case invalidRootHintLength
-
-    public var errorDescription: String? {
-        switch self {
-        case .inputsEmpty:
-            return "Unshield requests must include at least one nullifier."
-        case let .invalidNullifierLength(expected, actual):
-            return "Nullifier must be exactly \(expected) bytes (found \(actual))."
-        case .invalidRootHintLength:
-            return "Root hint must be exactly 32 bytes when provided."
-        }
-    }
-}
-
-public struct UnshieldRequest {
-    private static let nullifierLength = 32
-
-    public let chainId: String
-    public let authority: String
-    public let assetDefinitionId: String
-    public let toAccountId: String
-    public let publicAmount: String
-    public let inputs: [Data]
-    public let proof: ProofAttachment
-    public let rootHint: Data?
-    public let ttlMs: UInt64?
-
-    public init(chainId: String,
-                authority: String,
-                assetDefinitionId: String,
-                toAccountId: String,
-                publicAmount: String,
-                inputs: [Data],
-                proof: ProofAttachment,
-                rootHint: Data? = nil,
-                ttlMs: UInt64? = nil) throws {
-        guard !inputs.isEmpty else {
-            throw UnshieldRequestError.inputsEmpty
-        }
-        for nullifier in inputs {
-            guard nullifier.count == Self.nullifierLength else {
-                throw UnshieldRequestError.invalidNullifierLength(expected: Self.nullifierLength,
-                                                                  actual: nullifier.count)
-            }
-        }
-        if let hint = rootHint, hint.count != Self.nullifierLength {
-            throw UnshieldRequestError.invalidRootHintLength
-        }
-        self.chainId = chainId
-        self.authority = authority
-        self.assetDefinitionId = assetDefinitionId
-        self.toAccountId = toAccountId
-        self.publicAmount = publicAmount
-        self.inputs = inputs
-        self.proof = proof
-        self.rootHint = rootHint
-        self.ttlMs = ttlMs
-    }
-
-    var flattenedInputs: Data {
-        Data(inputs.flatMap { $0 })
-    }
-}
-
-public enum ZkTransferRequestError: Error, LocalizedError {
-    case inputsEmpty
-    case outputsEmpty
-    case invalidInputLength(expected: Int, actual: Int)
-    case invalidOutputLength(expected: Int, actual: Int)
-    case invalidRootHintLength
-
-    public var errorDescription: String? {
-        switch self {
-        case .inputsEmpty:
-            return "ZkTransfer requests must include at least one input."
-        case .outputsEmpty:
-            return "ZkTransfer requests must include at least one output."
-        case let .invalidInputLength(expected, actual):
-            return "Input must be exactly \(expected) bytes (found \(actual))."
-        case let .invalidOutputLength(expected, actual):
-            return "Output must be exactly \(expected) bytes (found \(actual))."
-        case .invalidRootHintLength:
-            return "Root hint must be exactly 32 bytes when provided."
-        }
-    }
-}
-
-public struct ZkTransferRequest {
-    private static let fieldElementLength = 32
-
-    public let chainId: String
-    public let authority: String
-    public let assetDefinitionId: String
-    public let inputs: [Data]
-    public let outputs: [Data]
-    public let proof: ProofAttachment
-    public let rootHint: Data?
-    public let ttlMs: UInt64?
-
-    public init(chainId: String,
-                authority: String,
-                assetDefinitionId: String,
-                inputs: [Data],
-                outputs: [Data],
-                proof: ProofAttachment,
-                rootHint: Data? = nil,
-                ttlMs: UInt64? = nil) throws {
-        guard !inputs.isEmpty else {
-            throw ZkTransferRequestError.inputsEmpty
-        }
-        for input in inputs {
-            guard input.count == Self.fieldElementLength else {
-                throw ZkTransferRequestError.invalidInputLength(expected: Self.fieldElementLength,
-                                                                actual: input.count)
-            }
-        }
-        guard !outputs.isEmpty else {
-            throw ZkTransferRequestError.outputsEmpty
-        }
-        for output in outputs {
-            guard output.count == Self.fieldElementLength else {
-                throw ZkTransferRequestError.invalidOutputLength(expected: Self.fieldElementLength,
-                                                                 actual: output.count)
-            }
-        }
-        if let hint = rootHint, hint.count != Self.fieldElementLength {
-            throw ZkTransferRequestError.invalidRootHintLength
-        }
-        self.chainId = chainId
-        self.authority = authority
-        self.assetDefinitionId = assetDefinitionId
-        self.inputs = inputs
-        self.outputs = outputs
-        self.proof = proof
-        self.rootHint = rootHint
-        self.ttlMs = ttlMs
-    }
-
-    var flattenedInputs: Data {
-        Data(inputs.flatMap { $0 })
-    }
-
-    var flattenedOutputs: Data {
-        Data(outputs.flatMap { $0 })
-    }
-}
-
-public struct GovernanceWindow: Sendable {
-    public let lower: UInt64
-    public let upper: UInt64
-
-    public init(lower: UInt64, upper: UInt64) {
-        self.lower = lower
-        self.upper = upper
-    }
-}
-
-public enum GovernanceVotingMode: UInt8, Sendable {
-    case zk = 0
-    case plain = 1
 }
 
 public enum BallotDirection: UInt8, Sendable {
@@ -540,175 +538,148 @@ public enum BallotDirection: UInt8, Sendable {
     case abstain = 2
 }
 
-public enum CouncilDerivation: UInt8, Sendable {
-    case vrf = 0
-    case backup = 1
-}
-
-public struct ProposeDeployContractRequest {
-    public let chainId: String
+public struct ProposeDeployContractRequest: Sendable {
+    public let networkId: NetworkId
     public let authority: String
     public let contractAddress: String
-    public let codeHashHex: String
-    public let abiHashHex: String
-    public let abiVersion: String
-    public let window: GovernanceWindow?
-    public let mode: GovernanceVotingMode?
+    public let codeHash: Data
+    public let abiHash: Data
+    public let abiVersion: UInt16
+    public let manifestProvenance: ToriiContractManifestProvenance?
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 contractAddress: String,
-                codeHashHex: String,
-                abiHashHex: String,
-                abiVersion: String,
-                window: GovernanceWindow? = nil,
-                mode: GovernanceVotingMode? = nil,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                codeHash: Data,
+                abiHash: Data,
+                abiVersion: UInt16 = 1,
+                manifestProvenance: ToriiContractManifestProvenance? = nil,
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) throws {
+        guard ContractAddressV1.isCanonical(contractAddress) else {
+            throw ContractAddressV1Error.invalidLiteral
+        }
+        guard codeHash.count == 32 else {
+            throw TransactionInputError.invalidGovernanceHashLength(
+                field: "codeHash",
+                actual: codeHash.count
+            )
+        }
+        guard abiHash.count == 32 else {
+            throw TransactionInputError.invalidGovernanceHashLength(
+                field: "abiHash",
+                actual: abiHash.count
+            )
+        }
+        guard abiVersion == 1 else {
+            throw TransactionInputError.invalidGovernanceAbiVersion(abiVersion)
+        }
+        if let manifestProvenance {
+            guard isExactContractManifestString(manifestProvenance.signer) else {
+                throw TransactionInputError.invalidGovernanceManifestProvenance(field: "signer")
+            }
+            guard isExactContractManifestString(manifestProvenance.signature) else {
+                throw TransactionInputError.invalidGovernanceManifestProvenance(field: "signature")
+            }
+        }
+        self.networkId = networkId
         self.authority = authority
         self.contractAddress = contractAddress
-        self.codeHashHex = codeHashHex
-        self.abiHashHex = abiHashHex
+        self.codeHash = codeHash
+        self.abiHash = abiHash
         self.abiVersion = abiVersion
-        self.window = window
-        self.mode = mode
+        self.manifestProvenance = manifestProvenance
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
 
 public struct CastPlainBallotRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let referendumId: String
     public let owner: String
     public let amount: String
     public let durationBlocks: UInt64
     public let direction: BallotDirection
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 referendumId: String,
                 owner: String,
                 amount: String,
                 durationBlocks: UInt64,
                 direction: BallotDirection,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.referendumId = referendumId
         self.owner = owner
         self.amount = amount
         self.durationBlocks = durationBlocks
         self.direction = direction
+        self.feePayment = feePayment
+        self.ttlMs = ttlMs
+    }
+}
+
+/// Increase an existing public ballot's bond or lock without changing its choice.
+public struct UpdatePlainConvictionRequest {
+    public let networkId: NetworkId
+    public let authority: String
+    public let referendumId: String
+    public let owner: String
+    public let amount: String
+    public let durationBlocks: UInt64
+    public let feePayment: FeePaymentIntent
+    public let ttlMs: UInt64?
+
+    public init(networkId: NetworkId,
+                authority: String,
+                referendumId: String,
+                owner: String,
+                amount: String,
+                durationBlocks: UInt64,
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
+        self.authority = authority
+        self.referendumId = referendumId
+        self.owner = owner
+        self.amount = amount
+        self.durationBlocks = durationBlocks
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
 
 public struct CastZkBallotRequest {
-    public let chainId: String
+    public let networkId: NetworkId
     public let authority: String
     public let electionId: String
     public let proofB64: String
-    public let publicInputs: NoritoJSON
+    public let publicInputs: GovernanceZkBallotPublicInputs
+    public let feePayment: FeePaymentIntent
     public let ttlMs: UInt64?
 
-    public init(chainId: String,
+    public init(networkId: NetworkId,
                 authority: String,
                 electionId: String,
                 proofB64: String,
-                publicInputs: NoritoJSON,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
+                publicInputs: GovernanceZkBallotPublicInputs = .init(),
+                feePayment: FeePaymentIntent,
+                ttlMs: UInt64? = 100_000) {
+        self.networkId = networkId
         self.authority = authority
         self.electionId = electionId
         self.proofB64 = proofB64
         self.publicInputs = publicInputs
-        self.ttlMs = ttlMs
-    }
-
-    public init(chainId: String,
-                authority: String,
-                electionId: String,
-                proofB64: String,
-                publicInputs: ToriiJSONValue,
-                ttlMs: UInt64? = nil) throws {
-        let encoded = try NoritoJSON(publicInputs)
-        self.init(chainId: chainId,
-                  authority: authority,
-                  electionId: electionId,
-                  proofB64: proofB64,
-                  publicInputs: encoded,
-                  ttlMs: ttlMs)
-    }
-}
-
-public struct EnactReferendumRequest {
-    public let chainId: String
-    public let authority: String
-    public let referendumIdHex: String
-    public let preimageHashHex: String
-    public let window: GovernanceWindow
-    public let ttlMs: UInt64?
-
-    public init(chainId: String,
-                authority: String,
-                referendumIdHex: String,
-                preimageHashHex: String,
-                window: GovernanceWindow,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
-        self.authority = authority
-        self.referendumIdHex = referendumIdHex
-        self.preimageHashHex = preimageHashHex
-        self.window = window
-        self.ttlMs = ttlMs
-    }
-}
-
-public struct FinalizeReferendumRequest {
-    public let chainId: String
-    public let authority: String
-    public let referendumId: String
-    public let proposalIdHex: String
-    public let ttlMs: UInt64?
-
-    public init(chainId: String,
-                authority: String,
-                referendumId: String,
-                proposalIdHex: String,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
-        self.authority = authority
-        self.referendumId = referendumId
-        self.proposalIdHex = proposalIdHex
-        self.ttlMs = ttlMs
-    }
-}
-
-public struct PersistCouncilRequest {
-    public let chainId: String
-    public let authority: String
-    public let epoch: UInt64
-    public let members: [String]
-    public let candidatesCount: UInt32
-    public let derivedBy: CouncilDerivation
-    public let ttlMs: UInt64?
-
-    public init(chainId: String,
-                authority: String,
-                epoch: UInt64,
-                members: [String],
-                candidatesCount: UInt32,
-                derivedBy: CouncilDerivation,
-                ttlMs: UInt64? = nil) {
-        self.chainId = chainId
-        self.authority = authority
-        self.epoch = epoch
-        self.members = members
-        self.candidatesCount = candidatesCount
-        self.derivedBy = derivedBy
+        self.feePayment = feePayment
         self.ttlMs = ttlMs
     }
 }
@@ -727,109 +698,74 @@ public struct SignedTransactionEnvelope: Codable, Sendable {
 public struct PipelineSubmitOptions: Sendable {
     public typealias IdempotencyKeyFactory = @Sendable (SignedTransactionEnvelope) -> String?
 
-    public static let defaultRetryableStatusCodes: Set<Int> = [429, 500, 502, 503, 504]
     public static let defaultIdempotencyKeyFactory: IdempotencyKeyFactory? = { envelope in
         envelope.hashHex
     }
     public static let `default` = PipelineSubmitOptions()
 
-    public var maxRetries: Int
-    public var initialBackoffSeconds: TimeInterval
-    public var backoffMultiplier: Double
-    public var retryableStatusCodes: Set<Int>
+    /// Builds the optional server-side deduplication key for the one submission attempt.
+    ///
+    /// The SDK never uses this key as authority to replay the signed envelope. After an
+    /// ambiguous transport outcome, reconcile `SignedTransactionEnvelope.hashHex` through
+    /// the pipeline status API before the application decides what to do next.
     public var idempotencyKeyFactory: IdempotencyKeyFactory?
 
-    public init(maxRetries: Int = 3,
-                initialBackoffSeconds: TimeInterval = 0.5,
-                backoffMultiplier: Double = 2.0,
-                retryableStatusCodes: Set<Int> = PipelineSubmitOptions.defaultRetryableStatusCodes,
-                idempotencyKeyFactory: IdempotencyKeyFactory? = PipelineSubmitOptions.defaultIdempotencyKeyFactory) {
-        self.maxRetries = max(maxRetries, 0)
-        self.initialBackoffSeconds = max(initialBackoffSeconds, 0)
-        self.backoffMultiplier = max(backoffMultiplier, 1)
-        self.retryableStatusCodes = retryableStatusCodes
+    public init(idempotencyKeyFactory: IdempotencyKeyFactory? = PipelineSubmitOptions.defaultIdempotencyKeyFactory) {
         self.idempotencyKeyFactory = idempotencyKeyFactory
     }
 }
 
 public struct PipelineStatusPollOptions: Sendable {
-    public static let defaultSuccessStates: Set<PipelineTransactionState> = [.committed, .applied]
-    public static let defaultFailureStates: Set<PipelineTransactionState> = [.rejected, .expired]
     public static let `default` = PipelineStatusPollOptions()
 
     public var pollInterval: TimeInterval
     public var timeout: TimeInterval
     public var maxAttempts: Int?
-    public var successStatuses: Set<String>
-    public var failureStatuses: Set<String>
 
     public init(pollInterval: TimeInterval = 0.5,
                 timeout: TimeInterval = 30,
-                maxAttempts: Int? = nil,
-                successStates: Set<PipelineTransactionState> = PipelineStatusPollOptions.defaultSuccessStates,
-                failureStates: Set<PipelineTransactionState> = PipelineStatusPollOptions.defaultFailureStates) {
+                maxAttempts: Int? = nil) {
         self.pollInterval = pollInterval
         self.timeout = timeout
         self.maxAttempts = maxAttempts
-        self.successStatuses = Set(successStates.map { $0.kind })
-        self.failureStatuses = Set(failureStates.map { $0.kind })
     }
 
-    public init(pollInterval: TimeInterval,
-                timeout: TimeInterval,
-                maxAttempts: Int? = nil,
-                successStatuses: Set<String>,
-                failureStatuses: Set<String>) {
-        self.pollInterval = pollInterval
-        self.timeout = timeout
-        self.maxAttempts = maxAttempts
-        self.successStatuses = successStatuses
-        self.failureStatuses = failureStatuses
+    func validate() throws {
+        guard pollInterval.isFinite, pollInterval >= 0 else {
+            throw ToriiClientError.invalidPayload(
+                "pipeline poll interval must be finite and non-negative."
+            )
+        }
+        guard timeout.isFinite, timeout >= 0 else {
+            throw ToriiClientError.invalidPayload(
+                "pipeline poll timeout must be finite and non-negative."
+            )
+        }
+        if let maxAttempts, maxAttempts <= 0 {
+            throw ToriiClientError.invalidPayload(
+                "pipeline poll maxAttempts must be positive when present."
+            )
+        }
     }
+}
 
-    public var successStates: Set<PipelineTransactionState> {
-        Set(successStatuses.map { PipelineTransactionState(kind: $0) })
-    }
-
-    public var failureStates: Set<PipelineTransactionState> {
-        Set(failureStatuses.map { PipelineTransactionState(kind: $0) })
-    }
+enum PipelineStatusDisposition {
+    case pending
+    case applied
+    case failed(String)
 }
 
 public enum PipelineStatusError: Error, LocalizedError {
     case timeout(hash: String, attempts: Int)
     case failure(hash: String, status: String, payload: ToriiPipelineTransactionStatus)
 
-    public var rejectionReason: String? {
-        guard case let .failure(_, _, payload) = self else {
-            return nil
-        }
-        return Self.resolveRejectionReason(from: payload)
-    }
-
     public var errorDescription: String? {
         switch self {
         case let .timeout(hash, attempts):
             return "Pipeline transaction \(hash) did not reach a terminal status after \(attempts) attempts."
-        case let .failure(hash, status, payload):
-            if let reason = Self.resolveRejectionReason(from: payload) {
-                return "Pipeline transaction \(hash) failed with status \(status) (reason: \(reason))."
-            }
+        case let .failure(hash, status, _):
             return "Pipeline transaction \(hash) failed with status \(status)."
         }
-    }
-
-    private static func resolveRejectionReason(from payload: ToriiPipelineTransactionStatus) -> String? {
-        if let explicit = payload.content.status.rejectionReason?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
-            return explicit
-        }
-        if payload.content.status.kind == "Rejected",
-           let contentMessage = payload.content.status.content?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !contentMessage.isEmpty {
-            return contentMessage
-        }
-        return nil
     }
 }
 
@@ -837,66 +773,78 @@ public final class IrohaSDK: @unchecked Sendable {
     public let baseURL: URL
     public let defaultSigningAlgorithm: SigningAlgorithm
     private let toriiClient: ToriiTransactionSubmitting
+    /// REST collection access, including the Explorer feeds.
+    public var collections: ToriiClient {
+        get throws {
+            guard let toriiRestClient else { throw Self.restUnavailableError() }
+            return toriiRestClient
+        }
+    }
+
     private let toriiRestClient: ToriiClient?
 
-    /// Current hardware acceleration settings. Setting this property applies the configuration immediately.
+    /// Requested hardware policy. Assignment attempts immediate native application.
+    /// Use `AccelerationSettings.currentAppliedSettings()` to inspect the native owner.
     public var accelerationSettings: AccelerationSettings {
         didSet { accelerationSettings.apply() }
     }
 
-    /// Retry configuration for `/v1/pipeline/transactions` submissions.
+    /// One-shot submission configuration for `/v1/pipeline/transactions`.
     public var pipelineSubmitOptions: PipelineSubmitOptions
 
     /// Default polling behaviour for `submitAndWait` helpers (see `PipelineStatusPollOptions`).
     public var pipelinePollOptions: PipelineStatusPollOptions
-
-    /// Selects the Torii transaction submission/status endpoints (pipeline-only).
-    public var pipelineEndpointMode: PipelineEndpointMode
-
-    /// Optional queue used to persist envelopes when submissions exhaust their retry budget.
-    public var pendingTransactionQueue: PendingTransactionQueue?
 
     /// Provides the creation time (ms since epoch) used when signing transactions.
     public var creationTimeProvider: @Sendable () -> UInt64
 
     public init(baseURL: URL,
                 session: URLSession = .shared,
-                defaultSigningAlgorithm: SigningAlgorithm = .ed25519,
-                accelerationSettings: AccelerationSettings = AccelerationSettings(),
+                localSigningContext: ToriiLocalSigningContext? = nil,
+                canonicalRequestAuth: ToriiCanonicalRequestAuth? = nil,
+                operatorSigningContext: ToriiOperatorSigningContext? = nil,
+                defaultSigningAlgorithm: SigningAlgorithm = .mlDsa,
+                accelerationSettings: AccelerationSettings? = nil,
                 pipelineSubmitOptions: PipelineSubmitOptions = .default,
                 pipelinePollOptions: PipelineStatusPollOptions = .default,
-                pipelineEndpointMode: PipelineEndpointMode = .pipeline,
                 creationTimeProvider: (@Sendable () -> UInt64)? = nil) {
         self.baseURL = baseURL
         self.defaultSigningAlgorithm = defaultSigningAlgorithm
-        let client = ToriiClient(baseURL: baseURL, session: session)
+        let client = ToriiClient(
+            baseURL: baseURL,
+            session: session,
+            localSigningContext: localSigningContext,
+            canonicalRequestAuth: canonicalRequestAuth,
+            operatorSigningContext: operatorSigningContext
+        )
         self.toriiClient = client
         self.toriiRestClient = client
         self.accelerationSettings = accelerationSettings
-        self.accelerationSettings.apply()
+            ?? NoritoNativeBridge.shared.currentAccelerationSettings()
+            ?? AccelerationSettings()
+        if let accelerationSettings { accelerationSettings.apply() }
         self.pipelineSubmitOptions = pipelineSubmitOptions
         self.pipelinePollOptions = pipelinePollOptions
-        self.pipelineEndpointMode = pipelineEndpointMode
         self.creationTimeProvider = creationTimeProvider ?? { client.recommendedCreationTimeMs() }
     }
 
     public init(toriiClient: ToriiTransactionSubmitting,
                 baseURL: URL,
-                defaultSigningAlgorithm: SigningAlgorithm = .ed25519,
-                accelerationSettings: AccelerationSettings = AccelerationSettings(),
+                defaultSigningAlgorithm: SigningAlgorithm = .mlDsa,
+                accelerationSettings: AccelerationSettings? = nil,
                 pipelineSubmitOptions: PipelineSubmitOptions = .default,
                 pipelinePollOptions: PipelineStatusPollOptions = .default,
-                pipelineEndpointMode: PipelineEndpointMode = .pipeline,
                 creationTimeProvider: (@Sendable () -> UInt64)? = nil) {
         self.baseURL = baseURL
         self.defaultSigningAlgorithm = defaultSigningAlgorithm
         self.toriiClient = toriiClient
         self.toriiRestClient = toriiClient as? ToriiClient
         self.accelerationSettings = accelerationSettings
-        self.accelerationSettings.apply()
+            ?? NoritoNativeBridge.shared.currentAccelerationSettings()
+            ?? AccelerationSettings()
+        if let accelerationSettings { accelerationSettings.apply() }
         self.pipelineSubmitOptions = pipelineSubmitOptions
         self.pipelinePollOptions = pipelinePollOptions
-        self.pipelineEndpointMode = pipelineEndpointMode
         if let creationTimeProvider {
             self.creationTimeProvider = creationTimeProvider
         } else if let restClient = toriiClient as? ToriiClient {
@@ -907,11 +855,10 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     public convenience init(toriiClient: ToriiClient,
-                             defaultSigningAlgorithm: SigningAlgorithm = .ed25519,
-                             accelerationSettings: AccelerationSettings = AccelerationSettings(),
+                             defaultSigningAlgorithm: SigningAlgorithm = .mlDsa,
+                             accelerationSettings: AccelerationSettings? = nil,
                              pipelineSubmitOptions: PipelineSubmitOptions = .default,
                              pipelinePollOptions: PipelineStatusPollOptions = .default,
-                             pipelineEndpointMode: PipelineEndpointMode = .pipeline,
                              creationTimeProvider: (@Sendable () -> UInt64)? = nil) {
         self.init(toriiClient: toriiClient,
                   baseURL: toriiClient.baseURL,
@@ -919,7 +866,6 @@ public final class IrohaSDK: @unchecked Sendable {
                   accelerationSettings: accelerationSettings,
                   pipelineSubmitOptions: pipelineSubmitOptions,
                   pipelinePollOptions: pipelinePollOptions,
-                  pipelineEndpointMode: pipelineEndpointMode,
                   creationTimeProvider: creationTimeProvider)
     }
 
@@ -955,13 +901,13 @@ public final class IrohaSDK: @unchecked Sendable {
     ) throws -> SigningKey {
         switch defaultSigningAlgorithm {
         case .ed25519:
-            guard let derived = NoritoNativeBridge.shared.keypairFromSeed(
+            if let derived = NoritoNativeBridge.shared.keypairFromSeed(
                 algorithm: .ed25519,
                 seed: seed
-            ) else {
-                throw SigningKeyError.unsupportedAlgorithm(String(describing: defaultSigningAlgorithm))
+            ) {
+                return try SigningKey.ed25519(privateKey: derived.privateKey, metadata: metadata)
             }
-            return try SigningKey.ed25519(privateKey: derived.privateKey, metadata: metadata)
+            return try SigningKey.ed25519(privateKey: seed, metadata: metadata)
         default:
             guard let derived = NoritoNativeBridge.shared.keypairFromSeed(
                 algorithm: defaultSigningAlgorithm,
@@ -990,7 +936,13 @@ public final class IrohaSDK: @unchecked Sendable {
         creationTimeProvider()
     }
 
-    /// Build a signed transfer payload using the experimental Swift encoder.
+    /// Build the exact unsigned transfer payload at a retained creation time for fee quotation
+    /// or detached signing. Its instruction, memo, fee intent, TTL and nonce match signed transfer wire.
+    public static func buildTransferPayload(transfer: TransferRequest, creationTimeMs: UInt64) throws -> Data {
+        try SwiftTransactionEncoder.transferPayload(transfer: transfer, creationTimeMs: creationTimeMs)
+    }
+
+    /// Build a signed transfer with its canonical native instruction and exact memo metadata.
     public func buildSignedTransfer(transfer: TransferRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
         let creationTimeMs = makeCreationTimeMs()
         return try SwiftTransactionEncoder.encodeTransfer(transfer: transfer,
@@ -1004,6 +956,253 @@ public final class IrohaSDK: @unchecked Sendable {
         return try SwiftTransactionEncoder.encodeTransfer(transfer: transfer,
                                                           signingKey: signingKey,
                                                           creationTimeMs: creationTimeMs)
+    }
+
+    /// Build the exact unsigned current batch payload at the caller's retained
+    /// creation time. No signing or submission occurs. Compare its hash with
+    /// native inspection before accepting retained signed wire on recovery.
+    public func buildExecutableBatchPayload(
+        networkId: NetworkId, authority: String, creationTimeMs: UInt64,
+        entries: [TransactionBatchEntry], feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue], ttlMs: UInt64? = 100_000,
+        nonce: UInt32? = nil
+    ) throws -> Data {
+        try SingleInstructionSwiftNoritoEncoder.executableBatchPayload(
+            networkId: networkId, authority: authority, creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs, nonce: nonce, entries: entries, feePayment: feePayment,
+            metadata: metadata
+        )
+    }
+
+    /// Build and sign one atomic ordered mix of native instructions and deployed-contract calls.
+    public func buildSignedExecutableBatch(
+        networkId: NetworkId,
+        authority: String,
+        entries: [TransactionBatchEntry],
+        feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue],
+        ttlMs: UInt64? = 100_000,
+        nonce: UInt32? = nil,
+        signingKey: SigningKey
+    ) throws -> SignedTransactionEnvelope {
+        try SingleInstructionSwiftNoritoEncoder.encodeExecutableBatch(
+            networkId: networkId,
+            authority: authority,
+            creationTimeMs: makeCreationTimeMs(),
+            ttlMs: ttlMs,
+            nonce: nonce,
+            entries: entries,
+            feePayment: feePayment,
+            metadata: metadata,
+            signingKey: signingKey
+        )
+    }
+
+    /// Ed25519 convenience overload for an atomic mixed executable batch.
+    public func buildSignedExecutableBatch(
+        networkId: NetworkId,
+        authority: String,
+        entries: [TransactionBatchEntry],
+        feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue],
+        ttlMs: UInt64? = 100_000,
+        nonce: UInt32? = nil,
+        keypair: Keypair
+    ) throws -> SignedTransactionEnvelope {
+        try buildSignedExecutableBatch(
+            networkId: networkId,
+            authority: authority,
+            entries: entries,
+            feePayment: feePayment,
+            metadata: metadata,
+            ttlMs: ttlMs,
+            nonce: nonce,
+            signingKey: SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
+        )
+    }
+
+    /// Verify the planner commitment and exact frames, then locally sign one
+    /// indivisible public transaction containing the complete setup vector.
+    public func buildAliasSetupPlan(
+        _ request: AliasSetupPlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasTransactionPlanV1,
+        bodyEncoder: (AliasTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        signingKey: SigningKey,
+        frameCodec: (String, Data) throws -> DecodedEnsureAliasFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeEnsureAlias
+    ) throws -> SignedTransactionEnvelope {
+        try SingleInstructionSwiftNoritoEncoder.encodeAliasSetupPlan(
+            request: request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            creationTimeMs: makeCreationTimeMs(),
+            ttlMs: ttlMs,
+            feePayment: feePayment,
+            signingKey: signingKey,
+            decodeAndReencode: frameCodec
+        )
+    }
+
+    /// Ed25519 convenience overload for a verified atomic alias setup plan.
+    public func buildAliasSetupPlan(
+        _ request: AliasSetupPlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasTransactionPlanV1,
+        bodyEncoder: (AliasTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        keypair: Keypair,
+        frameCodec: (String, Data) throws -> DecodedEnsureAliasFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeEnsureAlias
+    ) throws -> SignedTransactionEnvelope {
+        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
+        return try buildAliasSetupPlan(
+            request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            feePayment: feePayment,
+            ttlMs: ttlMs,
+            signingKey: signingKey,
+            frameCodec: frameCodec
+        )
+    }
+
+    /// Build, locally sign, and submit one verified alias setup transaction.
+    @available(iOS 15.0, macOS 12.0, *)
+    public func submitAliasSetupPlan(
+        _ request: AliasSetupPlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasTransactionPlanV1,
+        bodyEncoder: (AliasTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        signingKey: SigningKey,
+        frameCodec: (String, Data) throws -> DecodedEnsureAliasFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeEnsureAlias
+    ) async throws {
+        let envelope = try buildAliasSetupPlan(
+            request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            feePayment: feePayment,
+            ttlMs: ttlMs,
+            signingKey: signingKey,
+            frameCodec: frameCodec
+        )
+        try await submit(envelope: envelope)
+    }
+
+    /// Verify a lease-renewal or auto-renew plan and locally sign its one exact
+    /// instruction. Exact auto-renew no-ops return `nil` without a transaction.
+    public func buildAliasLifecyclePlan(
+        _ request: AliasLifecyclePlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasLifecycleTransactionPlanV1,
+        bodyEncoder: (AliasLifecycleTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        signingKey: SigningKey,
+        frameCodec: (String, Data) throws -> DecodedAliasLifecycleFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeLifecycle
+    ) throws -> SignedTransactionEnvelope? {
+        try SingleInstructionSwiftNoritoEncoder.encodeAliasLifecyclePlan(
+            request: request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            creationTimeMs: makeCreationTimeMs(),
+            ttlMs: ttlMs,
+            feePayment: feePayment,
+            signingKey: signingKey,
+            decodeAndReencode: frameCodec
+        )
+    }
+
+    /// Ed25519 convenience overload for a verified alias lifecycle plan.
+    public func buildAliasLifecyclePlan(
+        _ request: AliasLifecyclePlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasLifecycleTransactionPlanV1,
+        bodyEncoder: (AliasLifecycleTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        keypair: Keypair,
+        frameCodec: (String, Data) throws -> DecodedAliasLifecycleFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeLifecycle
+    ) throws -> SignedTransactionEnvelope? {
+        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
+        return try buildAliasLifecyclePlan(
+            request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            feePayment: feePayment,
+            ttlMs: ttlMs,
+            signingKey: signingKey,
+            frameCodec: frameCodec
+        )
+    }
+
+    /// Build and submit one verified lifecycle transaction. Returns `false`
+    /// for an exact auto-renew no-op and never submits an empty transaction.
+    @available(iOS 15.0, macOS 12.0, *)
+    @discardableResult
+    public func submitAliasLifecyclePlan(
+        _ request: AliasLifecyclePlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasLifecycleTransactionPlanV1,
+        bodyEncoder: (AliasLifecycleTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        signingKey: SigningKey,
+        frameCodec: (String, Data) throws -> DecodedAliasLifecycleFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeLifecycle
+    ) async throws -> Bool {
+        guard let envelope = try buildAliasLifecyclePlan(
+            request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            feePayment: feePayment,
+            ttlMs: ttlMs,
+            signingKey: signingKey,
+            frameCodec: frameCodec
+        ) else { return false }
+        try await submit(envelope: envelope)
+        return true
+    }
+
+    /// Ed25519 convenience overload for lifecycle-plan submission.
+    @available(iOS 15.0, macOS 12.0, *)
+    @discardableResult
+    public func submitAliasLifecyclePlan(
+        _ request: AliasLifecyclePlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasLifecycleTransactionPlanV1,
+        bodyEncoder: (AliasLifecycleTransactionPlanBodyV1) throws -> Data,
+        feePayment: FeePaymentIntent,
+        ttlMs: UInt64? = 100_000,
+        keypair: Keypair,
+        frameCodec: (String, Data) throws -> DecodedAliasLifecycleFrame =
+            NativeAliasNoritoRegistryCodec.shared.decodeAndReencodeLifecycle
+    ) async throws -> Bool {
+        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
+        return try await submitAliasLifecyclePlan(
+            request,
+            networkId: networkId,
+            plan: plan,
+            bodyEncoder: bodyEncoder,
+            feePayment: feePayment,
+            ttlMs: ttlMs,
+            signingKey: signingKey,
+            frameCodec: frameCodec
+        )
     }
 
     /// Build and submit a transfer transaction using the experimental Swift encoder.
@@ -1118,66 +1317,22 @@ public final class IrohaSDK: @unchecked Sendable {
                                                                  creationTimeMs: creationTimeMs)
     }
 
-    public func buildSetPrimaryAccountAlias(request: SetPrimaryAccountAliasRequest,
-                                            keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeSetPrimaryAccountAlias(
+    public func buildCommitContractDeployment(request: CommitContractDeploymentRequest,
+                                              keypair: Keypair) throws -> SignedTransactionEnvelope {
+        try SwiftTransactionEncoder.encodeCommitContractDeployment(
             request: request,
-            keypair: keypair,
-            creationTimeMs: creationTimeMs
+            signingKey: .ed25519(privateKey: keypair.privateKeyBytes),
+            creationTimeMs: makeCreationTimeMs()
         )
     }
 
-    public func buildSetPrimaryAccountAlias(request: SetPrimaryAccountAliasRequest,
-                                            signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeSetPrimaryAccountAlias(
+    public func buildCommitContractDeployment(request: CommitContractDeploymentRequest,
+                                              signingKey: SigningKey) throws -> SignedTransactionEnvelope {
+        try SwiftTransactionEncoder.encodeCommitContractDeployment(
             request: request,
             signingKey: signingKey,
-            creationTimeMs: creationTimeMs
+            creationTimeMs: makeCreationTimeMs()
         )
-    }
-
-    public func buildShield(shield: ShieldRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeShield(request: shield,
-                                                        keypair: keypair,
-                                                        creationTimeMs: creationTimeMs)
-    }
-
-    public func buildShield(shield: ShieldRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeShield(request: shield,
-                                                        signingKey: signingKey,
-                                                        creationTimeMs: creationTimeMs)
-    }
-
-    public func buildUnshield(unshield: UnshieldRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeUnshield(request: unshield,
-                                                          keypair: keypair,
-                                                          creationTimeMs: creationTimeMs)
-    }
-
-    public func buildUnshield(unshield: UnshieldRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeUnshield(request: unshield,
-                                                          signingKey: signingKey,
-                                                          creationTimeMs: creationTimeMs)
-    }
-
-    public func buildZkTransfer(request: ZkTransferRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeZkTransfer(request: request,
-                                                            keypair: keypair,
-                                                            creationTimeMs: creationTimeMs)
-    }
-
-    public func buildZkTransfer(request: ZkTransferRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeZkTransfer(request: request,
-                                                            signingKey: signingKey,
-                                                            creationTimeMs: creationTimeMs)
     }
 
     /// Build a `ClaimTwitterFollowReward` instruction payload (Norito JSON) for SOC-2 viral incentives.
@@ -1195,8 +1350,21 @@ public final class IrohaSDK: @unchecked Sendable {
         try SocialInstructionBuilders.sendToTwitter(binding: binding, amount: amount)
     }
 
+    /// Build a `SendToTwitter` instruction from a validated lossless quantity value.
+    public func buildSendToTwitter(binding: SocialKeyedHash,
+                                   amount: KotodamaQuantity) throws -> NoritoJSON {
+        try SocialInstructionBuilders.sendToTwitter(binding: binding, amount: amount)
+    }
+
     /// Convenience overload to build a `SendToTwitter` payload from pepper id and digest.
     public func buildSendToTwitter(pepperId: String, digest: String, amount: String) throws -> NoritoJSON {
+        try SocialInstructionBuilders.sendToTwitter(pepperId: pepperId, digest: digest, amount: amount)
+    }
+
+    /// Convenience overload accepting a validated lossless quantity value.
+    public func buildSendToTwitter(pepperId: String,
+                                   digest: String,
+                                   amount: KotodamaQuantity) throws -> NoritoJSON {
         try SocialInstructionBuilders.sendToTwitter(pepperId: pepperId, digest: digest, amount: amount)
     }
 
@@ -1282,6 +1450,20 @@ public final class IrohaSDK: @unchecked Sendable {
                                                                  creationTimeMs: creationTimeMs)
     }
 
+    public func buildUpdatePlainConviction(request: UpdatePlainConvictionRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
+        let creationTimeMs = makeCreationTimeMs()
+        return try SwiftTransactionEncoder.encodeUpdatePlainConviction(request: request,
+                                                                       keypair: keypair,
+                                                                       creationTimeMs: creationTimeMs)
+    }
+
+    public func buildUpdatePlainConviction(request: UpdatePlainConvictionRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
+        let creationTimeMs = makeCreationTimeMs()
+        return try SwiftTransactionEncoder.encodeUpdatePlainConviction(request: request,
+                                                                       signingKey: signingKey,
+                                                                       creationTimeMs: creationTimeMs)
+    }
+
     public func buildCastZkBallot(request: CastZkBallotRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
         let creationTimeMs = makeCreationTimeMs()
         return try SwiftTransactionEncoder.encodeCastZkBallot(request: request,
@@ -1296,56 +1478,13 @@ public final class IrohaSDK: @unchecked Sendable {
                                                               creationTimeMs: creationTimeMs)
     }
 
-    public func buildEnactReferendum(request: EnactReferendumRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeEnactReferendum(request: request,
-                                                                 keypair: keypair,
-                                                                 creationTimeMs: creationTimeMs)
-    }
-
-    public func buildEnactReferendum(request: EnactReferendumRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeEnactReferendum(request: request,
-                                                                 signingKey: signingKey,
-                                                                 creationTimeMs: creationTimeMs)
-    }
-
-    public func buildFinalizeReferendum(request: FinalizeReferendumRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeFinalizeReferendum(request: request,
-                                                                    keypair: keypair,
-                                                                    creationTimeMs: creationTimeMs)
-    }
-
-    public func buildFinalizeReferendum(request: FinalizeReferendumRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodeFinalizeReferendum(request: request,
-                                                                    signingKey: signingKey,
-                                                                    creationTimeMs: creationTimeMs)
-    }
-
-    public func buildPersistCouncil(request: PersistCouncilRequest, keypair: Keypair) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodePersistCouncil(request: request,
-                                                                keypair: keypair,
-                                                                creationTimeMs: creationTimeMs)
-    }
-
-    public func buildPersistCouncil(request: PersistCouncilRequest, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let creationTimeMs = makeCreationTimeMs()
-        return try SwiftTransactionEncoder.encodePersistCouncil(request: request,
-                                                                signingKey: signingKey,
-                                                                creationTimeMs: creationTimeMs)
-    }
-
     /// Submit a pre-built signed transaction envelope to Torii.
     @discardableResult
     public func submit(envelope: SignedTransactionEnvelope, completion: @Sendable @escaping (Error?) -> Void) -> Task<Void, Never> {
         return Task {
             do {
-                _ = try await submitTransactionWithRetry(envelope: envelope,
-                                                         options: pipelineSubmitOptions,
-                                                         mode: pipelineEndpointMode)
+                _ = try await submitTransactionOnce(envelope: envelope,
+                                                     options: pipelineSubmitOptions)
                 guard !Task.isCancelled else { return }
                 completion(nil)
             } catch {
@@ -1357,9 +1496,8 @@ public final class IrohaSDK: @unchecked Sendable {
 
     @available(iOS 15.0, macOS 12.0, *)
     public func submit(envelope: SignedTransactionEnvelope) async throws {
-        _ = try await submitTransactionWithRetry(envelope: envelope,
-                                                 options: pipelineSubmitOptions,
-                                                 mode: pipelineEndpointMode)
+        _ = try await submitTransactionOnce(envelope: envelope,
+                                             options: pipelineSubmitOptions)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1372,8 +1510,7 @@ public final class IrohaSDK: @unchecked Sendable {
             do {
                 try await submit(envelope: envelope)
                 let status = try await awaitPipelineStatus(hashHex: envelope.hashHex,
-                                                           pollOptions: options,
-                                                           mode: pipelineEndpointMode)
+                                                           pollOptions: options)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     completion(.success(status))
@@ -1392,8 +1529,7 @@ public final class IrohaSDK: @unchecked Sendable {
                                pollOptions: PipelineStatusPollOptions? = nil) async throws -> ToriiPipelineTransactionStatus {
         try await submit(envelope: envelope)
         return try await awaitPipelineStatus(hashHex: envelope.hashHex,
-                                             pollOptions: pollOptions ?? pipelinePollOptions,
-                                             mode: pipelineEndpointMode)
+                                             pollOptions: pollOptions ?? pipelinePollOptions)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1405,8 +1541,7 @@ public final class IrohaSDK: @unchecked Sendable {
         return Task {
             do {
                 let status = try await awaitPipelineStatus(hashHex: hashHex,
-                                                           pollOptions: options,
-                                                           mode: pipelineEndpointMode)
+                                                           pollOptions: options)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     completion(.success(status))
@@ -1424,8 +1559,7 @@ public final class IrohaSDK: @unchecked Sendable {
     public func pollPipelineStatus(hashHex: String,
                                    pollOptions: PipelineStatusPollOptions? = nil) async throws -> ToriiPipelineTransactionStatus {
         try await awaitPipelineStatus(hashHex: hashHex,
-                                      pollOptions: pollOptions ?? pipelinePollOptions,
-                                      mode: pipelineEndpointMode)
+                                      pollOptions: pollOptions ?? pipelinePollOptions)
     }
 
     public func getPipelineRecovery(height: UInt64, completion: @Sendable @escaping (Result<ToriiPipelineRecovery?, Error>) -> Void) {
@@ -1442,6 +1576,22 @@ public final class IrohaSDK: @unchecked Sendable {
             throw Self.restUnavailableError()
         }
         return try await toriiRestClient.getPipelineRecovery(height: height)
+    }
+
+    public func getPipelinePreflight(completion: @Sendable @escaping (Result<ToriiPipelinePreflight, Error>) -> Void) {
+        guard let toriiRestClient else {
+            completion(.failure(Self.restUnavailableError()))
+            return
+        }
+        toriiRestClient.getPipelinePreflight(completion: completion)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    public func getPipelinePreflight() async throws -> ToriiPipelinePreflight {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.getPipelinePreflight()
     }
 
     public func getTimeNow(completion: @Sendable @escaping (Result<ToriiTimeSnapshot, Error>) -> Void) {
@@ -1492,52 +1642,55 @@ public final class IrohaSDK: @unchecked Sendable {
         return try await toriiRestClient.getMetrics(asText: asText)
     }
 
-    public func getNodeCapabilities(completion: @escaping (Result<ToriiNodeCapabilities, Error>) -> Void) {
+    public func getNodeCapabilities(canonicalAuth: ToriiCanonicalRequestAuth,
+                                    completion: @escaping (Result<ToriiNodeCapabilities, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getNodeCapabilities(completion: completion)
+        toriiRestClient.getNodeCapabilities(canonicalAuth: canonicalAuth, completion: completion)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getNodeCapabilities() async throws -> ToriiNodeCapabilities {
+    public func getNodeCapabilities(canonicalAuth: ToriiCanonicalRequestAuth) async throws -> ToriiNodeCapabilities {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getNodeCapabilities()
+        return try await toriiRestClient.getNodeCapabilities(canonicalAuth: canonicalAuth)
     }
 
-    public func getRuntimeMetrics(completion: @escaping (Result<ToriiRuntimeMetrics, Error>) -> Void) {
+    public func getRuntimeMetrics(canonicalAuth: ToriiCanonicalRequestAuth,
+                                  completion: @escaping (Result<ToriiRuntimeMetrics, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getRuntimeMetrics(completion: completion)
+        toriiRestClient.getRuntimeMetrics(canonicalAuth: canonicalAuth, completion: completion)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getRuntimeMetrics() async throws -> ToriiRuntimeMetrics {
+    public func getRuntimeMetrics(canonicalAuth: ToriiCanonicalRequestAuth) async throws -> ToriiRuntimeMetrics {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getRuntimeMetrics()
+        return try await toriiRestClient.getRuntimeMetrics(canonicalAuth: canonicalAuth)
     }
 
-    public func getRuntimeAbiActive(completion: @escaping (Result<ToriiRuntimeAbiActive, Error>) -> Void) {
+    public func getRuntimeAbiActive(canonicalAuth: ToriiCanonicalRequestAuth,
+                                    completion: @escaping (Result<ToriiRuntimeAbiActive, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getRuntimeAbiActive(completion: completion)
+        toriiRestClient.getRuntimeAbiActive(canonicalAuth: canonicalAuth, completion: completion)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getRuntimeAbiActive() async throws -> ToriiRuntimeAbiActive {
+    public func getRuntimeAbiActive(canonicalAuth: ToriiCanonicalRequestAuth) async throws -> ToriiRuntimeAbiActive {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getRuntimeAbiActive()
+        return try await toriiRestClient.getRuntimeAbiActive(canonicalAuth: canonicalAuth)
     }
 
     public func getRuntimeAbiHash(completion: @escaping (Result<ToriiRuntimeAbiHash, Error>) -> Void) {
@@ -1556,7 +1709,7 @@ public final class IrohaSDK: @unchecked Sendable {
         return try await toriiRestClient.getRuntimeAbiHash()
     }
 
-    public func listRuntimeUpgrades(completion: @escaping (Result<[ToriiRuntimeUpgradeListItem], Error>) -> Void) {
+    public func listRuntimeUpgrades(completion: @escaping (Result<ToriiRuntimeUpgradesSnapshot, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
@@ -1565,45 +1718,39 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func listRuntimeUpgrades() async throws -> [ToriiRuntimeUpgradeListItem] {
+    public func listRuntimeUpgrades() async throws -> ToriiRuntimeUpgradesSnapshot {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
         return try await toriiRestClient.listRuntimeUpgrades()
     }
 
-    public func proposeRuntimeUpgrade(manifest: ToriiRuntimeUpgradeManifest,
+    public func proposeRuntimeUpgrade(changeSet: ToriiRuntimeChangeSet,
+                                      provenance: [ToriiRuntimeChangeSetEndorsement] = [],
                                       completion: @escaping (Result<ToriiRuntimeUpgradeActionResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.proposeRuntimeUpgrade(manifest: manifest, completion: completion)
+        toriiRestClient.proposeRuntimeUpgrade(
+            changeSet: changeSet,
+            provenance: provenance,
+            completion: completion
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func proposeRuntimeUpgrade(manifest: ToriiRuntimeUpgradeManifest) async throws -> ToriiRuntimeUpgradeActionResponse {
+    public func proposeRuntimeUpgrade(
+        changeSet: ToriiRuntimeChangeSet,
+        provenance: [ToriiRuntimeChangeSetEndorsement] = []
+    ) async throws -> ToriiRuntimeUpgradeActionResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.proposeRuntimeUpgrade(manifest: manifest)
-    }
-
-    public func activateRuntimeUpgrade(idHex: String,
-                                       completion: @escaping (Result<ToriiRuntimeUpgradeActionResponse, Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.activateRuntimeUpgrade(idHex: idHex, completion: completion)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func activateRuntimeUpgrade(idHex: String) async throws -> ToriiRuntimeUpgradeActionResponse {
-        guard let toriiRestClient else {
-            throw Self.restUnavailableError()
-        }
-        return try await toriiRestClient.activateRuntimeUpgrade(idHex: idHex)
+        return try await toriiRestClient.proposeRuntimeUpgrade(
+            changeSet: changeSet,
+            provenance: provenance
+        )
     }
 
     public func cancelRuntimeUpgrade(idHex: String,
@@ -1645,88 +1792,111 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     public func submitGovernanceDeployContractProposal(_ request: ToriiGovernanceDeployContractProposalRequest,
+                                                       canonicalAuth: ToriiCanonicalRequestAuth,
                                                        completion: @escaping (Result<ToriiGovernanceProposalResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceDeployContractProposal(request, completion: completion)
+        toriiRestClient.submitGovernanceDeployContractProposal(
+            request, canonicalAuth: canonicalAuth, completion: completion
+        )
     }
 
     public func submitGovernancePlainBallot(_ request: ToriiGovernancePlainBallotRequest,
+                                            canonicalAuth: ToriiCanonicalRequestAuth,
                                             completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernancePlainBallot(request, completion: completion)
+        toriiRestClient.submitGovernancePlainBallot(
+            request,
+            canonicalAuth: canonicalAuth,
+            completion: completion
+        )
     }
 
-    public func submitGovernanceZkBallot(_ request: ToriiGovernanceZkBallotRequest,
-                                         completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
+    public func submitGovernanceZkBallotV1(_ request: ToriiGovernanceZkBallotV1Request,
+                                           canonicalAuth: ToriiCanonicalRequestAuth,
+                                           completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceZkBallot(request, completion: completion)
+        toriiRestClient.submitGovernanceZkBallotV1(
+            request,
+            canonicalAuth: canonicalAuth,
+            completion: completion
+        )
     }
 
-    public func finalizeGovernanceReferendum(_ request: ToriiGovernanceFinalizeRequest,
-                                             completion: @escaping (Result<ToriiGovernanceFinalizeResponse, Error>) -> Void) {
+    public func submitGovernanceZkBallotProofV1(_ request: ToriiGovernanceZkBallotProofRequest,
+                                                canonicalAuth: ToriiCanonicalRequestAuth,
+                                                completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.finalizeGovernanceReferendum(request, completion: completion)
-    }
-
-    public func enactGovernanceProposal(_ request: ToriiGovernanceEnactRequest,
-                                        completion: @escaping (Result<ToriiGovernanceEnactResponse, Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.enactGovernanceProposal(request, completion: completion)
+        toriiRestClient.submitGovernanceZkBallotProofV1(
+            request,
+            canonicalAuth: canonicalAuth,
+            completion: completion
+        )
     }
 
     public func getGovernanceProposal(idHex: String,
+                                      canonicalAuth: ToriiCanonicalRequestAuth,
                                       completion: @escaping (Result<ToriiGovernanceProposalGetResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getGovernanceProposal(idHex: idHex, completion: completion)
+        toriiRestClient.getGovernanceProposal(
+            idHex: idHex, canonicalAuth: canonicalAuth, completion: completion
+        )
     }
 
     public func getGovernanceLocks(referendumId: String,
+                                   canonicalAuth: ToriiCanonicalRequestAuth,
                                    completion: @escaping (Result<ToriiGovernanceLocksResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getGovernanceLocks(referendumId: referendumId, completion: completion)
+        toriiRestClient.getGovernanceLocks(
+            referendumId: referendumId, canonicalAuth: canonicalAuth,
+            completion: completion
+        )
     }
 
     public func getGovernanceReferendum(id: String,
+                                        canonicalAuth: ToriiCanonicalRequestAuth,
                                         completion: @escaping (Result<ToriiGovernanceReferendumResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getGovernanceReferendum(id: id, completion: completion)
+        toriiRestClient.getGovernanceReferendum(
+            id: id, canonicalAuth: canonicalAuth, completion: completion
+        )
     }
 
     public func getGovernanceTally(id: String,
+                                   canonicalAuth: ToriiCanonicalRequestAuth,
                                    completion: @escaping (Result<ToriiGovernanceTallyResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getGovernanceTally(id: id, completion: completion)
+        toriiRestClient.getGovernanceTally(
+            id: id, canonicalAuth: canonicalAuth, completion: completion
+        )
     }
 
     public func getGovernanceUnlockStats(height: UInt64? = nil,
                                          referendumId: String? = nil,
+                                         canonicalAuth: ToriiCanonicalRequestAuth,
                                          completion: @escaping (Result<ToriiGovernanceUnlockStatsResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
@@ -1734,166 +1904,131 @@ public final class IrohaSDK: @unchecked Sendable {
         }
         toriiRestClient.getGovernanceUnlockStats(height: height,
                                                  referendumId: referendumId,
+                                                 canonicalAuth: canonicalAuth,
                                                  completion: completion)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceDeployContractProposal(_ request: ToriiGovernanceDeployContractProposalRequest) async throws -> ToriiGovernanceProposalResponse {
+    public func submitGovernanceDeployContractProposal(
+        _ request: ToriiGovernanceDeployContractProposalRequest,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceProposalResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceDeployContractProposal(request)
+        return try await toriiRestClient.submitGovernanceDeployContractProposal(
+            request, canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernancePlainBallot(_ request: ToriiGovernancePlainBallotRequest) async throws -> ToriiGovernanceBallotResponse {
+    public func submitGovernancePlainBallot(
+        _ request: ToriiGovernancePlainBallotRequest,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernancePlainBallot(request)
+        return try await toriiRestClient.submitGovernancePlainBallot(
+            request,
+            canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceZkBallot(_ request: ToriiGovernanceZkBallotRequest) async throws -> ToriiGovernanceBallotResponse {
+    public func submitGovernanceZkBallotV1(
+        _ request: ToriiGovernanceZkBallotV1Request,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceZkBallot(request)
+        return try await toriiRestClient.submitGovernanceZkBallotV1(
+            request,
+            canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func finalizeGovernanceReferendum(_ request: ToriiGovernanceFinalizeRequest) async throws -> ToriiGovernanceFinalizeResponse {
+    public func submitGovernanceZkBallotProofV1(
+        _ request: ToriiGovernanceZkBallotProofRequest,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.finalizeGovernanceReferendum(request)
+        return try await toriiRestClient.submitGovernanceZkBallotProofV1(
+            request,
+            canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func enactGovernanceProposal(_ request: ToriiGovernanceEnactRequest) async throws -> ToriiGovernanceEnactResponse {
+    public func getGovernanceProposal(
+        idHex: String, canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceProposalGetResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.enactGovernanceProposal(request)
+        return try await toriiRestClient.getGovernanceProposal(
+            idHex: idHex, canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getGovernanceProposal(idHex: String) async throws -> ToriiGovernanceProposalGetResponse {
+    public func getGovernanceLocks(
+        referendumId: String, canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceLocksResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getGovernanceProposal(idHex: idHex)
+        return try await toriiRestClient.getGovernanceLocks(
+            referendumId: referendumId, canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getGovernanceLocks(referendumId: String) async throws -> ToriiGovernanceLocksResponse {
+    public func getGovernanceReferendum(
+        id: String, canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceReferendumResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getGovernanceLocks(referendumId: referendumId)
+        return try await toriiRestClient.getGovernanceReferendum(
+            id: id, canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getGovernanceReferendum(id: String) async throws -> ToriiGovernanceReferendumResponse {
+    public func getGovernanceTally(
+        id: String, canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiGovernanceTallyResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getGovernanceReferendum(id: id)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func getGovernanceTally(id: String) async throws -> ToriiGovernanceTallyResponse {
-        guard let toriiRestClient else {
-            throw Self.restUnavailableError()
-        }
-        return try await toriiRestClient.getGovernanceTally(id: id)
+        return try await toriiRestClient.getGovernanceTally(
+            id: id, canonicalAuth: canonicalAuth
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
     public func getGovernanceUnlockStats(height: UInt64? = nil,
-                                         referendumId: String? = nil) async throws -> ToriiGovernanceUnlockStatsResponse {
+                                         referendumId: String? = nil,
+                                         canonicalAuth: ToriiCanonicalRequestAuth) async throws -> ToriiGovernanceUnlockStatsResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getGovernanceUnlockStats(height: height, referendumId: referendumId)
+        return try await toriiRestClient.getGovernanceUnlockStats(
+            height: height, referendumId: referendumId,
+            canonicalAuth: canonicalAuth
+        )
     }
 
-    private func submitTransactionWithRetry(envelope: SignedTransactionEnvelope,
-                                            options: PipelineSubmitOptions,
-                                            mode: PipelineEndpointMode,
-                                            skipQueueFlush: Bool = false) async throws -> ToriiSubmitTransactionResponse? {
-        if !skipQueueFlush {
-            try await flushPendingTransactionsIfNeeded(mode: mode)
-        }
-
+    private func submitTransactionOnce(envelope: SignedTransactionEnvelope,
+                                       options: PipelineSubmitOptions) async throws -> ToriiSubmitTransactionResponse? {
         let idempotencyKey = options.idempotencyKeyFactory?(envelope)
-        var attempt = 0
-        var delay = options.initialBackoffSeconds
-        while true {
-            do {
-                return try await toriiClient.submitTransaction(data: envelope.norito,
-                                                               mode: mode,
-                                                               idempotencyKey: idempotencyKey)
-            } catch let cancellation as CancellationError {
-                throw cancellation
-            } catch let error as ToriiClientError {
-                let retryable = isRetryable(error: error, options: options)
-                if attempt < options.maxRetries && retryable {
-                    attempt += 1
-                } else {
-                    if retryable {
-                        try enqueuePendingTransaction(envelope)
-                    }
-                    throw error
-                }
-            } catch {
-                if attempt < options.maxRetries {
-                    attempt += 1
-                } else {
-                    try enqueuePendingTransaction(envelope)
-                    throw error
-                }
-            }
-
-            if delay > 0 {
-                let nanosDouble = delay * 1_000_000_000
-                let clamped = min(max(nanosDouble, 0), Double(UInt64.max))
-                try await Task.sleep(nanoseconds: UInt64(clamped))
-            } else {
-                await Task.yield()
-            }
-            delay *= options.backoffMultiplier
-        }
-    }
-
-    private func enqueuePendingTransaction(_ envelope: SignedTransactionEnvelope) throws {
-        guard let queue = pendingTransactionQueue else { return }
-        try queue.enqueue(envelope)
-    }
-
-    private func requeueRecords(_ records: ArraySlice<PendingTransactionRecord>) throws {
-        guard let queue = pendingTransactionQueue else { return }
-        for record in records {
-            try queue.enqueue(record)
-        }
-    }
-
-    private func flushPendingTransactionsIfNeeded(mode: PipelineEndpointMode) async throws {
-        guard let queue = pendingTransactionQueue else { return }
-        let pending = try queue.drain()
-        guard !pending.isEmpty else { return }
-        for index in pending.indices {
-            let record = pending[index]
-            do {
-                _ = try await submitTransactionWithRetry(envelope: record.envelope,
-                                                         options: pipelineSubmitOptions,
-                                                         mode: mode,
-                                                         skipQueueFlush: true)
-            } catch {
-                try requeueRecords(pending[index...])
-                throw error
-            }
-        }
+        return try await toriiClient.submitTransaction(data: envelope.norito,
+                                                       idempotencyKey: idempotencyKey)
     }
 
     public func submit(mint request: MintRequest, keypair: Keypair, completion: @Sendable @escaping (Error?) -> Void) throws {
@@ -1929,39 +2064,6 @@ public final class IrohaSDK: @unchecked Sendable {
     @available(iOS 15.0, macOS 12.0, *)
     public func submit(burn request: BurnRequest, keypair: Keypair) async throws {
         let envelope = try buildBurn(burn: request, keypair: keypair)
-        try await submit(envelope: envelope)
-    }
-
-    public func submit(shield request: ShieldRequest, keypair: Keypair, completion: @Sendable @escaping (Error?) -> Void) throws {
-        let envelope = try buildShield(shield: request, keypair: keypair)
-        submit(envelope: envelope, completion: completion)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func submit(shield request: ShieldRequest, keypair: Keypair) async throws {
-        let envelope = try buildShield(shield: request, keypair: keypair)
-        try await submit(envelope: envelope)
-    }
-
-    public func submit(unshield request: UnshieldRequest, keypair: Keypair, completion: @Sendable @escaping (Error?) -> Void) throws {
-        let envelope = try buildUnshield(unshield: request, keypair: keypair)
-        submit(envelope: envelope, completion: completion)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func submit(unshield request: UnshieldRequest, keypair: Keypair) async throws {
-        let envelope = try buildUnshield(unshield: request, keypair: keypair)
-        try await submit(envelope: envelope)
-    }
-
-    public func submit(zkTransfer request: ZkTransferRequest, keypair: Keypair, completion: @Sendable @escaping (Error?) -> Void) throws {
-        let envelope = try buildZkTransfer(request: request, keypair: keypair)
-        submit(envelope: envelope, completion: completion)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func submit(zkTransfer request: ZkTransferRequest, keypair: Keypair) async throws {
-        let envelope = try buildZkTransfer(request: request, keypair: keypair)
         try await submit(envelope: envelope)
     }
 
@@ -2073,84 +2175,6 @@ public final class IrohaSDK: @unchecked Sendable {
 
     @available(iOS 15.0, macOS 12.0, *)
     @discardableResult
-    public func submitAndWait(shield request: ShieldRequest,
-                                  keypair: Keypair,
-                                  pollOptions: PipelineStatusPollOptions? = nil,
-                                  completion: @Sendable @escaping (Result<ToriiPipelineTransactionStatus, Error>) -> Void) -> Task<Void, Never> {
-        do {
-            let envelope = try buildShield(shield: request, keypair: keypair)
-            return submitAndWait(envelope: envelope, pollOptions: pollOptions, completion: completion)
-        } catch {
-            return Task {
-                await MainActor.run {
-                    completion(.failure(error))
-                }
-            }
-        }
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func submitAndWait(shield request: ShieldRequest,
-                               keypair: Keypair,
-                               pollOptions: PipelineStatusPollOptions? = nil) async throws -> ToriiPipelineTransactionStatus {
-        let envelope = try buildShield(shield: request, keypair: keypair)
-        return try await submitAndWait(envelope: envelope, pollOptions: pollOptions)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    @discardableResult
-    public func submitAndWait(unshield request: UnshieldRequest,
-                                   keypair: Keypair,
-                                   pollOptions: PipelineStatusPollOptions? = nil,
-                                   completion: @Sendable @escaping (Result<ToriiPipelineTransactionStatus, Error>) -> Void) -> Task<Void, Never> {
-        do {
-            let envelope = try buildUnshield(unshield: request, keypair: keypair)
-            return submitAndWait(envelope: envelope, pollOptions: pollOptions, completion: completion)
-        } catch {
-            return Task {
-                await MainActor.run {
-                    completion(.failure(error))
-                }
-            }
-        }
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func submitAndWait(unshield request: UnshieldRequest,
-                               keypair: Keypair,
-                               pollOptions: PipelineStatusPollOptions? = nil) async throws -> ToriiPipelineTransactionStatus {
-        let envelope = try buildUnshield(unshield: request, keypair: keypair)
-        return try await submitAndWait(envelope: envelope, pollOptions: pollOptions)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    @discardableResult
-    public func submitAndWait(zkTransfer request: ZkTransferRequest,
-                                   keypair: Keypair,
-                                   pollOptions: PipelineStatusPollOptions? = nil,
-                                   completion: @Sendable @escaping (Result<ToriiPipelineTransactionStatus, Error>) -> Void) -> Task<Void, Never> {
-        do {
-            let envelope = try buildZkTransfer(request: request, keypair: keypair)
-            return submitAndWait(envelope: envelope, pollOptions: pollOptions, completion: completion)
-        } catch {
-            return Task {
-                await MainActor.run {
-                    completion(.failure(error))
-                }
-            }
-        }
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func submitAndWait(zkTransfer request: ZkTransferRequest,
-                               keypair: Keypair,
-                               pollOptions: PipelineStatusPollOptions? = nil) async throws -> ToriiPipelineTransactionStatus {
-        let envelope = try buildZkTransfer(request: request, keypair: keypair)
-        return try await submitAndWait(envelope: envelope, pollOptions: pollOptions)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    @discardableResult
     public func submitAndWait(multisigRegister request: MultisigRegisterRequest,
                                    keypair: Keypair,
                                    pollOptions: PipelineStatusPollOptions? = nil,
@@ -2205,38 +2229,6 @@ public final class IrohaSDK: @unchecked Sendable {
         NoritoNativeBridge.shared.decodeSignedTransaction(envelope.norito)
     }
 
-    public func getAssets(accountId: String,
-                          limit: Int = 100,
-                          asset: String? = nil,
-                          scope: String? = nil,
-                          completion: @Sendable @escaping (Result<[ToriiAssetBalance], Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.getAssets(accountId: accountId, limit: limit, asset: asset, scope: scope, completion: completion)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func getExplorerInstructions(params: ToriiExplorerInstructionsParams? = nil,
-                                         completion: @Sendable @escaping (Result<ToriiExplorerInstructionsPage, Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.getExplorerInstructions(params: params, completion: completion)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    public func getExplorerTransactions(params: ToriiExplorerTransactionsParams? = nil,
-                                         completion: @Sendable @escaping (Result<ToriiExplorerTransactionsPage, Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.getExplorerTransactions(params: params, completion: completion)
-    }
-
     @available(iOS 15.0, macOS 12.0, *)
     public func getExplorerTransactionDetail(hashHex: String,
                                               completion: @Sendable @escaping (Result<ToriiExplorerTransactionDetail, Error>) -> Void) {
@@ -2262,7 +2254,7 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getExplorerTransfers(params: ToriiExplorerInstructionsParams? = nil,
+    public func getExplorerTransfers(query: ToriiListQuery = ToriiListQuery(),
                                      matchingAccount accountId: String? = nil,
                                      assetDefinitionId: String? = nil,
                                      completion: @Sendable @escaping (Result<[ToriiExplorerTransferRecord], Error>) -> Void) {
@@ -2270,14 +2262,14 @@ public final class IrohaSDK: @unchecked Sendable {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getExplorerTransfers(params: params,
+        toriiRestClient.getExplorerTransfers(query: query,
                                              matchingAccount: accountId,
                                              assetDefinitionId: assetDefinitionId,
                                              completion: completion)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func getExplorerTransferSummaries(params: ToriiExplorerInstructionsParams? = nil,
+    public func getExplorerTransferSummaries(query: ToriiListQuery = ToriiListQuery(),
                                              matchingAccount accountId: String? = nil,
                                              assetDefinitionId: String? = nil,
                                              relativeTo relativeAccountId: String? = nil,
@@ -2286,7 +2278,7 @@ public final class IrohaSDK: @unchecked Sendable {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.getExplorerTransferSummaries(params: params,
+        toriiRestClient.getExplorerTransferSummaries(query: query,
                                                      matchingAccount: accountId,
                                                      assetDefinitionId: assetDefinitionId,
                                                      relativeTo: relativeAccountId,
@@ -2331,8 +2323,8 @@ public final class IrohaSDK: @unchecked Sendable {
 
     @available(iOS 15.0, macOS 12.0, *)
     public func getAccountTransferHistory(accountId: String,
-                                          page: UInt64? = nil,
-                                          perPage: UInt64? = nil,
+                                          cursor: String? = nil,
+                                          limit: UInt32? = nil,
                                           assetDefinitionId: String? = nil,
                                           completion: @Sendable @escaping (Result<[ToriiExplorerTransferSummary], Error>) -> Void) {
         guard let toriiRestClient else {
@@ -2340,16 +2332,16 @@ public final class IrohaSDK: @unchecked Sendable {
             return
         }
         toriiRestClient.getAccountTransferHistory(accountId: accountId,
-                                                  page: page,
-                                                  perPage: perPage,
+                                                  cursor: cursor,
+                                                  limit: limit,
                                                   assetDefinitionId: assetDefinitionId,
                                                   completion: completion)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
     public func getTransactionHistory(accountId: String,
-                                      page: UInt64? = nil,
-                                      perPage: UInt64? = nil,
+                                      cursor: String? = nil,
+                                      limit: UInt32? = nil,
                                       assetDefinitionId: String? = nil,
                                       completion: @Sendable @escaping (Result<[ToriiExplorerTransferSummary], Error>) -> Void) {
         guard let toriiRestClient else {
@@ -2357,8 +2349,8 @@ public final class IrohaSDK: @unchecked Sendable {
             return
         }
         toriiRestClient.getTransactionHistory(accountId: accountId,
-                                              page: page,
-                                              perPage: perPage,
+                                              cursor: cursor,
+                                              limit: limit,
                                               assetDefinitionId: assetDefinitionId,
                                               completion: completion)
     }
@@ -2369,7 +2361,6 @@ public final class IrohaSDK: @unchecked Sendable {
             return
         }
         toriiRestClient.getTransactionStatus(hashHex: hashHex,
-                                             mode: pipelineEndpointMode,
                                              completion: completion)
     }
 
@@ -2392,35 +2383,40 @@ public final class IrohaSDK: @unchecked Sendable {
 
     @available(iOS 15.0, macOS 12.0, *)
     private func awaitPipelineStatus(hashHex: String,
-                                     pollOptions: PipelineStatusPollOptions,
-                                     mode: PipelineEndpointMode) async throws -> ToriiPipelineTransactionStatus {
+                                     pollOptions: PipelineStatusPollOptions) async throws -> ToriiPipelineTransactionStatus {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
         return try await waitForPipelineStatus(hashHex: hashHex,
                                                options: pollOptions,
-                                               statusClient: toriiRestClient,
-                                               mode: mode)
+                                               statusClient: toriiRestClient)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
     private func waitForPipelineStatus(hashHex: String,
                                        options: PipelineStatusPollOptions,
-                                       statusClient: ToriiClient,
-                                       mode: PipelineEndpointMode) async throws -> ToriiPipelineTransactionStatus {
+                                       statusClient: ToriiClient) async throws -> ToriiPipelineTransactionStatus {
+        try options.validate()
+        let expectedHash = try ToriiRequestValidation.exactTransactionHashHex(
+            hashHex,
+            field: "hashHex"
+        )
         var attempts = 0
         let deadline = options.timeout > 0 ? Date().addingTimeInterval(options.timeout) : nil
         while true {
             try Task.checkCancellation()
             attempts += 1
-            if let status = try await statusClient.getTransactionStatus(hashHex: hashHex,
-                                                                         mode: mode) {
-                let kind = status.content.status.kind
-                if options.successStatuses.contains(kind) {
+            if let status = try await statusClient.getTransactionStatus(hashHex: expectedHash) {
+                switch try statusClient.classifyAuthoritativePipelineStatus(
+                    status,
+                    expectedHash: expectedHash
+                ) {
+                case .applied:
                     return status
-                }
-                if options.failureStatuses.contains(kind) {
+                case .failed(let kind):
                     throw PipelineStatusError.failure(hash: hashHex, status: kind, payload: status)
+                case .pending:
+                    break
                 }
             }
             if let maxAttempts = options.maxAttempts, attempts >= maxAttempts {
@@ -2429,27 +2425,17 @@ public final class IrohaSDK: @unchecked Sendable {
             if let deadline, Date() >= deadline {
                 throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
             }
-            let interval = max(options.pollInterval, 0)
+            let interval = options.pollInterval
             if interval > 0 {
-                let nanosDouble = interval * 1_000_000_000
-                let clamped = min(max(nanosDouble, 0), Double(UInt64.max))
-                try await Task.sleep(nanoseconds: UInt64(clamped))
+                try await Task.sleep(
+                    nanoseconds: StrictJSONNumber.saturatingNanoseconds(from: interval)
+                )
             } else {
                 await Task.yield()
             }
         }
     }
 
-    private func isRetryable(error: ToriiClientError, options: PipelineSubmitOptions) -> Bool {
-        switch error {
-        case .transport:
-            return true
-        case let .httpStatus(code, _, _):
-            return options.retryableStatusCodes.contains(code)
-        default:
-            return false
-        }
-    }
 }
 
 // MARK: - Experimental encoder helpers
@@ -2476,19 +2462,124 @@ extension IrohaSDK {
 
 @available(iOS 15.0, macOS 12.0, *)
 public extension IrohaSDK {
-    func getAssets(accountId: String,
-                   limit: Int = 100,
-                   asset: String? = nil,
-                   scope: String? = nil) async throws -> [ToriiAssetBalance] {
+    func prepareDetachedAssetTransfer(
+        _ request: ToriiAssetTransferRequest
+    ) async throws -> ToriiAssetTransferDraft {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getAssets(accountId: accountId, limit: limit, asset: asset, scope: scope)
+        return try await toriiRestClient.prepareDetachedAssetTransfer(request)
+    }
+
+    func finalizeDetachedAssetTransfer(
+        _ draft: ToriiAssetTransferDraft,
+        publicKeyHex: String,
+        signatureBase64: String
+    ) throws -> ToriiDetachedAssetTransferSubmissionEvidence {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try toriiRestClient.finalizeDetachedAssetTransfer(
+            draft,
+            publicKeyHex: publicKeyHex,
+            signatureBase64: signatureBase64
+        )
+    }
+
+    func finalizeDetachedAssetTransfer(
+        _ draft: ToriiAssetTransferDraft,
+        signingKey: SigningKey
+    ) throws -> ToriiDetachedAssetTransferSubmissionEvidence {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try toriiRestClient.finalizeDetachedAssetTransfer(
+            draft,
+            signingKey: signingKey
+        )
+    }
+
+    func submitFinalizedDetachedAssetTransfer(
+        _ evidence: ToriiDetachedAssetTransferSubmissionEvidence
+    ) async throws -> ToriiAssetTransferResponse {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.submitFinalizedDetachedAssetTransfer(evidence)
+    }
+
+    func reconcileDetachedAssetTransferSubmission(
+        _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
+        pollOptions: PipelineStatusPollOptions? = nil
+    ) async throws -> ToriiPipelineTransactionStatus {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.reconcileDetachedAssetTransferSubmission(
+            evidence,
+            pollOptions: pollOptions ?? pipelinePollOptions
+        )
+    }
+
+    func recoverDetachedAssetTransferSubmission(
+        _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
+        pollOptions: PipelineStatusPollOptions? = nil
+    ) async throws -> ToriiPipelineTransactionStatus {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.recoverDetachedAssetTransferSubmission(
+            evidence,
+            pollOptions: pollOptions ?? pipelinePollOptions
+        )
+    }
+
+    func submitDetachedAssetTransfer(
+        _ draft: ToriiAssetTransferDraft,
+        publicKeyHex: String,
+        signatureBase64: String
+    ) async throws -> ToriiAssetTransferResponse {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.submitDetachedAssetTransfer(
+            draft,
+            publicKeyHex: publicKeyHex,
+            signatureBase64: signatureBase64
+        )
+    }
+
+    func submitDetachedAssetTransfer(
+        _ draft: ToriiAssetTransferDraft,
+        signingKey: SigningKey
+    ) async throws -> ToriiAssetTransferResponse {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.submitDetachedAssetTransfer(
+            draft,
+            signingKey: signingKey
+        )
+    }
+
+    func waitForDetachedAssetTransferFinality(
+        _ draft: ToriiAssetTransferDraft,
+        submittedResponse: ToriiAssetTransferResponse,
+        pollOptions: PipelineStatusPollOptions? = nil
+    ) async throws -> ToriiPipelineTransactionStatus {
+        guard let toriiRestClient else {
+            throw Self.restUnavailableError()
+        }
+        return try await toriiRestClient.waitForDetachedAssetTransferFinality(
+            draft,
+            submittedResponse: submittedResponse,
+            pollOptions: pollOptions ?? pipelinePollOptions
+        )
     }
 
     func iterateAccountTransferHistory(accountId: String,
-                                       page: UInt64? = nil,
-                                       perPage: UInt64? = nil,
+                                       cursor: String? = nil,
+                                       limit: UInt32? = nil,
                                        assetDefinitionId: String? = nil,
                                        maxItems: UInt64? = nil) -> AsyncThrowingStream<ToriiExplorerTransferSummary, Error> {
         guard let toriiRestClient else {
@@ -2497,8 +2588,8 @@ public extension IrohaSDK {
             }
         }
         return toriiRestClient.iterateAccountTransferHistory(accountId: accountId,
-                                                             page: page,
-                                                             perPage: perPage,
+                                                             cursor: cursor,
+                                                             limit: limit,
                                                              assetDefinitionId: assetDefinitionId,
                                                              maxItems: maxItems)
     }
@@ -2550,8 +2641,8 @@ public extension IrohaSDK {
     }
 
     func streamAccountTransferHistory(accountId: String,
-                                      page: UInt64? = nil,
-                                      perPage: UInt64? = nil,
+                                      cursor: String? = nil,
+                                      limit: UInt32? = nil,
                                       assetDefinitionId: String? = nil,
                                       lastEventId: String? = nil,
                                       maxItems: UInt64? = nil,
@@ -2562,8 +2653,8 @@ public extension IrohaSDK {
             }
         }
         return toriiRestClient.streamAccountTransferHistory(accountId: accountId,
-                                                            page: page,
-                                                            perPage: perPage,
+                                                            cursor: cursor,
+                                                            limit: limit,
                                                             assetDefinitionId: assetDefinitionId,
                                                             lastEventId: lastEventId,
                                                             maxItems: maxItems,
@@ -2591,20 +2682,6 @@ public extension IrohaSDK {
                                                                   dedupeLimit: dedupeLimit)
     }
 
-    func getExplorerInstructions(params: ToriiExplorerInstructionsParams? = nil) async throws -> ToriiExplorerInstructionsPage {
-        guard let toriiRestClient else {
-            throw Self.restUnavailableError()
-        }
-        return try await toriiRestClient.getExplorerInstructions(params: params)
-    }
-
-    func getExplorerTransactions(params: ToriiExplorerTransactionsParams? = nil) async throws -> ToriiExplorerTransactionsPage {
-        guard let toriiRestClient else {
-            throw Self.restUnavailableError()
-        }
-        return try await toriiRestClient.getExplorerTransactions(params: params)
-    }
-
     func getExplorerTransactionDetail(hashHex: String) async throws -> ToriiExplorerTransactionDetail {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
@@ -2621,25 +2698,25 @@ public extension IrohaSDK {
                                                                       index: index)
     }
 
-    func getExplorerTransfers(params: ToriiExplorerInstructionsParams? = nil,
+    func getExplorerTransfers(query: ToriiListQuery = ToriiListQuery(),
                               matchingAccount accountId: String? = nil,
                               assetDefinitionId: String? = nil) async throws -> [ToriiExplorerTransferRecord] {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getExplorerTransfers(params: params,
+        return try await toriiRestClient.getExplorerTransfers(query: query,
                                                               matchingAccount: accountId,
                                                               assetDefinitionId: assetDefinitionId)
     }
 
-    func getExplorerTransferSummaries(params: ToriiExplorerInstructionsParams? = nil,
+    func getExplorerTransferSummaries(query: ToriiListQuery = ToriiListQuery(),
                                       matchingAccount accountId: String? = nil,
                                       assetDefinitionId: String? = nil,
                                       relativeTo relativeAccountId: String? = nil) async throws -> [ToriiExplorerTransferSummary] {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.getExplorerTransferSummaries(params: params,
+        return try await toriiRestClient.getExplorerTransferSummaries(query: query,
                                                                       matchingAccount: accountId,
                                                                       assetDefinitionId: assetDefinitionId,
                                                                       relativeTo: relativeAccountId)
@@ -2674,28 +2751,28 @@ public extension IrohaSDK {
     }
 
     func getAccountTransferHistory(accountId: String,
-                                   page: UInt64? = nil,
-                                   perPage: UInt64? = nil,
+                                   cursor: String? = nil,
+                                   limit: UInt32? = nil,
                                    assetDefinitionId: String? = nil) async throws -> [ToriiExplorerTransferSummary] {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
         return try await toriiRestClient.getAccountTransferHistory(accountId: accountId,
-                                                                   page: page,
-                                                                   perPage: perPage,
+                                                                   cursor: cursor,
+                                                                   limit: limit,
                                                                    assetDefinitionId: assetDefinitionId)
     }
 
     func getTransactionHistory(accountId: String,
-                               page: UInt64? = nil,
-                               perPage: UInt64? = nil,
+                               cursor: String? = nil,
+                               limit: UInt32? = nil,
                                assetDefinitionId: String? = nil) async throws -> [ToriiExplorerTransferSummary] {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
         return try await toriiRestClient.getTransactionHistory(accountId: accountId,
-                                                               page: page,
-                                                               perPage: perPage,
+                                                               cursor: cursor,
+                                                               limit: limit,
                                                                assetDefinitionId: assetDefinitionId)
     }
 

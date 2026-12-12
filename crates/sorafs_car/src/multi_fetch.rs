@@ -1,48 +1,44 @@
 //! Multi-source chunk retrieval for SoraFS payloads.
 //!
-//! The orchestrator defined in this module schedules chunk downloads across a
-//! pool of providers, verifies returned data, and emits a consolidated result
-//! that higher layers can stream into a CAR writer or on-disk store. It is
-//! transport-agnostic: callers provide an async fetcher that knows how to talk
-//! to their networking stack or storage adapters, while the scheduler handles
+//! The orchestrator defined in this module schedules chunk downloads across a pool of providers,
+//! verifies returned data, and emits a consolidated result that higher layers can stream into a CAR
+//! writer or on-disk store. It is transport-agnostic: callers provide an async fetcher that knows
+//! how to talk to their networking stack or storage adapters, while the scheduler handles
 //! determinism, retry policy, and basic fairness.
-
+use crate::{CarBuildPlan, CarPlanError, ChunkFetchSpec};
+use futures::{Future, FutureExt, StreamExt, stream::FuturesUnordered};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fmt,
     num::{NonZeroU32, NonZeroUsize},
     sync::Arc,
-    time::Instant,
+    time::Duration,
 };
+mod runtime;
+use runtime::{ProviderRateWindow, classify_provider_error};
 
-use futures::{Future, FutureExt, StreamExt, stream::FuturesUnordered};
-
-use crate::{CarBuildPlan, ChunkFetchSpec};
-
+/// Maximum retained payload for the eager convenience API. Larger objects require a sink.
+pub const MAX_EAGER_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// Identifier used to reference providers that can serve SoraFS chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProviderId(String);
-
 impl ProviderId {
     /// Creates a new provider identifier.
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
-
     /// Returns the identifier as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-
 impl fmt::Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
-
 /// Static configuration for a provider participating in multi-source fetch.
 #[derive(Debug, Clone)]
 pub struct FetchProvider {
@@ -51,7 +47,6 @@ pub struct FetchProvider {
     weight: NonZeroU32,
     metadata: Option<ProviderMetadata>,
 }
-
 impl FetchProvider {
     /// Creates a provider with the supplied identifier and default limits.
     ///
@@ -61,58 +56,50 @@ impl FetchProvider {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: ProviderId::new(id),
-            max_concurrent_chunks: NonZeroUsize::new(2).expect("constant non-zero"),
-            weight: NonZeroU32::new(1).expect("constant non-zero"),
+            max_concurrent_chunks: NonZeroUsize::MIN.saturating_add(1),
+            weight: NonZeroU32::MIN,
             metadata: None,
         }
     }
-
     /// Updates the maximum number of concurrent chunk requests permitted.
     #[must_use]
     pub fn with_max_concurrent_chunks(mut self, value: NonZeroUsize) -> Self {
         self.max_concurrent_chunks = value;
         self
     }
-
     /// Updates the provider weight used by the round-robin scheduler.
     #[must_use]
     pub fn with_weight(mut self, weight: NonZeroU32) -> Self {
         self.weight = weight;
         self
     }
-
     /// Attaches provider metadata (e.g., capabilities, stakes) if available.
     #[must_use]
     pub fn with_metadata(mut self, metadata: ProviderMetadata) -> Self {
         self.metadata = Some(metadata);
         self
     }
-
     /// Returns the provider identifier.
     #[must_use]
     pub fn id(&self) -> &ProviderId {
         &self.id
     }
-
     /// Returns the maximum number of in-flight chunk requests permitted.
     #[must_use]
     pub fn max_concurrent_chunks(&self) -> usize {
         self.max_concurrent_chunks.get()
     }
-
     /// Returns the provider scheduling weight.
     #[must_use]
     pub fn weight(&self) -> NonZeroU32 {
         self.weight
     }
-
     /// Returns optional metadata describing this provider.
     #[must_use]
     pub fn metadata(&self) -> Option<&ProviderMetadata> {
         self.metadata.as_ref()
     }
 }
-
 /// Supplemental metadata sourced from provider advertisements.
 #[derive(Debug, Clone)]
 pub struct ProviderMetadata {
@@ -122,6 +109,8 @@ pub struct ProviderMetadata {
     pub availability: Option<String>,
     pub stake_amount: Option<String>,
     pub max_streams: Option<u16>,
+    /// Signed per-token request quota; consumed before dispatch, including failed requests.
+    pub requests_per_minute: Option<u32>,
     pub refresh_deadline: Option<u64>,
     pub expires_at: Option<u64>,
     pub ttl_secs: Option<u64>,
@@ -135,7 +124,6 @@ pub struct ProviderMetadata {
     /// Optional admin endpoint exposing privacy telemetry.
     pub privacy_events_url: Option<String>,
 }
-
 impl ProviderMetadata {
     #[must_use]
     pub fn new() -> Self {
@@ -146,6 +134,7 @@ impl ProviderMetadata {
             availability: None,
             stake_amount: None,
             max_streams: None,
+            requests_per_minute: None,
             refresh_deadline: None,
             expires_at: None,
             ttl_secs: None,
@@ -160,13 +149,11 @@ impl ProviderMetadata {
         }
     }
 }
-
 impl Default for ProviderMetadata {
     fn default() -> Self {
         Self::new()
     }
 }
-
 /// Range-capability metadata decoded from provider adverts.
 #[derive(Debug, Clone)]
 pub struct RangeCapability {
@@ -176,7 +163,6 @@ pub struct RangeCapability {
     pub requires_alignment: bool,
     pub supports_merkle_proof: bool,
 }
-
 /// Stream budget advertised by providers.
 #[derive(Debug, Clone)]
 pub struct StreamBudget {
@@ -184,7 +170,6 @@ pub struct StreamBudget {
     pub max_bytes_per_sec: u64,
     pub burst_bytes: Option<u64>,
 }
-
 /// Transport hint advertised by providers for ranged fetch.
 #[derive(Debug, Clone)]
 pub struct TransportHint {
@@ -192,7 +177,6 @@ pub struct TransportHint {
     pub protocol_id: u8,
     pub priority: u8,
 }
-
 /// Normalised transport protocols understood by the fetcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportProtocolKind {
@@ -207,40 +191,25 @@ pub enum TransportProtocolKind {
     /// Transport protocol is unknown to the orchestrator.
     Unknown,
 }
-
 impl TransportProtocolKind {
-    #[allow(clippy::match_same_arms)]
-    fn from_hint(hint: &TransportHint) -> Self {
+    /// Classify a hint by its advertised `protocol_id`; the `protocol` label is display-only.
+    const fn from_hint(hint: &TransportHint) -> Self {
         match hint.protocol_id {
-            1 => return Self::ToriiHttpRange,
-            2 => return Self::QuicStream,
-            3 => return Self::SoraNetRelay,
-            255 => return Self::VendorReserved,
-            _ => {}
-        }
-
-        let label = hint.protocol.trim().to_ascii_lowercase();
-        match label.as_str() {
-            "torii" | "torii_http_range" | "torii-http-range" | "toriihttp" | "torii-range" => {
-                Self::ToriiHttpRange
-            }
-            "quic" | "quic_stream" | "quic-stream" | "quicstream" | "quic-streaming"
-            | "quicstreaming" => Self::QuicStream,
-            "soranet" | "soranet_relay" | "soranet-relay" | "soranetrelay" => Self::SoraNetRelay,
-            "vendor" | "vendor_reserved" | "vendor-reserved" => Self::VendorReserved,
+            1 => Self::ToriiHttpRange,
+            2 => Self::QuicStream,
+            3 => Self::SoraNetRelay,
+            255 => Self::VendorReserved,
             _ => Self::Unknown,
         }
     }
 }
-
 impl TransportHint {
-    /// Returns the normalised transport protocol advertised by this hint.
+    /// Returns the transport protocol advertised by this hint's `protocol_id`.
     #[must_use]
     pub fn protocol_kind(&self) -> TransportProtocolKind {
         TransportProtocolKind::from_hint(self)
     }
 }
-
 /// Reasons a provider cannot serve a specific chunk request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilityMismatch {
@@ -275,7 +244,6 @@ pub enum CapabilityMismatch {
         burst_limit: u64,
     },
 }
-
 impl fmt::Display for CapabilityMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -314,10 +282,20 @@ impl fmt::Display for CapabilityMismatch {
         }
     }
 }
-
 /// Fetch-time configuration knobs for the orchestrator.
 #[derive(Clone)]
 pub struct FetchOptions {
+    /// Maximum complete object accepted before allocating or dispatching any payload request.
+    pub max_payload_bytes: u64,
+    /// Maximum sum of chunks, files, and logical path components in the admitted plan.
+    ///
+    /// Receipts and canonical CAR geometry remain proportional to this separately bounded
+    /// inventory. This does not describe the payload reservation tracked by the buffer limit.
+    pub max_metadata_entries: usize,
+    /// Maximum reserved bytes across running requests and the ordered delivery window.
+    pub max_buffered_bytes: usize,
+    /// Absolute fetch deadline, including provider cooldowns and sink delivery.
+    pub session_timeout: Duration,
     /// Verify returned chunk length against the plan.
     pub verify_lengths: bool,
     /// Verify returned chunk digest against the plan (BLAKE3-256).
@@ -332,10 +310,13 @@ pub struct FetchOptions {
     /// Optional scoring policy used to influence provider priority.
     pub score_policy: Option<Arc<dyn ScorePolicy>>,
 }
-
 impl Default for FetchOptions {
     fn default() -> Self {
         Self {
+            max_payload_bytes: 8 * 1024 * 1024 * 1024,
+            max_metadata_entries: 262_144,
+            max_buffered_bytes: 16 * 1024 * 1024,
+            session_timeout: Duration::from_secs(15 * 60),
             verify_lengths: true,
             verify_digests: true,
             per_chunk_retry_limit: Some(3),
@@ -345,10 +326,13 @@ impl Default for FetchOptions {
         }
     }
 }
-
 impl fmt::Debug for FetchOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FetchOptions")
+            .field("max_payload_bytes", &self.max_payload_bytes)
+            .field("max_metadata_entries", &self.max_metadata_entries)
+            .field("max_buffered_bytes", &self.max_buffered_bytes)
+            .field("session_timeout", &self.session_timeout)
             .field("verify_lengths", &self.verify_lengths)
             .field("verify_digests", &self.verify_digests)
             .field("per_chunk_retry_limit", &self.per_chunk_retry_limit)
@@ -364,7 +348,31 @@ impl fmt::Debug for FetchOptions {
             .finish()
     }
 }
-
+impl FetchOptions {
+    /// Admit complete object and metadata inventory limits before derived fetch allocations.
+    pub fn validate_plan_limits(&self, plan: &CarBuildPlan) -> Result<(), MultiSourceError> {
+        if self.max_payload_bytes == 0 || plan.content_length > self.max_payload_bytes {
+            return Err(MultiSourceError::ResourceLimit(
+                "complete payload exceeds the configured object limit",
+            ));
+        }
+        let entries = plan
+            .files
+            .iter()
+            .try_fold(plan.chunks.len(), |count, file| {
+                count.checked_add(1)?.checked_add(file.path.len())
+            });
+        if self.max_metadata_entries == 0
+            || self.max_metadata_entries > crate::CAR_PLAN_MAX_CHUNKS
+            || entries.is_none_or(|count| count > self.max_metadata_entries)
+        {
+            return Err(MultiSourceError::ResourceLimit(
+                "plan exceeds the configured metadata inventory limit",
+            ));
+        }
+        Ok(())
+    }
+}
 /// Request metadata passed to the caller-supplied fetcher.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
@@ -375,14 +383,12 @@ pub struct FetchRequest {
     /// 1-based attempt counter for the chunk.
     pub attempt: usize,
 }
-
 /// Successful chunk response returned by the fetcher.
 #[derive(Debug, Clone)]
 pub struct ChunkResponse {
     /// Raw chunk bytes as returned by the provider.
     pub bytes: Vec<u8>,
 }
-
 impl ChunkResponse {
     /// Creates a new response wrapper.
     #[must_use]
@@ -390,7 +396,6 @@ impl ChunkResponse {
         Self { bytes }
     }
 }
-
 /// Verification failures encountered while validating chunk contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkVerificationError {
@@ -402,7 +407,6 @@ pub enum ChunkVerificationError {
         actual: [u8; 32],
     },
 }
-
 /// Categorises a failed chunk attempt.
 #[derive(Debug, Clone)]
 pub enum AttemptFailure {
@@ -414,26 +418,18 @@ pub enum AttemptFailure {
     /// Provider returned data that failed deterministic verification.
     InvalidChunk(ChunkVerificationError),
 }
-
 /// Evidence emitted when a gateway blocks a request for policy reasons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyBlockEvidence {
     /// Status observed on the wire.
     pub observed_status: reqwest::StatusCode,
-    /// Canonicalised status used for telemetry/reporting.
-    pub canonical_status: reqwest::StatusCode,
-    /// Canonical policy code parsed from the gateway response body.
-    pub code: Option<String>,
-    /// Cache version advertised by the gateway (or denylist version fallback).
-    pub cache_version: Option<String>,
-    /// Denylist version advertised by the gateway.
-    pub denylist_version: Option<String>,
-    /// Whether a moderation proof token was present on the response.
-    pub proof_token_present: bool,
-    /// Optional human-readable message extracted from the response body.
-    pub message: Option<String>,
+    /// Exact canonical policy code parsed from the gateway response body.
+    pub code: String,
+    /// Governed decision source (`baseline` or `legal_safety_hold`).
+    pub source: String,
+    /// Lowercase hexadecimal digest of the active governed catalog.
+    pub catalog_digest_hex: String,
 }
-
 /// Detailed information about the most recent attempt for a chunk.
 #[derive(Debug, Clone)]
 pub struct AttemptError {
@@ -442,7 +438,6 @@ pub struct AttemptError {
     /// Failure mode for the attempt.
     pub failure: AttemptFailure,
 }
-
 /// Receipt describing how a chunk was ultimately retrieved.
 #[derive(Debug, Clone)]
 pub struct ChunkReceipt {
@@ -457,7 +452,6 @@ pub struct ChunkReceipt {
     /// Size of the chunk payload in bytes.
     pub bytes: u32,
 }
-
 /// Aggregate report for a provider after a fetch session.
 #[derive(Debug, Clone)]
 pub struct ProviderReport {
@@ -470,7 +464,6 @@ pub struct ProviderReport {
     /// Whether the provider was disabled due to consecutive failures.
     pub disabled: bool,
 }
-
 /// Final outcome returned by the orchestrator.
 #[derive(Debug, Clone)]
 pub struct FetchOutcome {
@@ -481,7 +474,21 @@ pub struct FetchOutcome {
     /// Per-provider statistics from the session.
     pub provider_reports: Vec<ProviderReport>,
 }
+/// Completed consuming fetch. Payload bytes have been delivered to the sink and released.
+#[derive(Debug, Clone)]
+pub struct StreamFetchOutcome {
+    /// Receipts in plan order, including each verified chunk's length.
+    pub chunk_receipts: Vec<ChunkReceipt>,
+    /// Per-provider health statistics; throttling does not count as failure.
+    pub provider_reports: Vec<ProviderReport>,
+    /// Peak bytes reserved by running requests and completed chunks awaiting ordered delivery.
+    pub peak_buffered_bytes: usize,
+}
 
+struct InternalFetchOutcome {
+    retained: FetchOutcome,
+    peak_buffered_bytes: usize,
+}
 impl FetchOutcome {
     /// Concatenates chunks in plan order, returning the assembled payload.
     #[must_use]
@@ -494,7 +501,6 @@ impl FetchOutcome {
         out
     }
 }
-
 /// Chunk payload delivered to observers when streaming is enabled.
 pub struct ChunkDelivery<'a> {
     /// Index of the chunk within the plan (0-based).
@@ -510,13 +516,11 @@ pub struct ChunkDelivery<'a> {
     /// Verified chunk bytes.
     pub bytes: &'a [u8],
 }
-
 /// Errors emitted by chunk observers.
 #[derive(Debug, Clone)]
 pub struct ObserverError {
     message: String,
 }
-
 impl ObserverError {
     /// Creates a new observer error with the provided message.
     #[must_use]
@@ -526,33 +530,27 @@ impl ObserverError {
         }
     }
 }
-
 impl fmt::Display for ObserverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
-
 impl std::error::Error for ObserverError {}
-
 impl From<&str> for ObserverError {
     fn from(message: &str) -> Self {
         Self::new(message)
     }
 }
-
 impl From<String> for ObserverError {
     fn from(message: String) -> Self {
         Self::new(message)
     }
 }
-
 /// Observer invoked when chunks become available in plan order.
 pub trait ChunkObserver: Send {
     /// Called once per chunk after verification succeeds.
     fn on_chunk(&mut self, delivery: ChunkDelivery<'_>) -> Result<(), ObserverError>;
 }
-
 impl<F> ChunkObserver for F
 where
     F: for<'a> FnMut(ChunkDelivery<'a>) -> Result<(), ObserverError> + Send,
@@ -561,7 +559,6 @@ where
         self(delivery)
     }
 }
-
 fn effective_capacity(provider: &FetchProvider) -> usize {
     let configured = provider.max_concurrent_chunks();
     let mut capacity = configured;
@@ -573,7 +570,6 @@ fn effective_capacity(provider: &FetchProvider) -> usize {
     }
     capacity.max(1)
 }
-
 pub(crate) fn provider_can_serve_chunk(
     provider: &FetchProvider,
     spec: &ChunkFetchSpec,
@@ -581,19 +577,16 @@ pub(crate) fn provider_can_serve_chunk(
     let Some(metadata) = provider.metadata() else {
         return Ok(());
     };
-
     let range = metadata
         .range_capability
         .as_ref()
         .ok_or(CapabilityMismatch::MissingRangeCapability)?;
-
     if spec.length > range.max_chunk_span {
         return Err(CapabilityMismatch::ChunkTooLarge {
             chunk_length: spec.length,
             max_span: range.max_chunk_span,
         });
     }
-
     if range.requires_alignment {
         let alignment = u64::from(range.min_granularity.max(1));
         if !spec.offset.is_multiple_of(alignment) {
@@ -609,12 +602,16 @@ pub(crate) fn provider_can_serve_chunk(
             });
         }
     }
-
     if let Some(budget) = &metadata.stream_budget {
-        let burst_limit = budget
+        let mut burst_limit = budget
             .burst_bytes
             .filter(|value| *value > 0)
             .unwrap_or_else(|| budget.max_bytes_per_sec.max(1));
+        if budget.max_bytes_per_sec != 0 {
+            // A larger concurrency burst cannot authorize a single request that would exceed
+            // the gateway's complete one-second byte quota in every possible window.
+            burst_limit = burst_limit.min(budget.max_bytes_per_sec);
+        }
         if u64::from(spec.length) > burst_limit {
             return Err(CapabilityMismatch::StreamBurstTooSmall {
                 chunk_length: spec.length,
@@ -622,13 +619,18 @@ pub(crate) fn provider_can_serve_chunk(
             });
         }
     }
-
     Ok(())
 }
-
 /// Errors returned by the multi-source fetch orchestrator.
 #[derive(Debug)]
 pub enum MultiSourceError {
+    /// Configured complete-object or buffered-response resource limit was exceeded.
+    ResourceLimit(&'static str),
+    /// The absolute fetch deadline expired, including time spent in quota cooldowns.
+    DeadlineExceeded,
+    /// The fetch plan was malformed or its bounded fetch specification inventory could not be
+    /// allocated.
+    InvalidPlan(CarPlanError),
     /// No providers were supplied.
     NoProviders,
     /// All providers became unavailable before completing the plan.
@@ -644,6 +646,13 @@ pub enum MultiSourceError {
         /// Providers evaluated alongside their incompatibility reason.
         providers: Vec<(ProviderId, CapabilityMismatch)>,
     },
+    /// Every currently available compatible provider was rejected by the score policy.
+    NoPolicyEligibleProviders {
+        /// Chunk index that could not be scheduled.
+        chunk_index: usize,
+        /// Available compatible providers rejected by the policy.
+        providers: Vec<ProviderId>,
+    },
     /// Reached the retry limit for a chunk.
     ExhaustedRetries {
         chunk_index: usize,
@@ -658,10 +667,12 @@ pub enum MultiSourceError {
     /// Internal invariant violation (should not occur; indicates a logic bug).
     InternalInvariant(String),
 }
-
 impl fmt::Display for MultiSourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ResourceLimit(reason) => write!(f, "fetch resource limit exceeded: {reason}"),
+            Self::DeadlineExceeded => f.write_str("fetch session deadline exceeded"),
+            Self::InvalidPlan(error) => write!(f, "invalid multi-source fetch plan: {error}"),
             Self::NoProviders => write!(f, "no providers available for multi-source fetch"),
             Self::NoHealthyProviders {
                 chunk_index,
@@ -685,6 +696,20 @@ impl fmt::Display for MultiSourceError {
                     "no compatible providers for chunk {chunk_index}: {details}"
                 )
             }
+            Self::NoPolicyEligibleProviders {
+                chunk_index,
+                providers,
+            } => {
+                let providers = providers
+                    .iter()
+                    .map(ProviderId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "score policy rejected every available provider for chunk {chunk_index}: {providers}"
+                )
+            }
             Self::ExhaustedRetries {
                 chunk_index,
                 attempts,
@@ -703,16 +728,12 @@ impl fmt::Display for MultiSourceError {
         }
     }
 }
-
 impl std::error::Error for MultiSourceError {}
-
 struct ChunkAttempt {
     spec: ChunkFetchSpec,
     attempts: usize,
 }
-
 type BoxedObserver = Box<dyn ChunkObserver + 'static>;
-
 pub async fn fetch_plan_parallel<F, Fut, E>(
     plan: &CarBuildPlan,
     providers: impl IntoIterator<Item = FetchProvider>,
@@ -724,25 +745,37 @@ where
     Fut: Future<Output = Result<ChunkResponse, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    fetch_plan_parallel_internal(plan, providers, fetcher, options, None).await
+    fetch_plan_parallel_internal(plan, providers, fetcher, options, None)
+        .await
+        .map(|outcome| outcome.retained)
 }
-
+/// Consume verified chunks in plan order without retaining the complete payload.
+///
+/// The response reservation window includes unfinished requests and completed out-of-order
+/// chunks. Observer callbacks must return promptly; an elapsed deadline is checked after every
+/// callback. On failure the sink may contain a verified prefix and must not be published.
 pub async fn fetch_plan_parallel_with_observer<F, Fut, E, O>(
     plan: &CarBuildPlan,
     providers: impl IntoIterator<Item = FetchProvider>,
     fetcher: F,
     options: FetchOptions,
     observer: O,
-) -> Result<FetchOutcome, MultiSourceError>
+) -> Result<StreamFetchOutcome, MultiSourceError>
 where
     F: Fn(FetchRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<ChunkResponse, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
     O: ChunkObserver + 'static,
 {
-    fetch_plan_parallel_internal(plan, providers, fetcher, options, Some(Box::new(observer))).await
+    let outcome =
+        fetch_plan_parallel_internal(plan, providers, fetcher, options, Some(Box::new(observer)))
+            .await?;
+    Ok(StreamFetchOutcome {
+        chunk_receipts: outcome.retained.chunk_receipts,
+        provider_reports: outcome.retained.provider_reports,
+        peak_buffered_bytes: outcome.peak_buffered_bytes,
+    })
 }
-
 #[derive(Clone)]
 struct ProviderState {
     config: Arc<FetchProvider>,
@@ -754,8 +787,8 @@ struct ProviderState {
     consecutive_failures: usize,
     successes: usize,
     disabled: bool,
+    rate_window: ProviderRateWindow,
 }
-
 impl std::fmt::Debug for ProviderState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderState")
@@ -771,7 +804,6 @@ impl std::fmt::Debug for ProviderState {
             .finish()
     }
 }
-
 impl ProviderState {
     fn new(config: FetchProvider) -> Self {
         let capacity = effective_capacity(&config);
@@ -785,6 +817,7 @@ impl ProviderState {
                     .unwrap_or_else(|| budget.max_bytes_per_sec.max(1))
             });
         Self {
+            rate_window: ProviderRateWindow::new(&config),
             config: Arc::new(config),
             capacity,
             burst_limit,
@@ -796,20 +829,16 @@ impl ProviderState {
             disabled: false,
         }
     }
-
     fn capacity(&self) -> usize {
         self.capacity
     }
-
     fn is_available(&self) -> bool {
         !self.disabled && self.inflight < self.capacity()
     }
-
     fn record_success(&mut self) {
         self.successes += 1;
         self.consecutive_failures = 0;
     }
-
     fn record_failure(&mut self, threshold: usize) {
         self.failures += 1;
         self.consecutive_failures += 1;
@@ -817,7 +846,6 @@ impl ProviderState {
             self.disabled = true;
         }
     }
-
     fn into_report(self) -> ProviderReport {
         ProviderReport {
             provider: self.config,
@@ -826,7 +854,6 @@ impl ProviderState {
             disabled: self.disabled,
         }
     }
-
     fn runtime_stats(&self) -> ProviderStats {
         ProviderStats {
             inflight: self.inflight,
@@ -838,7 +865,6 @@ impl ProviderState {
         }
     }
 }
-
 struct JobOutcome<E> {
     provider_idx: usize,
     provider: Arc<FetchProvider>,
@@ -847,17 +873,15 @@ struct JobOutcome<E> {
     result: Result<ChunkResponse, E>,
     latency: std::time::Duration,
 }
-
 enum ProviderSelectionOutcome {
     Selected(usize),
     Unavailable,
     Ineligible(Vec<(usize, CapabilityMismatch)>),
+    PolicyDenied(Vec<usize>),
 }
-
 fn has_active_providers(states: &[ProviderState]) -> bool {
     states.iter().any(|state| !state.disabled)
 }
-
 /// Snapshot of provider runtime statistics available to score policies.
 #[derive(Debug, Clone)]
 pub struct ProviderStats {
@@ -868,21 +892,18 @@ pub struct ProviderStats {
     pub consecutive_failures: usize,
     pub disabled: bool,
 }
-
 /// Context supplied to custom score policies.
 pub struct ProviderScoreContext<'a> {
     pub provider: &'a FetchProvider,
     pub stats: &'a ProviderStats,
     pub spec: &'a ChunkFetchSpec,
 }
-
 /// Decision returned by a score policy.
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderScoreDecision {
     pub priority_delta: i64,
     pub allow: bool,
 }
-
 impl ProviderScoreDecision {
     #[must_use]
     pub fn allow() -> Self {
@@ -892,18 +913,15 @@ impl ProviderScoreDecision {
         }
     }
 }
-
 impl Default for ProviderScoreDecision {
     fn default() -> Self {
         Self::allow()
     }
 }
-
 /// Trait implemented by custom provider scoring policies.
 pub trait ScorePolicy: Send + Sync {
     fn score(&self, ctx: ProviderScoreContext<'_>) -> ProviderScoreDecision;
 }
-
 fn select_weighted_provider(
     states: &[ProviderState],
     credits: &mut [i64],
@@ -911,22 +929,40 @@ fn select_weighted_provider(
     spec: &ChunkFetchSpec,
     score_policy: Option<&dyn ScorePolicy>,
 ) -> ProviderSelectionOutcome {
-    if states.is_empty() {
+    if states.is_empty() || states.len() != credits.len() {
         return ProviderSelectionOutcome::Unavailable;
     }
-    debug_assert_eq!(states.len(), credits.len());
-
     let serviceable_exists = states
         .iter()
         .any(|state| !state.disabled && provider_can_serve_chunk(&state.config, spec).is_ok());
-
     let mut choice: Option<usize> = None;
     let mut max_credit = i64::MIN;
+    let mut policy_denied = Vec::new();
+    let mut policy_eligible_exists = false;
+    let now = tokio::time::Instant::now();
     for (idx, state) in states.iter().enumerate() {
-        if state.disabled || !state.is_available() {
+        if state.disabled || provider_can_serve_chunk(&state.config, spec).is_err() {
             continue;
         }
-        if provider_can_serve_chunk(&state.config, spec).is_err() {
+        let priority_delta = if let Some(policy) = score_policy {
+            let stats = state.runtime_stats();
+            let decision = policy.score(ProviderScoreContext {
+                provider: &state.config,
+                stats: &stats,
+                spec,
+            });
+            if !decision.allow {
+                policy_denied.push(idx);
+                continue;
+            }
+            decision.priority_delta
+        } else {
+            0
+        };
+        // A compatible provider remains policy-eligible while its quota or capacity recovers.
+        // Only a policy rejection by every compatible live provider is terminal.
+        policy_eligible_exists = true;
+        if !state.is_available() || state.rate_window.ready_at(u64::from(spec.length), now) > now {
             continue;
         }
         if let Some(limit) = state.burst_limit {
@@ -935,33 +971,18 @@ fn select_weighted_provider(
                 continue;
             }
         }
-        if let Some(policy) = score_policy {
-            let stats = state.runtime_stats();
-            let decision = policy.score(ProviderScoreContext {
-                provider: &state.config,
-                stats: &stats,
-                spec,
-            });
-            if !decision.allow {
-                continue;
-            }
-            credits[idx] = credits[idx]
-                .saturating_add(state.config.weight().get() as i64)
-                .saturating_add(decision.priority_delta);
-        } else {
-            credits[idx] = credits[idx].saturating_add(state.config.weight().get() as i64);
-        }
+        credits[idx] = credits[idx]
+            .saturating_add(state.config.weight().get() as i64)
+            .saturating_add(priority_delta);
         if credits[idx] > max_credit || choice.is_none() {
             max_credit = credits[idx];
             choice = Some(idx);
         }
     }
-
     if let Some(idx) = choice {
         credits[idx] -= total_weight;
         return ProviderSelectionOutcome::Selected(idx);
     }
-
     if !serviceable_exists {
         let mut reasons = Vec::new();
         for (idx, state) in states.iter().enumerate() {
@@ -976,10 +997,11 @@ fn select_weighted_provider(
             return ProviderSelectionOutcome::Ineligible(reasons);
         }
     }
-
+    if !policy_eligible_exists && !policy_denied.is_empty() {
+        return ProviderSelectionOutcome::PolicyDenied(policy_denied);
+    }
     ProviderSelectionOutcome::Unavailable
 }
-
 fn verify_chunk(
     spec: &ChunkFetchSpec,
     response: &ChunkResponse,
@@ -991,7 +1013,6 @@ fn verify_chunk(
             actual: response.bytes.len(),
         });
     }
-
     if options.verify_digests {
         let digest = blake3::hash(&response.bytes);
         if digest.as_bytes() != &spec.digest {
@@ -1001,10 +1022,8 @@ fn verify_chunk(
             });
         }
     }
-
     Ok(())
 }
-
 #[allow(clippy::too_many_arguments)]
 fn handle_attempt_failure(
     provider_states: &mut [ProviderState],
@@ -1014,7 +1033,7 @@ fn handle_attempt_failure(
     attempt_error: AttemptError,
     failure_threshold: usize,
     retry_limit: Option<usize>,
-    chunk_last_error: &mut [Option<AttemptError>],
+    chunk_last_error: &mut BTreeMap<usize, AttemptError>,
     pending: &mut VecDeque<ChunkAttempt>,
     pending_front: &mut Option<ChunkAttempt>,
 ) -> Result<(), MultiSourceError> {
@@ -1022,9 +1041,7 @@ fn handle_attempt_failure(
         let state = &mut provider_states[provider_idx];
         state.record_failure(failure_threshold);
     }
-
-    chunk_last_error[spec.chunk_index] = Some(attempt_error.clone());
-
+    chunk_last_error.insert(spec.chunk_index, attempt_error.clone());
     if let Some(limit) = retry_limit
         && attempt >= limit
     {
@@ -1034,7 +1051,6 @@ fn handle_attempt_failure(
             last_error: Box::new(attempt_error),
         });
     }
-
     if !has_active_providers(provider_states) {
         return Err(MultiSourceError::NoHealthyProviders {
             chunk_index: spec.chunk_index,
@@ -1042,320 +1058,334 @@ fn handle_attempt_failure(
             last_error: Some(Box::new(attempt_error)),
         });
     }
-
     let retry = ChunkAttempt {
         spec,
         attempts: attempt,
     };
-    if pending_front.is_none() {
-        *pending_front = Some(retry);
-    } else {
-        pending.push_front(retry);
+    if let Some(front) = pending_front.replace(retry) {
+        pending.push_front(front);
     }
     Ok(())
 }
-
-struct DeliveryError {
-    chunk_index: usize,
-    error: ObserverError,
-}
-
-fn deliver_ready_chunks(
-    observer: &mut dyn ChunkObserver,
-    specs: &[ChunkFetchSpec],
-    chunk_results: &[Option<Vec<u8>>],
-    chunk_receipts: &[Option<ChunkReceipt>],
-    next_delivery: &mut usize,
-) -> Result<(), DeliveryError> {
-    while *next_delivery < specs.len() {
-        let idx = *next_delivery;
-        let Some(bytes) = chunk_results[idx].as_ref() else {
-            break;
-        };
-        let Some(receipt) = chunk_receipts[idx].as_ref() else {
-            return Err(DeliveryError {
-                chunk_index: idx,
-                error: ObserverError::new("missing chunk receipt while delivering to observer"),
-            });
-        };
-        let delivery = ChunkDelivery {
-            chunk_index: idx,
-            spec: &specs[idx],
-            provider: &receipt.provider,
-            attempts: receipt.attempts,
-            latency_ms: receipt.latency_ms,
-            bytes,
-        };
-        observer.on_chunk(delivery).map_err(|error| DeliveryError {
-            chunk_index: idx,
-            error,
-        })?;
-        *next_delivery += 1;
-    }
-    Ok(())
-}
-
 /// Fetches chunks described by `plan` using the supplied providers and fetcher.
 ///
-/// The orchestrator schedules chunk requests across providers using a weighted
-/// round-robin policy, enforces per-provider and global concurrency limits,
-/// verifies returned data, and retries failed chunks until they succeed or
-/// exhaust the configured retry budget.
+/// The orchestrator schedules chunk requests across providers using a weighted round-robin policy,
+/// enforces per-provider and global concurrency limits, verifies returned data, and retries failed
+/// chunks until they succeed or exhaust the configured retry budget.
 async fn fetch_plan_parallel_internal<F, Fut, E>(
     plan: &CarBuildPlan,
     providers: impl IntoIterator<Item = FetchProvider>,
     fetcher: F,
     options: FetchOptions,
     mut observer: Option<BoxedObserver>,
-) -> Result<FetchOutcome, MultiSourceError>
+) -> Result<InternalFetchOutcome, MultiSourceError>
 where
     F: Fn(FetchRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<ChunkResponse, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let mut provider_states: Vec<ProviderState> =
-        providers.into_iter().map(ProviderState::new).collect();
+    if !options.verify_lengths || !options.verify_digests {
+        return Err(MultiSourceError::ResourceLimit(
+            "chunk integrity verification must remain enabled",
+        ));
+    }
+    if options.session_timeout.is_zero()
+        || options.session_timeout > Duration::from_secs(24 * 60 * 60)
+    {
+        return Err(MultiSourceError::ResourceLimit(
+            "session timeout must be between zero and 24 hours",
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + options.session_timeout;
+    options.validate_plan_limits(plan)?;
+    let consuming = observer.is_some();
+    if !consuming && plan.content_length > MAX_EAGER_PAYLOAD_BYTES {
+        return Err(MultiSourceError::ResourceLimit(
+            "eager payload exceeds 64 MiB; use the consuming sink API",
+        ));
+    }
+    let chunk_specs = plan
+        .try_chunk_fetch_specs()
+        .map_err(MultiSourceError::InvalidPlan)?;
+    if options.max_buffered_bytes == 0
+        || options.max_buffered_bytes > 256 * 1024 * 1024
+        || chunk_specs
+            .iter()
+            .any(|spec| spec.length as usize > options.max_buffered_bytes)
+    {
+        return Err(MultiSourceError::ResourceLimit(
+            "one chunk exceeds the configured reorder buffer",
+        ));
+    }
+    let mut provider_states = Vec::new();
+    for provider in providers {
+        if provider_states.len() == 256 {
+            return Err(MultiSourceError::ResourceLimit(
+                "provider inventory exceeds 256",
+            ));
+        }
+        if provider
+            .metadata()
+            .is_some_and(|metadata| metadata.requests_per_minute == Some(0))
+        {
+            return Err(MultiSourceError::ResourceLimit(
+                "provider request quota must be positive",
+            ));
+        }
+        provider_states.push(ProviderState::new(provider));
+    }
     if provider_states.is_empty() {
         return Err(MultiSourceError::NoProviders);
     }
-
-    let total_capacity: usize = provider_states.iter().map(ProviderState::capacity).sum();
-    if total_capacity == 0 {
-        return Err(MultiSourceError::NoProviders);
-    }
-
-    let mut global_limit = options.global_parallel_limit.unwrap_or(total_capacity);
-    if global_limit == 0 {
-        global_limit = total_capacity;
-    }
-    if global_limit == 0 {
-        global_limit = 1;
-    }
-    global_limit = global_limit.min(total_capacity).max(1);
-
-    let chunk_specs = plan.chunk_fetch_specs();
-    let total_chunks = chunk_specs.len();
-
-    let mut pending: VecDeque<ChunkAttempt> = chunk_specs
+    let total_capacity = provider_states
         .iter()
-        .cloned()
-        .map(|spec| ChunkAttempt { spec, attempts: 0 })
-        .collect();
-    if total_chunks == 0 {
-        return Ok(FetchOutcome {
-            chunks: Vec::new(),
-            chunk_receipts: Vec::new(),
-            provider_reports: provider_states
-                .into_iter()
-                .map(ProviderState::into_report)
-                .collect(),
-        });
-    }
-
-    let mut chunk_results: Vec<Option<Vec<u8>>> = vec![None; total_chunks];
+        .map(ProviderState::capacity)
+        .fold(0usize, usize::saturating_add);
+    let global_limit = options
+        .global_parallel_limit
+        .unwrap_or(total_capacity)
+        .max(1)
+        .min(total_capacity)
+        .min(256);
+    let total_chunks = chunk_specs.len();
+    let mut pending = VecDeque::new();
+    let mut undispatched = 0usize;
+    let mut pending_front: Option<ChunkAttempt> = None;
+    let mut chunk_results = BTreeMap::<usize, Vec<u8>>::new();
     let mut chunk_receipts: Vec<Option<ChunkReceipt>> = vec![None; total_chunks];
-    let mut chunk_last_error: Vec<Option<AttemptError>> = vec![None; total_chunks];
+    let mut chunk_last_error = BTreeMap::<usize, AttemptError>::new();
     let mut next_delivery = 0usize;
-
+    let mut buffered_bytes = 0usize;
+    let mut peak_buffered_bytes = 0usize;
+    let mut payload_hasher = blake3::Hasher::new();
     let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
     let fetcher = Arc::new(fetcher);
-    let total_weight: i64 = provider_states
+    let total_weight = provider_states
         .iter()
-        .map(|state| state.config.weight().get() as i64)
+        .map(|state| i64::from(state.config.weight().get()))
         .sum();
     let mut provider_credits = vec![0i64; provider_states.len()];
-    let score_policy = options.score_policy.as_deref();
     let mut completed = 0usize;
-    let mut pending_front: Option<ChunkAttempt> = None;
-    let retry_limit = options.per_chunk_retry_limit;
-    let failure_threshold = options.provider_failure_threshold;
-
     while completed < total_chunks {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(MultiSourceError::DeadlineExceeded);
+        }
         while in_flight.len() < global_limit {
-            let next_task = if let Some(task) = pending_front.take() {
-                Some(task)
-            } else {
-                pending.pop_front()
-            };
-            let Some(task) = next_task else {
+            let task = pending_front
+                .take()
+                .or_else(|| pending.pop_front())
+                .or_else(|| {
+                    let spec = chunk_specs.get(undispatched)?.clone();
+                    undispatched += 1;
+                    Some(ChunkAttempt { spec, attempts: 0 })
+                });
+            let Some(task) = task else { break };
+            // Reserve both unfinished requests and completed out-of-order responses. A stalled
+            // first chunk cannot cause the rest of the object to accumulate behind the sink.
+            if buffered_bytes.saturating_add(task.spec.length as usize) > options.max_buffered_bytes
+                || (consuming
+                    && task.spec.chunk_index >= next_delivery.saturating_add(global_limit))
+            {
+                pending_front = Some(task);
                 break;
-            };
-
+            }
             let selection = select_weighted_provider(
                 &provider_states,
                 &mut provider_credits,
                 total_weight,
                 &task.spec,
-                score_policy,
+                options.score_policy.as_deref(),
             );
             let provider_idx = match selection {
-                ProviderSelectionOutcome::Selected(idx) => idx,
+                ProviderSelectionOutcome::Selected(index) => index,
                 ProviderSelectionOutcome::Unavailable => {
-                    if pending_front.is_none() {
-                        pending_front = Some(task);
-                    } else {
-                        pending.push_front(task);
-                    }
+                    pending_front = Some(task);
                     break;
                 }
                 ProviderSelectionOutcome::Ineligible(reasons) => {
-                    let providers = reasons
-                        .into_iter()
-                        .map(|(idx, reason)| (provider_states[idx].config.id().clone(), reason))
-                        .collect();
                     return Err(MultiSourceError::NoCompatibleProviders {
                         chunk_index: task.spec.chunk_index,
-                        providers,
+                        providers: reasons
+                            .into_iter()
+                            .map(|(index, reason)| {
+                                (provider_states[index].config.id().clone(), reason)
+                            })
+                            .collect(),
                     });
                 }
-            };
-
-            let spec = task.spec.clone();
-            let attempt_number = task.attempts + 1;
-            provider_states[provider_idx].inflight += 1;
-            if provider_states[provider_idx].burst_limit.is_some() {
-                provider_states[provider_idx].bytes_inflight = provider_states[provider_idx]
-                    .bytes_inflight
-                    .saturating_add(u64::from(spec.length));
-            }
-
-            let provider = provider_states[provider_idx].config.clone();
-            let fetcher = Arc::clone(&fetcher);
-
-            let future = async move {
-                let request = FetchRequest {
-                    provider: Arc::clone(&provider),
-                    spec: spec.clone(),
-                    attempt: attempt_number,
-                };
-                let start = Instant::now();
-                let result = fetcher(request).await;
-                let latency = start.elapsed();
-                JobOutcome {
-                    provider_idx,
-                    provider,
-                    spec,
-                    attempt: attempt_number,
-                    result,
-                    latency,
-                }
-            };
-
-            in_flight.push(future.boxed());
-        }
-
-        if completed >= total_chunks {
-            break;
-        }
-
-        if in_flight.is_empty() {
-            let stalled = pending_front.take().or_else(|| pending.pop_front());
-            if let Some(task) = stalled {
-                if !has_active_providers(&provider_states) {
-                    let last_error = chunk_last_error[task.spec.chunk_index].clone();
-                    return Err(MultiSourceError::NoHealthyProviders {
-                        chunk_index: task.spec.chunk_index,
-                        attempts: task.attempts,
-                        last_error: last_error.map(Box::new),
-                    });
-                }
-                if pending_front.is_none() {
+                ProviderSelectionOutcome::PolicyDenied(indices) => {
+                    if in_flight.is_empty() {
+                        return Err(MultiSourceError::NoPolicyEligibleProviders {
+                            chunk_index: task.spec.chunk_index,
+                            providers: indices
+                                .into_iter()
+                                .map(|index| provider_states[index].config.id().clone())
+                                .collect(),
+                        });
+                    }
                     pending_front = Some(task);
-                } else {
-                    pending.push_front(task);
+                    break;
                 }
-            } else {
-                break;
-            }
+            };
+            let spec = task.spec;
+            let attempt_number = task.attempts + 1;
+            let state = &mut provider_states[provider_idx];
+            state.inflight += 1;
+            state.bytes_inflight = state.bytes_inflight.saturating_add(u64::from(spec.length));
+            state
+                .rate_window
+                .reserve(u64::from(spec.length), tokio::time::Instant::now());
+            buffered_bytes += spec.length as usize;
+            peak_buffered_bytes = peak_buffered_bytes.max(buffered_bytes);
+            let provider = state.config.clone();
+            let fetcher = Arc::clone(&fetcher);
+            in_flight.push(
+                async move {
+                    let start = tokio::time::Instant::now();
+                    let result = fetcher(FetchRequest {
+                        provider: Arc::clone(&provider),
+                        spec: spec.clone(),
+                        attempt: attempt_number,
+                    })
+                    .await;
+                    JobOutcome {
+                        provider_idx,
+                        provider,
+                        spec,
+                        attempt: attempt_number,
+                        result,
+                        latency: start.elapsed(),
+                    }
+                }
+                .boxed(),
+            );
         }
-
-        let Some(outcome) = in_flight.next().await else {
-            continue;
+        let now = tokio::time::Instant::now();
+        let next_wake = pending_front.as_ref().and_then(|task| {
+            provider_states
+                .iter()
+                .filter(|state| {
+                    !state.disabled
+                        && state.is_available()
+                        && provider_can_serve_chunk(&state.config, &task.spec).is_ok()
+                })
+                .map(|state| state.rate_window.ready_at(u64::from(task.spec.length), now))
+                .filter(|ready| *ready > now)
+                .min()
+        });
+        if in_flight.is_empty() && next_wake.is_none() {
+            let task = pending_front.as_ref().ok_or_else(|| {
+                MultiSourceError::InternalInvariant(
+                    "fetch has unfinished chunks without a pending request".into(),
+                )
+            })?;
+            return Err(MultiSourceError::NoHealthyProviders {
+                chunk_index: task.spec.chunk_index,
+                attempts: task.attempts,
+                last_error: chunk_last_error
+                    .get(&task.spec.chunk_index)
+                    .cloned()
+                    .map(Box::new),
+            });
+        }
+        let wake = next_wake.unwrap_or(deadline).min(deadline);
+        let outcome = tokio::select! {
+            result = in_flight.next(), if !in_flight.is_empty() => result,
+            _ = runtime::sleep_until(wake) => None,
         };
-
+        let Some(outcome) = outcome else { continue };
         let provider_idx = outcome.provider_idx;
         let chunk_index = outcome.spec.chunk_index;
-        let attempt = outcome.attempt;
         let provider_id = outcome.provider.id().clone();
-
-        {
-            let state = &mut provider_states[provider_idx];
-            if state.inflight == 0 {
-                return Err(MultiSourceError::InternalInvariant(format!(
-                    "provider '{provider_id}' inflight underflow"
-                )));
-            }
-            state.inflight -= 1;
-            if state.burst_limit.is_some() {
-                state.bytes_inflight = state
-                    .bytes_inflight
-                    .saturating_sub(u64::from(outcome.spec.length));
-            }
-        }
-
+        let state = &mut provider_states[provider_idx];
+        state.inflight -= 1;
+        state.bytes_inflight -= u64::from(outcome.spec.length);
         match outcome.result {
             Ok(response) => match verify_chunk(&outcome.spec, &response, &options) {
                 Ok(()) => {
-                    {
-                        let state = &mut provider_states[provider_idx];
-                        state.record_success();
-                    }
-                    if chunk_results[chunk_index].is_some() {
+                    if chunk_receipts[chunk_index].is_some() {
                         return Err(MultiSourceError::InternalInvariant(format!(
-                            "chunk {chunk_index} resolved multiple times"
+                            "chunk {chunk_index} completed twice"
                         )));
                     }
-                    chunk_results[chunk_index] = Some(response.bytes);
+                    state.record_success();
+                    chunk_results.insert(chunk_index, response.bytes);
                     chunk_receipts[chunk_index] = Some(ChunkReceipt {
                         chunk_index,
                         provider: provider_id,
-                        attempts: attempt,
+                        attempts: outcome.attempt,
                         latency_ms: outcome.latency.as_secs_f64() * 1_000.0,
                         bytes: outcome.spec.length,
                     });
-                    chunk_last_error[chunk_index] = None;
+                    chunk_last_error.remove(&chunk_index);
                     completed += 1;
-                    if let Some(observer_ref) = observer.as_mut()
-                        && let Err(error) = deliver_ready_chunks(
-                            observer_ref.as_mut(),
-                            &chunk_specs,
-                            &chunk_results,
-                            &chunk_receipts,
-                            &mut next_delivery,
-                        )
-                    {
-                        return Err(MultiSourceError::ObserverFailed {
-                            chunk_index: error.chunk_index,
-                            source: error.error,
-                        });
+                    if let Some(sink) = observer.as_mut() {
+                        while let Some(bytes) = chunk_results.remove(&next_delivery) {
+                            let receipt = chunk_receipts[next_delivery]
+                                .as_ref()
+                                .expect("completed chunk has a receipt");
+                            payload_hasher.update(&bytes);
+                            sink.on_chunk(ChunkDelivery {
+                                chunk_index: next_delivery,
+                                spec: &chunk_specs[next_delivery],
+                                provider: &receipt.provider,
+                                attempts: receipt.attempts,
+                                latency_ms: receipt.latency_ms,
+                                bytes: &bytes,
+                            })
+                            .map_err(|source| {
+                                MultiSourceError::ObserverFailed {
+                                    chunk_index: next_delivery,
+                                    source,
+                                }
+                            })?;
+                            buffered_bytes -= bytes.len();
+                            next_delivery += 1;
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(MultiSourceError::DeadlineExceeded);
+                            }
+                        }
+                    } else {
+                        buffered_bytes -= outcome.spec.length as usize;
                     }
                 }
                 Err(reason) => {
-                    let failure = AttemptFailure::InvalidChunk(reason);
-                    let attempt_error = AttemptError {
+                    buffered_bytes -= outcome.spec.length as usize;
+                    let error = AttemptError {
                         provider: provider_id,
-                        failure,
+                        failure: AttemptFailure::InvalidChunk(reason),
                     };
                     handle_attempt_failure(
                         &mut provider_states,
                         provider_idx,
                         outcome.spec,
-                        attempt,
-                        attempt_error,
-                        failure_threshold,
-                        retry_limit,
+                        outcome.attempt,
+                        error,
+                        options.provider_failure_threshold,
+                        options.per_chunk_retry_limit,
                         &mut chunk_last_error,
                         &mut pending,
                         &mut pending_front,
                     )?;
                 }
             },
-            Err(err) => {
-                let failure = AttemptFailure::Provider {
-                    message: err.to_string(),
-                    policy_block: None,
-                };
-                let attempt_error = AttemptError {
+            Err(error) => {
+                buffered_bytes -= outcome.spec.length as usize;
+                let (failure, retry_after) = classify_provider_error(&error);
+                if let Some(delay) = retry_after {
+                    state.rate_window.throttle(delay);
+                    // Quota denial did not attempt a payload read and does not spend the failure
+                    // retry budget. The absolute session deadline bounds repeated denials.
+                    pending.push_front(ChunkAttempt {
+                        spec: outcome.spec,
+                        attempts: outcome.attempt - 1,
+                    });
+                    if let Some(front) = pending_front.take() {
+                        pending.push_back(front);
+                    }
+                    continue;
+                }
+                let error = AttemptError {
                     provider: provider_id,
                     failure,
                 };
@@ -1363,10 +1393,10 @@ where
                     &mut provider_states,
                     provider_idx,
                     outcome.spec,
-                    attempt,
-                    attempt_error,
-                    failure_threshold,
-                    retry_limit,
+                    outcome.attempt,
+                    error,
+                    options.provider_failure_threshold,
+                    options.per_chunk_retry_limit,
                     &mut chunk_last_error,
                     &mut pending,
                     &mut pending_front,
@@ -1374,51 +1404,54 @@ where
             }
         }
     }
-
-    if completed != total_chunks {
-        return Err(MultiSourceError::InternalInvariant(format!(
-            "fetch completed {completed} of {total_chunks} chunks"
-        )));
+    let chunks: Vec<Vec<u8>> = chunk_results.into_values().collect();
+    if !consuming {
+        for bytes in &chunks {
+            payload_hasher.update(bytes);
+        }
     }
-
-    let chunks: Vec<Vec<u8>> = chunk_results
+    if payload_hasher.finalize() != plan.payload_digest {
+        // Each chunk already matched its plan digest, so the plan's whole-payload digest
+        // contradicts its own chunk inventory: a malformed or substituted plan, not a bug here.
+        return Err(MultiSourceError::InvalidPlan(
+            CarPlanError::PayloadDigestMismatch,
+        ));
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(MultiSourceError::DeadlineExceeded);
+    }
+    let receipts = chunk_receipts
         .into_iter()
-        .enumerate()
-        .map(|(idx, maybe)| {
-            maybe.ok_or_else(|| {
-                MultiSourceError::InternalInvariant(format!(
-                    "missing chunk payload for index {idx}"
-                ))
+        .map(|receipt| {
+            receipt.ok_or_else(|| {
+                MultiSourceError::InternalInvariant("missing verified chunk receipt".into())
             })
         })
         .collect::<Result<_, _>>()?;
-
-    let receipts: Vec<ChunkReceipt> = chunk_receipts
-        .into_iter()
-        .enumerate()
-        .map(|(idx, maybe)| {
-            maybe.ok_or_else(|| {
-                MultiSourceError::InternalInvariant(format!(
-                    "missing chunk receipt for index {idx}"
-                ))
-            })
-        })
-        .collect::<Result<_, _>>()?;
-
-    let provider_reports = provider_states
-        .into_iter()
-        .map(ProviderState::into_report)
-        .collect();
-
-    Ok(FetchOutcome {
-        chunks,
-        chunk_receipts: receipts,
-        provider_reports,
+    Ok(InternalFetchOutcome {
+        retained: FetchOutcome {
+            chunks,
+            chunk_receipts: receipts,
+            provider_reports: provider_states
+                .into_iter()
+                .map(ProviderState::into_report)
+                .collect(),
+        },
+        peak_buffered_bytes,
     })
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use futures::future::poll_fn;
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+    use sorafs_chunker::ChunkProfile;
     use std::{
         error::Error,
         num::{NonZeroU32, NonZeroUsize},
@@ -1427,16 +1460,8 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
-
-    use futures::{executor::block_on, future::poll_fn};
-    use sorafs_chunker::ChunkProfile;
-
-    use super::*;
-    use crate::CarChunk;
-
     #[derive(Debug, Clone)]
     struct TestError(&'static str);
-
     #[test]
     fn transport_hint_protocol_kind_prefers_identifier() {
         let hint = TransportHint {
@@ -1446,56 +1471,35 @@ mod tests {
         };
         assert_eq!(hint.protocol_kind(), TransportProtocolKind::SoraNetRelay);
     }
-
     #[test]
-    fn transport_hint_protocol_kind_matches_label_variants() {
-        let quic_hint = TransportHint {
-            protocol: "Quic-Stream".to_owned(),
-            protocol_id: 0,
-            priority: 0,
-        };
-        assert_eq!(quic_hint.protocol_kind(), TransportProtocolKind::QuicStream);
-
-        let torii_hint = TransportHint {
-            protocol: "torii_http_range".to_owned(),
-            protocol_id: 0,
-            priority: 0,
-        };
-        assert_eq!(
-            torii_hint.protocol_kind(),
-            TransportProtocolKind::ToriiHttpRange
-        );
-
-        let vendor_hint = TransportHint {
-            protocol: "vendor_reserved".to_owned(),
-            protocol_id: 0,
-            priority: 0,
-        };
-        assert_eq!(
-            vendor_hint.protocol_kind(),
-            TransportProtocolKind::VendorReserved
-        );
-
-        let unknown_hint = TransportHint {
-            protocol: "custom".to_owned(),
-            protocol_id: 42,
-            priority: 0,
-        };
-        assert_eq!(unknown_hint.protocol_kind(), TransportProtocolKind::Unknown);
+    fn transport_hint_protocol_kind_ignores_display_label() {
+        for (label, protocol_id, expected) in [
+            ("quic", 0, TransportProtocolKind::Unknown),
+            ("torii_http_range", 0, TransportProtocolKind::Unknown),
+            ("vendor_reserved", 0, TransportProtocolKind::Unknown),
+            ("custom", 42, TransportProtocolKind::Unknown),
+            ("soranet", 1, TransportProtocolKind::ToriiHttpRange),
+            ("torii", 2, TransportProtocolKind::QuicStream),
+            ("quic", 3, TransportProtocolKind::SoraNetRelay),
+            ("fixture", 255, TransportProtocolKind::VendorReserved),
+        ] {
+            let hint = TransportHint {
+                protocol: label.to_owned(),
+                protocol_id,
+                priority: 0,
+            };
+            assert_eq!(hint.protocol_kind(), expected, "{label}/{protocol_id}");
+        }
     }
-
     impl fmt::Display for TestError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str(self.0)
         }
     }
-
     impl Error for TestError {}
-
     fn plan_for_payload(payload: &[u8]) -> CarBuildPlan {
         CarBuildPlan::single_file(payload).expect("plan")
     }
-
     fn record_max(counter: &AtomicUsize, value: usize) {
         let mut current = counter.load(Ordering::SeqCst);
         while value > current {
@@ -1505,7 +1509,6 @@ mod tests {
             }
         }
     }
-
     async fn cooperative_yield() {
         let mut yielded = false;
         poll_fn(|cx| {
@@ -1519,7 +1522,6 @@ mod tests {
         })
         .await;
     }
-
     #[test]
     fn provider_capacity_respects_stream_budget() {
         let mut metadata = ProviderMetadata::new();
@@ -1534,7 +1536,6 @@ mod tests {
         let state = ProviderState::new(provider);
         assert_eq!(state.capacity(), 1);
     }
-
     #[test]
     fn orchestrator_errors_when_all_providers_incompatible() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(8 * 1024).collect();
@@ -1564,14 +1565,12 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         let result = block_on(fetch_plan_parallel(
             &plan,
             providers,
             fetcher,
             FetchOptions::default(),
         ));
-
         match result {
             Err(MultiSourceError::NoCompatibleProviders {
                 chunk_index,
@@ -1592,7 +1591,6 @@ mod tests {
             other => panic!("expected NoCompatibleProviders error, received {other:?}"),
         }
     }
-
     #[test]
     fn orchestrator_prefers_compatible_provider_when_mixed() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(32 * 1024).collect();
@@ -1603,7 +1601,6 @@ mod tests {
             .map(|chunk| chunk.length)
             .expect("plan has chunks");
         assert!(chunk_len > 1, "chunk length must exceed one byte");
-
         let mut limited_metadata = ProviderMetadata::new();
         limited_metadata.range_capability = Some(RangeCapability {
             max_chunk_span: chunk_len - 1,
@@ -1613,7 +1610,6 @@ mod tests {
             supports_merkle_proof: false,
         });
         let limited = FetchProvider::new("limited").with_metadata(limited_metadata);
-
         let mut full_metadata = ProviderMetadata::new();
         full_metadata.range_capability = Some(RangeCapability {
             max_chunk_span: chunk_len * 2,
@@ -1623,7 +1619,6 @@ mod tests {
             supports_merkle_proof: false,
         });
         let compatible = FetchProvider::new("compatible").with_metadata(full_metadata);
-
         let providers = vec![limited, compatible];
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
@@ -1635,7 +1630,6 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         let outcome = block_on(fetch_plan_parallel(
             &plan,
             providers,
@@ -1643,7 +1637,6 @@ mod tests {
             FetchOptions::default(),
         ))
         .expect("fetch succeeds with compatible provider");
-
         let limited_report = outcome
             .provider_reports
             .iter()
@@ -1652,7 +1645,6 @@ mod tests {
         assert_eq!(limited_report.successes, 0);
         assert_eq!(limited_report.failures, 0);
         assert!(!limited_report.disabled);
-
         let compatible_report = outcome
             .provider_reports
             .iter()
@@ -1661,12 +1653,10 @@ mod tests {
         assert_eq!(compatible_report.successes, plan.chunks.len());
         assert!(!compatible_report.disabled);
     }
-
     #[test]
     fn orchestrator_errors_when_provider_missing_range_capability() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(8 * 1024).collect();
         let plan = plan_for_payload(&payload);
-
         let mut metadata = ProviderMetadata::new();
         metadata.stream_budget = Some(StreamBudget {
             max_in_flight: 1,
@@ -1674,7 +1664,6 @@ mod tests {
             burst_bytes: Some(1_000_000),
         });
         let providers = vec![FetchProvider::new("fallback").with_metadata(metadata)];
-
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
@@ -1685,7 +1674,6 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         match block_on(fetch_plan_parallel(
             &plan,
             providers,
@@ -1705,7 +1693,6 @@ mod tests {
             other => panic!("expected NoCompatibleProviders error, received {other:?}"),
         }
     }
-
     #[test]
     fn orchestrator_falls_back_when_stream_budget_rejects_primary() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(32 * 1024).collect();
@@ -1715,7 +1702,6 @@ mod tests {
             .first()
             .map(|chunk| chunk.length)
             .expect("plan has chunks");
-
         let mut limited_metadata = ProviderMetadata::new();
         limited_metadata.range_capability = Some(RangeCapability {
             max_chunk_span: chunk_len,
@@ -1729,7 +1715,6 @@ mod tests {
             max_bytes_per_sec: u64::from(chunk_len - 1),
             burst_bytes: Some(u64::from(chunk_len - 1)),
         });
-
         let mut healthy_metadata = ProviderMetadata::new();
         healthy_metadata.range_capability = Some(RangeCapability {
             max_chunk_span: chunk_len * 2,
@@ -1743,14 +1728,12 @@ mod tests {
             max_bytes_per_sec: u64::from(chunk_len) * 8,
             burst_bytes: None,
         });
-
         let providers = vec![
             FetchProvider::new("limited").with_metadata(limited_metadata),
             FetchProvider::new("healthy")
                 .with_max_concurrent_chunks(NonZeroUsize::new(2).unwrap())
                 .with_metadata(healthy_metadata),
         ];
-
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
@@ -1761,7 +1744,6 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         let outcome = block_on(fetch_plan_parallel(
             &plan,
             providers,
@@ -1769,7 +1751,6 @@ mod tests {
             FetchOptions::default(),
         ))
         .expect("fetch succeeds");
-
         let limited_report = outcome
             .provider_reports
             .iter()
@@ -1780,18 +1761,15 @@ mod tests {
             .iter()
             .find(|report| report.provider.id().as_str() == "healthy")
             .expect("healthy provider present");
-
         assert_eq!(limited_report.successes, 0);
         assert_eq!(limited_report.failures, 0);
         assert!(!limited_report.disabled);
         assert_eq!(healthy_report.successes, plan.chunks.len());
         assert_eq!(healthy_report.failures, 0);
-
         for receipt in outcome.chunk_receipts {
             assert_eq!(receipt.provider.as_str(), "healthy");
         }
     }
-
     #[test]
     fn orchestrator_reports_length_alignment_mismatch() {
         let payload: Vec<u8> = (0u8..12u8).collect();
@@ -1806,7 +1784,6 @@ mod tests {
             "chunk length {chunk_len} too small to trigger alignment mismatch"
         );
         let required_alignment = chunk_len.saturating_sub(1).max(2);
-
         let mut metadata = ProviderMetadata::new();
         metadata.range_capability = Some(RangeCapability {
             max_chunk_span: chunk_len,
@@ -1815,7 +1792,6 @@ mod tests {
             requires_alignment: true,
             supports_merkle_proof: false,
         });
-
         let providers = vec![FetchProvider::new("aligned").with_metadata(metadata)];
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
@@ -1826,14 +1802,12 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
             }
         };
-
         let result = block_on(fetch_plan_parallel(
             &plan,
             providers,
             fetcher,
             FetchOptions::default(),
         ));
-
         match result {
             Err(MultiSourceError::NoCompatibleProviders {
                 chunk_index,
@@ -1857,28 +1831,16 @@ mod tests {
             other => panic!("expected NoCompatibleProviders error, received {other:?}"),
         }
     }
-
     #[test]
-    fn orchestrator_reports_offset_alignment_mismatch() {
-        let payload: Vec<u8> = (0u8..64u8).collect();
+    fn provider_reports_offset_alignment_mismatch() {
         let chunk_offset = 6u64;
         let chunk_length = 8u32;
-        let chunk_end = (chunk_offset as usize).saturating_add(chunk_length as usize);
-        assert!(chunk_end <= payload.len(), "payload too small for chunk");
-        let chunk_digest = *blake3::hash(&payload[chunk_offset as usize..chunk_end]).as_bytes();
-        let plan = CarBuildPlan {
-            chunk_profile: ChunkProfile::DEFAULT,
-            payload_digest: blake3::hash(&payload),
-            content_length: payload.len() as u64,
-            chunks: vec![CarChunk {
-                offset: chunk_offset,
-                length: chunk_length,
-                digest: chunk_digest,
-                taikai_segment_hint: None,
-            }],
-            files: Vec::new(),
+        let spec = ChunkFetchSpec {
+            chunk_index: 0,
+            offset: chunk_offset,
+            length: chunk_length,
+            digest: [0xAA; 32],
         };
-
         let mut metadata = ProviderMetadata::new();
         metadata.range_capability = Some(RangeCapability {
             max_chunk_span: chunk_length,
@@ -1887,49 +1849,18 @@ mod tests {
             requires_alignment: true,
             supports_merkle_proof: false,
         });
-
-        let providers = vec![FetchProvider::new("offset").with_metadata(metadata)];
-        let shared_payload = Arc::new(payload.clone());
-        let fetcher = move |req: FetchRequest| {
-            let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
-            }
-        };
-
-        let result = block_on(fetch_plan_parallel(
-            &plan,
-            providers,
-            fetcher,
-            FetchOptions::default(),
-        ));
-
-        match result {
-            Err(MultiSourceError::NoCompatibleProviders {
-                chunk_index,
-                providers,
+        let provider = FetchProvider::new("offset").with_metadata(metadata);
+        match provider_can_serve_chunk(&provider, &spec) {
+            Err(CapabilityMismatch::OffsetMisaligned {
+                offset,
+                required_alignment,
             }) => {
-                assert_eq!(chunk_index, 0);
-                assert_eq!(providers.len(), 1);
-                let (provider_id, reason) = &providers[0];
-                assert_eq!(provider_id.as_str(), "offset");
-                match reason {
-                    CapabilityMismatch::OffsetMisaligned {
-                        offset,
-                        required_alignment,
-                    } => {
-                        assert_eq!(*offset, chunk_offset);
-                        assert_eq!(*required_alignment, 4);
-                    }
-                    other => panic!("unexpected mismatch reason: {other:?}"),
-                }
+                assert_eq!(offset, chunk_offset);
+                assert_eq!(required_alignment, 4);
             }
-            other => panic!("expected NoCompatibleProviders error, received {other:?}"),
+            other => panic!("expected offset-alignment mismatch, received {other:?}"),
         }
     }
-
     #[test]
     fn stream_budget_max_in_flight_limits_parallelism() {
         let payload: Vec<u8> = (0..0x100000u32).map(|value| (value % 251) as u8).collect();
@@ -1944,7 +1875,6 @@ mod tests {
             .map(|chunk| chunk.length)
             .max()
             .expect("at least one chunk present");
-
         let mut metadata = ProviderMetadata::new();
         metadata.range_capability = Some(RangeCapability {
             max_chunk_span: max_chunk_len,
@@ -1958,7 +1888,6 @@ mod tests {
             max_bytes_per_sec: 512 * 1024,
             burst_bytes: Some(512 * 1024),
         });
-
         let provider = FetchProvider::new("throttled")
             .with_max_concurrent_chunks(NonZeroUsize::new(4).unwrap())
             .with_metadata(metadata);
@@ -1988,7 +1917,6 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         let outcome = block_on(fetch_plan_parallel(
             &plan,
             vec![provider],
@@ -1996,14 +1924,12 @@ mod tests {
             FetchOptions::default(),
         ))
         .expect("fetch succeeds");
-
         assert_eq!(outcome.chunks.len(), plan.chunks.len());
         assert!(
             peak.load(Ordering::SeqCst) <= 1,
             "observed more than one in-flight chunk"
         );
     }
-
     #[test]
     fn weighted_scheduler_respects_provider_weights() {
         let chunk_count = 8;
@@ -2012,29 +1938,15 @@ mod tests {
         for idx in 0..chunk_count * chunk_len {
             payload.push((idx % 251) as u8);
         }
-
-        let chunks: Vec<CarChunk> = (0..chunk_count)
-            .map(|i| {
-                let offset = (i * chunk_len) as u64;
-                let slice = &payload[i * chunk_len..(i + 1) * chunk_len];
-                let digest = blake3::hash(slice);
-                CarChunk {
-                    offset,
-                    length: chunk_len as u32,
-                    digest: *digest.as_bytes(),
-                    taikai_segment_hint: None,
-                }
-            })
-            .collect();
-
-        let plan = CarBuildPlan {
-            chunk_profile: ChunkProfile::DEFAULT,
-            payload_digest: blake3::hash(&payload),
-            content_length: payload.len() as u64,
-            chunks,
-            files: Vec::new(),
+        let profile = ChunkProfile {
+            min_size: chunk_len,
+            target_size: chunk_len,
+            max_size: chunk_len,
+            break_mask: 1,
         };
-
+        let plan =
+            CarBuildPlan::single_file_with_profile(&payload, profile).expect("weighted plan");
+        assert_eq!(plan.chunks.len(), chunk_count);
         let providers = vec![
             FetchProvider::new("heavy")
                 .with_max_concurrent_chunks(NonZeroUsize::new(2).unwrap())
@@ -2043,7 +1955,6 @@ mod tests {
                 .with_max_concurrent_chunks(NonZeroUsize::new(2).unwrap())
                 .with_weight(NonZeroU32::new(1).unwrap()),
         ];
-
         let shared_payload = Arc::new(payload.clone());
         let outcome = block_on(fetch_plan_parallel(
             &plan,
@@ -2059,7 +1970,6 @@ mod tests {
             FetchOptions::default(),
         ))
         .expect("fetch succeeds");
-
         let heavy = outcome
             .provider_reports
             .iter()
@@ -2070,7 +1980,6 @@ mod tests {
             .iter()
             .find(|report| report.provider.id().as_str() == "light")
             .expect("light provider present");
-
         assert_eq!(heavy.successes + light.successes, chunk_count);
         assert!(
             heavy.successes >= light.successes,
@@ -2081,7 +1990,6 @@ mod tests {
         assert!(heavy.successes >= 4, "heavy successes {}", heavy.successes);
         assert!(light.successes >= 1, "light successes {}", light.successes);
     }
-
     #[test]
     fn multi_provider_fetch_succeeds() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(32 * 1024).collect();
@@ -2100,7 +2008,6 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         let outcome = block_on(fetch_plan_parallel(
             &plan,
             providers,
@@ -2108,14 +2015,12 @@ mod tests {
             FetchOptions::default(),
         ))
         .expect("fetch succeeds");
-
         assert_eq!(outcome.chunks.len(), plan.chunks.len());
         let mut assembled = Vec::new();
         for chunk in &outcome.chunks {
             assembled.extend_from_slice(chunk);
         }
         assert_eq!(assembled, payload);
-
         let total_successes: usize = outcome
             .provider_reports
             .iter()
@@ -2124,9 +2029,7 @@ mod tests {
         assert_eq!(total_successes, plan.chunks.len());
         assert_eq!(outcome.chunk_receipts.len(), plan.chunks.len());
     }
-
     struct DenyAlphaPolicy;
-
     impl ScorePolicy for DenyAlphaPolicy {
         fn score(&self, ctx: ProviderScoreContext<'_>) -> ProviderScoreDecision {
             if ctx.provider.id().as_str() == "alpha" {
@@ -2139,7 +2042,15 @@ mod tests {
             }
         }
     }
-
+    struct DenyAllPolicy;
+    impl ScorePolicy for DenyAllPolicy {
+        fn score(&self, _ctx: ProviderScoreContext<'_>) -> ProviderScoreDecision {
+            ProviderScoreDecision {
+                priority_delta: 0,
+                allow: false,
+            }
+        }
+    }
     #[test]
     fn score_policy_can_filter_providers() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(16 * 1024).collect();
@@ -2154,22 +2065,18 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
             }
         };
-
         let options = FetchOptions {
             score_policy: Some(Arc::new(DenyAlphaPolicy)),
             ..FetchOptions::default()
         };
-
         let outcome = block_on(fetch_plan_parallel(&plan, providers, fetcher, options))
             .expect("fetch succeeds with filtered providers");
-
         let beta_report = outcome
             .provider_reports
             .iter()
             .find(|report| report.provider.id().as_str() == "beta")
             .expect("beta provider present");
         assert_eq!(beta_report.successes, plan.chunks.len());
-
         let alpha_report = outcome
             .provider_reports
             .iter()
@@ -2179,7 +2086,74 @@ mod tests {
         assert_eq!(alpha_report.failures, 0);
         assert!(!alpha_report.disabled, "policy should skip before failure");
     }
+    #[test]
+    fn substituted_payload_digest_is_an_invalid_plan_after_every_chunk_verifies() {
+        let payload: Vec<u8> = (0..=255u8).cycle().take(16 * 1024).collect();
+        let mut plan = plan_for_payload(&payload);
+        plan.payload_digest = blake3::hash(b"substituted whole-payload digest");
+        let shared_payload = Arc::new(payload);
+        let fetcher = move |req: FetchRequest| {
+            let payload = Arc::clone(&shared_payload);
+            async move {
+                let start = req.spec.offset as usize;
+                let end = start + req.spec.length as usize;
+                Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
+            }
+        };
 
+        let error = block_on(fetch_plan_parallel(
+            &plan,
+            vec![FetchProvider::new("alpha")],
+            fetcher,
+            FetchOptions::default(),
+        ))
+        .expect_err("a plan whose whole-payload digest contradicts its chunks must fail");
+
+        assert!(
+            matches!(
+                error,
+                MultiSourceError::InvalidPlan(CarPlanError::PayloadDigestMismatch)
+            ),
+            "{error}"
+        );
+    }
+    #[test]
+    fn score_policy_rejecting_every_provider_returns_without_fetching() {
+        let payload = b"policy-denied payload";
+        let plan = plan_for_payload(payload);
+        let providers = vec![FetchProvider::new("alpha"), FetchProvider::new("beta")];
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let fetch_calls_for_fetcher = Arc::clone(&fetch_calls);
+        let fetcher = move |_req: FetchRequest| {
+            let fetch_calls = Arc::clone(&fetch_calls_for_fetcher);
+            async move {
+                fetch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<ChunkResponse, TestError>(ChunkResponse::new(Vec::new()))
+            }
+        };
+        let options = FetchOptions {
+            score_policy: Some(Arc::new(DenyAllPolicy)),
+            ..FetchOptions::default()
+        };
+
+        let error = block_on(fetch_plan_parallel(&plan, providers, fetcher, options))
+            .expect_err("an all-deny score policy must fail without stalling");
+
+        match error {
+            MultiSourceError::NoPolicyEligibleProviders {
+                chunk_index,
+                providers,
+            } => {
+                assert_eq!(chunk_index, 0);
+                assert_eq!(
+                    providers.iter().map(ProviderId::as_str).collect::<Vec<_>>(),
+                    ["alpha", "beta"]
+                );
+            }
+            other => panic!("expected policy-eligibility error, received {other:?}"),
+        }
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
+    }
     #[test]
     fn orchestrator_failover_to_backup_provider() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(16 * 1024).collect();
@@ -2202,7 +2176,6 @@ mod tests {
                 }
             }
         };
-
         let outcome = block_on(fetch_plan_parallel(
             &plan,
             providers,
@@ -2210,14 +2183,12 @@ mod tests {
             FetchOptions::default(),
         ))
         .expect("backup provider should complete fetch");
-
         let backup_report = outcome
             .provider_reports
             .iter()
             .find(|report| report.provider.id().as_str() == "backup")
             .expect("backup present");
         assert_eq!(backup_report.successes, plan.chunks.len());
-
         let primary_report = outcome
             .provider_reports
             .iter()
@@ -2225,7 +2196,6 @@ mod tests {
             .expect("primary present");
         assert!(primary_report.failures > 0);
     }
-
     #[test]
     fn digest_mismatch_triggers_error_after_retries() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(8 * 1024).collect();
@@ -2247,16 +2217,13 @@ mod tests {
                 Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
             }
         };
-
         let options = FetchOptions {
             per_chunk_retry_limit: Some(2),
             provider_failure_threshold: 0,
             ..FetchOptions::default()
         };
-
         let result =
             block_on(fetch_plan_parallel(&plan, providers, fetcher, options)).expect_err("fails");
-
         match result {
             MultiSourceError::ExhaustedRetries { last_error, .. } => match last_error.failure {
                 AttemptFailure::InvalidChunk(ChunkVerificationError::DigestMismatch { .. }) => {}
@@ -2265,16 +2232,13 @@ mod tests {
             other => panic!("unexpected error variant: {other:?}"),
         }
     }
-
     #[test]
     fn streaming_observer_receives_chunks_in_order() {
         let payload = vec![0x5a; 8192];
         let plan = plan_for_payload(&payload);
-
         let shared_payload = Arc::new(payload.clone());
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         let deliveries_for_observer = Arc::clone(&deliveries);
-
         let outcome = block_on(fetch_plan_parallel_with_observer(
             &plan,
             vec![FetchProvider::new("alpha")],
@@ -2301,19 +2265,16 @@ mod tests {
             },
         ))
         .expect("fetch succeeds");
-
-        let expected: Vec<usize> = (0..outcome.chunks.len()).collect();
+        let expected: Vec<usize> = (0..outcome.chunk_receipts.len()).collect();
         let observed = deliveries.lock().expect("lock deliveries").clone();
         assert_eq!(observed, expected);
     }
-
     #[test]
     fn streaming_observer_failure_propagates() {
         let payload = vec![0x1f; 2 * 256 * 1024];
         let plan = plan_for_payload(&payload);
         assert!(plan.chunks.len() > 1, "expected multiple chunks");
         let shared_payload = Arc::new(payload.clone());
-
         let error = block_on(fetch_plan_parallel_with_observer(
             &plan,
             vec![FetchProvider::new("alpha")],
@@ -2339,7 +2300,6 @@ mod tests {
             },
         ))
         .expect_err("observer error should propagate");
-
         match error {
             MultiSourceError::ObserverFailed {
                 chunk_index,
@@ -2351,4 +2311,5 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
     }
+    include!("multi_fetch/resource_tests.rs");
 }

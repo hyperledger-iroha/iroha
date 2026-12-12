@@ -5,9 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  ToriiClient,
   ToriiHttpError,
   IsoMessageTimeoutError,
+  LocalSigningContext,
+  NetworkId,
+  ToriiClient as BaseToriiClient,
   bootstrapConnectPreviewSession,
   extractToriiFeatureConfig,
   buildRegisterDomainTransaction,
@@ -15,19 +17,27 @@ import {
   buildRegisterAssetDefinitionAndMintTransaction,
   buildMintAssetTransaction,
   buildTransferAssetTransaction,
-  buildMintAssetInstruction,
-  buildTimeTriggerAction,
   buildPacs008Message,
   buildPacs009Message,
-  inspectAccountId,
+  field,
 } from "../src/index.js";
+import {
+  assertNonNegativeInteger,
+  isNonEmptyString,
+  isPlainObject,
+} from "./integrationToriiAssertions.js";
+import {
+  AuthenticatedIntegrationToriiClient as ToriiClient,
+  INTEGRATION_OPERATOR_SIGNING_CONTEXT,
+} from "./integrationToriiQueryAuth.js";
+import { normalizeIntegrationString, parseBooleanEnv } from "./integrationToriiEnv.js";
+import { buildIntegrationGovernancePlainBallotPayload } from "./toriiClientGovernanceTests.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BASE_URL = process.env.IROHA_TORII_INTEGRATION_URL ?? "";
 const AUTH_TOKEN = process.env.IROHA_TORII_INTEGRATION_AUTH_TOKEN ?? null;
 const API_TOKEN = process.env.IROHA_TORII_INTEGRATION_API_TOKEN ?? null;
 const CONFIG_PATH = process.env.IROHA_TORII_INTEGRATION_CONFIG ?? null;
-const RBC_SAMPLE = process.env.IROHA_TORII_INTEGRATION_RBC_SAMPLE ?? null;
 const CONNECT_SESSION = process.env.IROHA_TORII_INTEGRATION_CONNECT_SESSION ?? null;
 const ISO_ENABLED = parseBooleanEnv(
   process.env.IROHA_TORII_INTEGRATION_ISO_ENABLED ?? "0",
@@ -45,10 +55,6 @@ const ISO_PACS008_OVERRIDES = parseJsonEnv(
 const ISO_PACS009_OVERRIDES = parseJsonEnv(
   process.env.IROHA_TORII_INTEGRATION_ISO_PACS009 ?? null,
 );
-const ISO_VOPRF_INPUT_RAW =
-  process.env.IROHA_TORII_INTEGRATION_ISO_VOPRF ?? "";
-const ISO_VOPRF_INPUT =
-  ISO_VOPRF_INPUT_RAW.trim().length === 0 ? "deadbeef" : ISO_VOPRF_INPUT_RAW.trim();
 const ISO_POLL_INTERVAL_MS = parsePositiveIntegerEnv(
   process.env.IROHA_TORII_INTEGRATION_ISO_POLL_MS,
   2_000,
@@ -68,22 +74,6 @@ const SORAFS_ENABLED = parseBooleanEnv(
 );
 const SORAFS_POR_WEEK =
   process.env.IROHA_TORII_INTEGRATION_SORAFS_POR_WEEK ?? null;
-const SORAFS_FETCH_MANIFEST_RAW =
-  process.env.IROHA_TORII_INTEGRATION_SORAFS_FETCH_MANIFEST ?? "";
-const SORAFS_FETCH_MANIFEST =
-  SORAFS_FETCH_MANIFEST_RAW.trim().length === 0 ? null : SORAFS_FETCH_MANIFEST_RAW.trim();
-const SORAFS_FETCH_OFFSET = parseUnsignedIntegerEnv(
-  process.env.IROHA_TORII_INTEGRATION_SORAFS_FETCH_OFFSET,
-  { allowZero: true },
-);
-const SORAFS_FETCH_LENGTH = parseUnsignedIntegerEnv(
-  process.env.IROHA_TORII_INTEGRATION_SORAFS_FETCH_LENGTH,
-  { allowZero: false },
-);
-const SORAFS_FETCH_PROVIDER_RAW =
-  process.env.IROHA_TORII_INTEGRATION_SORAFS_FETCH_PROVIDER ?? "";
-const SORAFS_FETCH_PROVIDER =
-  SORAFS_FETCH_PROVIDER_RAW.trim().length === 0 ? null : SORAFS_FETCH_PROVIDER_RAW.trim();
 const DA_ENABLED = parseBooleanEnv(
   process.env.IROHA_TORII_INTEGRATION_DA_ENABLED ?? "0",
 );
@@ -94,7 +84,7 @@ const DA_TICKET_RAW = process.env.IROHA_TORII_INTEGRATION_DA_TICKET ?? "";
 const DA_TICKET_HEX = DA_TICKET_RAW.trim().length === 0 ? null : DA_TICKET_RAW.trim();
 const UAID_LITERAL_RAW = process.env.IROHA_TORII_INTEGRATION_UAID ?? "";
 const UAID_LITERAL =
-  UAID_LITERAL_RAW.trim().length === 0 ? null : UAID_LITERAL_RAW.trim();
+  UAID_LITERAL_RAW.length === 0 ? null : UAID_LITERAL_RAW;
 const UAID_DATASPACE_ID = parseUnsignedIntegerEnv(
   process.env.IROHA_TORII_INTEGRATION_UAID_DATASPACE,
   { allowZero: true },
@@ -115,7 +105,6 @@ const SPACE_DIRECTORY_REVOKE_EPOCH = parseUnsignedIntegerEnv(
   process.env.IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_REVOKE_EPOCH,
   { allowZero: true },
 );
-const RBC_SAMPLE_OPTIONS = parseJsonEnv(RBC_SAMPLE);
 const CONNECT_APP_CONFIG = parseJsonEnv(
   process.env.IROHA_TORII_INTEGRATION_CONNECT_APP ?? null,
 );
@@ -128,11 +117,13 @@ const CONTRACT_CALL_OPTIONS = parseJsonEnv(
 const GOVERNANCE_BALLOT_OPTIONS = parseJsonEnv(
   process.env.IROHA_TORII_INTEGRATION_GOV_BALLOT ?? null,
 );
-const CHAIN_ID =
-  process.env.IROHA_TORII_INTEGRATION_CHAIN_ID ?? "00000000-0000-0000-0000-000000000000";
+const NETWORK_ID = NetworkId.parse(
+  process.env.IROHA_TORII_INTEGRATION_NETWORK_ID ??
+    "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+);
 const AUTHORITY_ACCOUNT_ID =
   process.env.IROHA_TORII_INTEGRATION_ACCOUNT_ID ??
-  "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB";
+  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 const PRIVATE_KEY_HEX =
   process.env.IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX ??
   "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53";
@@ -142,42 +133,34 @@ const STREAM_ENABLED = parseBooleanEnv(
 );
 const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
 
-const SKIP_REASON = BASE_URL
-  ? null
-  : "set IROHA_TORII_INTEGRATION_URL to enable Torii integration smoke tests";
-
-function parseBooleanEnv(value) {
-  if (!value) {
-    return false;
-  }
-  const normalized = value.trim().toLowerCase();
-  return normalized !== "0" && normalized !== "false";
+if (!BASE_URL) {
+  throw new Error(
+    "IROHA_TORII_INTEGRATION_URL is required when the live Torii integration suite is selected",
+  );
 }
 
-const SUCCESS_STATUSES = new Set(["committed", "approved", "applied"]);
+const OPERATOR_CLIENT = new BaseToriiClient(BASE_URL, {
+  operatorSigningContext: INTEGRATION_OPERATOR_SIGNING_CONTEXT,
+});
+
 const KAIGI_HEALTH_STATUSES = new Set(["healthy", "degraded", "unavailable"]);
 
 /**
- * Integration smoke test that exercises a real Torii instance when the relevant
- * environment variables are provided. The test suite remains skipped by default
- * so CI can run without a live node.
+ * Integration smoke test that exercises a real Torii instance. The hermetic
+ * unit-test profile excludes this file; selecting it without a live URL fails.
  */
 test(
   "torii integration smoke test",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
     todo: false,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
 
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
     });
 
     const health = await client.getHealth();
@@ -187,13 +170,12 @@ test(
     assert.equal(typeof metricsText, "string");
     assert.notEqual(metricsText.length, 0);
 
-    const sumeragiStatus = await client.getSumeragiStatus();
-    assert.ok(sumeragiStatus === null || typeof sumeragiStatus === "object");
+    const sumeragiStatus = await OPERATOR_CLIENT.getSumeragiStatusTyped();
+    assert.equal(sumeragiStatus.protocol_version, 4);
+    assert.ok(sumeragiStatus.leader < sumeragiStatus.height_context.validator_count);
+    assert.ok(Array.isArray(sumeragiStatus.committed_lane_blocks));
 
-    const rbcStatus = await client.getSumeragiRbc();
-    assert.ok(rbcStatus === null || typeof rbcStatus === "object");
-
-    const connectStatus = await client.getConnectStatus();
+    const connectStatus = await OPERATOR_CLIENT.getConnectStatus();
     assert.ok(connectStatus === null || typeof connectStatus === "object");
 
     const timeNow = await client.getNetworkTimeNow();
@@ -207,7 +189,7 @@ test(
       "network time confidenceMs must be a non-negative integer",
     );
 
-    const timeStatus = await client.getNetworkTimeStatus();
+    const timeStatus = await OPERATOR_CLIENT.getNetworkTimeStatus();
     assertNonNegativeInteger(timeStatus.peers, "network time peers");
     assert.ok(Array.isArray(timeStatus.samples), "network time samples must be an array");
     timeStatus.samples.forEach((sample, index) => {
@@ -270,14 +252,22 @@ test(
       const configData = JSON.parse(configRaw);
       const features = extractToriiFeatureConfig({ config: configData });
       assert.ok("isoBridge" in features);
-      assert.ok("rbcSampling" in features);
+      assert.equal("rbcSampling" in features, false);
       assert.ok("connect" in features);
     }
 
     if (CONNECT_SESSION) {
-      const sessionOptions = JSON.parse(CONNECT_SESSION);
-      assert.ok(sessionOptions.sid, "connect session payload must provide sid");
-      const session = await client.createConnectSession(sessionOptions);
+      const rawSessionOptions = JSON.parse(CONNECT_SESSION);
+      for (const field of ["sid", "network_id", "app_pk", "nonce"]) {
+        assert.ok(rawSessionOptions[field], `connect session payload must provide ${field}`);
+      }
+      const session = await client.createConnectSession({
+        sid: rawSessionOptions.sid,
+        networkId: NetworkId.parse(rawSessionOptions.network_id),
+        appPublicKey: Buffer.from(rawSessionOptions.app_pk, "base64url"),
+        nonce: Buffer.from(rawSessionOptions.nonce, "base64url"),
+        node: rawSessionOptions.node ?? null,
+      });
       assert.ok(session?.wallet_uri ?? session?.walletUri, "connect session should return a wallet URI");
     }
   },
@@ -286,17 +276,13 @@ test(
 test(
   "status snapshot exposes governance and queue metrics",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
     });
     const snapshot = await client.getStatusSnapshot();
     assert.ok(snapshot, "status snapshot response must be present");
@@ -314,15 +300,13 @@ test(
       Array.isArray(status.lane_governance_sealed_aliases),
       "lane governance sealed aliases must be an array",
     );
-    assert.ok(
-      Array.isArray(status.dataspace_commitments),
-      "dataspace commitments must be an array",
-    );
+    assert.equal(Object.hasOwn(status, "lane_commitments"), false);
+    assert.equal(Object.hasOwn(status, "dataspace_commitments"), false);
+    assert.equal(Object.hasOwn(status, "pipeline_execution"), false);
 
     assert.equal(typeof metrics.commit_latency_ms, "number");
     assert.equal(typeof metrics.queue_size, "number");
     assert.equal(typeof metrics.queue_delta, "number");
-    assert.equal(typeof metrics.da_reschedule_delta, "number");
     assert.equal(typeof metrics.tx_approved_delta, "number");
     assert.equal(typeof metrics.tx_rejected_delta, "number");
     assert.equal(typeof metrics.view_change_delta, "number");
@@ -342,16 +326,20 @@ test(
         "governance.proposals.proposed",
       );
       assertNonNegativeInteger(
-        proposals.approved,
-        "governance.proposals.approved",
-      );
-      assertNonNegativeInteger(
         proposals.rejected,
         "governance.proposals.rejected",
       );
       assertNonNegativeInteger(
         proposals.enacted,
         "governance.proposals.enacted",
+      );
+      assertNonNegativeInteger(
+        proposals.superseded,
+        "governance.proposals.superseded",
+      );
+      assertNonNegativeInteger(
+        proposals.execution_failed,
+        "governance.proposals.execution_failed",
       );
 
       assertNonNegativeInteger(
@@ -406,20 +394,10 @@ test(
 test(
   "peer metadata endpoints return typed payloads",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-
-    const peers = await client.listPeersTyped();
+    const peers = await OPERATOR_CLIENT.listPeersTyped();
     assert.ok(Array.isArray(peers), "peer listing must return an array");
     if (peers.length === 0) {
       t.diagnostic("listPeersTyped returned an empty array; skipping shape assertions");
@@ -470,26 +448,17 @@ test(
 test(
   "block list endpoint returns pagination metadata",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-    const page = await client.listBlocks({ limit: 5 });
+    const page = await client.explorerBlocks.list({ limit: 5 });
     assert.ok(page, "blocks page payload must be present");
-    const { pagination, items } = page;
-    assert.ok(pagination, "block list should include pagination metadata");
-    assertNonNegativeInteger(pagination.page, "blocks.pagination.page");
-    assertNonNegativeInteger(pagination.perPage, "blocks.pagination.perPage");
-    assertNonNegativeInteger(pagination.totalPages, "blocks.pagination.totalPages");
-    assertNonNegativeInteger(pagination.totalItems, "blocks.pagination.totalItems");
+    const { nextCursor, items } = page;
+    assert.ok(nextCursor === null || typeof nextCursor === "string");
     assert.ok(Array.isArray(items), "block list should return an items array");
     assert.ok(items.length <= 5, "block list must respect provided limit");
     if (items.length === 0) {
@@ -516,20 +485,15 @@ test(
 test(
   "account permission endpoints expose authority tokens",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
     const accountId = AUTHORITY_ACCOUNT_ID;
-    const page = await client.listAccountPermissions(accountId, { limit: 10 });
+    const page = await client.accountPermissions(accountId).list({ limit: 10, includeTotal: true });
     assert.ok(page, "account permission list should return a payload");
     assert.ok(
       typeof page.total === "number",
@@ -555,7 +519,7 @@ test(
         "permission token payload must be an object when present",
       );
     }
-    const limitedPage = await client.listAccountPermissions(accountId, { limit: 1 });
+    const limitedPage = await client.accountPermissions(accountId).list({ limit: 1 });
     assert.ok(
       Array.isArray(limitedPage.items),
       "account permission list should respect pagination parameters",
@@ -565,12 +529,12 @@ test(
       "account permission list must respect the provided limit",
     );
     const iteratorIncludesSample = await iteratorIncludes(
-      client.iterateAccountPermissions(accountId, { limit: 2 }),
+      client.accountPermissions(accountId).iterate({ limit: 2 }),
       (entry) => entry?.name === sample.name,
     );
     assert.ok(
       iteratorIncludesSample,
-      "account permission iterator should surface entries returned by listAccountPermissions",
+      "account permission iterator should surface entries returned by the permission collection",
     );
   },
 );
@@ -578,14 +542,9 @@ test(
 test(
   "configuration snapshot returns JSON payload (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 30_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -606,14 +565,9 @@ test(
 test(
   "confidential gas schedule helper reports numeric fields (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 30_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -636,14 +590,9 @@ test(
 test(
   "node capabilities and runtime ABI endpoints respond",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -688,33 +637,35 @@ test(
       runtimeMetrics.abiVersion,
       "runtime metrics abiVersion",
     );
-    assert.equal(
-      typeof runtimeMetrics.upgradeEventsTotal.proposed,
-      "number",
-      "runtime metrics upgradeEventsTotal.proposed must be numeric",
+    assert.deepEqual(
+      Object.keys(runtimeMetrics.upgradeEventsTotal),
+      ["scheduled", "activated", "lapsed", "canceled"],
+      "runtime metrics count change sets by lifecycle status",
     );
-    assert.equal(
-      typeof runtimeMetrics.upgradeEventsTotal.activated,
-      "number",
-      "runtime metrics upgradeEventsTotal.activated must be numeric",
-    );
-    assert.equal(
-      typeof runtimeMetrics.upgradeEventsTotal.canceled,
-      "number",
-      "runtime metrics upgradeEventsTotal.canceled must be numeric",
-    );
+    for (const [status, count] of Object.entries(runtimeMetrics.upgradeEventsTotal)) {
+      assertNonNegativeInteger(count, `runtime metrics upgradeEventsTotal.${status}`);
+    }
 
-    const runtimeUpgrades = await client.listRuntimeUpgrades();
-    assert.ok(Array.isArray(runtimeUpgrades), "runtime upgrades list must be an array");
-    if (runtimeUpgrades.length > 0) {
-      const entry = runtimeUpgrades[0];
-      assertHexString(entry.idHex, "runtime upgrade idHex");
+    // The change-set snapshot is an operator route.
+    const runtimeUpgrades = await OPERATOR_CLIENT.listRuntimeUpgrades();
+    assertHexString(runtimeUpgrades.selectionIdHex, "runtime selectionIdHex");
+    assertHexString(runtimeUpgrades.committeeDigestHex, "runtime committeeDigestHex");
+    assert.ok(
+      runtimeUpgrades.committee.length > 0,
+      "runtime upgrades snapshot must name the attesting committee",
+    );
+    assert.ok(Array.isArray(runtimeUpgrades.items), "runtime change sets must be an array");
+    if (runtimeUpgrades.items.length > 0) {
+      const entry = runtimeUpgrades.items[0];
+      assertHexString(entry.idHex, "runtime change-set idHex");
+      assertNonNegativeInteger(entry.effectiveHeight, "runtime change-set effectiveHeight");
       assert.ok(
-        entry.record?.manifest?.name,
-        "runtime upgrade entries must expose manifest metadata",
+        ["Scheduled", "Activated", "Lapsed", "Cancelled"].includes(entry.status.kind),
+        "runtime change sets must expose their lifecycle status",
       );
+      assert.ok(entry.record.change_set, "runtime change sets must keep the full record");
     } else {
-      t.diagnostic("runtime upgrades list is empty on target node");
+      t.diagnostic("no runtime change sets are recorded on the target node");
     }
   },
 );
@@ -722,23 +673,14 @@ test(
 test(
   "sumeragi evidence list/count endpoints respond",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const count = await client.getSumeragiEvidenceCount();
-    assertNonNegativeInteger(count.count, "sumeragi evidence count");
+    const count = await OPERATOR_CLIENT.getSumeragiEvidenceCount();
+    assertEvidenceU64(count.count, "sumeragi evidence count");
 
-    const page = await client.listSumeragiEvidence({ limit: 5 });
-    assertNonNegativeInteger(page.total, "sumeragi evidence total");
+    const page = await OPERATOR_CLIENT.listSumeragiEvidence({ limit: 5 });
+    assertEvidenceU64(page.total, "sumeragi evidence total");
     assert.ok(Array.isArray(page.items), "sumeragi evidence items must be an array");
     assert.ok(
       page.items.length <= 5,
@@ -755,93 +697,11 @@ test(
 );
 
 test(
-  "zk prover report endpoints respond",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-
-    const fetchReports = async (filters, context) => {
-      try {
-        return await client.listProverReports(filters);
-      } catch (error) {
-        if (shouldSkipZkProverEndpoints(error)) {
-          t.diagnostic(
-            `${context} unavailable: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-          return null;
-        }
-        throw error;
-      }
-    };
-
-    const reportsResult = await fetchReports({ limit: 5 }, "prover report listing");
-    if (!reportsResult) {
-      return;
-    }
-    assertProverReportResult(reportsResult, "prover report listing");
-
-    const hasEntries = hasProverReportEntries(reportsResult);
-    if (!hasEntries) {
-      t.diagnostic("prover report list returned no entries; skipping projection checks");
-      return;
-    }
-
-    const idsResult = await fetchReports({ limit: 5, ids_only: true }, "prover id projection");
-    if (!idsResult) {
-      return;
-    }
-    assert.equal(
-      idsResult.kind,
-      "ids",
-      "ids_only projection must return identifier list when reports exist",
-    );
-    assertProverReportResult(idsResult, "prover id projection");
-
-    const failedCount = countFailedProverReports(reportsResult);
-    if (failedCount === 0) {
-      t.diagnostic("no failed prover reports; skipping messages-only projection");
-      return;
-    }
-
-    const messagesResult = await fetchReports(
-      { limit: 5, messages_only: true },
-      "prover messages projection",
-    );
-    if (!messagesResult) {
-      return;
-    }
-    assert.equal(
-      messagesResult.kind,
-      "messages",
-      "messages_only projection must return message summaries for failed reports",
-    );
-    assertProverReportResult(messagesResult, "prover messages projection");
-  },
-);
-
-test(
   "nft list and query endpoints respond (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -849,7 +709,7 @@ test(
 
     let listPage;
     try {
-      listPage = await client.listNfts({ limit: 5 });
+      listPage = await client.nfts.list({ limit: 5, includeTotal: true });
     } catch (error) {
       if (isUnexpectedNotFoundError(error)) {
         t.diagnostic(
@@ -873,7 +733,7 @@ test(
 
     let queryPage;
     try {
-      queryPage = await client.queryNfts({ limit: 5 });
+      queryPage = await client.nfts.list({ limit: 5, sort: "id", includeTotal: true });
     } catch (error) {
       if (isUnexpectedNotFoundError(error)) {
         t.diagnostic(
@@ -898,18 +758,18 @@ test(
         "nft query should include at least one known id",
       );
       const iteratorListFound = await iteratorIncludes(
-        client.iterateNfts({ limit: 2, maxItems: 10 }),
+        client.nfts.iterate({ limit: 2 }),
         (entry) => entry?.id === referenceId,
       );
       assert.ok(iteratorListFound, "nft iterator should surface the reference id");
       const iteratorQueryFound = await iteratorIncludes(
-        client.iterateNftsQuery({ limit: 2, maxItems: 10 }),
+        client.nfts.iterate({ filter: field("id").eq(referenceId), limit: 2 }),
         (entry) => entry?.id === referenceId,
       );
-      assert.ok(iteratorQueryFound, "nft query iterator should surface the reference id");
+      assert.ok(iteratorQueryFound, "filtered nft iterator should surface the reference id");
     } else {
       t.diagnostic("NFT endpoints returned empty payloads; iterator assertions skipped");
-      for await (const _unused of client.iterateNfts({ limit: 2, maxItems: 2 })) {
+      for await (const _unused of client.nfts.iterate({ limit: 2 })) {
         t.diagnostic(`drained nft iterator item: ${JSON.stringify(_unused)}`);
         break;
       }
@@ -920,7 +780,6 @@ test(
 test(
   "register domain via pipeline and fetch via listDomains",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -939,7 +798,7 @@ test(
     const privateKey = decodePrivateKeyHex(PRIVATE_KEY_HEX);
     const domainId = randomDomainId();
     const { signedTransaction, hash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ACCOUNT_ID,
       domainId,
       metadata: {
@@ -949,7 +808,7 @@ test(
       privateKey,
     });
 
-    const status = await client.submitTransactionAndWaitTyped(signedTransaction, {
+    const status = await client.submitTransactionAndWait(signedTransaction, {
       hashHex: hash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -957,8 +816,8 @@ test(
     assertSuccessfulStatus(status, domainId);
 
     let found = false;
-    for await (const entry of client.iterateDomains({
-      contains: domainId,
+    for await (const entry of client.domains.iterate({
+      filter: field("id").eq(domainId),
       limit: 5,
     })) {
       if (entry?.id === domainId) {
@@ -966,14 +825,13 @@ test(
         break;
       }
     }
-    assert.ok(found, `expected listDomains to include ${domainId}`);
+    assert.ok(found, `expected the domains collection to include ${domainId}`);
   },
 );
 
 test(
   "pipeline status endpoints surface typed payloads",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -992,7 +850,7 @@ test(
     const privateKey = decodePrivateKeyHex(PRIVATE_KEY_HEX);
     const domainId = randomDomainId();
     const { signedTransaction, hash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ACCOUNT_ID,
       domainId,
       metadata: {
@@ -1006,35 +864,34 @@ test(
 
     await client.submitTransaction(signedTransaction);
 
-    const typedStatus = await client.waitForTransactionStatusTyped(hashHex, {
+    const typedStatus = await client.waitForTransactionStatus(hashHex, {
       intervalMs: 1_000,
       timeoutMs: 60_000,
     });
     assertSuccessfulStatus(typedStatus, domainId);
     assert.equal(
-      typedStatus?.hashHex?.toLowerCase(),
+      typedStatus.hash,
       hashHex,
       "pipeline status payload should expose the submitted hash",
     );
-    assert.ok(
-      typedStatus?.status?.kind,
-      "pipeline status payload should report a terminal status kind",
-    );
+    assert.equal(typedStatus.status.kind, "Applied");
+    assert.equal(typedStatus.scope, "global");
+    assert.equal(typedStatus.resolved_from, "state");
 
-    const fetchedStatus = await client.getTransactionStatusTyped(hashHex);
+    const fetchedStatus = await client.getTransactionStatus(hashHex);
     assert.ok(
       fetchedStatus,
       "pipeline status endpoint should retain the terminal snapshot after polling",
     );
     assert.equal(
-      fetchedStatus?.hashHex?.toLowerCase(),
+      fetchedStatus?.hash,
       hashHex,
       "fetching the pipeline status should return the same transaction hash",
     );
     assert.equal(
       fetchedStatus?.status?.kind,
       typedStatus?.status?.kind,
-      "fetching the pipeline status should preserve the terminal status kind",
+      "fetching the pipeline status should preserve the Applied status kind",
     );
   },
 );
@@ -1042,7 +899,6 @@ test(
 test(
   "register account, mint asset, and inspect balances",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -1059,33 +915,13 @@ test(
       return;
     }
     const privateKey = decodePrivateKeyHex(PRIVATE_KEY_HEX);
-    const domainId = randomDomainId();
-    const { signedTransaction: domainTx, hash: domainHash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
-      authority: AUTHORITY_ACCOUNT_ID,
-      domainId,
-      metadata: {
-        suite: "js-integration",
-        step: "account-asset",
-        timestamp: Date.now(),
-      },
-      privateKey,
-    });
-    const domainStatus = await client.submitTransactionAndWaitTyped(domainTx, {
-      hashHex: domainHash.toString("hex"),
-      intervalMs: 1_000,
-      timeoutMs: 30_000,
-    });
-    assertSuccessfulStatus(domainStatus, domainId);
-
-    const accountId = randomAccountId(domainId);
+    const accountId = randomAccountId();
     const { signedTransaction: accountTx, hash: accountHash } =
       buildRegisterAccountAndTransferTransaction({
-        chainId: CHAIN_ID,
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ACCOUNT_ID,
         account: {
           accountId,
-          domainId,
           metadata: {
             suite: "js-integration",
             step: "account-asset",
@@ -1093,21 +929,24 @@ test(
         },
         privateKey,
       });
-    const accountStatus = await client.submitTransactionAndWaitTyped(accountTx, {
+    const accountStatus = await client.submitTransactionAndWait(accountTx, {
       hashHex: accountHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
     });
     assertSuccessfulStatus(accountStatus, accountId);
 
-    const assetDefinitionId = randomAssetDefinitionId(domainId);
+    const assetDefinitionId = randomAssetDefinitionId();
     const assetId = composeAssetId(assetDefinitionId, AUTHORITY_ACCOUNT_ID);
     const { signedTransaction: assetTx, hash: assetHash } =
       buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: CHAIN_ID,
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ACCOUNT_ID,
         assetDefinition: {
           assetDefinitionId,
+          name: "integration_asset_mint",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
           metadata: {
             suite: "js-integration",
             step: "asset-mint",
@@ -1119,7 +958,7 @@ test(
         },
         privateKey,
       });
-    const assetStatus = await client.submitTransactionAndWaitTyped(assetTx, {
+    const assetStatus = await client.submitTransactionAndWait(assetTx, {
       hashHex: assetHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -1127,8 +966,8 @@ test(
     assertSuccessfulStatus(assetStatus, assetDefinitionId);
 
     let definitionFound = false;
-    for await (const definition of client.iterateAssetDefinitions({
-      contains: assetDefinitionId,
+    for await (const definition of client.assetDefinitions.iterate({
+      filter: field("id").eq(assetDefinitionId),
       limit: 5,
     })) {
       if (definition?.id === assetDefinitionId) {
@@ -1138,19 +977,13 @@ test(
     }
     assert.ok(definitionFound, `expected asset definitions to include ${assetDefinitionId}`);
 
-    let assetFound = null;
-    for await (const asset of client.iterateAccountAssets(accountId, { limit: 5 })) {
-      if (asset?.asset_id === assetId) {
-        assetFound = asset;
-        break;
-      }
-    }
+    const assetFound = await findAccountAsset(client, accountId, assetId);
     assert.ok(assetFound, `expected ${accountId} to own ${assetId}`);
     assert.equal(assetFound.quantity, "7");
 
     const { signedTransaction: extraMintTx, hash: extraMintHash } =
       buildMintAssetTransaction({
-        chainId: CHAIN_ID,
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ACCOUNT_ID,
         assetId,
         quantity: "3",
@@ -1160,7 +993,7 @@ test(
         },
         privateKey,
       });
-    const extraMintStatus = await client.submitTransactionAndWaitTyped(extraMintTx, {
+    const extraMintStatus = await client.submitTransactionAndWait(extraMintTx, {
       hashHex: extraMintHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -1172,19 +1005,19 @@ test(
     assert.equal(refreshedAsset.quantity, "10");
 
     const domainQueryFound = await iteratorIncludes(
-      client.iterateDomainsQuery({ pageSize: 5, maxItems: 25 }),
+      client.domains.iterate({ limit: 5 }),
       (domain) => domain?.id === domainId,
     );
-    assert.ok(domainQueryFound, `expected domain query iterator to include ${domainId}`);
+    assert.ok(domainQueryFound, `expected domain iterator to include ${domainId}`);
 
     const accountQueryFound = await iteratorIncludes(
-      client.iterateAccountsQuery({ pageSize: 5, maxItems: 25 }),
+      client.accounts.iterate({ limit: 5 }),
       (account) => account?.id === accountId,
     );
-    assert.ok(accountQueryFound, `expected account query iterator to include ${accountId}`);
+    assert.ok(accountQueryFound, `expected account iterator to include ${accountId}`);
 
     const assetDefinitionQueryFound = await iteratorIncludes(
-      client.iterateAssetDefinitionsQuery({ pageSize: 5, maxItems: 25 }),
+      client.assetDefinitions.iterate({ limit: 5 }),
       (definition) => definition?.id === assetDefinitionId,
     );
     assert.ok(
@@ -1192,7 +1025,7 @@ test(
       `expected asset definition query iterator to include ${assetDefinitionId}`,
     );
 
-    const accountTransactions = await client.listAccountTransactions(accountId, {
+    const accountTransactions = await client.accountTransactions(accountId).list({
       limit: 5,
     });
     assert.ok(
@@ -1200,9 +1033,10 @@ test(
       "account transactions list should include at least one entry",
     );
 
-    const accountAssetQuery = await client.queryAccountAssets(accountId, {
+    const accountAssetQuery = await client.accountAssets(accountId).list({
       limit: 5,
-      sort: [{ key: "quantity", order: "desc" }],
+      sort: "-quantity",
+      includeTotal: true,
     });
     assert.ok(
       accountAssetQuery && typeof accountAssetQuery.total === "number",
@@ -1213,13 +1047,13 @@ test(
       "account asset query response should include an items array",
     );
     assert.ok(
-      accountAssetQuery.items.some((entry) => entry?.asset_id === assetId),
+      accountAssetQuery.items.some((entry) => entry?.asset === assetDefinitionOf(assetId)),
       `expected account asset query results to include ${assetId}`,
     );
 
     const assetQueryIteratorFound = await iteratorIncludes(
-      client.iterateAccountAssetsQuery(accountId, { limit: 2, maxItems: 10 }),
-      (entry) => entry?.asset_id === assetId,
+      client.accountAssets(accountId).iterate({ limit: 2 }),
+      (entry) => entry?.asset === assetDefinitionOf(assetId),
     );
     assert.ok(
       assetQueryIteratorFound,
@@ -1231,7 +1065,6 @@ test(
 test(
   "transfer asset between accounts and verify balances",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -1248,40 +1081,21 @@ test(
       return;
     }
     const privateKey = decodePrivateKeyHex(PRIVATE_KEY_HEX);
-    const domainId = randomDomainId();
-    const senderAccountId = randomAccountId(domainId);
-    const receiverAccountId = randomAccountId(domainId);
-    const assetDefinitionId = randomAssetDefinitionId(domainId);
+    const senderAccountId = randomAccountId();
+    const receiverAccountId = randomAccountId();
+    const assetDefinitionId = randomAssetDefinitionId();
     const senderAssetId = composeAssetId(assetDefinitionId, senderAccountId);
     const receiverAssetId = composeAssetId(assetDefinitionId, receiverAccountId);
     const mintedQuantity = "15";
     const transferQuantity = "6";
     const remainingQuantity = (BigInt(mintedQuantity) - BigInt(transferQuantity)).toString();
 
-    const { signedTransaction: domainTx, hash: domainHash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
-      authority: AUTHORITY_ACCOUNT_ID,
-      domainId,
-      metadata: {
-        suite: "js-integration",
-        step: "asset-transfer",
-      },
-      privateKey,
-    });
-    const domainStatus = await client.submitTransactionAndWaitTyped(domainTx, {
-      hashHex: domainHash.toString("hex"),
-      intervalMs: 1_000,
-      timeoutMs: 30_000,
-    });
-    assertSuccessfulStatus(domainStatus, domainId);
-
     const { signedTransaction: senderTx, hash: senderHash } =
       buildRegisterAccountAndTransferTransaction({
-        chainId: CHAIN_ID,
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ACCOUNT_ID,
         account: {
           accountId: senderAccountId,
-          domainId,
           metadata: {
             suite: "js-integration",
             step: "asset-transfer",
@@ -1290,7 +1104,7 @@ test(
         },
         privateKey,
       });
-    const senderStatus = await client.submitTransactionAndWaitTyped(senderTx, {
+    const senderStatus = await client.submitTransactionAndWait(senderTx, {
       hashHex: senderHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -1299,11 +1113,10 @@ test(
 
     const { signedTransaction: receiverTx, hash: receiverHash } =
       buildRegisterAccountAndTransferTransaction({
-        chainId: CHAIN_ID,
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ACCOUNT_ID,
         account: {
           accountId: receiverAccountId,
-          domainId,
           metadata: {
             suite: "js-integration",
             step: "asset-transfer",
@@ -1312,7 +1125,7 @@ test(
         },
         privateKey,
       });
-    const receiverStatus = await client.submitTransactionAndWaitTyped(receiverTx, {
+    const receiverStatus = await client.submitTransactionAndWait(receiverTx, {
       hashHex: receiverHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -1321,10 +1134,13 @@ test(
 
     const { signedTransaction: assetTx, hash: assetHash } =
       buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: CHAIN_ID,
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ACCOUNT_ID,
         assetDefinition: {
           assetDefinitionId,
+          name: "integration_asset_transfer",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
           metadata: {
             suite: "js-integration",
             step: "asset-transfer",
@@ -1336,7 +1152,7 @@ test(
         },
         privateKey,
       });
-    const assetStatus = await client.submitTransactionAndWaitTyped(assetTx, {
+    const assetStatus = await client.submitTransactionAndWait(assetTx, {
       hashHex: assetHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -1348,7 +1164,7 @@ test(
     assert.equal(mintedAsset.quantity, mintedQuantity);
 
     const { signedTransaction: transferTx, hash: transferHash } = buildTransferAssetTransaction({
-      chainId: CHAIN_ID,
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ACCOUNT_ID,
       sourceAssetId: senderAssetId,
       destinationAccountId: receiverAccountId,
@@ -1359,7 +1175,7 @@ test(
       },
       privateKey,
     });
-    const transferStatus = await client.submitTransactionAndWaitTyped(transferTx, {
+    const transferStatus = await client.submitTransactionAndWait(transferTx, {
       hashHex: transferHash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -1374,15 +1190,15 @@ test(
     assert.ok(receiverSnapshot, `expected receiver asset snapshot for ${receiverAssetId}`);
     assert.equal(receiverSnapshot.quantity, transferQuantity);
 
-    const receiverAssets = await client.listAccountAssets(receiverAccountId, { limit: 5 });
+    const receiverAssets = await client.accountAssets(receiverAccountId).list({ limit: 5 });
     const receiverItems = receiverAssets?.items ?? [];
     assert.ok(Array.isArray(receiverItems), "account asset list should expose items");
     assert.ok(
-      receiverItems.some((entry) => entry?.asset_id === receiverAssetId),
+      receiverItems.some((entry) => entry?.asset === assetDefinitionOf(receiverAssetId)),
       `expected account asset list to include ${receiverAssetId}`,
     );
 
-    const holderPage = await client.listAssetHolders(assetDefinitionId, { limit: 10 });
+    const holderPage = await client.assetHolders(assetDefinitionId).list({ limit: 10 });
     assert.ok(
       holderPage && Array.isArray(holderPage.items),
       "asset holder list should return entries",
@@ -1406,10 +1222,10 @@ test(
       "receiver holder entry must report transferred quantity",
     );
 
-    const holderQuery = await client.queryAssetHolders(assetDefinitionId, {
+    const holderQuery = await client.assetHolders(assetDefinitionId).list({
       limit: 5,
-      offset: 0,
-      sort: [{ key: "quantity", order: "desc" }],
+      sort: "-quantity",
+      includeTotal: true,
     });
     assert.ok(
       holderQuery && typeof holderQuery.total === "number",
@@ -1428,26 +1244,29 @@ test(
     );
 
     const iteratorListFound = await iteratorIncludes(
-      client.iterateAssetHolders(assetDefinitionId, { limit: 5 }),
+      client.assetHolders(assetDefinitionId).iterate({ limit: 5 }),
       (entry) => entry?.account_id === receiverAccountId && entry.quantity === transferQuantity,
     );
     assert.ok(iteratorListFound, "asset holder iterator should surface the receiver account");
 
     const iteratorQueryFound = await iteratorIncludes(
-      client.iterateAssetHoldersQuery(assetDefinitionId, { limit: 5 }),
+      client.assetHolders(assetDefinitionId).iterate({
+        filter: field("account_id").eq(senderAccountId),
+        limit: 5,
+      }),
       (entry) => entry?.account_id === senderAccountId && entry.quantity === remainingQuantity,
     );
-    assert.ok(iteratorQueryFound, "asset holder query iterator should surface the sender account");
+    assert.ok(iteratorQueryFound, "filtered asset holder iterator should surface the sender account");
 
-    const accountFilter = { Eq: { id: senderAccountId } };
-    const accountList = await client.listAccounts({ filter: accountFilter, limit: 5 });
+    const accountFilter = field("id").eq(senderAccountId);
+    const accountList = await client.accounts.list({ filter: accountFilter, limit: 5 });
     const accountListItems = accountList?.items ?? [];
     assert.ok(
       accountListItems.some((entry) => entry?.id === senderAccountId),
       "account list should surface the sender account",
     );
 
-    const accountQueryPage = await client.queryAccounts({ filter: accountFilter, limit: 1 });
+    const accountQueryPage = await client.accounts.list({ filter: accountFilter.toString(), limit: 1 });
     const accountQueryItems = accountQueryPage?.items ?? [];
     assert.ok(
       accountQueryItems.length >= 1 && accountQueryItems[0]?.id === senderAccountId,
@@ -1455,13 +1274,13 @@ test(
     );
 
     const listIteratorFound = await iteratorIncludes(
-      client.iterateAccounts({ filter: accountFilter, limit: 5 }),
+      client.accounts.iterate({ filter: accountFilter, limit: 5 }),
       (entry) => entry?.id === senderAccountId,
     );
     assert.ok(listIteratorFound, "account iterator should include the sender account");
 
     const queryIteratorFound = await iteratorIncludes(
-      client.iterateAccountsQuery({ filter: accountFilter, limit: 5 }),
+      client.accounts.iterate({ filter: accountFilter.toJSON(), limit: 5 }),
       (entry) => entry?.id === senderAccountId,
     );
     assert.ok(
@@ -1469,7 +1288,7 @@ test(
       "account query iterator should include the sender account",
     );
 
-    const i105AccountList = await client.listAccounts({
+    const i105AccountList = await client.accounts.list({
       filter: accountFilter,
       limit: 5,
     });
@@ -1479,7 +1298,7 @@ test(
       "account list should honour i105 address formatting",
     );
 
-    const i105AccountQuery = await client.queryAccounts({
+    const i105AccountQuery = await client.accounts.list({
       filter: accountFilter,
       limit: 1,
     });
@@ -1490,10 +1309,9 @@ test(
     );
 
     const i105ListIteratorFound = await iteratorIncludes(
-      client.iterateAccounts({
+      client.accounts.iterate({
         filter: accountFilter,
         limit: 5,
-        maxItems: 10,
       }),
       (entry) => entry?.id === senderAccountId,
     );
@@ -1503,10 +1321,10 @@ test(
     );
 
     const i105QueryIteratorFound = await iteratorIncludes(
-      client.iterateAccountsQuery({
+      client.accounts.iterate({
         filter: accountFilter,
+        sort: "id",
         limit: 5,
-        maxItems: 10,
       }),
       (entry) => entry?.id === senderAccountId,
     );
@@ -1515,7 +1333,7 @@ test(
       "account query iterator should emit i105 literals when requested",
     );
 
-    const i105Transactions = await client.listAccountTransactions(senderAccountId, {
+    const i105Transactions = await client.accountTransactions(senderAccountId).list({
       limit: 5,
     });
     const listAuthority = (i105Transactions?.items ?? []).find(
@@ -1531,7 +1349,8 @@ test(
       "account transaction list should emit canonical authority literals",
     );
 
-    const i105TransactionQuery = await client.queryAccountTransactions(senderAccountId, {
+    const i105TransactionQuery = await client.accountTransactions(senderAccountId).list({
+      filter: field("authority").eq(AUTHORITY_ACCOUNT_ID),
       limit: 5,
     });
     const queryAuthority = (i105TransactionQuery?.items ?? []).find(
@@ -1548,9 +1367,8 @@ test(
     );
 
     const i105TransactionIteratorFound = await iteratorIncludes(
-      client.iterateAccountTransactions(senderAccountId, {
+      client.accountTransactions(senderAccountId).iterate({
         limit: 5,
-        maxItems: 10,
       }),
       (entry) => entry?.authority === AUTHORITY_ACCOUNT_ID,
     );
@@ -1560,9 +1378,9 @@ test(
     );
 
     const i105TransactionQueryIteratorFound = await iteratorIncludes(
-      client.iterateAccountTransactionsQuery(senderAccountId, {
+      client.accountTransactions(senderAccountId).iterate({
+        sort: "-timestamp_ms,entrypoint_hash",
         limit: 5,
-        maxItems: 10,
       }),
       (entry) => entry?.authority === AUTHORITY_ACCOUNT_ID,
     );
@@ -1576,14 +1394,9 @@ test(
 test(
   "repo agreement list and query endpoints return typed payloads (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -1591,7 +1404,7 @@ test(
 
     let listPage;
     try {
-      listPage = await client.listRepoAgreements({ limit: 5 });
+      listPage = await client.repoAgreements.list({ limit: 5, includeTotal: true });
     } catch (error) {
       if (isUnexpectedNotFoundError(error)) {
         t.diagnostic(
@@ -1615,10 +1428,10 @@ test(
     const agreement = listPage.items[0];
     assertRepoAgreementSnapshot(agreement, "repo agreement list entry");
 
-    const repoFilter = { Eq: { id: agreement.id } };
+    const repoFilter = field("id").eq(agreement.id);
     let queryPage;
     try {
-      queryPage = await client.queryRepoAgreements({ filter: repoFilter, limit: 1 });
+      queryPage = await client.repoAgreements.list({ filter: repoFilter, limit: 1, includeTotal: true });
     } catch (error) {
       if (isUnexpectedNotFoundError(error)) {
         t.diagnostic(
@@ -1639,13 +1452,13 @@ test(
     );
 
     const iteratorListFound = await iteratorIncludes(
-      client.iterateRepoAgreements({ filter: repoFilter, limit: 5 }),
+      client.repoAgreements.iterate({ filter: repoFilter, limit: 5 }),
       (entry) => entry?.id === agreement.id,
     );
     assert.ok(iteratorListFound, "repo agreement iterator should surface the filtered agreement");
 
     const iteratorQueryFound = await iteratorIncludes(
-      client.iterateRepoAgreementsQuery({ filter: repoFilter, limit: 5 }),
+      client.repoAgreements.iterate({ filter: repoFilter.toString(), limit: 5 }),
       (entry) => entry?.id === agreement.id,
     );
     assert.ok(
@@ -1658,7 +1471,6 @@ test(
 test(
   "attachment upload/list/fetch/delete lifecycle (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
@@ -1669,8 +1481,9 @@ test(
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
     });
-
+    const canonicalAuth = { accountId: AUTHORITY_ACCOUNT_ID, privateKey: Buffer.from(PRIVATE_KEY_HEX, "hex") };
     const attachmentPayload = Buffer.from(
       `iroha-js-attachment-${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`,
       "utf8",
@@ -1680,6 +1493,7 @@ test(
     try {
       uploaded = await client.uploadAttachment(attachmentPayload, {
         contentType: "text/plain",
+        canonicalAuth,
       });
     } catch (error) {
       if (isAttachmentEndpointUnavailable(error)) {
@@ -1693,10 +1507,9 @@ test(
       throw error;
     }
     assertAttachmentMetadata(uploaded, "attachment upload metadata");
-
     let attachmentList;
     try {
-      attachmentList = await client.listAttachments();
+      attachmentList = await client.listAttachments({ canonicalAuth });
     } catch (error) {
       if (isAttachmentEndpointUnavailable(error)) {
         t.diagnostic(
@@ -1719,7 +1532,7 @@ test(
 
     let fetched;
     try {
-      fetched = await client.getAttachment(uploaded.id);
+      fetched = await client.getAttachment(uploaded.id, { canonicalAuth });
     } catch (error) {
       if (isAttachmentEndpointUnavailable(error)) {
         t.diagnostic(
@@ -1742,9 +1555,8 @@ test(
       attachmentPayload.toString("utf8"),
       "attachment payload should round-trip exactly",
     );
-
     try {
-      await client.deleteAttachment(uploaded.id);
+      await client.deleteAttachment(uploaded.id, { canonicalAuth });
     } catch (error) {
       if (isAttachmentEndpointUnavailable(error)) {
         t.diagnostic(
@@ -1757,7 +1569,7 @@ test(
       throw error;
     }
 
-    const deleted = await waitForAttachmentDeletion(client, uploaded.id);
+    const deleted = await waitForAttachmentDeletion(client, uploaded.id, canonicalAuth);
     if (!deleted) {
       t.diagnostic(
         `attachment ${uploaded.id} still retrievable after delete; retention policy may delay cleanup`,
@@ -1767,211 +1579,8 @@ test(
 );
 
 test(
-  "trigger list, lookup, and query endpoints return typed payloads (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-
-    let listPage;
-    try {
-      listPage = await client.listTriggers({ limit: 5 });
-    } catch (error) {
-      if (shouldSkipTriggerEndpoints(error)) {
-        t.diagnostic(
-          `trigger list endpoint unavailable: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    }
-
-    assertNonNegativeInteger(listPage.total, "trigger list total");
-    assert.ok(Array.isArray(listPage.items), "trigger list must expose items array");
-
-    if (listPage.items.length === 0) {
-      let emptyQuery;
-      try {
-        emptyQuery = await client.queryTriggers({ limit: 1 });
-      } catch (error) {
-        if (shouldSkipTriggerEndpoints(error)) {
-          t.diagnostic(
-            `trigger query endpoint unavailable: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-          return;
-        }
-        throw error;
-      }
-      assertNonNegativeInteger(emptyQuery.total, "trigger query total");
-      assert.ok(Array.isArray(emptyQuery.items), "trigger query must expose items array");
-      t.diagnostic("trigger list returned zero entries; skipping lookup assertions");
-      return;
-    }
-
-    const example = listPage.items[0];
-    assertTriggerRecord(example, "trigger list entry");
-
-    let lookedUp;
-    try {
-      lookedUp = await client.getTrigger(example.id);
-    } catch (error) {
-      if (shouldSkipTriggerEndpoints(error)) {
-        t.diagnostic(
-          `trigger lookup endpoint unavailable: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    }
-    if (!lookedUp) {
-      t.diagnostic(`trigger ${example.id} disappeared before lookup finished`);
-      return;
-    }
-    assertTriggerRecord(lookedUp, "trigger lookup response");
-
-    let queryPage;
-    try {
-      queryPage = await client.queryTriggers({
-        filter: { Eq: ["id", example.id] },
-        limit: 1,
-      });
-    } catch (error) {
-      if (shouldSkipTriggerEndpoints(error)) {
-        t.diagnostic(
-          `trigger query endpoint unavailable: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    }
-
-    assertNonNegativeInteger(queryPage.total, "trigger query total");
-    assert.ok(Array.isArray(queryPage.items), "trigger query must expose items array");
-    assert.ok(
-      queryPage.items.some((entry) => entry?.id === example.id),
-      "trigger query should include the filtered trigger id",
-    );
-  },
-);
-
-test(
-  "register trigger lifecycle via Torii (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 90_000,
-  },
-  async (t) => {
-    if (!MUTATION_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_MUTATE=1 to enable mutation coverage");
-      return;
-    }
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const triggerId = randomTriggerId();
-    const namespace = "apps";
-    const assetId = composeAssetId(INTEGRATION_ASSET_DEFINITION_IDS[0], AUTHORITY_ACCOUNT_ID);
-    const action = buildTimeTriggerAction({
-      authority: AUTHORITY_ACCOUNT_ID,
-      instructions: [
-        buildMintAssetInstruction({
-          assetId,
-          quantity: "1",
-        }),
-      ],
-      startTimestampMs: Date.now() + 5_000,
-      periodMs: 60_000,
-      repeats: 1,
-      metadata: { label: "js-integration" },
-    });
-    const metadata = {
-      suite: "js-integration",
-      intent: "trigger-lifecycle",
-      timestamp: Date.now(),
-    };
-
-    let created = false;
-    try {
-      const draft = await client.registerTriggerTyped({
-        id: triggerId,
-        namespace,
-        action,
-        metadata,
-      });
-      created = true;
-      assert.ok(draft);
-      assert.equal(draft.trigger_id, triggerId);
-      assert.ok(
-        Array.isArray(draft.tx_instructions),
-        "trigger registration should surface Torii tx instructions",
-      );
-
-      const record = await client.getTrigger(triggerId);
-      assert.ok(record, "trigger lookup should return a payload for the newly registered id");
-      assertTriggerRecord(record, "registered trigger lookup");
-      assert.equal(record.id, triggerId);
-      assert.equal(record.metadata.intent, metadata.intent);
-
-      const page = await client.queryTriggers({
-        filter: { Eq: ["id", triggerId] },
-        limit: 1,
-      });
-      assertNonNegativeInteger(page.total, "trigger query total after registration");
-      assert.ok(Array.isArray(page.items), "trigger query must expose items array");
-      assert.ok(
-        page.items.some((entry) => entry?.id === triggerId),
-        "trigger query should return the newly registered trigger",
-      );
-    } catch (error) {
-      if (shouldSkipTriggerEndpoints(error)) {
-        t.diagnostic(
-          `trigger mutation endpoints unavailable: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    } finally {
-      if (created) {
-        try {
-          await client.deleteTrigger(triggerId);
-        } catch (cleanupError) {
-          const message =
-            cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-          t.diagnostic(`failed to delete trigger ${triggerId} during cleanup: ${message}`);
-        }
-      }
-    }
-  },
-);
-
-test(
   "pipeline block streaming emits events (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -2000,7 +1609,7 @@ test(
 
     const blockEventPromise = waitForPipelineBlockEvent(client, controller.signal);
     const { signedTransaction, hash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ACCOUNT_ID,
       domainId,
       metadata: {
@@ -2010,7 +1619,7 @@ test(
       },
       privateKey,
     });
-    const statusPromise = client.submitTransactionAndWaitTyped(signedTransaction, {
+    const statusPromise = client.submitTransactionAndWait(signedTransaction, {
       hashHex: hash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -2036,7 +1645,6 @@ test(
 test(
   "sumeragi status streaming emits consensus snapshots (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -2063,7 +1671,7 @@ test(
     const domainId = randomDomainId();
     const streamPromise = waitForSumeragiStatusEvent(client, controller.signal);
     const { signedTransaction, hash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ACCOUNT_ID,
       domainId,
       metadata: {
@@ -2073,7 +1681,7 @@ test(
       },
       privateKey,
     });
-    const statusPromise = client.submitTransactionAndWaitTyped(signedTransaction, {
+    const statusPromise = client.submitTransactionAndWait(signedTransaction, {
       hashHex: hash.toString("hex"),
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -2098,7 +1706,6 @@ test(
 test(
   "account transaction listings surface recent submissions",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -2118,7 +1725,7 @@ test(
     const privateKey = decodePrivateKeyHex(PRIVATE_KEY_HEX);
     const domainId = randomDomainId();
     const { signedTransaction, hash } = buildRegisterDomainTransaction({
-      chainId: CHAIN_ID,
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ACCOUNT_ID,
       domainId,
       metadata: {
@@ -2130,7 +1737,7 @@ test(
     });
     const hashHex = hash.toString("hex");
 
-    const status = await client.submitTransactionAndWaitTyped(signedTransaction, {
+    const status = await client.submitTransactionAndWait(signedTransaction, {
       hashHex,
       intervalMs: 1_000,
       timeoutMs: 30_000,
@@ -2147,6 +1754,7 @@ test(
         const page = await fetchPage();
         assert.ok(page, `${context} should return a payload`);
         assert.equal(typeof page.total, "number", `${context} should expose total count`);
+        assert.ok(page.nextCursor === null || typeof page.nextCursor === "string", `${context} should expose nextCursor`);
         const items = page.items ?? [];
         assert.ok(Array.isArray(items), `${context} should expose an items array`);
         const entry = items.find(matchesHash);
@@ -2159,8 +1767,8 @@ test(
     };
 
     const listEntry = await waitForMatch(
-      () => client.listAccountTransactions(AUTHORITY_ACCOUNT_ID, { limit: 25 }),
-      "listAccountTransactions",
+      () => client.accountTransactions(AUTHORITY_ACCOUNT_ID).list({ limit: 25, includeTotal: true }),
+      "accountTransactions.list",
     );
     assert.equal(
       listEntry.entrypoint_hash.toLowerCase(),
@@ -2177,19 +1785,20 @@ test(
     assert.equal(listEntry.result_ok, true, "account transactions entry should report success");
 
     const iteratorFound = await iteratorIncludes(
-      client.iterateAccountTransactions(AUTHORITY_ACCOUNT_ID, { limit: 5 }),
+      client.accountTransactions(AUTHORITY_ACCOUNT_ID).iterate({ limit: 5 }),
       matchesHash,
     );
     assert.ok(iteratorFound, "account transaction iterator should surface the submission");
 
     const queryEntry = await waitForMatch(
       () =>
-        client.queryAccountTransactions(AUTHORITY_ACCOUNT_ID, {
+        client.accountTransactions(AUTHORITY_ACCOUNT_ID).list({
+          filter: field("entrypoint_hash").eq(hashHex),
           limit: 10,
-          offset: 0,
-          sort: [{ key: "timestamp_ms", order: "desc" }],
+          sort: "-timestamp_ms",
+          includeTotal: true,
         }),
-      "queryAccountTransactions",
+      "accountTransactions.list with filter",
     );
     assert.equal(
       queryEntry.entrypoint_hash.toLowerCase(),
@@ -2198,7 +1807,7 @@ test(
     );
 
     const iteratorQueryFound = await iteratorIncludes(
-      client.iterateAccountTransactionsQuery(AUTHORITY_ACCOUNT_ID, { limit: 5 }),
+      client.accountTransactions(AUTHORITY_ACCOUNT_ID).iterate({ sort: "-timestamp_ms", limit: 5 }),
       matchesHash,
     );
     assert.ok(
@@ -2209,212 +1818,18 @@ test(
 );
 
 test(
-  "Sumeragi RBC telemetry endpoints respond (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 90_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    let snapshot;
-    try {
-      snapshot = await client.getSumeragiRbc();
-    } catch (error) {
-      t.diagnostic(
-        `RBC snapshot endpoint unavailable: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return;
-    }
-    assert.equal(typeof snapshot.sessionsActive, "number");
-    assert.equal(typeof snapshot.sessionsPrunedTotal, "number");
-    assert.equal(typeof snapshot.readyBroadcastsTotal, "number");
-    assert.equal(typeof snapshot.deliverBroadcastsTotal, "number");
-    assert.equal(typeof snapshot.payloadBytesDeliveredTotal, "number");
-
-    let sessionSnapshot;
-    try {
-      sessionSnapshot = await client.getSumeragiRbcSessions();
-    } catch (error) {
-      t.diagnostic(
-        `RBC sessions endpoint unavailable: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return;
-    }
-    assert.equal(typeof sessionSnapshot.sessionsActive, "number");
-    assert.ok(Array.isArray(sessionSnapshot.items), "RBC session list must expose an items array");
-    if (sessionSnapshot.items.length === 0) {
-      t.diagnostic("RBC sessions endpoint returned no active sessions");
-      return;
-    }
-    const sampleSession = sessionSnapshot.items[0];
-    assert.equal(typeof sampleSession.height, "number");
-    assert.equal(typeof sampleSession.view, "number");
-    assert.equal(typeof sampleSession.totalChunks, "number");
-    assert.equal(typeof sampleSession.receivedChunks, "number");
-    assert.equal(typeof sampleSession.readyCount, "number");
-    assert.equal(typeof sampleSession.delivered, "boolean");
-    assert.equal(typeof sampleSession.invalid, "boolean");
-    assert.equal(typeof sampleSession.recovered, "boolean");
-    if (sampleSession.blockHash !== null) {
-      assert.ok(sampleSession.blockHash.length > 0, "RBC session block hash must be non-empty");
-    }
-    if (sampleSession.payloadHash !== null) {
-      assert.ok(sampleSession.payloadHash.length > 0, "RBC session payload hash must be non-empty");
-    }
-
-    const deliveredCandidate = sessionSnapshot.items.find(
-      (session) => session.delivered && session.blockHash,
-    );
-    if (!deliveredCandidate) {
-      t.diagnostic("RBC sessions list does not include a delivered session with block hash");
-      return;
-    }
-    let delivery;
-    try {
-      delivery = await client.getSumeragiRbcDelivered(
-        deliveredCandidate.height,
-        deliveredCandidate.view,
-      );
-    } catch (error) {
-      t.diagnostic(
-        `RBC delivered endpoint unavailable: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return;
-    }
-    if (!delivery) {
-      t.diagnostic("RBC delivered endpoint returned no payload for selected session");
-      return;
-    }
-    assert.equal(delivery.height, deliveredCandidate.height);
-    assert.equal(delivery.view, deliveredCandidate.view);
-    assert.equal(typeof delivery.delivered, "boolean");
-    assert.equal(typeof delivery.present, "boolean");
-    assert.equal(typeof delivery.readyCount, "number");
-    assert.equal(typeof delivery.receivedChunks, "number");
-    assert.equal(typeof delivery.totalChunks, "number");
-    if (delivery.blockHash !== null) {
-      assert.ok(
-        delivery.blockHash.length > 0,
-        "RBC delivered payload must include a non-empty block hash when present",
-      );
-    }
-  },
-);
-test(
-  "sample RBC chunks returns typed payload (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 90_000,
-  },
-  async (t) => {
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const { sample: sampleOptions, reason } = await resolveRbcSampleOptions(client);
-    if (!sampleOptions) {
-      if (reason) {
-        t.diagnostic(reason);
-      }
-      t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_RBC_SAMPLE={\"blockHash\":\"...\",\"height\":1,\"view\":0} to exercise RBC sampling coverage",
-      );
-      return;
-    }
-    const { blockHash, height, view } = sampleOptions;
-    if (!blockHash || height === undefined || view === undefined) {
-      t.diagnostic("RBC sample payload must include blockHash, height, and view");
-      return;
-    }
-    if (!RBC_SAMPLE_OPTIONS) {
-      t.diagnostic(
-        `auto-selected RBC session height=${height} view=${view} (block ${blockHash.slice(0, 12)}…)`,
-      );
-    }
-    const sampleRequest = { ...sampleOptions };
-    if (!sampleRequest.apiToken && API_TOKEN) {
-      sampleRequest.apiToken = API_TOKEN;
-    }
-    let sample;
-    try {
-      sample = await client.sampleRbcChunks(sampleRequest);
-    } catch (error) {
-      t.diagnostic(`sampleRbcChunks failed: ${error instanceof Error ? error.message : String(error)}`);
-      throw error;
-    }
-    if (!sample) {
-      t.diagnostic("Torii returned no RBC sample for the supplied payload");
-      return;
-    }
-    assertHexString(sample.blockHash, "sample.blockHash");
-    assertHexString(sample.chunkRoot, "sample.chunkRoot");
-    if (sample.payloadHash !== null) {
-      assertHexString(sample.payloadHash, "sample.payloadHash");
-    }
-    assertNonNegativeInteger(sample.height, "sample.height");
-    assertNonNegativeInteger(sample.view, "sample.view");
-    assertNonNegativeInteger(sample.totalChunks, "sample.totalChunks");
-    assert.ok(
-      Array.isArray(sample.samples) && sample.samples.length > 0,
-      "expected RBC sample response to include chunk proofs",
-    );
-    sample.samples.forEach((entry, index) => {
-      assertNonNegativeInteger(entry.index, `sample.samples[${index}].index`);
-      assertHexString(entry.chunkHex, `sample.samples[${index}].chunkHex`);
-      assertHexString(entry.digestHex, `sample.samples[${index}].digestHex`);
-      assert.ok(entry.proof, `sample.samples[${index}].proof must be present`);
-      assertNonNegativeInteger(
-        entry.proof.leafIndex,
-        `sample.samples[${index}].proof.leafIndex`,
-      );
-      if (entry.proof.depth !== null) {
-        assertNonNegativeInteger(
-          entry.proof.depth,
-          `sample.samples[${index}].proof.depth`,
-        );
-      }
-      assert.ok(
-        Array.isArray(entry.proof.auditPath),
-        `sample.samples[${index}].proof.auditPath must be an array`,
-      );
-      entry.proof.auditPath.forEach((value, auditIndex) => {
-        if (value === null) {
-          return;
-        }
-        assertHexString(
-          value,
-          `sample.samples[${index}].proof.auditPath[${auditIndex}]`,
-        );
-      });
-    });
-  },
-);
-
-test(
   "verifying key registry endpoints respond (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
     let summaries;
     try {
-      summaries = await client.listVerifyingKeysTyped();
+      summaries = await client.listVerifyingKeys();
     } catch (error) {
       t.diagnostic(
         `verifying key list endpoint unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -2438,7 +1853,7 @@ test(
     const targetId = entryWithRecord.id;
     let detail;
     try {
-      detail = await client.getVerifyingKeyTyped(targetId.backend, targetId.name);
+      detail = await client.getVerifyingKey(targetId.backend, targetId.name);
     } catch (error) {
       t.diagnostic(
         `verifying key detail endpoint unavailable for ${targetId.backend}/${targetId.name}: ${
@@ -2454,14 +1869,10 @@ test(
 test(
   "kaigi relay endpoints respond (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
+    const client = OPERATOR_CLIENT;
     let relayList;
     try {
       relayList = await client.listKaigiRelays();
@@ -2504,36 +1915,9 @@ test(
   },
 );
 
-test(
-  "offline v2 readiness responds (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-
-    const readiness = await client.getOfflineV2Readiness();
-    assert.equal(readiness.offline_note_v2, true);
-    assert.equal(readiness.offline_one_use_keys, true);
-    assert.equal(typeof readiness.offline_recursive_note_proof, "boolean");
-    assert.equal(readiness.offline_fountain_qr_v1, true);
-    assert.equal(readiness.offline_sync_optional, true);
-    assert.equal(readiness.offline_telemetry, true);
-  },
-);
-
-test(
+ test(
   "call contract entrypoint via Torii (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -2581,14 +1965,8 @@ test(
       CONTRACT_CALL_OPTIONS.authority ??
       CONTRACT_CALL_OPTIONS.account ??
       AUTHORITY_ACCOUNT_ID;
-    const privateKeyHex =
-      CONTRACT_CALL_OPTIONS.privateKeyHex ??
-      CONTRACT_CALL_OPTIONS.private_key ??
-      PRIVATE_KEY_HEX;
-
     const request = {
       authority,
-      privateKey: privateKeyHex,
     };
     if (contractAddress) {
       request.contractAddress = contractAddress;
@@ -2598,51 +1976,45 @@ test(
 
     const entrypoint =
       CONTRACT_CALL_OPTIONS.entrypoint ?? CONTRACT_CALL_OPTIONS.entryPoint ?? null;
-    if (isNonEmptyString(entrypoint)) {
-      request.entrypoint = entrypoint;
-    }
-    if (Object.prototype.hasOwnProperty.call(CONTRACT_CALL_OPTIONS, "payload")) {
-      request.payload = CONTRACT_CALL_OPTIONS.payload;
-    }
-    const gasAssetId =
-      CONTRACT_CALL_OPTIONS.gasAssetId ?? CONTRACT_CALL_OPTIONS.gas_asset_id ?? null;
-    if (isNonEmptyString(gasAssetId)) {
-      request.gasAssetId = gasAssetId;
-    }
-    const gasLimitRaw =
-      CONTRACT_CALL_OPTIONS.gasLimit ?? CONTRACT_CALL_OPTIONS.gas_limit ?? null;
-    let gasLimit = null;
-    if (
-      typeof gasLimitRaw === "number" &&
-      Number.isFinite(gasLimitRaw) &&
-      Number.isInteger(gasLimitRaw)
-    ) {
-      gasLimit = gasLimitRaw;
-    } else if (typeof gasLimitRaw === "string") {
-      const trimmed = gasLimitRaw.trim();
-      if (/^[0-9]+$/.test(trimmed)) {
-        gasLimit = trimmed;
-      }
-    }
-    if (gasLimit === null) {
+    if (!isNonEmptyString(entrypoint)) {
       t.diagnostic(
-        "contract call payload must include numeric `gasLimit`/`gas_limit` field",
+        "contract call payload must include non-empty `entrypoint`/`entryPoint`",
       );
       return;
     }
-    request.gasLimit = gasLimit;
+    request.entrypoint = entrypoint;
+    if (Object.prototype.hasOwnProperty.call(CONTRACT_CALL_OPTIONS, "payload")) {
+      request.payload = CONTRACT_CALL_OPTIONS.payload;
+    }
+    const feePayment =
+      CONTRACT_CALL_OPTIONS.feePayment ?? CONTRACT_CALL_OPTIONS.fee_payment ?? null;
+    if (feePayment === null || typeof feePayment !== "object" || Array.isArray(feePayment)) {
+      t.diagnostic(
+        "contract call payload must include exact quoted `feePayment`/`fee_payment` intent",
+      );
+      return;
+    }
+    request.feePayment = feePayment;
+    assert.ok(isPlainObject(CONTRACT_CALL_OPTIONS.draftIntent),
+      "contract coverage requires caller-trusted executable, metadata, and resolved target draftIntent");
+    request.draftIntent = CONTRACT_CALL_OPTIONS.draftIntent;
+    for (const key of ["metadata", "creationTimeMs", "transactionTtlMs"]) {
+      if (Object.hasOwn(CONTRACT_CALL_OPTIONS, key)) request[key] = CONTRACT_CALL_OPTIONS[key];
+    }
 
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
+      canonicalRequestAuth: { accountId: authority, privateKey: decodePrivateKeyHex(PRIVATE_KEY_HEX) },
     });
 
     let response;
     try {
-      response = await client.callContract(request);
+      response = await client.prepareContractCall(request);
     } catch (error) {
       t.diagnostic(
-        `callContract failed: ${error instanceof Error ? error.message : String(error)}`,
+        `prepareContractCall failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       throw error;
     }
@@ -2654,38 +2026,26 @@ test(
         "contract call response must echo contract address",
       );
     }
-    assertHexString(response.tx_hash_hex, "contract call response.tx_hash_hex");
+    assert.equal(response.submitted, false);
+    assert.equal(response.tx_hash_hex, null);
+    assert.ok(response.transaction_payload_b64);
+    assert.ok(response.signing_message_b64);
     assertHexString(response.code_hash_hex, "contract call response.code_hash_hex");
     assertHexString(response.abi_hash_hex, "contract call response.abi_hash_hex");
-
-    const status = await client.waitForTransactionStatusTyped(response.tx_hash_hex, {
-      intervalMs: 1_000,
-      timeoutMs: 30_000,
-    });
-    assert.ok(status, "waitForTransactionStatusTyped must return a payload");
-    assert.ok(
-      SUCCESS_STATUSES.has(status.status),
-      `expected contract call to succeed but observed status=${status.status}`,
-    );
   },
 );
 
 test(
   "pipeline recovery sidecar exposes DAG + tx metadata (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-    const blocksPage = await client.listBlocks({ limit: 5 });
+    const blocksPage = await client.explorerBlocks.list({ limit: 5 });
     const candidateHeights = (blocksPage?.items ?? [])
       .map((entry) => entry?.height)
       .filter(
@@ -2701,7 +2061,7 @@ test(
     const attemptedHeights = [];
     for (const height of candidateHeights) {
       attemptedHeights.push(height);
-      const recovery = await client.getPipelineRecoveryTyped(height);
+      const recovery = await OPERATOR_CLIENT.getPipelineRecoveryTyped(height);
       if (!recovery) {
         continue;
       }
@@ -2750,7 +2110,6 @@ test(
 test(
   "SoraFS registry endpoints respond (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -2763,54 +2122,50 @@ test(
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
     });
-    let pinList;
-    try {
-      pinList = await client.listSorafsPinManifests({ limit: 5 });
-    } catch (error) {
-      if (isSorafsUnavailableError(error)) {
-        t.diagnostic(`SoraFS pin registry unavailable on target node: ${error.message}`);
-        return;
-      }
-      throw error;
-    }
+    const canonicalAuth = {
+      accountId: AUTHORITY_ACCOUNT_ID,
+      privateKey: PRIVATE_KEY_HEX,
+    };
+    const pinList = await client.listSorafsPinManifests({ limit: 5 });
     assert.ok(Array.isArray(pinList.manifests), "pin manifest list must include manifests array");
     assert.ok(
-      Number.isInteger(pinList.limit) && pinList.limit > 0,
-      "pin manifest list must include a positive limit",
+      Number.isInteger(pinList.finalized_cursor.height) && pinList.finalized_cursor.height > 0,
+      "pin manifest list must include a positive finalized height",
     );
+    assert.equal(pinList.finalized_cursor.block_hash.length, 32);
+    assert.ok(Number.isInteger(pinList.charged_usage.manifest_count));
+    assert.ok(Number.isInteger(pinList.charged_usage.content_bytes));
 
     if (pinList.manifests.length > 0) {
       const [manifest] = pinList.manifests;
-      assertHexString(manifest.digest_hex, "SoraFS manifest digest");
-      const resolved = await client.getSorafsPinManifestTyped(manifest.digest_hex);
-      assert.equal(
-        resolved.manifest.digest_hex,
-        manifest.digest_hex,
-        "resolved manifest digest must match list entry",
-      );
-      assert.ok(Array.isArray(resolved.aliases), "manifest response must include aliases array");
+      const manifestDigestHex = Buffer.from(manifest.digest).toString("hex");
+      assertHexString(manifestDigestHex, "SoraFS manifest digest");
       assert.ok(
-        Array.isArray(resolved.replication_orders),
-        "manifest response must include replication orders",
+        manifest.approved_epoch === null || Number.isInteger(manifest.approved_epoch),
+        "pin summaries must expose an explicit nullable approval epoch",
       );
+      assert.equal("alias" in manifest, false, "list summaries must omit alias proofs");
+      assert.equal("metadata" in manifest, false, "list summaries must omit metadata");
+      assert.equal("lineage" in manifest, false, "list summaries must omit lineage expansion");
       const iteratorHit = await iteratorIncludes(
         client.iterateSorafsPinManifests({ pageSize: 1, maxItems: 10 }),
-        (entry) => entry?.digest_hex === manifest.digest_hex,
+        (entry) => Buffer.from(entry.digest).toString("hex") === manifestDigestHex,
       );
       assert.ok(iteratorHit, "pin manifest iterator should surface the sampled manifest");
     } else {
       t.diagnostic("SoraFS pin registry returned no manifests");
     }
 
-    const aliasList = await client.listSorafsAliases({ limit: 5 });
+    const aliasList = await client.listSorafsAliases({ limit: 5, canonicalAuth });
     assert.ok(Array.isArray(aliasList.aliases), "alias list must include aliases array");
     if (aliasList.aliases.length > 0) {
       const aliasRecord = aliasList.aliases[0];
       assert.ok(aliasRecord.alias.length > 0, "alias entries must expose alias labels");
       assertHexString(aliasRecord.manifest_digest_hex, "alias manifest digest");
       const aliasIteratorHit = await iteratorIncludes(
-        client.iterateSorafsAliases({ pageSize: 1, maxItems: 10 }),
+        client.iterateSorafsAliases({ pageSize: 1, maxItems: 10, canonicalAuth }),
         (entry) =>
           entry?.alias === aliasRecord.alias &&
           entry?.manifest_digest_hex === aliasRecord.manifest_digest_hex,
@@ -2820,7 +2175,7 @@ test(
       t.diagnostic("SoraFS alias list is empty on target node");
     }
 
-    const replicationList = await client.listSorafsReplicationOrders({ limit: 5 });
+    const replicationList = await client.listSorafsReplicationOrders({ limit: 5, canonicalAuth });
     assert.ok(
       Array.isArray(replicationList.replication_orders),
       "replication order list must expose replication_orders",
@@ -2829,11 +2184,11 @@ test(
       const order = replicationList.replication_orders[0];
       assertHexString(order.order_id_hex, "replication order id");
       assert.ok(
-        Array.isArray(order.receipts),
-        "replication order entries must include receipts array",
+        Array.isArray(order.provider_completions),
+        "replication order entries must include provider_completions array",
       );
       const replicationIteratorHit = await iteratorIncludes(
-        client.iterateSorafsReplicationOrders({ pageSize: 1, maxItems: 10 }),
+        client.iterateSorafsReplicationOrders({ pageSize: 1, maxItems: 10, canonicalAuth }),
         (entry) => entry?.order_id_hex === order.order_id_hex,
       );
       assert.ok(
@@ -2844,89 +2199,8 @@ test(
       t.diagnostic("SoraFS replication order list is empty on target node");
     }
 
-    const storageState = await client.getSorafsStorageState();
-    assert.equal(
-      typeof storageState.bytes_capacity,
-      "number",
-      "storage state must expose bytes_capacity",
-    );
-    assert.equal(
-      typeof storageState.bytes_used,
-      "number",
-      "storage state must expose bytes_used",
-    );
-  },
-);
-
-test(
-  "SoraFS payload fetch returns requested range (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 90_000,
-  },
-  async (t) => {
-    if (!SORAFS_ENABLED) {
-      t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_SORAFS_ENABLED=1 to exercise SoraFS payload fetch coverage",
-      );
-      return;
-    }
-    if (!SORAFS_FETCH_MANIFEST || SORAFS_FETCH_LENGTH === null) {
-      t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_SORAFS_FETCH_MANIFEST=<digest> and IROHA_TORII_INTEGRATION_SORAFS_FETCH_LENGTH=<bytes> to enable payload fetch coverage",
-      );
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const offset = SORAFS_FETCH_OFFSET ?? 0;
-    const length = SORAFS_FETCH_LENGTH;
-    let fetchResponse;
-    try {
-      const requestInput = {
-        manifestIdHex: SORAFS_FETCH_MANIFEST,
-        offset,
-        length,
-      };
-      if (SORAFS_FETCH_PROVIDER) {
-        requestInput.providerIdHex = SORAFS_FETCH_PROVIDER;
-      }
-      fetchResponse = await client.fetchSorafsPayloadRange(requestInput);
-    } catch (error) {
-      if (isSorafsUnavailableError(error) || isUnexpectedNotFoundError(error)) {
-        t.diagnostic(
-          `SoraFS payload fetch endpoint unavailable on target node: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    }
-    assertHexString(fetchResponse.manifest_id_hex, "sorafs fetch manifest_id_hex");
-    assert.equal(
-      fetchResponse.manifest_id_hex.toLowerCase(),
-      SORAFS_FETCH_MANIFEST.toLowerCase(),
-      "SoraFS payload fetch digest must match configured manifest",
-    );
-    assert.equal(fetchResponse.offset, offset, "SoraFS payload fetch offset must echo request");
-    assert.equal(fetchResponse.length, length, "SoraFS payload fetch length must echo request");
-    const dataBuffer = Buffer.from(fetchResponse.data_b64, "base64");
-    assert.ok(
-      dataBuffer.length > 0,
-      "SoraFS payload fetch should return at least one byte for configured length",
-    );
-    assert.equal(
-      dataBuffer.length,
-      fetchResponse.length,
-      "SoraFS payload fetch data must match reported length",
-    );
     t.diagnostic(
-      `SoraFS payload fetch read ${dataBuffer.length} bytes at offset ${offset} (provider=${
-        SORAFS_FETCH_PROVIDER ?? "auto"
-      })`,
+      "SoraFS storage state is an operator-only local diagnostic and is not exercised by the public integration client",
     );
   },
 );
@@ -2934,7 +2208,6 @@ test(
 test(
   "SoraFS PoR status/export endpoints respond (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -2946,32 +2219,10 @@ test(
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-    let statusBuffer;
-    try {
-      statusBuffer = await client.getSorafsPorStatus();
-    } catch (error) {
-      if (shouldSkipSorafsPorEndpoints(error)) {
-        t.diagnostic(
-          `SoraFS PoR status endpoint unavailable on target node: ${error.message}`,
-        );
-        return;
-      }
-      throw error;
-    }
+    const statusBuffer = await client.getSorafsPorStatus();
     assert.ok(Buffer.isBuffer(statusBuffer), "PoR status endpoint must return a Buffer");
 
-    let exportBuffer;
-    try {
-      exportBuffer = await client.exportSorafsPorStatus();
-    } catch (error) {
-      if (shouldSkipSorafsPorEndpoints(error)) {
-        t.diagnostic(
-          `SoraFS PoR export endpoint unavailable on target node: ${error.message}`,
-        );
-        return;
-      }
-      throw error;
-    }
+    const exportBuffer = await client.exportSorafsPorStatus();
     assert.ok(Buffer.isBuffer(exportBuffer), "PoR export endpoint must return a Buffer");
   },
 );
@@ -2979,7 +2230,6 @@ test(
 test(
   "SoraFS PoR weekly report fetch (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 90_000,
   },
   async (t) => {
@@ -2988,113 +2238,28 @@ test(
       return;
     }
     if (!SORAFS_POR_WEEK) {
-      t.diagnostic(
+      throw new Error(
         "set IROHA_TORII_INTEGRATION_SORAFS_POR_WEEK (e.g. 2026-W05) to enable PoR weekly report coverage",
       );
-      return;
     }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-    let reportBuffer;
-    try {
-      reportBuffer = await client.getSorafsPorWeeklyReport(SORAFS_POR_WEEK);
-    } catch (error) {
-      if (isSorafsUnavailableError(error)) {
-        t.diagnostic(`SoraFS PoR weekly report unavailable on target node: ${error.message}`);
-        return;
-      }
-      throw error;
-    }
+    const reportBuffer = await client.getSorafsPorWeeklyReport(SORAFS_POR_WEEK);
     assert.ok(Buffer.isBuffer(reportBuffer), "PoR weekly report must return a Buffer");
-  },
-);
-
-test(
-  "SoraFS capacity sampling endpoints respond (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 90_000,
-  },
-  async (t) => {
-    if (!SORAFS_ENABLED) {
-      t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_SORAFS_ENABLED=1 to exercise SoraFS capacity coverage",
-      );
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-
-    let uptimeSample;
-    try {
-      uptimeSample = await client.submitSorafsUptimeObservation({
-        uptimeSecs: 60,
-        observedSecs: 60,
-      });
-    } catch (error) {
-      if (shouldSkipSorafsPorEndpoints(error)) {
-        t.diagnostic(
-          `SoraFS uptime endpoint unavailable on target node: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    }
-    assert.ok(
-      typeof uptimeSample.status === "string" && uptimeSample.status.length > 0,
-      "SoraFS uptime response must include a status string",
-    );
-    assertNonNegativeInteger(
-      uptimeSample.uptime_secs,
-      "sorafs uptime response uptime_secs must be non-negative",
-    );
-    assertNonNegativeInteger(
-      uptimeSample.observed_secs,
-      "sorafs uptime response observed_secs must be non-negative",
-    );
-
-    let porObservation;
-    try {
-      porObservation = await client.submitSorafsPorObservation({ success: true });
-    } catch (error) {
-      if (shouldSkipSorafsPorEndpoints(error)) {
-        t.diagnostic(
-          `SoraFS PoR observation endpoint unavailable on target node: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return;
-      }
-      throw error;
-    }
-    assert.ok(
-      typeof porObservation.status === "string" && porObservation.status.length > 0,
-      "SoraFS PoR observation response must include a status string",
-    );
-    assert.equal(
-      porObservation.success,
-      true,
-      "SoraFS PoR observation payload should echo the submitted success flag",
-    );
   },
 );
 
 test(
   "UAID portfolio endpoint responds (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
     if (!UAID_LITERAL) {
       t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_UAID=uaid:<hex> (or raw 64-hex digest) to exercise UAID portfolio coverage",
+        "set IROHA_TORII_INTEGRATION_UAID=uaid:<64-lowercase-hex> to exercise UAID portfolio coverage",
       );
       return;
     }
@@ -3102,17 +2267,7 @@ test(
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-    let portfolio;
-    try {
-      portfolio = await client.getUaidPortfolio(UAID_LITERAL);
-    } catch (error) {
-      t.diagnostic(
-        `UAID portfolio endpoint unavailable: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
+    const portfolio = await client.getUaidPortfolio(UAID_LITERAL);
     assertUaidPortfolioSnapshot(portfolio, UAID_LITERAL);
   },
 );
@@ -3120,13 +2275,12 @@ test(
 test(
   "UAID bindings endpoint responds (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
     if (!UAID_LITERAL) {
       t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_UAID=uaid:<hex> (or raw 64-hex digest) to exercise UAID bindings coverage",
+        "set IROHA_TORII_INTEGRATION_UAID=uaid:<64-lowercase-hex> to exercise UAID bindings coverage",
       );
       return;
     }
@@ -3134,17 +2288,7 @@ test(
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-    let bindings;
-    try {
-      bindings = await client.getUaidBindings(UAID_LITERAL);
-    } catch (error) {
-      t.diagnostic(
-        `UAID bindings endpoint unavailable: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
+    const bindings = await client.getUaidBindings(UAID_LITERAL);
     assertUaidBindingsSnapshot(bindings, UAID_LITERAL);
   },
 );
@@ -3152,13 +2296,12 @@ test(
 test(
   "UAID manifests endpoint responds (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
     if (!UAID_LITERAL) {
       t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_UAID=uaid:<hex> (or raw 64-hex digest) to exercise UAID manifest coverage",
+        "set IROHA_TORII_INTEGRATION_UAID=uaid:<64-lowercase-hex> to exercise UAID manifest coverage",
       );
       return;
     }
@@ -3167,29 +2310,20 @@ test(
       apiToken: API_TOKEN,
     });
     const manifestOptions =
-      UAID_DATASPACE_ID === null ? undefined : { dataspaceId: UAID_DATASPACE_ID };
-    let manifests;
-    try {
-      manifests = await client.getUaidManifests(UAID_LITERAL, manifestOptions);
-    } catch (error) {
-      t.diagnostic(
-        `UAID manifests endpoint unavailable: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
+      UAID_DATASPACE_ID === null ? undefined : { filter: `dataspace_id = ${UAID_DATASPACE_ID}` };
+    const manifests = await client.uaidManifests(UAID_LITERAL).list(manifestOptions);
     assertUaidManifestsSnapshot(manifests, UAID_LITERAL);
-    if (manifests.manifests.length === 0) {
-      t.diagnostic("UAID manifests endpoint returned zero manifests for supplied UAID");
-    }
+    assert.notEqual(
+      manifests.items.length,
+      0,
+      "UAID manifests endpoint must return the qualification manifest for the supplied UAID",
+    );
   },
 );
 
 test(
   "Sora Name Service policy endpoint responds (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
@@ -3221,7 +2355,6 @@ test(
 test(
   "Sora Name Service registration endpoint responds (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
@@ -3254,7 +2387,6 @@ test(
 test(
   "Space Directory manifest publish (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -3265,33 +2397,26 @@ test(
       return;
     }
     if (!MUTATION_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_MUTATE=1 to enable Space Directory coverage");
-      return;
+      throw new Error("IROHA_TORII_INTEGRATION_MUTATE=1 is required when Space Directory coverage is enabled");
     }
     if (!PRIVATE_KEY_HEX) {
-      t.diagnostic(
+      throw new Error(
         "set IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX=<hex> to sign Space Directory manifests",
       );
-      return;
     }
-    const manifestFixture = loadSpaceDirectoryManifestFixture(t);
-    if (!manifestFixture) {
-      return;
-    }
+    const manifestFixture = loadSpaceDirectoryManifestFixture();
     const manifestPayload = canonicalizeSpaceDirectoryManifest(manifestFixture.manifest);
     const uaidLiteral = typeof manifestPayload.uaid === "string" ? manifestPayload.uaid.trim() : "";
     if (!uaidLiteral) {
-      t.diagnostic(
+      throw new Error(
         `Space Directory manifest fixture ${manifestFixture.path} is missing a uaid literal`,
       );
-      return;
     }
     const dataspaceId = coerceNonNegativeInteger(manifestPayload.dataspace);
     if (dataspaceId === null) {
-      t.diagnostic(
+      throw new Error(
         `Space Directory manifest fixture ${manifestFixture.path} is missing a dataspace id`,
       );
-      return;
     }
     const publishReason = `js-integration publish ${new Date().toISOString()}`;
     const client = new ToriiClient(BASE_URL, {
@@ -3301,10 +2426,9 @@ test(
     try {
       const publishResult = await client.publishSpaceDirectoryManifest({
         authority: AUTHORITY_ACCOUNT_ID,
-        privateKey: PRIVATE_KEY_HEX,
         manifest: manifestPayload,
         reason: publishReason,
-      });
+      }, { canonicalAuth: { accountId: AUTHORITY_ACCOUNT_ID, privateKey: PRIVATE_KEY_HEX } });
       assert.ok(
         publishResult === null || typeof publishResult === "object",
         "publishSpaceDirectoryManifest should return null or a JSON body",
@@ -3376,7 +2500,6 @@ test(
 test(
   "Space Directory manifest revoke (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -3387,58 +2510,50 @@ test(
       return;
     }
     if (!MUTATION_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_MUTATE=1 to enable Space Directory coverage");
-      return;
+      throw new Error("IROHA_TORII_INTEGRATION_MUTATE=1 is required when Space Directory coverage is enabled");
     }
     if (!PRIVATE_KEY_HEX) {
-      t.diagnostic(
+      throw new Error(
         "set IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX=<hex> to sign Space Directory requests",
       );
-      return;
     }
-    const manifestFixture = loadSpaceDirectoryManifestFixture(t);
-    if (!manifestFixture) {
-      return;
-    }
+    const manifestFixture = loadSpaceDirectoryManifestFixture();
     const manifestPayload = canonicalizeSpaceDirectoryManifest(manifestFixture.manifest);
     const uaidLiteral = typeof manifestPayload.uaid === "string" ? manifestPayload.uaid.trim() : "";
     if (!uaidLiteral) {
-      t.diagnostic(
+      throw new Error(
         `Space Directory manifest fixture ${manifestFixture.path} is missing a uaid literal`,
       );
-      return;
     }
     const dataspaceId = coerceNonNegativeInteger(manifestPayload.dataspace);
     if (dataspaceId === null) {
-      t.diagnostic(
+      throw new Error(
         `Space Directory manifest fixture ${manifestFixture.path} must include a numeric dataspace id`,
       );
-      return;
     }
     const fixtureEpoch =
       coerceNonNegativeInteger(manifestPayload.expiry_epoch ?? manifestPayload.expiryEpoch) ??
       coerceNonNegativeInteger(manifestPayload.activation_epoch ?? manifestPayload.activationEpoch);
     const revokedEpoch = SPACE_DIRECTORY_REVOKE_EPOCH ?? fixtureEpoch;
     if (revokedEpoch === null) {
-      t.diagnostic(
+      throw new Error(
         "set IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_REVOKE_EPOCH=<epoch> or include activation/expiry epochs in the manifest fixture",
       );
-      return;
     }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
     });
     try {
       const revokeReason = `js-integration revoke ${new Date().toISOString()}`;
       const revokeResult = await client.revokeSpaceDirectoryManifest({
         authority: AUTHORITY_ACCOUNT_ID,
-        privateKey: PRIVATE_KEY_HEX,
         uaid: uaidLiteral,
         dataspace: dataspaceId,
         revokedEpoch,
         reason: revokeReason,
-      });
+      }, { canonicalAuth: { accountId: AUTHORITY_ACCOUNT_ID, privateKey: PRIVATE_KEY_HEX } });
       assert.ok(
         revokeResult === null || typeof revokeResult === "object",
         "revokeSpaceDirectoryManifest should return null or a JSON body",
@@ -3493,7 +2608,6 @@ test(
 test(
   "DA ingest submits payload (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 150_000,
   },
   async (t) => {
@@ -3523,6 +2637,8 @@ test(
       timestamp: new Date().toISOString(),
     };
     const submission = await client.submitDaBlob({
+      networkId: NETWORK_ID,
+      owner: AUTHORITY_ACCOUNT_ID,
       payload: payloadBuffer,
       codec: "application/octet-stream",
       metadata,
@@ -3580,7 +2696,6 @@ test(
 test(
   "DA manifest and gateway fetch (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -3643,7 +2758,6 @@ test(
 test(
   "connect app registry lifecycle (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -3758,7 +2872,6 @@ test(
 test(
   "connect preview bootstrapper registers Torii sessions (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -3768,7 +2881,7 @@ test(
     }
     if (!isPlainObject(CONNECT_PREVIEW_CONFIG)) {
       t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_CONNECT_PREVIEW to a JSON object (e.g. {\"node\":\"connect.devnet.example\"}) to exercise the preview bootstrapper",
+        "set IROHA_TORII_INTEGRATION_CONNECT_PREVIEW to a JSON object (e.g. {\"network_id\":\"hash:<genesis>#<checksum>\",\"node\":\"connect.devnet.example\"}) to exercise the preview bootstrapper",
       );
       return;
     }
@@ -3782,7 +2895,15 @@ test(
       apiToken: API_TOKEN,
     });
     const previewEnv = CONNECT_PREVIEW_CONFIG ?? {};
-    const chainId = normalizeIntegrationString(previewEnv.chainId) ?? CHAIN_ID;
+    assert.equal(
+      Object.hasOwn(previewEnv, "chainId") || Object.hasOwn(previewEnv, "chain_id"),
+      false,
+      "Connect preview config must use exact network_id, not a human-readable chain label",
+    );
+    const previewNetworkIdLiteral = normalizeIntegrationString(previewEnv.network_id);
+    const previewNetworkId = previewNetworkIdLiteral
+      ? NetworkId.parse(previewNetworkIdLiteral)
+      : NETWORK_ID;
     const previewNode = normalizeIntegrationString(previewEnv.node);
     const sessionOptionsRaw = isPlainObject(previewEnv.sessionOptions)
       ? previewEnv.sessionOptions
@@ -3799,7 +2920,7 @@ test(
     let createdManagementToken = null;
     try {
       const result = await bootstrapConnectPreviewSession(client, {
-        chainId,
+        networkId: previewNetworkId,
         node: previewNode ?? null,
         nonce: previewEnv.nonce ?? null,
         sessionOptions,
@@ -3871,14 +2992,9 @@ test(
 test(
   "telemetry peer inventory and explorer metrics respond",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -3904,9 +3020,9 @@ test(
       assert.ok(Array.isArray(peer.connectedPeers), "connectedPeers must be an array when present");
     }
 
-    const peerInventory = await client.listPeers();
+    const peerInventory = await OPERATOR_CLIENT.listPeers();
     assert.ok(Array.isArray(peerInventory), "peer inventory payload must be an array");
-    const typedPeerInventory = await client.listPeersTyped();
+    const typedPeerInventory = await OPERATOR_CLIENT.listPeersTyped();
     assert.ok(Array.isArray(typedPeerInventory), "typed peer inventory payload must be an array");
     if (typedPeerInventory.length === 0) {
       t.diagnostic("Torii peer inventory returned zero entries");
@@ -3957,14 +3073,9 @@ test(
 test(
   "explorer account QR endpoint provides share-ready payloads",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -4002,113 +3113,12 @@ test(
 );
 
 test(
-  "sumeragi telemetry snapshot exposes availability, backlog, and VRF stats",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 90_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const telemetry = await client.getSumeragiTelemetryTyped();
-    assert.ok(telemetry, "sumeragi telemetry response must be present");
-
-    const availability = telemetry.availability;
-    assertNonNegativeInteger(
-      availability.total_votes_ingested,
-      "sumeragi telemetry availability.total_votes_ingested",
-    );
-    assert.ok(
-      Array.isArray(availability.collectors),
-      "sumeragi telemetry collectors must be an array",
-    );
-    if (availability.collectors.length > 0) {
-      const collector = availability.collectors[0];
-      assert.equal(typeof collector.peer_id, "string", "collector peer_id must be a string");
-      assert.ok(
-        Number.isInteger(collector.collector_idx) && collector.collector_idx >= 0,
-        "collector collector_idx must be a non-negative integer",
-      );
-    }
-
-    assert.ok(
-      Array.isArray(telemetry.qc_latency_ms),
-      "sumeragi telemetry qc_latency_ms must be an array",
-    );
-    telemetry.qc_latency_ms.forEach((entry, index) => {
-      assert.equal(typeof entry.kind, "string", `qc_latency_ms[${index}].kind must be a string`);
-      assert.ok(
-        Number.isInteger(entry.last_ms),
-        `qc_latency_ms[${index}].last_ms must be an integer`,
-      );
-    });
-
-    const backlog = telemetry.rbc_backlog;
-    assertNonNegativeInteger(backlog.pending_sessions, "sumeragi telemetry backlog.pending_sessions");
-    assertNonNegativeInteger(
-      backlog.total_missing_chunks,
-      "sumeragi telemetry backlog.total_missing_chunks",
-    );
-    assertNonNegativeInteger(
-      backlog.max_missing_chunks,
-      "sumeragi telemetry backlog.max_missing_chunks",
-    );
-
-    const vrf = telemetry.vrf;
-    assert.equal(typeof vrf.found, "boolean", "sumeragi telemetry vrf.found must be boolean");
-    assertNonNegativeInteger(vrf.epoch, "sumeragi telemetry vrf.epoch");
-    assertNonNegativeInteger(vrf.roster_len, "sumeragi telemetry vrf.roster_len");
-    assertNonNegativeInteger(vrf.participants_total, "sumeragi telemetry vrf.participants_total");
-
-    const phases = await client.getSumeragiPhases();
-    assert.ok(phases, "sumeragi phases payload must be present");
-    assertNonNegativeInteger(phases.propose_ms, "sumeragi phases propose_ms");
-    assertNonNegativeInteger(phases.collect_da_ms, "sumeragi phases collect_da_ms");
-    assertNonNegativeInteger(phases.commit_ms, "sumeragi phases commit_ms");
-    assert.ok(
-      phases.ema_ms && typeof phases.ema_ms === "object",
-      "sumeragi phases ema_ms must be present",
-    );
-
-    const pacemaker = await client.getSumeragiPacemaker();
-    if (!pacemaker) {
-      t.diagnostic("sumeragi pacemaker endpoint disabled on target node");
-    } else {
-      assertNonNegativeInteger(pacemaker.backoff_ms, "sumeragi pacemaker backoff_ms");
-      assertNonNegativeInteger(
-        pacemaker.view_timeout_target_ms,
-        "sumeragi pacemaker view_timeout_target_ms",
-      );
-      assertNonNegativeInteger(
-        pacemaker.view_timeout_remaining_ms,
-        "sumeragi pacemaker view_timeout_remaining_ms",
-      );
-    }
-  },
-);
-
-test(
   "sumeragi BLS key registry exposes peer map",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const keyMap = await client.getSumeragiBlsKeys();
+    const keyMap = await OPERATOR_CLIENT.getSumeragiBlsKeys();
     assert.ok(keyMap && typeof keyMap === "object", "BLS key map must be an object");
     const entries = Object.entries(keyMap);
     if (entries.length === 0) {
@@ -4126,113 +3136,21 @@ test(
 );
 
 test(
-  "sumeragi leader snapshot exposes PRF context",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const leader = await client.getSumeragiLeader();
-    assert.ok(leader && typeof leader === "object", "leader snapshot must be present");
-    assertNonNegativeInteger(leader.leader_index, "sumeragi leader_index");
-    assert.ok(leader.prf && typeof leader.prf === "object", "leader prf snapshot must exist");
-    assertNonNegativeInteger(leader.prf.height, "sumeragi leader prf.height");
-    assertNonNegativeInteger(leader.prf.view, "sumeragi leader prf.view");
-    if (leader.prf.epoch_seed !== null) {
-      assert.equal(typeof leader.prf.epoch_seed, "string", "leader prf epoch_seed must be string");
-      assert.notEqual(leader.prf.epoch_seed.length, 0, "leader prf epoch_seed must be non-empty");
-    }
-  },
-);
-
-test(
-  "sumeragi collectors plan snapshot exposes routing metadata",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const plan = await client.getSumeragiCollectors();
-    assert.ok(plan && typeof plan === "object", "collector plan must be an object");
-    assert.equal(typeof plan.consensus_mode, "string", "consensus_mode must be a string");
-    assert.equal(typeof plan.mode, "string", "mode must be a string");
-    assertNonNegativeInteger(plan.topology_len, "collectors topology_len");
-    assertNonNegativeInteger(plan.min_votes_for_commit, "collectors min_votes_for_commit");
-    assertNonNegativeInteger(plan.proxy_tail_index, "collectors proxy_tail_index");
-    assertNonNegativeInteger(plan.height, "collectors height");
-    assertNonNegativeInteger(plan.view, "collectors view");
-    assertNonNegativeInteger(plan.collectors_k, "collectors collectors_k");
-    assertNonNegativeInteger(plan.redundant_send_r, "collectors redundant_send_r");
-    if (plan.epoch_seed !== null) {
-      assert.equal(typeof plan.epoch_seed, "string", "epoch_seed must be a string when present");
-      assert.notEqual(plan.epoch_seed.length, 0, "epoch_seed must be non-empty when present");
-    }
-    assert.ok(Array.isArray(plan.collectors), "collector plan must expose a collectors array");
-    if (plan.collectors.length === 0) {
-      t.diagnostic("collector plan returned zero collector entries");
-    } else {
-      const sample = plan.collectors[0];
-      assert.equal(typeof sample.peer_id, "string", "collector peer_id must be a string");
-      assertNonNegativeInteger(sample.index, "collector index");
-    }
-    assert.ok(plan.prf && typeof plan.prf === "object", "collector plan prf snapshot must be set");
-    assertNonNegativeInteger(plan.prf.height, "collector prf height");
-    assertNonNegativeInteger(plan.prf.view, "collector prf view");
-    if (plan.prf.epoch_seed !== null) {
-      assert.equal(typeof plan.prf.epoch_seed, "string", "prf epoch_seed must be a string");
-      assert.notEqual(plan.prf.epoch_seed.length, 0, "prf epoch_seed must be non-empty");
-    }
-  },
-);
-
-test(
   "sumeragi params snapshot exposes runtime configuration",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const params = await client.getSumeragiParams();
+    const params = await OPERATOR_CLIENT.getSumeragiParams();
     assert.ok(params && typeof params === "object", "params snapshot must be an object");
-    assertNonNegativeInteger(params.block_time_ms, "sumeragi params block_time_ms");
-    assertNonNegativeInteger(params.commit_time_ms, "sumeragi params commit_time_ms");
+    assert.deepEqual(
+      Object.keys(params).sort(),
+      ["block_cadence_ms", "chain_height", "max_clock_drift_ms"],
+      "params snapshot carries exactly the served fields",
+    );
+    assertNonNegativeInteger(params.block_cadence_ms, "sumeragi params block_cadence_ms");
+    assert.ok(params.block_cadence_ms > 0, "sumeragi params block_cadence_ms must be nonzero");
     assertNonNegativeInteger(params.max_clock_drift_ms, "sumeragi params max_clock_drift_ms");
-    assertNonNegativeInteger(params.collectors_k, "sumeragi params collectors_k");
-    assertNonNegativeInteger(params.redundant_send_r, "sumeragi params redundant_send_r");
-    assert.equal(typeof params.da_enabled, "boolean", "sumeragi params da_enabled must be boolean");
-    if (params.next_mode !== null) {
-      assert.equal(typeof params.next_mode, "string", "sumeragi params next_mode must be string");
-    }
-    if (params.mode_activation_height !== null) {
-      assertNonNegativeInteger(
-        params.mode_activation_height,
-        "sumeragi params mode_activation_height",
-      );
-    }
     assertNonNegativeInteger(params.chain_height, "sumeragi params chain_height");
   },
 );
@@ -4240,14 +3158,9 @@ test(
 test(
   "governance unlock stats endpoint responds",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -4281,88 +3194,11 @@ test(
 );
 
 test(
-  "governance council endpoints respond",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-
-    let council;
-    try {
-      council = await client.getGovernanceCouncilCurrent();
-    } catch (error) {
-      if (shouldSkipGovernanceCouncilEndpoints(error)) {
-        t.diagnostic(
-          "governance council endpoint unavailable on target node; skipping council assertions",
-        );
-        return;
-      }
-      throw error;
-    }
-
-    assert.ok(council, "council payload should be present");
-    assertNonNegativeInteger(council.epoch, "council.epoch");
-    assert.ok(Array.isArray(council.members), "council members must be an array");
-    if (council.members.length === 0) {
-      t.diagnostic("governance council returned zero members");
-    } else {
-      council.members.forEach((member, index) => {
-        assert.equal(
-          typeof member.account_id,
-          "string",
-          `council.members[${index}].account_id must be a string`,
-        );
-        assert.notEqual(
-          member.account_id.length,
-          0,
-          `council.members[${index}].account_id must not be empty`,
-        );
-      });
-    }
-
-    let audit = null;
-    try {
-      audit = await client.getGovernanceCouncilAudit({ epoch: council.epoch });
-    } catch (error) {
-      if (shouldSkipGovernanceCouncilEndpoints(error)) {
-        t.diagnostic("governance council audit endpoint unavailable; skipping audit assertions");
-      } else {
-        throw error;
-      }
-    }
-
-    if (audit) {
-      assertNonNegativeInteger(audit.epoch, "council audit epoch");
-      assertHexString(audit.seed_hex, "council audit seed_hex");
-      assertHexString(audit.beacon_hex, "council audit beacon_hex");
-      assertNonNegativeInteger(audit.members_count, "council audit members_count");
-      assertNonNegativeInteger(audit.candidate_count, "council audit candidate_count");
-      assert.equal(typeof audit.chain_id, "string", "council audit chain_id must be a string");
-      assert.notEqual(audit.chain_id.length, 0, "council audit chain_id must not be empty");
-    }
-  },
-);
-
-test(
   "governance protected namespaces endpoint responds",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
@@ -4394,16 +3230,11 @@ test(
 test(
   "governance protected namespaces apply round-trips snapshot (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
     if (!MUTATION_ENABLED) {
       t.diagnostic("set IROHA_TORII_INTEGRATION_MUTATE=1 to enable governance mutation coverage");
-      return;
-    }
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
       return;
     }
     const client = new ToriiClient(BASE_URL, {
@@ -4462,16 +3293,11 @@ test(
 );
 
 test(
-  "governance plain ballot submission (optional)",
+  "governance plain ballot draft (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
-    if (SKIP_REASON) {
-      t.diagnostic(SKIP_REASON);
-      return;
-    }
     if (!MUTATION_ENABLED) {
       t.diagnostic(
         "set IROHA_TORII_INTEGRATION_MUTATE=1 to enable governance ballot submission coverage",
@@ -4486,7 +3312,10 @@ test(
     }
     let ballotPayload;
     try {
-      ballotPayload = buildGovernancePlainBallotPayload(GOVERNANCE_BALLOT_OPTIONS);
+      ballotPayload = buildIntegrationGovernancePlainBallotPayload(
+        GOVERNANCE_BALLOT_OPTIONS,
+        { defaultAuthority: AUTHORITY_ACCOUNT_ID, networkId: NETWORK_ID },
+      );
     } catch (error) {
       t.diagnostic(
         `invalid governance ballot payload from IROHA_TORII_INTEGRATION_GOV_BALLOT: ${
@@ -4505,11 +3334,17 @@ test(
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
+      localSigningContext: new LocalSigningContext(NETWORK_ID, 753),
     });
 
     let response;
     try {
-      response = await client.governanceSubmitPlainBallot(ballotPayload);
+      response = await client.governanceSubmitPlainBallot(ballotPayload, {
+        canonicalAuth: {
+          accountId: ballotPayload.authority,
+          privateKey: decodePrivateKeyHex(PRIVATE_KEY_HEX),
+        },
+      });
     } catch (error) {
       if (shouldSkipGovernanceBallotEndpoints(error)) {
         t.diagnostic(
@@ -4523,96 +3358,39 @@ test(
     }
 
     assert.ok(response, "governance ballot response should be present");
-    assert.equal(typeof response.ok, "boolean", "governance ballot response should expose ok flag");
     assert.equal(
-      typeof response.accepted,
-      "boolean",
-      "governance ballot response should expose accepted flag",
+      response.drafted,
+      true,
+      "governance ballot response should confirm an unsigned draft",
     );
     assert.ok(
       Array.isArray(response.tx_instructions),
       "governance ballot response must expose tx_instructions array",
+    );
+    assert.equal(
+      response.tx_instructions.length,
+      1,
+      "governance ballot response must contain exactly one instruction",
     );
     response.tx_instructions.forEach((instruction, index) => {
       assert.ok(
         isNonEmptyString(instruction.wire_id),
         `governance ballot tx_instructions[${index}].wire_id must be a string`,
       );
-      if (instruction.payload_hex !== undefined) {
-        assertHexString(
-          instruction.payload_hex,
-          `governance ballot tx_instructions[${index}].payload_hex`,
-        );
-      }
-    });
-    if (response.proposal_id !== null && response.proposal_id !== undefined) {
-      assertHexString(response.proposal_id, "governance ballot proposal_id");
-    }
-    if (response.reason !== undefined && response.reason !== null) {
-      assert.equal(
-        typeof response.reason,
-        "string",
-        "governance ballot response reason must be a string when present",
+      assertHexString(
+        instruction.payload_hex,
+        `governance ballot tx_instructions[${index}].payload_hex`,
       );
-    }
+    });
     t.diagnostic(
-      `governance ballot accepted=${response.accepted} instructions=${response.tx_instructions.length} proposal=${response.proposal_id ?? "none"}`,
+      `governance ballot drafted=${response.drafted} instructions=${response.tx_instructions.length}`,
     );
-  },
-);
-
-test(
-  "ISO bridge alias VOPRF helper responds (optional)",
-  {
-    skip: !!SKIP_REASON,
-    timeout: 60_000,
-  },
-  async (t) => {
-    if (!ISO_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO alias coverage");
-      return;
-    }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    try {
-      const response = await client.evaluateAliasVoprf(ISO_VOPRF_INPUT);
-      assert.ok(
-        typeof response.evaluated_element_hex === "string" &&
-          response.evaluated_element_hex.length > 0,
-        "alias VOPRF response must include evaluated_element_hex",
-      );
-      assert.ok(
-        typeof response.backend === "string" && response.backend.length > 0,
-        "alias VOPRF response must include backend label",
-      );
-      t.diagnostic(
-        `alias VOPRF backend=${response.backend} digest=${response.evaluated_element_hex.slice(
-          0,
-          16,
-        )}…`,
-      );
-    } catch (error) {
-      if (isIsoBridgeDisabledError(error)) {
-        t.diagnostic(`ISO bridge disabled on target node: ${error.message}`);
-        return;
-      }
-      if (error instanceof Error && /hex string/i.test(error.message ?? "")) {
-        t.diagnostic(
-          `alias VOPRF helper rejected configured input '${ISO_VOPRF_INPUT}': ${error.message}`,
-        );
-        return;
-      }
-      throw error;
-    }
   },
 );
 
 test(
   "ISO bridge pacs.008 submission (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -4655,7 +3433,6 @@ test(
 test(
   "ISO bridge pacs.009 submission (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -4698,7 +3475,6 @@ test(
 test(
   "ISO bridge waitForIsoMessageStatus polls message ids (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 180_000,
   },
   async (t) => {
@@ -4767,7 +3543,6 @@ test(
 test(
   "ISO bridge wait helper surfaces timeout for unknown message ids (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -4803,7 +3578,6 @@ test(
 test(
   "ISO bridge pacs.008 wait helper (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 180_000,
   },
   async (t) => {
@@ -4852,7 +3626,6 @@ test(
 test(
   "ISO bridge submitIsoMessage pacs.008 wait flow (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -4901,7 +3674,6 @@ test(
 test(
   "ISO bridge submitIsoMessage pacs.009 wait flow (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -4951,7 +3723,6 @@ test(
 test(
   "ISO bridge submitIsoMessage pacs.009 default headers wait flow (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 120_000,
   },
   async (t) => {
@@ -5019,7 +3790,6 @@ test(
 test(
   "ISO bridge pacs.009 wait helper (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 180_000,
   },
   async (t) => {
@@ -5068,7 +3838,6 @@ test(
 test(
   "ISO bridge alias resolution by label (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
@@ -5124,7 +3893,6 @@ test(
 test(
   "ISO bridge alias resolution by index (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
@@ -5180,7 +3948,6 @@ test(
 test(
   "ISO bridge alias resolution returns null for missing entries (optional)",
   {
-    skip: !!SKIP_REASON,
     timeout: 60_000,
   },
   async (t) => {
@@ -5269,17 +4036,16 @@ function randomDomainId() {
   return randomIdentifier("jsintegration");
 }
 
-function randomAccountId(domainId) {
+function randomAccountId() {
   const label = randomIdentifier("jsacct");
   const publicKey = crypto
     .createHash("sha256")
-    .update(`${domainId}:${label}`)
+    .update(`account:${label}`)
     .digest();
-  return AccountAddress.fromAccount({ publicKey }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 }
 
-function randomAssetDefinitionId(domainId) {
-  void domainId;
+function randomAssetDefinitionId() {
   const value =
     INTEGRATION_ASSET_DEFINITION_IDS[
       randomAssetDefinitionCounter % INTEGRATION_ASSET_DEFINITION_IDS.length
@@ -5293,24 +4059,19 @@ function composeAssetId(assetDefinitionId, accountId, dataspaceId = null) {
   return dataspaceId === null ? base : `${base}#dataspace:${dataspaceId}`;
 }
 
-function randomTriggerId(namespace = "apps") {
-  const suffix = randomIdentifier("trigger");
-  return `${namespace}::${suffix}`;
-}
-
 function randomIdentifier(prefix) {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function assertSuccessfulStatus(status, referenceId) {
-  assert.ok(status, "expected submitTransactionAndWaitTyped to return a payload");
-  const kind = status?.status?.kind;
-  assert.ok(kind, "pipeline status should provide kind");
-  const normalized = kind.toLowerCase();
-  assert.ok(
-    SUCCESS_STATUSES.has(normalized),
-    `transaction for ${referenceId} reported ${kind}`,
+  assert.ok(status, "expected submitTransactionAndWait to return a payload");
+  assert.equal(
+    status.status?.kind,
+    "Applied",
+    `transaction for ${referenceId} did not reach Applied finality`,
   );
+  assert.equal(status.scope, "global");
+  assert.equal(status.resolved_from, "state");
 }
 
 async function waitForSumeragiStatusEvent(client, signal) {
@@ -5330,55 +4091,33 @@ function assertSumeragiStatusEvent(event) {
     "sumeragi status event must expose a JSON payload",
   );
   const snapshot = event.data;
+  assert.equal(snapshot.protocol_version, 4, "sumeragi status event must use wire revision 4");
   assert.ok(
-    Array.isArray(snapshot.lane_commitments),
-    "sumeragi status event must include lane_commitments array",
-  );
-  snapshot.lane_commitments.forEach((entry, index) =>
-    assertLaneCommitmentSnapshot(entry, `lane_commitments[${index}]`),
+    snapshot.height_context && typeof snapshot.height_context === "object",
+    "sumeragi status event must include height_context",
   );
   assert.ok(
-    Array.isArray(snapshot.dataspace_commitments),
-    "sumeragi status event must include dataspace_commitments array",
-  );
-  snapshot.dataspace_commitments.forEach((entry, index) =>
-    assertDataspaceCommitmentSnapshot(entry, `dataspace_commitments[${index}]`),
+    Array.isArray(snapshot.lane_settlement_commitments),
+    "sumeragi status event must include lane_settlement_commitments array",
   );
   assert.ok(
-    Array.isArray(snapshot.lane_governance),
-    "sumeragi status event must include lane_governance array",
+    Array.isArray(snapshot.lane_relay_envelopes),
+    "sumeragi status event must include lane_relay_envelopes array",
   );
-  if (snapshot.lane_governance_sealed_total !== undefined) {
-    assertNumberLike(
-      snapshot.lane_governance_sealed_total,
-      "sumeragi status lane_governance_sealed_total",
-    );
-  }
-  if (snapshot.lane_governance_sealed_aliases !== undefined) {
-    assert.ok(
-      Array.isArray(snapshot.lane_governance_sealed_aliases),
-      "sumeragi status lane_governance_sealed_aliases must be an array when present",
-    );
-  }
-}
-
-function assertLaneCommitmentSnapshot(entry, context) {
-  assert.ok(entry && typeof entry === "object", `${context} must be an object`);
-  assertNumberLike(entry.block_height, `${context}.block_height`);
-  assertNumberLike(entry.lane_id, `${context}.lane_id`);
-  assertNumberLike(entry.tx_count, `${context}.tx_count`);
-  assertNumberLike(entry.total_chunks, `${context}.total_chunks`);
-  assertNumberLike(entry.rbc_bytes_total, `${context}.rbc_bytes_total`);
-  assertNumberLike(entry.teu_total, `${context}.teu_total`);
-  if (entry.dataspace_id !== undefined) {
-    assertNumberLike(entry.dataspace_id, `${context}.dataspace_id`);
-  }
-  assertHexString(entry.block_hash, `${context}.block_hash`);
-}
-
-function assertDataspaceCommitmentSnapshot(entry, context) {
-  assertLaneCommitmentSnapshot(entry, context);
-  assertNumberLike(entry.dataspace_id, `${context}.dataspace_id`);
+  assert.ok(
+    Array.isArray(snapshot.lane_payload_ownerships),
+    "sumeragi status event must include lane_payload_ownerships array",
+  );
+  assert.ok(
+    Array.isArray(snapshot.committed_lane_blocks),
+    "sumeragi status event must include committed_lane_blocks array",
+  );
+  assert.ok(
+    Array.isArray(snapshot.lane_block_sessions),
+    "sumeragi status event must include lane_block_sessions array",
+  );
+  assert.equal(typeof snapshot.local_peer_removed, "boolean");
+  assert.ok(snapshot.operator && typeof snapshot.operator === "object");
 }
 
 function assertUaidPortfolioSnapshot(snapshot, expectedUaid) {
@@ -5453,13 +4192,10 @@ function assertUaidBindingsSnapshot(snapshot, expectedUaid) {
 
 function assertUaidManifestsSnapshot(snapshot, expectedUaid) {
   assert.ok(snapshot && typeof snapshot === "object", "uaid manifests snapshot must be an object");
-  assert.equal(
-    snapshot.uaid,
-    expectedUaid,
-    "uaid manifests response must echo the requested UAID",
-  );
-  assert.ok(Array.isArray(snapshot.manifests), "uaid manifests array must be present");
-  snapshot.manifests.forEach((record, index) => {
+  assert.ok(snapshot.nextCursor === null || typeof snapshot.nextCursor === "string");
+  assert.ok(Array.isArray(snapshot.items), "uaid manifests array must be present");
+  snapshot.items.forEach((record, index) => {
+    assert.equal(record.manifest.uaid, expectedUaid);
     assert.equal(
       typeof record.dataspace_id,
       "number",
@@ -5572,9 +4308,18 @@ function assertSnsNameRecord(record, expectedSelector) {
   assertNonNegativeInteger(record.expiresAtMs, "sns name record expiresAtMs");
 }
 
-async function findAccountAsset(client, accountId, assetId) {
-  for await (const asset of client.iterateAccountAssets(accountId, { limit: 10 })) {
-    if (asset?.asset_id === assetId) {
+function assetDefinitionOf(assetHoldingId) {
+  const separator = assetHoldingId.indexOf("#");
+  return separator === -1 ? assetHoldingId : assetHoldingId.slice(0, separator);
+}
+
+async function findAccountAsset(client, accountId, assetHoldingId) {
+  const definitionId = assetDefinitionOf(assetHoldingId);
+  for await (const asset of client.accountAssets(accountId).iterate({
+    filter: field("asset").eq(definitionId),
+    limit: 10,
+  })) {
+    if (asset?.asset === definitionId) {
       return asset;
     }
   }
@@ -5588,18 +4333,6 @@ async function iteratorIncludes(iterator, predicate) {
     }
   }
   return false;
-}
-
-function i105LiteralForAccount(accountId) {
-  const literal = String(accountId);
-  const separator = literal.lastIndexOf("@");
-  if (separator === -1) {
-    throw new Error(`account id "${literal}" must include a domain`);
-  }
-  const accountLiteral = literal.slice(0, separator);
-  const domain = literal.slice(separator + 1);
-  const summary = inspectAccountId(accountLiteral);
-  return `${summary.i105.value}@${domain}`;
 }
 
 async function waitForDaManifest(client, ticketHex, options = {}) {
@@ -5630,10 +4363,10 @@ function shouldRetryDaManifestFetch(error) {
   return /404/.test(message) || /not\s+found/i.test(message);
 }
 
-async function waitForAttachmentDeletion(client, attachmentId, attempts = 3, delayMs = 500) {
+async function waitForAttachmentDeletion(client, attachmentId, canonicalAuth, attempts = 3, delayMs = 500) {
   for (let index = 0; index < attempts; index += 1) {
     try {
-      await client.getAttachment(attachmentId);
+      await client.getAttachment(attachmentId, { canonicalAuth });
     } catch (error) {
       if (isAttachmentNotFoundError(error) || isAttachmentEndpointUnavailable(error)) {
         return true;
@@ -5655,13 +4388,13 @@ async function waitForUaidManifestRecord(client, uaidLiteral, dataspaceId, optio
   let lastSnapshot = null;
   for (let index = 0; index < attempts; index += 1) {
     try {
-      const snapshot = await client.getUaidManifests(uaidLiteral, {
-        dataspaceId,
+      const snapshot = await client.uaidManifests(uaidLiteral).list({
+        filter: `dataspace_id = ${dataspaceId}`,
       });
       assertUaidManifestsSnapshot(snapshot, uaidLiteral);
       lastSnapshot = snapshot;
       const record =
-        snapshot.manifests.find(
+        snapshot.items.find(
           (entry) => entry && entry.dataspace_id === dataspaceId,
         ) ?? null;
       if (record && predicate(record)) {
@@ -5674,7 +4407,7 @@ async function waitForUaidManifestRecord(client, uaidLiteral, dataspaceId, optio
   }
   if (lastSnapshot) {
     throw new Error(
-      `Space Directory manifest for dataspace ${dataspaceId} not ready after ${attempts} attempts (last manifest count=${lastSnapshot.manifests.length})`,
+      `Space Directory manifest for dataspace ${dataspaceId} not ready after ${attempts} attempts (last manifest count=${lastSnapshot.items.length})`,
     );
   }
   if (lastError) {
@@ -5695,18 +4428,6 @@ function delay(ms) {
   });
 }
 
-function isNonEmptyString(value) {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-function normalizeIntegrationString(value) {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed.length === 0 ? null : trimmed;
-}
-
 function resolveProjectPath(rawPath) {
   if (path.isAbsolute(rawPath)) {
     return rawPath;
@@ -5714,36 +4435,31 @@ function resolveProjectPath(rawPath) {
   return path.resolve(PROJECT_ROOT, rawPath);
 }
 
-function loadSpaceDirectoryManifestFixture(t) {
+function loadSpaceDirectoryManifestFixture() {
   const trimmed = normalizeIntegrationString(SPACE_DIRECTORY_MANIFEST_PATH);
   if (!trimmed) {
-    t.diagnostic(
+    throw new Error(
       "set IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_MANIFEST=/path/to/manifest.json to exercise Space Directory coverage",
     );
-    return null;
   }
   const resolvedPath = resolveProjectPath(trimmed);
   let manifestText;
   try {
     manifestText = fs.readFileSync(resolvedPath, "utf8");
   } catch (error) {
-    t.diagnostic(
-      `failed to read Space Directory manifest fixture ${resolvedPath}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+    throw new Error(
+      `failed to read Space Directory manifest fixture ${resolvedPath}`,
+      { cause: error },
     );
-    return null;
   }
   let manifest;
   try {
     manifest = JSON.parse(manifestText);
   } catch (error) {
-    t.diagnostic(
-      `failed to parse Space Directory manifest fixture ${resolvedPath}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+    throw new Error(
+      `failed to parse Space Directory manifest fixture ${resolvedPath}`,
+      { cause: error },
     );
-    return null;
   }
   return { manifest, path: resolvedPath };
 }
@@ -5774,51 +4490,6 @@ function coerceNonNegativeInteger(value) {
   return null;
 }
 
-function buildGovernancePlainBallotPayload(overrides) {
-  if (!isPlainObject(overrides)) {
-    return null;
-  }
-  const referendumId = normalizeIntegrationString(
-    overrides.referendumId ?? overrides.referendum_id,
-  );
-  if (!referendumId) {
-    return null;
-  }
-  const authority =
-    normalizeIntegrationString(overrides.authority) ?? AUTHORITY_ACCOUNT_ID;
-  const owner = normalizeIntegrationString(overrides.owner) ?? AUTHORITY_ACCOUNT_ID;
-  const chainId =
-    normalizeIntegrationString(overrides.chainId ?? overrides.chain_id) ?? CHAIN_ID;
-  const durationBlocksRaw =
-    overrides.durationBlocks ?? overrides.duration_blocks ?? overrides.duration ?? 10;
-  const durationBlocks =
-    typeof durationBlocksRaw === "number"
-      ? durationBlocksRaw
-      : Number.parseInt(String(durationBlocksRaw), 10);
-  if (!Number.isFinite(durationBlocks) || durationBlocks <= 0) {
-    throw new Error("governance ballot durationBlocks must be a positive integer");
-  }
-  const amountRaw = overrides.amount ?? "1";
-  const amountText =
-    typeof amountRaw === "number" && Number.isFinite(amountRaw)
-      ? amountRaw.toString()
-      : normalizeIntegrationString(String(amountRaw));
-  if (!amountText) {
-    throw new Error("governance ballot amount must be a non-empty string or number");
-  }
-  const direction =
-    normalizeIntegrationString(overrides.direction ?? "Aye") ?? "Aye";
-  return {
-    authority,
-    chain_id: chainId,
-    referendum_id: referendumId,
-    owner,
-    amount: amountText,
-    duration_blocks: durationBlocks,
-    direction,
-  };
-}
-
 function buildIsoPacs008Fields(overrides) {
   const now = new Date();
   const settlementDate = new Date(now.getTime() + 24 * 60 * 60 * 1000)
@@ -5841,10 +4512,12 @@ function buildIsoPacs008Fields(overrides) {
       suite: "js-integration",
     },
   };
-  if (!overrides) {
-    return base;
-  }
-  return deepMerge(base, overrides);
+  const fields = deepMerge(base, overrides);
+  fields.nexusSettlement = {
+    ...fields.nexusSettlement,
+    networkId: NetworkId.parse(fields.nexusSettlement?.networkId),
+  };
+  return fields;
 }
 
 function buildIsoPacs009Fields(overrides) {
@@ -5868,10 +4541,12 @@ function buildIsoPacs009Fields(overrides) {
       suite: "js-integration",
     },
   };
-  if (!overrides) {
-    return base;
-  }
-  return deepMerge(base, overrides);
+  const fields = deepMerge(base, overrides);
+  fields.nexusSettlement = {
+    ...fields.nexusSettlement,
+    networkId: NetworkId.parse(fields.nexusSettlement?.networkId),
+  };
+  return fields;
 }
 
 function deepMerge(target, source) {
@@ -5945,35 +4620,6 @@ function parseUnsignedIntegerEnv(rawValue, { allowZero = false } = {}) {
   return parsed;
 }
 
-async function resolveRbcSampleOptions(client) {
-  if (RBC_SAMPLE_OPTIONS) {
-    return { sample: RBC_SAMPLE_OPTIONS };
-  }
-  try {
-    const candidate = await client.findRbcSamplingCandidate();
-    if (!candidate) {
-      return {
-        sample: null,
-        reason: "no delivered RBC session with a block hash was found",
-      };
-    }
-    return {
-      sample: {
-        blockHash: candidate.blockHash,
-        height: candidate.height,
-        view: candidate.view,
-      },
-    };
-  } catch (error) {
-    return {
-      sample: null,
-      reason: `failed to auto-detect RBC session: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    };
-  }
-}
-
 function isIsoBridgeDisabledError(error) {
   if (!(error instanceof Error)) {
     return false;
@@ -5983,17 +4629,6 @@ function isIsoBridgeDisabledError(error) {
     message.includes("ISO bridge runtime is disabled") ||
     message.includes("ISO bridge is disabled") ||
     message.includes("ISO bridge runtime disabled")
-  );
-}
-
-function isSorafsUnavailableError(error) {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message ?? "";
-  return (
-    /sorafs/i.test(message) &&
-    (message.includes("disabled") || message.includes("404") || message.includes("503"))
   );
 }
 
@@ -6011,46 +4646,6 @@ function isAttachmentNotFoundError(error) {
   return error instanceof ToriiHttpError && (error.status === 404 || error.status === 410);
 }
 
-function shouldSkipSorafsPorEndpoints(error) {
-  return isSorafsUnavailableError(error) || isUnexpectedNotFoundError(error);
-}
-
-function shouldSkipTriggerEndpoints(error) {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message ?? "";
-  return (
-    isUnexpectedNotFoundError(error) ||
-    (/trigger/i.test(message) &&
-      (/disabled/i.test(message) || /unexpected status 503/i.test(message)))
-  );
-}
-
-function isOfflineApiUnavailableError(error) {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message ?? "";
-  return (
-    /unexpected status 404/i.test(message) ||
-    (/offline/i.test(message) && /disabled/i.test(message))
-  );
-}
-
-function shouldSkipGovernanceCouncilEndpoints(error) {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message ?? "";
-  return (
-    isUnexpectedNotFoundError(error) ||
-    /unexpected status 403/i.test(message) ||
-    /unexpected status 503/i.test(message) ||
-    (/council/i.test(message) && /disabled/i.test(message))
-  );
-}
-
 function shouldSkipGovernanceBallotEndpoints(error) {
   if (error instanceof ToriiHttpError) {
     return error.status === 404 || error.status === 501 || error.status === 503;
@@ -6062,23 +4657,8 @@ function shouldSkipGovernanceBallotEndpoints(error) {
   return /ballot/i.test(message) && /disabled/i.test(message);
 }
 
-function shouldSkipZkProverEndpoints(error) {
-  if (error instanceof ToriiHttpError) {
-    return error.status === 404 || error.status === 501 || error.status === 503;
-  }
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message ?? "";
-  return /prover/i.test(message) && /disabled/i.test(message);
-}
-
 function isUnexpectedNotFoundError(error) {
   return error instanceof Error && /unexpected status 404/i.test(error.message ?? "");
-}
-
-function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function assertExplorerAccountQrSnapshot(snapshot, label) {
@@ -6226,22 +4806,29 @@ function assertVerifyingKeyDetail(detail, expectedId = null) {
     assert.equal(detail.id.name, expectedId.name, "verifying key detail name mismatch");
   }
   assertVerifyingKeyRecord(detail.record, "verifying key detail.record");
+  assert.ok(
+    isNonEmptyString(detail.record_norito_base64),
+    "verifying key detail.record_norito_base64 must be a string",
+  );
 }
 
 function assertVerifyingKeyRecord(record, label = "verifying key record") {
   assert.ok(isPlainObject(record), `${label} must be an object`);
   assertNonNegativeInteger(record.version, `${label}.version`);
   assert.ok(isNonEmptyString(record.circuit_id), `${label}.circuit_id must be a string`);
-  assert.ok(isNonEmptyString(record.backend), `${label}.backend must be a string`);
-  if (record.curve !== null) {
-    assert.ok(isNonEmptyString(record.curve), `${label}.curve must be a string when present`);
+  if (record.owner_manifest_id !== null) {
+    assert.ok(
+      isNonEmptyString(record.owner_manifest_id),
+      `${label}.owner_manifest_id must be a string when present`,
+    );
   }
+  assert.ok(isNonEmptyString(record.namespace), `${label}.namespace must be a string`);
+  assert.ok(isNonEmptyString(record.backend), `${label}.backend must be a string`);
+  assert.ok(isNonEmptyString(record.curve), `${label}.curve must be a string`);
   assertHexString(record.public_inputs_schema_hash, `${label}.public_inputs_schema_hash`);
   assertHexString(record.commitment_hex, `${label}.commitment_hex`);
   assertNonNegativeInteger(record.vk_len, `${label}.vk_len`);
-  if (record.max_proof_bytes !== null) {
-    assertNonNegativeInteger(record.max_proof_bytes, `${label}.max_proof_bytes`);
-  }
+  assertNonNegativeInteger(record.max_proof_bytes, `${label}.max_proof_bytes`);
   if (record.gas_schedule_id !== null) {
     assert.ok(isNonEmptyString(record.gas_schedule_id), `${label}.gas_schedule_id must be a string`);
   }
@@ -6319,6 +4906,11 @@ function assertRepoGovernanceSnapshot(governance, label) {
   assert.equal(typeof governance.haircutBps, "number", `${label}.haircutBps must be a number`);
   assert.ok(Number.isFinite(governance.haircutBps), `${label}.haircutBps must be finite`);
   assertNonNegativeInteger(governance.marginFrequencySecs, `${label}.marginFrequencySecs`);
+  assert.equal(
+    typeof governance.allowEarlyRepayment,
+    "boolean",
+    `${label}.allowEarlyRepayment must be a boolean`,
+  );
 }
 
 function assertContractInstanceListResponse(page, expectedNamespace = null) {
@@ -6375,22 +4967,6 @@ function assertAttachmentMetadata(entry, label) {
   }
 }
 
-function assertTriggerRecord(record, label) {
-  assert.ok(record && typeof record === "object", `${label} must be an object`);
-  assert.equal(typeof record.id, "string", `${label}.id must be a string`);
-  assert.notEqual(record.id.length, 0, `${label}.id must not be empty`);
-  assert.ok(
-    record.action && typeof record.action === "object" && !Array.isArray(record.action),
-    `${label}.action must be an object`,
-  );
-  if (record.metadata !== undefined && record.metadata !== null) {
-    assert.ok(
-      typeof record.metadata === "object" && !Array.isArray(record.metadata),
-      `${label}.metadata must be an object when present`,
-    );
-  }
-}
-
 function assertHexString(value, label) {
   assert.equal(typeof value, "string", `${label} must be a string`);
   assert.notEqual(value.length, 0, `${label} must not be empty`);
@@ -6410,158 +4986,171 @@ function assertNumberLike(value, label) {
   throw new Error(`${label} must be numeric`);
 }
 
-function assertNonNegativeInteger(value, label) {
-  assert.ok(Number.isInteger(value) && value >= 0, `${label} must be a non-negative integer`);
-}
-
 function assertNonNegativeNumber(value, label) {
   assert.equal(typeof value, "number", `${label} must be a number`);
   assert.ok(Number.isFinite(value), `${label} must be finite`);
   assert.ok(value >= 0, `${label} must be non-negative`);
 }
 
-function assertEvidenceRecord(entry) {
+function assertEvidenceU64(value, label) {
+  const integer = typeof value === "bigint" ? value : BigInt(value);
+  assert.ok(integer >= 0n && integer <= 0xffffffffffffffffn, `${label} must be a u64`);
+}
+
+function assertEvidenceRecord(envelope) {
+  assert.ok(envelope && typeof envelope === "object", "evidence envelope must be an object");
+  assert.deepEqual(Object.keys(envelope).sort(), ["kind", "value"]);
+  assert.ok(["NativeSumeragiEvidence", "SccpForgeryEvidence"].includes(envelope.kind));
+  if (envelope.kind === "SccpForgeryEvidence") {
+    assertSccpEvidenceRecord(envelope.value);
+    return;
+  }
+  assert.equal(envelope.kind, "NativeSumeragiEvidence");
+  const entry = envelope.value;
   assert.ok(entry && typeof entry === "object", "evidence entry must be an object");
-  assert.equal(typeof entry.kind, "string", "evidence entry must expose a kind");
-  assertNonNegativeInteger(
+  assert.deepEqual(Object.keys(entry).sort(), [
+    "authority_generation",
+    "class",
+    "consensus_admitted_height",
+    "context_id",
+    "epoch",
+    "height",
+    "instance",
+    "native_frame_hash",
+    "offenders",
+    "penalty_status",
+    "recorded_height",
+    "recorded_ms",
+    "recorded_view",
+    "safety_violation",
+    "scope",
+  ]);
+  assert.deepEqual(Object.keys(entry.scope).sort(), ["kind", "value"]);
+  assert.ok(["root", "lane"].includes(entry.scope.kind));
+  if (entry.scope.kind === "root") {
+    assert.equal(entry.scope.value, null);
+  } else {
+    assert.deepEqual(Object.keys(entry.scope.value).sort(), [
+      "admission_parent_core_hash", "admission_parent_hash", "admission_parent_height",
+      "admission_parent_result", "created_at", "incarnation", "lane",
+    ]);
+    assert.ok(Number.isInteger(entry.scope.value.lane) && entry.scope.value.lane >= 0 && entry.scope.value.lane <= 0xffffffff);
+    for (const field of ["incarnation", "admission_parent_core_hash", "admission_parent_result"]) {
+      assert.match(entry.scope.value[field], /^[0-9A-Fa-f]{64}$/u);
+    }
+    assert.match(entry.scope.value.admission_parent_hash, /^hash:[0-9A-F]{64}#[0-9A-F]{4}$/u);
+    assertEvidenceU64(entry.scope.value.created_at, "lane created_at");
+    assertEvidenceU64(entry.scope.value.admission_parent_height, "lane admission_parent_height");
+  }
+  assert.ok(["proposal", "phase_vote", "timeout_vote", "invalid_proposal", "conflicting_certificates"].includes(entry.class));
+  assertEvidenceU64(entry.height, "native evidence height");
+  assertEvidenceU64(entry.epoch, "native evidence epoch");
+  for (const field of ["instance", "context_id", "authority_generation", "native_frame_hash"]) {
+    assert.match(entry[field], /^[0-9a-f]{64}$/u);
+  }
+  assert.equal(typeof entry.safety_violation, "boolean");
+  assert.ok(Array.isArray(entry.offenders) && entry.offenders.length <= 1024);
+  assert.ok(entry.offenders.length > 0 ||
+    (entry.class === "conflicting_certificates" && entry.safety_violation === true));
+  let previous = -1;
+  const peers = new Set();
+  for (const offender of entry.offenders) {
+    assert.deepEqual(Object.keys(offender).sort(), ["peer_id", "signer"]);
+    assert.ok(Number.isInteger(offender.signer) && offender.signer > previous && offender.signer < 1024);
+    assert.match(offender.peer_id, /^ea0130[0-9A-F]{96}$/u);
+    assert.ok(!peers.has(offender.peer_id));
+    peers.add(offender.peer_id);
+    previous = offender.signer;
+  }
+  assertEvidenceU64(
     entry.recorded_height,
-    "evidence entry recorded_height must be non-negative",
+    "evidence entry recorded_height",
   );
-  assertNonNegativeInteger(
+  assertEvidenceU64(
     entry.recorded_view,
-    "evidence entry recorded_view must be non-negative",
+    "evidence entry recorded_view",
   );
-  assertNonNegativeInteger(entry.recorded_ms, "evidence entry recorded_ms must be non-negative");
-  switch (entry.kind) {
-    case "DoublePrepare":
-    case "DoubleCommit":
-      assert.equal(typeof entry.phase, "string", "double vote evidence must include a phase");
-      assertNonNegativeInteger(entry.height, "double vote evidence height must be non-negative");
-      assertNonNegativeInteger(entry.view, "double vote evidence view must be non-negative");
-      assertNonNegativeInteger(entry.epoch, "double vote evidence epoch must be non-negative");
-      assert.equal(typeof entry.signer, "string", "double vote evidence signer must be a string");
-      assertHexString(entry.block_hash_1, "double vote evidence block_hash_1");
-      assertHexString(entry.block_hash_2, "double vote evidence block_hash_2");
-      break;
-    case "InvalidQc":
-      assertNonNegativeInteger(entry.height, "invalid QC height must be non-negative");
-      assertNonNegativeInteger(entry.view, "invalid QC view must be non-negative");
-      assertNonNegativeInteger(entry.epoch, "invalid QC epoch must be non-negative");
-      assertHexString(entry.subject_block_hash, "invalid QC subject_block_hash");
-      assert.equal(typeof entry.phase, "string", "invalid QC entries must expose a phase");
-      assert.equal(typeof entry.reason, "string", "invalid QC entries must expose a reason");
-      break;
-    case "InvalidProposal":
-      assertNonNegativeInteger(entry.height, "invalid proposal height must be non-negative");
-      assertNonNegativeInteger(entry.view, "invalid proposal view must be non-negative");
-      assertNonNegativeInteger(entry.epoch, "invalid proposal epoch must be non-negative");
-      assertHexString(entry.subject_block_hash, "invalid proposal subject_block_hash");
-      assertHexString(entry.payload_hash, "invalid proposal payload_hash");
-      assert.equal(typeof entry.reason, "string", "invalid proposal entries must expose a reason");
-      break;
-    case "Censorship":
-      assertHexString(entry.tx_hash, "censorship tx_hash");
-      assertNonNegativeInteger(entry.receipt_count, "censorship receipt_count must be non-negative");
-      assertNonNegativeInteger(entry.min_height, "censorship min_height must be non-negative");
-      assertNonNegativeInteger(entry.max_height, "censorship max_height must be non-negative");
-      assert.ok(Array.isArray(entry.signers), "censorship signers must be an array");
-      entry.signers.forEach((signer) => {
-        assert.equal(typeof signer, "string", "censorship signer must be a string");
-      });
-      break;
-    default:
-      if ("detail" in entry && entry.detail !== undefined && entry.detail !== null) {
-        assert.equal(typeof entry.detail, "string", "unknown evidence detail must be a string");
-      }
-      break;
+  assertEvidenceU64(entry.recorded_ms, "evidence entry recorded_ms");
+  assertEvidenceU64(
+    entry.consensus_admitted_height,
+    "evidence entry consensus_admitted_height",
+  );
+  assert.deepEqual(Object.keys(entry.penalty_status).sort(), ["details", "status"]);
+  if (entry.penalty_status.status === "pending") {
+    assert.equal(entry.penalty_status.details, null);
+  } else {
+    assert.equal(entry.penalty_status.status, "applied");
+    assert.deepEqual(Object.keys(entry.penalty_status.details), ["height"]);
+    assertEvidenceU64(
+      entry.penalty_status.details.height,
+      "evidence penalty height",
+    );
   }
 }
 
-function assertProverReportResult(result, label = "prover report response") {
-  assert.ok(result && typeof result === "object", `${label} must be an object`);
-  switch (result.kind) {
-    case "reports":
-      assert.ok(
-        Array.isArray(result.reports),
-        `${label}.reports must be an array when kind is reports`,
-      );
-      result.reports.forEach((entry, index) =>
-        assertProverReportRecord(entry, `${label}.reports[${index}]`),
-      );
-      break;
-    case "ids":
-      assert.ok(Array.isArray(result.ids), `${label}.ids must be an array when kind is ids`);
-      result.ids.forEach((value, index) => {
-        assert.ok(
-          isNonEmptyString(value),
-          `${label}.ids[${index}] must be a non-empty string`,
-        );
-      });
-      break;
-    case "messages":
-      assert.ok(
-        Array.isArray(result.messages),
-        `${label}.messages must be an array when kind is messages`,
-      );
-      result.messages.forEach((entry, index) => {
-        assert.ok(isPlainObject(entry), `${label}.messages[${index}] must be an object`);
-        assert.ok(
-          isNonEmptyString(entry.id),
-          `${label}.messages[${index}].id must be a non-empty string`,
-        );
-        if (entry.error !== null) {
-          assert.equal(
-            typeof entry.error,
-            "string",
-            `${label}.messages[${index}].error must be null or a string`,
-          );
-        }
-      });
-      break;
-    default:
-      throw new Error(`${label} has unknown kind: ${String(result.kind)}`);
-  }
-}
 
-function assertProverReportRecord(entry, label) {
-  assert.ok(entry && typeof entry === "object", `${label} must be an object`);
-  assert.ok(isNonEmptyString(entry.id), `${label}.id must be a non-empty string`);
-  assert.equal(typeof entry.ok, "boolean", `${label}.ok must be a boolean`);
-  if (entry.error !== null) {
-    assert.equal(typeof entry.error, "string", `${label}.error must be null or a string`);
+function assertSccpEvidenceRecord(entry) {
+  assert.deepEqual(Object.keys(entry).sort(), [
+    "attribution", "consensus_admitted_height", "penalty_status", "record",
+    "recorded_height", "recorded_ms", "recorded_view",
+  ]);
+  const { record, attribution } = entry;
+  assert.deepEqual(Object.keys(record).sort(), ["evidence", "generation", "offenders", "rule", "start_height"]);
+  assert.deepEqual(Object.keys(record.evidence).sort(), ["aggregate_signature", "anchor", "header", "qc"]);
+  assert.match(record.evidence.qc, /^[0-9A-Fa-f]{232}$/u);
+  assert.match(record.evidence.header, /^[0-9A-Fa-f]{442}$/u);
+  assert.match(record.evidence.aggregate_signature, /^[0-9A-Fa-f]{192}$/u);
+  if (record.evidence.anchor !== null) {
+    assert.deepEqual(Object.keys(record.evidence.anchor).sort(), ["core_hash", "path", "result"]);
+    assert.match(record.evidence.anchor.core_hash, /^[0-9A-Fa-f]{64}$/u);
+    assert.match(record.evidence.anchor.result, /^[0-9A-Fa-f]{64}$/u);
+    assert.equal(record.evidence.anchor.path.length, 12);
+    for (const sibling of record.evidence.anchor.path) assert.match(sibling, /^[0-9A-Fa-f]{64}$/u);
   }
-  assert.ok(isNonEmptyString(entry.content_type), `${label}.content_type must be a string`);
-  assertNonNegativeInteger(entry.size, `${label}.size`);
-  assertNonNegativeInteger(entry.created_ms, `${label}.created_ms`);
-  assertNonNegativeInteger(entry.processed_ms, `${label}.processed_ms`);
-  assertNonNegativeInteger(entry.latency_ms, `${label}.latency_ms`);
-  if (entry.zk1_tags !== null) {
-    assert.ok(Array.isArray(entry.zk1_tags), `${label}.zk1_tags must be an array when present`);
-    entry.zk1_tags.forEach((tag, index) => {
-      assert.ok(
-        isNonEmptyString(tag),
-        `${label}.zk1_tags[${index}] must be a non-empty string`,
-      );
-    });
+  assert.deepEqual(Object.keys(record.rule).sort(), ["detail", "rule"]);
+  assert.ok(["E1", "E2", "E3", "E4"].includes(record.rule.rule));
+  assert.equal(record.rule.detail, null);
+  assertEvidenceU64(record.generation, "SCCP generation");
+  assertEvidenceU64(record.start_height, "SCCP liability start");
+  assert.ok(BigInt(record.generation) > 0n && BigInt(record.start_height) > 0n);
+  assert.deepEqual(Object.keys(attribution).sort(), [
+    "authority_generation", "context_id", "epoch", "height", "instance", "offenders", "safety_violation", "scope",
+  ]);
+  assert.deepEqual(attribution.scope, { kind: "sccp_generation", value: { generation: record.generation } });
+  assert.equal(attribution.height, record.start_height);
+  assertEvidenceU64(attribution.epoch, "SCCP claimed epoch");
+  for (const field of ["instance", "context_id", "authority_generation"]) assert.match(attribution[field], /^[0-9A-Fa-f]{64}$/u);
+  assert.equal(typeof attribution.safety_violation, "boolean");
+  assert.ok(record.offenders.length > 0 && record.offenders.length <= 31);
+  assert.equal(attribution.offenders.length, record.offenders.length);
+  let previous = -1;
+  const registrations = new Set();
+  for (const [index, offender] of record.offenders.entries()) {
+    assert.deepEqual(Object.keys(offender).sort(), ["activation_height", "lane_id", "signer", "validator"]);
+    assert.ok(Number.isInteger(offender.signer) && offender.signer > previous && offender.signer < 31);
+    previous = offender.signer;
+    assert.ok(Number.isInteger(offender.lane_id) && offender.lane_id >= 0 && offender.lane_id <= 0xffffffff);
+    assert.equal(typeof offender.validator, "string");
+    const registration = `${offender.lane_id}:${offender.validator}`;
+    assert.ok(!registrations.has(registration));
+    registrations.add(registration);
+    assertEvidenceU64(offender.activation_height, "SCCP registration activation");
+    assert.ok(BigInt(offender.activation_height) > 0n && BigInt(offender.activation_height) <= BigInt(record.start_height));
+    const peer = attribution.offenders[index];
+    assert.deepEqual(Object.keys(peer).sort(), ["lane_stake", "peer_id", "signer"]);
+    assert.equal(peer.signer, offender.signer);
+    assert.match(peer.peer_id, /^ea0130[0-9A-F]{96}$/u);
+    assert.equal(peer.lane_stake, null);
   }
-}
-
-function hasProverReportEntries(result) {
-  switch (result.kind) {
-    case "reports":
-      return Array.isArray(result.reports) && result.reports.length > 0;
-    case "ids":
-      return Array.isArray(result.ids) && result.ids.length > 0;
-    case "messages":
-      return Array.isArray(result.messages) && result.messages.length > 0;
-    default:
-      return false;
+  for (const field of ["recorded_height", "recorded_view", "recorded_ms", "consensus_admitted_height"]) {
+    assertEvidenceU64(entry[field], `SCCP evidence ${field}`);
   }
-}
-
-function countFailedProverReports(result) {
-  if (result.kind !== "reports" || !Array.isArray(result.reports)) {
-    return 0;
+  assert.deepEqual(Object.keys(entry.penalty_status).sort(), ["details", "status"]);
+  if (entry.penalty_status.status === "pending") {
+    assert.equal(entry.penalty_status.details, null);
+  } else {
+    assert.equal(entry.penalty_status.status, "applied");
+    assert.deepEqual(Object.keys(entry.penalty_status.details), ["height"]);
+    assertEvidenceU64(entry.penalty_status.details.height, "SCCP penalty height");
   }
-  return result.reports.filter((entry) => entry && entry.ok === false).length;
 }

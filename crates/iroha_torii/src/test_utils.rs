@@ -1,177 +1,288 @@
-//! Test utilities for Torii integration tests.
-//!
-//! These helpers are intended for crate integration tests to avoid duplicating
-//! queue-drain and state-apply boilerplate when exercising app API endpoints.
+//! Test helpers for explicit execution and authenticated native history fixtures.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU64,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
-
-use iroha_config::parameters::{defaults, defaults::zk::fastpq};
+use iroha_config::parameters::defaults::zk::fastpq;
 use iroha_core::{
-    block::{BlockBuilder, CommittedBlock},
-    queue::{Queue, TransactionGuard},
-    smartcontracts::Execute,
-    state::{State, StateBlock, StateReadOnly},
+    queue::Queue,
+    state::{State, StateReadOnly, WorldReadOnly},
+    sumeragi::certified_chain::CommittedBlock,
+    sumeragi::{
+        payload,
+        test_chain::{CertifiedTestChain, Signers},
+    },
+    tx::AcceptedTransaction,
 };
-use iroha_crypto::Algorithm;
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+use iroha_data_model::block::SignedBlock;
 use iroha_data_model::{
-    ChainId, Registrable,
+    NetworkId, Registrable,
     account::AccountId,
-    block::{BlockHeader, SignedBlock},
-    content::ContentAuthMode,
-    domain::DomainId,
+    block::BlockHeader,
+    isi::smart_contract_code::{
+        CommitContractDeployment, FinalizeSmartContractCodeUpload, RegisterSmartContractCode,
+        SMART_CONTRACT_CODE_CHUNK_BYTES, UploadSmartContractCodeChunk,
+    },
     jurisdiction::JdgSignatureScheme,
     permission,
-    prelude::{Account, Domain, ExposedPrivateKey, Grant},
+    prelude::{
+        Account, Domain, ExposedPrivateKey, Grant, InstructionBox, Register, TransactionBuilder,
+    },
+    smart_contract::{CONTRACT_DEPLOY_NONCE_METADATA_KEY, ContractAddress},
     sorafs::pricing::PricingScheduleRecord,
 };
-use iroha_executor_data_model::permission::{
-    governance::CanEnactGovernance, smart_contract::CanRegisterSmartContractCode,
+use iroha_executor_data_model::permission::smart_contract::{
+    CanInvokeContractEntrypoint, CanUseContractPermission,
 };
-use nonzero_ext::nonzero;
+use iroha_model_base::chain::ChainId;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::name::Name;
+use iroha_model_base::topology::DataSpaceId;
+use iroha_primitives::nonzero;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    str::FromStr as _,
+    sync::Arc,
+    time::Duration,
+};
+/// Attach a complete structural output collection for transport/projection tests.
+/// Each successful fixture row represents one declared fragment. This helper
+/// does not execute State or authenticate economic results or finality.
+#[cfg(test)]
+pub(crate) fn attach_fixture_execution_outputs(
+    block: &mut SignedBlock,
+    rows: Vec<iroha_data_model::block::execution_output::ExecutionOutputV1>,
+) {
+    let fragments = u64::try_from(rows.iter().filter(|row| row.result().is_ok()).count()).unwrap();
+    block
+        .set_execution_outputs(
+            rows,
+            fragments,
+            std::collections::BTreeMap::default(),
+            vec![],
+            iroha_data_model::nexus::AxtPolicySnapshot::default(),
+            std::collections::BTreeSet::default(),
+            &iroha_data_model::block::output_budget::ExecutionOutputLimits {
+                max_outputs: 1024,
+                max_output_bytes: 1024 * 1024,
+                max_total_output_bytes: 2 * 1024 * 1024,
+                max_executed_wire_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+}
+/// Percent-encode one URI component exactly as Torii's routes do.
+///
+/// Every byte except `A-Z`, `a-z`, `0-9`, `-`, `.`, `_` and `~` becomes `%XX`.
+#[must_use]
+pub fn percent_encode(value: &str) -> std::borrow::Cow<'_, str> {
+    crate::percent_encoding::encode(value)
+}
+/// Exact genesis-lineage identity used by [`mk_minimal_root_cfg`].
+#[must_use]
+pub fn signed_query_network_id() -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+        b"Torii test genesis trust anchor",
+    )))
+}
+fn checked_random_keypair(context: &str) -> iroha_crypto::KeyPair {
+    iroha_crypto::KeyPair::try_random()
+        .unwrap_or_else(|err| panic!("{context}: checked random key generation failed: {err}"))
+}
+/// Random Ed25519 key pair for a fixture account that signs transactions on the shared
+/// certified test chain. That chain's signed genesis admits Ed25519, secp256k1 and BLS-normal
+/// signers, not the ML-DSA default, so a default-algorithm signer is refused at admission.
+fn checked_random_ed25519_keypair(context: &str) -> iroha_crypto::KeyPair {
+    iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .unwrap_or_else(|err| panic!("{context}: checked random key generation failed: {err}"))
+}
+/// Deterministic BLS-normal node identity explicitly authored for Torii test fixtures.
+///
+/// This public fixture key is not production custody. It is separate from the
+/// default minimal configuration and receipt-signing identities; callers must
+/// explicitly choose it when constructing a private-settlement test runtime.
+///
+/// # Panics
+/// Panics if the native BLS implementation cannot derive the fixed fixture key.
+#[must_use]
+pub fn private_settlement_test_node_key() -> KeyPair {
+    KeyPair::try_from_seed(
+        b"iroha:torii:test-fixture:private-settlement-node:v1".to_vec(),
+        Algorithm::BlsNormal,
+    )
+    .expect("derive explicit private-settlement BLS-normal test node key")
+}
+
+/// Attach private-settlement test capabilities from exactly the supplied node key.
+///
+/// This fixture utility never selects or generates a fallback key and must not
+/// be called by production startup. Other runtime dependencies are preserved. Without
+/// `app_api`, the private-settlement component and its capability fields are absent,
+/// so this returns `deps` unchanged and does not inspect the unused node key.
+///
+/// # Panics
+/// With `app_api`, panics if the supplied key is not BLS-normal.
+#[must_use]
+pub fn with_private_settlement_test_signers(
+    deps: crate::ToriiRuntimeDeps,
+    node_key: &KeyPair,
+) -> crate::ToriiRuntimeDeps {
+    #[cfg(feature = "app_api")]
+    {
+        let availability =
+            iroha_core::private_settlement::PrivateSettlementAvailabilitySignerV1::new(
+                node_key.clone(),
+            )
+            .expect("private-settlement test node key must be BLS-normal");
+        let phase =
+            iroha_core::private_settlement::PrivateSettlementPhaseSignerV1::new(node_key.clone())
+                .expect("private-settlement test node key must be BLS-normal");
+        deps.with_private_settlement_availability_signer(Arc::new(availability))
+            .with_private_settlement_phase_signer(Arc::new(phase))
+    }
+    #[cfg(not(feature = "app_api"))]
+    {
+        let _ = node_key;
+        deps
+    }
+}
+
 /// Parameters for invoking a contract within Torii integration tests.
+#[derive(Clone, Copy)]
 pub struct ContractCallOptions<'a> {
-    /// Optional entry point function to call on the contract; defaults to main when `None`.
-    pub entrypoint: Option<&'a str>,
+    /// Explicit entry point function to call on the contract.
+    pub entrypoint: &'a str,
     /// Serialized JSON payload passed to the contract call.
     pub payload: Option<&'a norito::json::Value>,
-    /// Gas-paying asset identifier to attach to the request.
-    pub gas_asset_id: Option<&'a str>,
     /// Upper bound on gas consumption for the call.
     pub gas_limit: u64,
 }
-
 /// Parameters for invoking a read-only contract view within Torii integration tests.
+#[derive(Clone, Copy)]
 pub struct ContractViewOptions<'a> {
-    /// Optional entry point function to execute; defaults to main when `None`.
-    pub entrypoint: Option<&'a str>,
+    /// Explicit entry point function to execute.
+    pub entrypoint: &'a str,
     /// Serialized JSON payload passed to the contract view.
     pub payload: Option<&'a norito::json::Value>,
     /// Upper bound on gas consumption for the local view execution.
     pub gas_limit: u64,
 }
-
-/// Drain queued transactions and apply a single block at the given height.
+/// Execute the current pending inputs through their original native chain, then remove
+/// precisely the entrypoints whose global application completed.
 ///
-/// Returns the number of applied transactions. Panics if any transaction fails
-/// to apply (to keep tests concise and fail-fast).
-pub fn apply_queued_in_one_block(
-    state: &Arc<State>,
-    queue: &Arc<Queue>,
-    chain_id: &ChainId,
-    expected_height: u64,
-) -> usize {
-    let max_txs_in_block = core::num::NonZeroUsize::new(1024).expect("nonzero");
-    let mut guards = Vec::new();
-    queue.get_transactions_for_block(&state.view(), max_txs_in_block, &mut guards);
-    if guards.is_empty() {
+/// The snapshot remains retained until genuine native certification and publication finish.
+///
+/// # Panics
+/// Panics if fixture work cannot assemble, execute, or publish successfully.
+pub fn apply_queued_in_one_block(chain: &mut CertifiedTestChain, queue: &Arc<Queue>) -> usize {
+    let limit = core::num::NonZeroUsize::new(1024).expect("nonzero");
+    let accepted = queue
+        .bounded_pending_snapshot_for_testing(&chain.state().view(), limit)
+        .expect("healthy native queue snapshot");
+    if accepted.is_empty() {
         return 0;
     }
-
-    let accepted: Vec<_> = guards
+    let count = accepted.len();
+    let hashes = accepted
         .iter()
-        .map(TransactionGuard::clone_accepted)
-        .collect();
-    let applied = accepted.len();
-
-    let latest_block = state.view().latest_block();
-    let leader = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::BlsNormal);
-    let new_block = BlockBuilder::new(accepted)
-        .chain(0, latest_block.as_deref())
-        .sign(leader.private_key())
-        .unpack(|_| {});
-
-    debug_assert_eq!(
-        new_block.header().height().get(),
-        expected_height,
-        "Unexpected block height when applying queued transactions",
-    );
-
-    let mut state_block = state.block(new_block.header());
-    // Ensure stateless validation uses the expected chain id for these tests.
-    state_block.chain_id = chain_id.clone();
-    let valid_block = new_block
-        .validate_and_record_transactions(&mut state_block)
-        .unpack(|_| {});
-
-    let committed_block = valid_block.commit_unchecked().unpack(|_| {});
-    let block_ref = committed_block.as_ref();
-    for (idx, tx) in block_ref.external_transactions().enumerate() {
-        if let Some(error) = block_ref.error(idx) {
-            panic!(
-                "transaction at height {expected_height} with hash {} rejected: {error:?}",
-                tx.hash()
-            );
-        }
+        .map(AcceptedTransaction::hash_as_entrypoint)
+        .collect::<Vec<_>>();
+    let committed = commit_native_accepted_inputs(chain, &(accepted));
+    for (_, _, result) in crate::canonical_history::signed_calls(committed.block())
+        .expect("complete native output ownership")
+    {
+        assert!(
+            result.is_ok(),
+            "native fixture transaction rejected: {result:?}"
+        );
     }
-    finalize_committed_block(state, state_block, committed_block);
-
-    applied
+    assert_eq!(queue.remove_committed_hashes_for_testing(hashes), count);
+    count
 }
 
-/// Repeatedly drain and apply queued transactions, incrementing block height
-/// starting at `start_height`, until the queue is empty. Returns total applied.
-pub fn drain_queue_and_apply_all(
-    state: &Arc<State>,
-    queue: &Arc<Queue>,
-    chain_id: &ChainId,
-    start_height: u64,
-) -> usize {
-    let mut total = 0usize;
-    let mut h = start_height;
-    loop {
-        let n = apply_queued_in_one_block(state, queue, chain_id, h);
-        if n == 0 {
-            break;
-        }
-        total += n;
-        h += 1;
-    }
-    total
+/// Assemble and execute exact input envelopes through the original native chain.
+/// The returned output and certificate come from production execution.
+///
+/// # Panics
+/// Panics if no original parent or successor schedule exists, or execution refuses the proposal.
+pub fn commit_native_accepted_inputs(
+    chain: &mut CertifiedTestChain,
+    accepted: &[AcceptedTransaction<'static>],
+) -> CommittedBlock {
+    let view = chain.state().view();
+    let parent = view
+        .latest_block()
+        .expect("funded canonical history read")
+        .expect("original applied genesis");
+    let schedule = view
+        .world()
+        .consensus_schedule()
+        .ready(chain.height() + 1)
+        .expect("authenticated successor schedule");
+    let proposal = payload::assemble(
+        chain.state(),
+        payload::Assembly {
+            parent: &parent,
+            view: 0,
+            cadence: Duration::from_millis(schedule.params.block_time_ms),
+            proposed_time: std::time::Duration::ZERO,
+        },
+        accepted,
+    )
+    .expect("assemble original pending inputs");
+    drop(view);
+    finalize_committed_block(chain, proposal)
 }
 
-/// Apply the bookkeeping for a fully committed block: update transaction heights,
-/// advance block hashes, and persist the block into Kura.
+/// Execute, certify, persist and apply an original proposal owned by this native chain.
+/// This accepts no caller-supplied outputs or finality evidence.
+///
+/// # Panics
+/// Panics if original native execution or certification refuses the proposal.
 pub fn finalize_committed_block(
-    state: &Arc<State>,
-    mut state_block: StateBlock<'_>,
-    committed_block: CommittedBlock,
-) {
-    let _ = state_block.apply_without_execution(&committed_block, Vec::new());
-    state_block.commit().unwrap();
-    let signed_block: SignedBlock = committed_block.into();
-    let _ = state.view().kura().store_block(Arc::new(signed_block));
+    chain: &mut CertifiedTestChain,
+    proposal: SignedBlock,
+) -> CommittedBlock {
+    chain.commit_proposal(
+        proposal,
+        Signers::Quorum,
+        iroha_sumeragi::types::ControlWitness::default(),
+    )
 }
-
 /// Build a minimal self-describing contract artifact containing a single HALT.
+///
+/// ABI V1 artifacts are stored and read on the frozen baseline engine, so the header, the CNTR
+/// ABI hash and the HALT all use the baseline profile; its header declares a positive cycle limit.
 pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
     let meta = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 1_000,
+        max_cycles: 10_000,
         abi_version,
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
+        events: Vec::new(),
+        enum_types: Vec::new(),
+        permissions: Vec::new(),
+        callables: Vec::new(),
+        seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "torii-test-utils".to_owned(),
+        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
         features_bitmap: 0,
         access_set_hints: None,
         kotoba: Vec::new(),
         entrypoints: vec![ivm::EmbeddedEntrypointDescriptor {
             name: "main".to_owned(),
-            kind: iroha_data_model::smart_contract::manifest::EntryPointKind::Public,
+            kind: iroha_data_model::smart_contract::manifest::EntryPointKind::View,
             params: Vec::new(),
-            return_type: None,
-            permission: None,
+            argument_schema: None,
+            return_type: Some("()".to_owned()),
+            return_schema: Some(iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1 {
+                nodes: vec![iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeNodeV1::Unit],
+            }),
+            authorization: iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
             read_keys: Vec::new(),
             write_keys: Vec::new(),
             access_hints_complete: Some(true),
@@ -179,54 +290,61 @@ pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
             triggers: Vec::new(),
             entry_pc: 0,
         }],
+        error_messages: Vec::new(),
+        error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut out = meta.encode();
+    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     out.extend_from_slice(&interface.encode_section());
-    out.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    out.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
     out
 }
-
 /// Compute the hex-encoded contract code hash for a `.to` program.
 ///
-/// This matches Torii's deployment hashing (artifact bytes after the fixed header).
-pub fn body_code_hash_hex(code_bytes: &[u8]) -> String {
-    let parsed = ivm::ProgramMetadata::parse(code_bytes).expect("parse contract artifact");
-    let h = iroha_crypto::Hash::new(&code_bytes[parsed.header_len..]);
+/// This matches Torii's domain-separated full-artifact deployment hashing.
+pub fn contract_code_hash_hex(code_bytes: &[u8]) -> String {
+    ivm::ProgramMetadata::parse_for_profile(
+        code_bytes,
+        ivm::IvmProfileId::declared(code_bytes)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse contract artifact");
+    let h = ivm::contract_code_hash(code_bytes);
     hex::encode(<[u8; 32]>::from(h))
 }
-
 /// Guard that overrides Torii's data directory with a temporary path for test isolation
 /// and clears it on drop. The underlying directory is removed when the guard is dropped.
 #[must_use]
 pub struct TestDataDirGuard {
-    temp_dir: tempfile::TempDir,
-    override_guard: crate::data_dir::OverrideGuard,
+    _temp_dir: tempfile::TempDir,
+    canonical_path: PathBuf,
+    _override_guard: crate::data_dir::OverrideGuard,
 }
-
 impl TestDataDirGuard {
     /// Create a new temporary data directory and activate the override.
     pub fn new() -> Self {
         let temp_dir = tempfile::tempdir().expect("temp data dir");
-        let override_guard = crate::data_dir::OverrideGuard::new(temp_dir.path());
+        let canonical_path = temp_dir
+            .path()
+            .canonicalize()
+            .expect("canonicalize temp data dir");
+        let override_guard = crate::data_dir::OverrideGuard::new(&canonical_path);
         Self {
-            temp_dir,
-            override_guard,
+            _temp_dir: temp_dir,
+            canonical_path,
+            _override_guard: override_guard,
         }
     }
-
     /// Access the filesystem path backing this guard.
     pub fn path(&self) -> &Path {
-        self.temp_dir.path()
+        &self.canonical_path
     }
 }
-
 impl Default for TestDataDirGuard {
     fn default() -> Self {
         Self::new()
     }
 }
-
 /// Small container for random authority credentials used in tests.
 pub struct AuthorityCreds {
     /// Generated account id for the authority
@@ -234,10 +352,12 @@ pub struct AuthorityCreds {
     /// Private key corresponding to the generated account id
     pub private_key: ExposedPrivateKey,
 }
-
-/// Generate a random authority with matching private key (domain `wonderland`).
+/// Generate a random Ed25519 authority with matching private key (domain `wonderland`).
+///
+/// The key is Ed25519 so the authority can sign on the shared certified test chain, whose
+/// signed genesis does not admit the ML-DSA default algorithm.
 pub fn random_authority() -> AuthorityCreds {
-    let kp = iroha_crypto::KeyPair::random();
+    let kp = checked_random_ed25519_keypair("random authority fixture");
     let account = AccountId::of(kp.public_key().clone());
     let private_key = ExposedPrivateKey(kp.private_key().clone());
     AuthorityCreds {
@@ -245,100 +365,268 @@ pub fn random_authority() -> AuthorityCreds {
         private_key,
     }
 }
-
 /// Build a minimal world that contains the given authority account in `wonderland`.
 pub fn world_with_authority(authority: &AccountId) -> iroha_core::state::World {
-    let domain_id: iroha_data_model::domain::DomainId =
+    let domain_id: iroha_model_base::domain::DomainId =
         DomainId::try_new("wonderland", "universal").expect("domain id");
     let domain = Domain::new(domain_id.clone()).build(authority);
     let account = Account::new(authority.clone()).build(authority);
     iroha_core::state::World::with([domain], [account], [])
 }
-
-/// Grant the permissions needed for contract deploy/activate flows in integration tests.
-pub fn grant_contract_operator_permissions(state: &Arc<State>, authority: &AccountId) {
-    let height_u64 = u64::try_from(state.view().height())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let header = BlockHeader::new(
-        NonZeroU64::new(height_u64).expect("height > 0"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-
-    let register_permission: permission::Permission = CanRegisterSmartContractCode.into();
-    Grant::account_permission(register_permission, authority.clone())
-        .execute(authority, &mut stx)
-        .expect("grant CanRegisterSmartContractCode");
-
-    let enact_permission: permission::Permission = CanEnactGovernance.into();
-    Grant::account_permission(enact_permission, authority.clone())
-        .execute(authority, &mut stx)
-        .expect("grant CanEnactGovernance");
-
-    stx.apply();
-    block
-        .commit()
-        .expect("commit contract operator permissions");
-}
-
-/// Build JSON string for deploy request body.
-pub fn deploy_request_json(
-    account: &AccountId,
+/// Build and enqueue a locally signed atomic contract deployment transaction.
+///
+/// This deliberately exercises the native deployment instructions instead of recreating the retired
+/// server-side signing endpoint in test routers. The authenticated chain identity is read from the
+/// same [`State`] snapshot used to derive the contract address and enqueue the transaction.
+pub fn enqueue_locally_signed_contract_deployment(
+    state: &Arc<State>,
+    queue: &Arc<Queue>,
+    authority: &AccountId,
     private_key: &ExposedPrivateKey,
-    code_b64: &str,
-) -> String {
-    static DEPLOY_ALIAS_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    let alias = iroha_data_model::smart_contract::ContractAlias::from_components(
-        &format!(
-            "deploy{}",
-            DEPLOY_ALIAS_COUNTER.fetch_add(1, Ordering::Relaxed)
+    artifact: &[u8],
+) -> (ContractAddress, String, String) {
+    enqueue_locally_signed_contract_deployment_with_subject_permissions(
+        state,
+        queue,
+        authority,
+        private_key,
+        artifact,
+        std::iter::empty(),
+    )
+}
+/// Build and enqueue a local deployment with exact permissions for its
+/// non-signable contract-subject account.
+pub fn enqueue_locally_signed_contract_deployment_with_subject_permissions(
+    state: &Arc<State>,
+    queue: &Arc<Queue>,
+    authority: &AccountId,
+    private_key: &ExposedPrivateKey,
+    artifact: &[u8],
+    subject_permissions: impl IntoIterator<Item = permission::Permission>,
+) -> (ContractAddress, String, String) {
+    enqueue_locally_signed_contract_deployment_with_permissions(
+        state,
+        queue,
+        authority,
+        private_key,
+        artifact,
+        subject_permissions,
+        std::iter::empty(),
+    )
+}
+/// Deploy a fixture and grant explicitly named instance permissions to its caller.
+///
+/// Caller grants follow deployment in the same signed transaction and bind this exact
+/// contract address. Subject permissions separately authorize emitted ledger operations.
+pub fn enqueue_locally_signed_contract_deployment_with_permissions(
+    state: &Arc<State>,
+    queue: &Arc<Queue>,
+    authority: &AccountId,
+    private_key: &ExposedPrivateKey,
+    artifact: &[u8],
+    subject_permissions: impl IntoIterator<Item = permission::Permission>,
+    caller_permissions: impl IntoIterator<Item = Name>,
+) -> (ContractAddress, String, String) {
+    let verified = ivm::verify_contract_artifact_with_declared_profile(artifact)
+        .expect("verify contract artifact");
+    let key_pair =
+        KeyPair::from_private_key(private_key.0.clone()).expect("derive local deployment key pair");
+    assert!(
+        authority.bind_signer_key(key_pair.public_key()).is_ok(),
+        "local deployment key must match authority"
+    );
+    let hajimari_entrypoint = verified
+        .manifest
+        .entrypoints
+        .as_ref()
+        .and_then(|entrypoints| {
+            entrypoints.iter().find(|entrypoint| {
+                entrypoint.kind
+                    == iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari
+            })
+        })
+        .map(|entrypoint| entrypoint.name.clone());
+    let state_view = state.view();
+    let transaction_limits = &state_view.world.parameters().transaction;
+    let max_frame_bytes = usize::try_from(transaction_limits.ivm_bytecode_size.get())
+        .expect("configured fixture manifest frame bound fits usize");
+    let max_elements = usize::try_from(transaction_limits.max_instructions.get())
+        .expect("configured fixture element bound fits usize");
+    // Fund the canonical frame and signer clone before encoding. This original
+    // fixture owner remains live through local transaction construction and enqueue.
+    let scratch_bytes = max_frame_bytes
+        .checked_mul(8)
+        .expect("finite fixture signing scratch fits usize");
+    let pool_bytes = scratch_bytes
+        .checked_add(norito::core::DecodeBudgetContext::allocation_layout().size())
+        .expect("fixture scratch and counter backing fit usize");
+    let signing_pool = iroha_allocation::AllocationBudget::new(pool_bytes);
+    let _signing_scratch = signing_pool
+        .try_reserve_bytes(scratch_bytes)
+        .expect("fund original fixture signing scratch");
+    let signing_context = norito::core::DecodeBudgetContext::try_new_owned(
+        norito::DecodeLimits::new(
+            max_elements,
+            max_frame_bytes,
+            max_elements,
+            scratch_bytes,
+            256,
         ),
+        &signing_pool,
+    )
+    .expect("fund original fixture signing counter");
+    let manifest = verified
+        .manifest
+        .try_signed(&signing_context, max_frame_bytes, &key_pair)
+        .expect("sign bounded contract manifest locally");
+    let nonce_key = Name::from_str(CONTRACT_DEPLOY_NONCE_METADATA_KEY)
+        .expect("contract deployment nonce metadata key");
+    let deploy_nonce = state_view
+        .world
+        .account(authority)
+        .expect("deployment authority exists")
+        .metadata()
+        .get(&nonce_key)
+        .map_or(0, |value| {
+            value
+                .clone()
+                .try_into_any_norito::<u64>()
+                .expect("canonical contract deployment nonce")
+        });
+    let network_id = *state_view.network_id();
+    drop(state_view);
+    let contract_alias = iroha_data_model::smart_contract::ContractAlias::from_components(
+        &format!("fixture{deploy_nonce}"),
         None,
         "universal",
     )
     .expect("construct contract alias");
-    let value = crate::json_object(vec![
-        crate::json_entry("authority", account.clone()),
-        crate::json_entry("private_key", private_key.to_string()),
-        crate::json_entry("code_b64", code_b64),
-        crate::json_entry("contract_alias", alias),
-    ]);
-    norito::json::to_json(&value).expect("serialize deploy request")
+    let contract_address =
+        ContractAddress::derive(&network_id, authority, deploy_nonce, DataSpaceId::UNIVERSAL)
+            .expect("derive contract address");
+    let total_size = u64::try_from(artifact.len()).expect("artifact size fits u64");
+    let chunk_count = u32::try_from(artifact.len().div_ceil(SMART_CONTRACT_CODE_CHUNK_BYTES))
+        .expect("contract upload chunk count fits u32");
+    assert_ne!(chunk_count, 0, "contract artifact must not be empty");
+    let subject_permissions = subject_permissions.into_iter().collect::<Vec<_>>();
+    let mut instructions = Vec::with_capacity(
+        usize::try_from(chunk_count).expect("chunk count fits usize")
+            + 5
+            + subject_permissions.len(),
+    );
+    for (index, chunk) in artifact.chunks(SMART_CONTRACT_CODE_CHUNK_BYTES).enumerate() {
+        instructions.push(InstructionBox::from(UploadSmartContractCodeChunk {
+            artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
+                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+                verified.code_hash,
+            ),
+            total_size,
+            chunk_index: u32::try_from(index).expect("chunk index fits u32"),
+            chunk_count,
+            chunk: chunk.to_vec(),
+        }));
+    }
+    instructions.push(InstructionBox::from(FinalizeSmartContractCodeUpload {
+        artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
+            iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+            verified.code_hash,
+        ),
+        total_size,
+        chunk_count,
+    }));
+    instructions.push(InstructionBox::from({
+        let scoped_manifest = manifest;
+        RegisterSmartContractCode {
+            artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
+                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+                scoped_manifest
+                    .code_hash
+                    .unwrap_or_else(|| iroha_crypto::Hash::new(b"missing test manifest hash")),
+            ),
+            manifest: scoped_manifest,
+        }
+    }));
+    instructions.push(InstructionBox::from(Register::account(Account::new(
+        contract_address.subject_id(),
+    ))));
+    instructions.push(InstructionBox::from(CommitContractDeployment {
+        expected_deploy_nonce: deploy_nonce,
+        contract_address: contract_address.clone(),
+        code_hash: verified.code_hash,
+        contract_alias,
+        lease_expiry_ms: None,
+        expected_previous_contract_address: None,
+    }));
+    for permission in subject_permissions {
+        instructions.push(InstructionBox::from(Grant::account_permission(
+            permission,
+            contract_address.subject_id(),
+        )));
+    }
+    for permission in caller_permissions {
+        instructions.push(InstructionBox::from(Grant::account_permission(
+            CanUseContractPermission {
+                contract: contract_address.clone(),
+                permission,
+            },
+            authority.clone(),
+        )));
+    }
+    if let Some(entrypoint) = hajimari_entrypoint {
+        let permission: permission::Permission = CanInvokeContractEntrypoint {
+            contract: contract_address.clone(),
+            entrypoint,
+        }
+        .into();
+        instructions.push(InstructionBox::from(Grant::account_permission(
+            permission,
+            authority.clone(),
+        )));
+    }
+    let transaction = TransactionBuilder::new(
+        network_id,
+        authority.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions(instructions)
+    .sign(key_pair.private_key());
+    queue
+        .push(
+            AcceptedTransaction::new_unchecked(Cow::Owned(transaction)),
+            state.view(),
+        )
+        .expect("enqueue locally signed contract deployment");
+    (
+        contract_address,
+        hex::encode(verified.code_hash.as_ref()),
+        hex::encode(verified.abi_hash.as_ref()),
+    )
 }
-
-/// Build JSON string for contract call request body.
+/// Build an unsigned public contract-call prepare request.
+/// Signing keys stay with the caller; detached submission signs the exact returned payload.
 pub fn contract_call_request_json(
     account: &AccountId,
-    private_key: &ExposedPrivateKey,
     contract_address: &str,
     options: ContractCallOptions<'_>,
 ) -> String {
     let mut entries = vec![
-        crate::json_entry("authority", account.clone()),
-        crate::json_entry("private_key", private_key.to_string()),
+        crate::json_entry("authority", account),
         crate::json_entry("contract_address", contract_address),
     ];
-    if let Some(ep) = options.entrypoint {
-        entries.push(crate::json_entry("entrypoint", ep));
-    }
+    entries.push(crate::json_entry("entrypoint", options.entrypoint));
     if let Some(value) = options.payload {
-        entries.push(crate::json_entry("payload", value.clone()));
+        entries.push(crate::json_entry("payload", value));
     }
-    if let Some(asset) = options.gas_asset_id {
-        entries.push(crate::json_entry("gas_asset_id", asset));
-    }
-    entries.push(crate::json_entry("gas_limit", options.gas_limit));
+    entries.push(crate::json_entry(
+        "fee_payment",
+        &(iroha_data_model::transaction::FeePaymentIntent::authority(
+            Vec::new(),
+            NonZeroU64::new(options.gas_limit),
+        )),
+    ));
     let value = crate::json_object(entries);
     norito::json::to_json(&value).expect("serialize contract call request")
 }
-
 /// Build JSON string for contract view request body.
 pub fn contract_view_request_json(
     account: &AccountId,
@@ -346,61 +634,88 @@ pub fn contract_view_request_json(
     options: ContractViewOptions<'_>,
 ) -> String {
     let mut entries = vec![
-        crate::json_entry("authority", account.clone()),
+        crate::json_entry("authority", account),
         crate::json_entry("contract_address", contract_address),
     ];
-    if let Some(ep) = options.entrypoint {
-        entries.push(crate::json_entry("entrypoint", ep));
-    }
+    entries.push(crate::json_entry("entrypoint", options.entrypoint));
     if let Some(value) = options.payload {
-        entries.push(crate::json_entry("payload", value.clone()));
+        entries.push(crate::json_entry("payload", value));
     }
-    entries.push(crate::json_entry("gas_limit", options.gas_limit));
+    entries.push(crate::json_entry("gas_limit", &(options.gas_limit)));
     let value = crate::json_object(entries);
     norito::json::to_json(&value).expect("serialize contract view request")
 }
-
 /// Build a minimal actual configuration root suitable for constructing Kiso and Torii in tests.
 ///
 /// The configuration mirrors the helpers used across integration tests and sets required
-/// fields for `Genesis`, `Torii`, and `Sumeragi` to current structures.
+/// fields for `Genesis`, `Torii`, and `Sumeragi` to current structures. Durable paths initialized
+/// by the minimal Torii router are rooted under the active test data directory so construction
+/// cannot write to the process current directory.
 pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
     use iroha_config::{
         base::WithOrigin,
         parameters::{actual as A, defaults},
     };
     use iroha_crypto::{
-        KeyPair,
         soranet::handshake::{
             DEFAULT_CLIENT_CAPABILITIES, DEFAULT_DESCRIPTOR_COMMIT, DEFAULT_RELAY_CAPABILITIES,
         },
         streaming::StreamingKeyMaterial,
     };
-    use iroha_data_model::peer::Peer;
     use iroha_logger::Level;
+    use iroha_model_base::peer::Peer;
     use iroha_primitives::addr::socket_addr;
-    use nonzero_ext::nonzero;
-
+    let torii_data_dir = crate::data_dir::base_dir();
+    let da_ingest = A::DaIngest {
+        replay_cache_store_dir: torii_data_dir.join("da_replay"),
+        manifest_store_dir: torii_data_dir.join("da_manifests"),
+        ..Default::default()
+    };
+    let sorafs_storage = A::SorafsStorage {
+        data_dir: torii_data_dir.join("sorafs"),
+        ..Default::default()
+    };
+    let mut sorafs_por = A::SorafsPor::default();
+    let sorafs_por_state_dir = sorafs_storage.data_dir.join("por");
+    sorafs_por.state_dir.clone_from(&sorafs_por_state_dir);
+    sorafs_por.drand.state_path =
+        sorafs_por_state_dir.join(defaults::sorafs::por::DRAND_STATE_FILE);
+    sorafs_por.vrf_state_path = sorafs_por_state_dir.join(defaults::sorafs::por::VRF_STATE_FILE);
     A::Root {
+        sccp: A::SccpNode::default(),
         common: A::Common {
             chain: ChainId::from("test-chain"),
-            key_pair: KeyPair::random(),
+            key_pair: checked_random_keypair("minimal root node key fixture"),
+            soranet_transport_key_pair: KeyPair::try_from_seed(
+                b"iroha:torii:test-utils:soranet-transport:v1".to_vec(),
+                Algorithm::Ed25519,
+            )
+            .expect("minimal root SoraNet transport key fixture"),
             peer: Peer::new(
                 socket_addr!(127.0.0.1:0),
-                KeyPair::random().public_key().clone(),
+                checked_random_keypair("minimal root peer public key fixture")
+                    .public_key()
+                    .clone(),
             ),
             trusted_peers: WithOrigin::inline(A::TrustedPeers {
                 myself: Peer::new(
                     socket_addr!(127.0.0.1:0),
-                    KeyPair::random().public_key().clone(),
+                    checked_random_keypair("minimal root trusted peer fixture")
+                        .public_key()
+                        .clone(),
                 ),
                 others: iroha_primitives::unique_vec::UniqueVec::new(),
                 pops: std::collections::BTreeMap::new(),
             }),
-            default_account_domain_label: WithOrigin::inline(
-                iroha_data_model::account::address::DEFAULT_DOMAIN_NAME.to_owned(),
-            ),
             chain_discriminant: WithOrigin::inline(defaults::common::chain_discriminant()),
+        },
+        runtime_provider_broker: A::RuntimeProviderBroker {
+                observer_operation_timeout: defaults::runtime_provider_broker::OBSERVER_OPERATION_TIMEOUT,
+                credential_max_memory_bytes: iroha_config::parameters::defaults::runtime_provider_broker::CREDENTIAL_MAX_MEMORY_BYTES,
+            endpoint_path: A::RuntimeProviderBrokerEndpointPath::try_new(
+                defaults::runtime_provider_broker::endpoint_path(),
+            )
+            .expect("default runtime-provider broker endpoint is valid"),
         },
         network: A::Network {
             address: WithOrigin::inline(socket_addr!(127.0.0.1:0)),
@@ -420,18 +735,26 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             },
             soranet_privacy: A::SoranetPrivacy::default(),
             soranet_vpn: A::SoranetVpn::default(),
-            lane_profile: A::LaneProfile::from_label(
+            lane_profile: A::LaneProfile::parse_label(
                 &defaults::network::lane_profile::default_label(),
-            ),
+            )
+            .expect("default network lane profile must be canonical"),
             require_sm_handshake_match: true,
             require_sm_openssl_preview_match: true,
             idle_timeout: core::time::Duration::from_secs(5),
+            preauth_timeout: defaults::network::PREAUTH_TIMEOUT,
+            preauth_max_connections_per_ip:
+                defaults::network::PREAUTH_MAX_CONNECTIONS_PER_IP,
+            reply_writer_flush_timeout: defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
             connect_startup_delay: defaults::network::CONNECT_STARTUP_DELAY,
             dial_timeout: defaults::network::DIAL_TIMEOUT,
             deferred_send_ttl: core::time::Duration::from_millis(
                 defaults::network::DEFERRED_SEND_TTL_MS,
             ),
             deferred_send_max_per_peer: defaults::network::DEFERRED_SEND_MAX_PER_PEER,
+            deferred_send_max_bytes_per_peer:
+                defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
+            deferred_send_max_bytes_total: iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_TOTAL,
             peer_gossip_period: defaults::network::PEER_GOSSIP_PERIOD,
             peer_gossip_max_period: defaults::network::PEER_GOSSIP_PERIOD,
             trust_gossip: defaults::network::TRUST_GOSSIP,
@@ -439,13 +762,15 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             trust_penalty_bad_gossip: defaults::network::TRUST_PENALTY_BAD_GOSSIP,
             trust_penalty_unknown_peer: defaults::network::TRUST_PENALTY_UNKNOWN_PEER,
             trust_min_score: defaults::network::TRUST_MIN_SCORE,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_outbound_percent: 0,
             dns_refresh_interval: None,
             dns_refresh_ttl: None,
             p2p_proxy: None,
             p2p_proxy_required: false,
             p2p_no_proxy: Vec::new(),
+            outbound_dial_allow_cidrs: Vec::new(),
+            outbound_dial_deny_cidrs: Vec::new(),
+            outbound_dial_allow_dns_suffixes: Vec::new(),
+            outbound_dial_deny_dns_suffixes: Vec::new(),
             p2p_proxy_tls_verify: true,
             p2p_proxy_tls_pinned_cert_der_base64: None,
             quic_enabled: false,
@@ -456,16 +781,18 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get(),
             quic_datagram_send_buffer_bytes: defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES
                 .get(),
-            scion: A::ScionConfig::default(),
-            tls_enabled: false,
-            tls_fallback_to_plain: false,
-            tls_listen_address: None,
-            tls_inbound_only: false,
-            prefer_ws_fallback: false,
             p2p_queue_cap_high: nonzero!(128usize),
             p2p_queue_cap_low: nonzero!(512usize),
             p2p_post_queue_cap: nonzero!(128usize),
-            p2p_subscriber_queue_cap: nonzero!(128usize),
+            p2p_outbound_frame_queue_max_high_bytes:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES,
+            p2p_outbound_frame_queue_max_low_bytes:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES,
+            p2p_outbound_frame_queue_max_high_frames:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_FRAMES,
+            p2p_outbound_frame_queue_max_low_frames:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_FRAMES,
+            p2p_subscriber_queue_cap: defaults::network::P2P_SUBSCRIBER_QUEUE_CAP,
             consensus_ingress_rate_per_sec: defaults::network::CONSENSUS_INGRESS_RATE_PER_SEC,
             consensus_ingress_burst: defaults::network::CONSENSUS_INGRESS_BURST,
             consensus_ingress_bytes_per_sec: defaults::network::CONSENSUS_INGRESS_BYTES_PER_SEC,
@@ -477,8 +804,6 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_PER_SEC,
             consensus_ingress_critical_bytes_burst:
                 defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_BURST,
-            consensus_ingress_rbc_session_limit:
-                defaults::network::CONSENSUS_INGRESS_RBC_SESSION_LIMIT,
             consensus_ingress_penalty_threshold:
                 defaults::network::CONSENSUS_INGRESS_PENALTY_THRESHOLD,
             consensus_ingress_penalty_window: Duration::from_millis(
@@ -509,7 +834,8 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             allow_cidrs: Vec::new(),
             deny_cidrs: Vec::new(),
             disconnect_on_post_overflow: false,
-            max_frame_bytes: 256 * 1024,
+            // The encrypted cap must cover every plaintext topic plus nonce/tag bytes.
+            max_frame_bytes: 512 * 1024 + defaults::network::DEFAULT_AEAD_FRAME_OVERHEAD_BYTES,
             tcp_nodelay: true,
             tcp_keepalive: None,
             max_frame_bytes_consensus: 128 * 1024,
@@ -518,44 +844,50 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             max_frame_bytes_tx_gossip: 128 * 1024,
             max_frame_bytes_peer_gossip: 64 * 1024,
             max_frame_bytes_health: 32 * 1024,
+            max_frame_bytes_connect: iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONNECT.get(),
             max_frame_bytes_other: 128 * 1024,
-            tls_only_v1_3: true,
             quic_max_idle_timeout: None,
         },
         genesis: A::Genesis {
-            public_key: KeyPair::random().public_key().clone(),
+            public_key: checked_random_keypair("minimal root genesis public key fixture")
+                .public_key()
+                .clone(),
             file: None,
             manifest_json: None,
-            expected_hash: None,
-            bootstrap_allowlist: Vec::new(),
-            bootstrap_max_bytes: defaults::genesis::BOOTSTRAP_MAX_BYTES.get(),
-            bootstrap_response_throttle: defaults::genesis::BOOTSTRAP_RESPONSE_THROTTLE,
-            bootstrap_request_timeout: defaults::genesis::BOOTSTRAP_REQUEST_TIMEOUT,
-            bootstrap_retry_interval: defaults::genesis::BOOTSTRAP_RETRY_INTERVAL,
-            bootstrap_max_attempts: defaults::genesis::BOOTSTRAP_MAX_ATTEMPTS,
-            bootstrap_enabled: true,
+            expected_hash: HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                b"Torii test genesis trust anchor",
+            )),
         },
         torii: A::Torii {
+            runtime_checkpoint: Default::default(),
             address: WithOrigin::inline(socket_addr!(127.0.0.1:0)),
-            api_versions: defaults::torii::api_supported_versions(),
-            api_version_default: defaults::torii::api_default_version(),
-            api_min_proof_version: defaults::torii::api_min_proof_version(),
-            api_version_sunset_unix: defaults::torii::API_SUNSET_UNIX,
             max_content_len: (1_048_576u64).into(),
-            data_dir: defaults::torii::data_dir(),
+            data_dir: torii_data_dir,
             receipt_signer: None,
             transport: A::ToriiTransport::default(),
             mcp: A::ToriiMcp::default(),
+            cors: A::ToriiCors::default(),
             ram_lfe: None,
             faucet: None,
-            offline_issuer: None,
             tx_history: None,
+            recipient_lookup: iroha_config::parameters::actual::ToriiRecipientLookup::default(),
+            kagemusha_enrollment: None,
+            public_dataspace_upstreams: Vec::new(),
             webhooks_enabled: defaults::torii::WEBHOOKS_ENABLED,
             zk_attachments_enabled: defaults::torii::ZK_ATTACHMENTS_ENABLED,
             events_buffer_capacity: defaults::torii::events_buffer_capacity(),
             ws_message_timeout: Duration::from_millis(defaults::torii::WS_MESSAGE_TIMEOUT_MS),
             query_rate_per_authority_per_sec: None,
             query_burst_per_authority: None,
+            query_max_inflight: defaults::torii::QUERY_MAX_INFLIGHT,
+            query_heavy_max_inflight: defaults::torii::QUERY_HEAVY_MAX_INFLIGHT,
+            query_fanout_max_working_set_bytes:
+                defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES,
+            finality_max_working_set_bytes: defaults::torii::FINALITY_MAX_WORKING_SET_BYTES,
+            sccp_history_cache_max_bytes: defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES,
+            query_fanout_max_retained_bytes:
+                defaults::torii::QUERY_FANOUT_MAX_RETAINED_BYTES,
+            query_queue_timeout: Duration::from_millis(defaults::torii::QUERY_QUEUE_TIMEOUT_MS),
             tx_rate_per_authority_per_sec: None,
             tx_burst_per_authority: None,
             deploy_rate_per_origin_per_sec: None,
@@ -568,6 +900,8 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                     .and_then(std::num::NonZeroU32::new),
             soracloud_public_max_inflight:
                 iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT,
+            soracloud_public_max_response_bytes:
+                iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES,
             soracloud_mutation_rate_per_account_origin_per_sec:
                 iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC
                     .and_then(std::num::NonZeroU32::new),
@@ -578,13 +912,15 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_MAX_INFLIGHT,
             soracloud_mutation_max_body_bytes:
                 iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_MAX_BODY_BYTES,
-            soracloud_upload_max_body_bytes:
-                iroha_config::parameters::defaults::torii::SORACLOUD_UPLOAD_MAX_BODY_BYTES,
             proof_api: iroha_config::parameters::actual::ProofApi {
                 rate_per_minute: defaults::torii::PROOF_RATE_PER_MIN
                     .and_then(std::num::NonZeroU32::new),
                 burst: defaults::torii::PROOF_BURST.and_then(std::num::NonZeroU32::new),
                 max_body_bytes: defaults::torii::PROOF_MAX_BODY_BYTES,
+                body_max_inflight: defaults::torii::PROOF_BODY_MAX_INFLIGHT,
+                body_read_timeout: std::time::Duration::from_millis(
+                    defaults::torii::PROOF_BODY_READ_TIMEOUT_MS,
+                ),
                 egress_bytes_per_sec: defaults::torii::PROOF_EGRESS_BYTES_PER_SEC
                     .and_then(std::num::NonZeroU64::new),
                 egress_burst_bytes: defaults::torii::PROOF_EGRESS_BURST_BYTES
@@ -604,14 +940,17 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 ),
             },
             require_api_token: false,
-            api_tokens: Vec::new(),
+            api_tokens: Vec::new().into(),
             api_fee_asset_id: None,
             api_fee_amount: None,
             api_fee_receiver: None,
-            api_allow_cidrs: Vec::new(),
+            api_rate_limit_bypass_cidrs: Vec::new(),
+            internal_api_trusted_cidrs:
+                iroha_config::parameters::defaults::torii::internal_api_trusted_cidrs(),
             peer_telemetry_urls: Vec::new(),
             peer_geo: A::ToriiPeerGeo::default(),
             soranet_privacy_ingest: A::SoranetPrivacyIngest::default(),
+            privacy_bootle_lantern_issuer: None,
             debug_match_filters: false,
             operator_auth: A::ToriiOperatorAuth::default(),
             operator_signatures: A::ToriiOperatorSignatures::default(),
@@ -620,6 +959,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             preauth_rate_per_ip_per_sec: None,
             preauth_burst_per_ip: None,
             preauth_temp_ban: None,
+            preauth_ban_capacity: defaults::torii::PREAUTH_BAN_CAPACITY,
             preauth_allow_cidrs: Vec::new(),
             preauth_scheme_limits: Vec::new(),
             api_high_load_tx_threshold: None,
@@ -638,8 +978,8 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                     defaults::torii::APP_API_MAX_FETCH_SIZE.max(1),
                 )
                 .expect("max fetch size must be non-zero"),
-                rate_limit_cost_per_row: std::num::NonZeroU32::new(
-                    defaults::torii::APP_API_RATE_LIMIT_COST_PER_ROW.max(1),
+                rate_limit_cost_per_page: std::num::NonZeroU32::new(
+                    defaults::torii::APP_API_RATE_LIMIT_COST_PER_PAGE.max(1),
                 )
                 .expect("rate limit cost must be non-zero"),
                 request_signature_max_clock_skew: std::time::Duration::from_secs(
@@ -653,10 +993,15 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 )
                 .expect("request signature replay cache must be non-zero"),
             },
+            app_api_routed_read_body_read_timeout: Duration::from_millis(
+                defaults::torii::APP_API_ROUTED_READ_BODY_READ_TIMEOUT_MS,
+            ),
             attachments_ttl_secs: 7 * 24 * 60 * 60,
             attachments_max_bytes: 4 * 1024 * 1024,
             attachments_per_tenant_max_count: defaults::torii::ATTACHMENTS_PER_TENANT_MAX_COUNT,
             attachments_per_tenant_max_bytes: defaults::torii::ATTACHMENTS_PER_TENANT_MAX_BYTES,
+            attachments_global_max_count: defaults::torii::ATTACHMENTS_GLOBAL_MAX_COUNT,
+            attachments_global_max_bytes: defaults::torii::ATTACHMENTS_GLOBAL_MAX_BYTES,
             attachments_allowed_mime_types: defaults::torii::attachments_allowed_mime_types(),
             attachments_max_expanded_bytes: defaults::torii::ATTACHMENTS_MAX_EXPANDED_BYTES,
             attachments_max_archive_depth: defaults::torii::ATTACHMENTS_MAX_ARCHIVE_DEPTH,
@@ -687,18 +1032,21 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             zk_prover_enabled: false,
             zk_prover_scan_period_secs: 30,
             zk_prover_reports_ttl_secs: 7 * 24 * 60 * 60,
+            zk_prover_reports_max_count:
+                iroha_config::parameters::defaults::torii::ZK_PROVER_REPORTS_MAX_COUNT,
+            zk_prover_reports_max_bytes:
+                iroha_config::parameters::defaults::torii::ZK_PROVER_REPORTS_MAX_BYTES,
             zk_prover_max_inflight: defaults::torii::ZK_PROVER_MAX_INFLIGHT,
             zk_prover_max_scan_bytes: defaults::torii::ZK_PROVER_MAX_SCAN_BYTES,
             zk_prover_max_scan_millis: defaults::torii::ZK_PROVER_MAX_SCAN_MILLIS,
             zk_prover_keys_dir: defaults::torii::zk_prover_keys_dir(),
             zk_prover_allowed_backends: defaults::torii::zk_prover_allowed_backends(),
             zk_prover_allowed_circuits: defaults::torii::zk_prover_allowed_circuits(),
-            zk_ivm_prove_max_inflight: defaults::torii::ZK_IVM_PROVE_MAX_INFLIGHT,
-            zk_ivm_prove_max_queue: defaults::torii::ZK_IVM_PROVE_MAX_QUEUE,
-            zk_ivm_prove_job_ttl_secs: defaults::torii::ZK_IVM_PROVE_JOB_TTL_SECS,
-            zk_ivm_prove_job_max_entries: defaults::torii::ZK_IVM_PROVE_JOB_MAX_ENTRIES,
-            rbc_sampling: Default::default(),
-            da_ingest: A::DaIngest::default(),
+            ivm_tooling_max_inflight: defaults::torii::IVM_TOOLING_MAX_INFLIGHT,
+            ivm_tooling_timeout_ms: defaults::torii::IVM_TOOLING_TIMEOUT_MS,
+            transaction_ingress: A::TransactionIngress::default(),
+            anonymous_ballot_ingress: A::AnonymousBallotIngress::default(),
+            da_ingest,
             connect: A::Connect {
                 enabled: false,
                 ws_max_sessions: defaults::connect::WS_MAX_SESSIONS,
@@ -713,274 +1061,61 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 dedupe_ttl: defaults::connect::DEDUPE_TTL,
                 dedupe_cap: defaults::connect::DEDUPE_CAP,
                 relay_enabled: defaults::connect::RELAY_ENABLED,
-                relay_strategy: defaults::connect::RELAY_STRATEGY,
+                relay_strategy: A::ConnectRelayStrategy::Broadcast,
                 p2p_ttl_hops: defaults::connect::P2P_TTL_HOPS,
             },
             iso_bridge: A::IsoBridge {
                 enabled: false,
+                max_body_bytes: defaults::torii::ISO_BRIDGE_MAX_BODY_BYTES,
                 dedupe_ttl_secs: defaults::torii::ISO_BRIDGE_DEDUPE_TTL_SECS,
+                default_profile: defaults::torii::ISO_BRIDGE_DEFAULT_PROFILE.to_owned(),
+                profiles: Vec::new(),
+                store_dir: None,
+                store_retention_secs: defaults::torii::ISO_BRIDGE_STORE_RETENTION_SECS,
+                store_max_records: defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS,
+                audit_export_dir: None,
+                embedded_signature_policy: None,
                 signer: None,
+                participants: Vec::new(),
+                audit_admin_keys: Vec::new(),
                 account_aliases: Vec::new(),
                 currency_assets: Vec::new(),
-                reference_data: Default::default(),
+                reference_data: iroha_config::parameters::actual::IsoReferenceData::default(),
             },
-            sorafs_discovery: Default::default(),
-            sorafs_storage: iroha_config::parameters::actual::SorafsStorage::default(),
-            sorafs_repair: Default::default(),
-            sorafs_gc: Default::default(),
-            sorafs_quota: Default::default(),
-            sorafs_alias_cache: Default::default(),
+            sorafs_discovery: iroha_config::parameters::actual::SorafsDiscovery::default(),
+            sorafs_storage,
+            sorafs_repair: iroha_config::parameters::actual::SorafsRepair::default(),
+            sorafs_gc: iroha_config::parameters::actual::SorafsGc::default(),
+            sorafs_quota: iroha_config::parameters::actual::SorafsQuota::default(),
+            sorafs_alias_cache: iroha_config::parameters::actual::SorafsAliasCachePolicy::default(),
             sorafs_gateway: A::SorafsGateway {
                 enforce_capabilities: false,
                 enforce_admission: false,
                 require_manifest_envelope: false,
                 ..Default::default()
             },
-            sorafs_por: Default::default(),
-            onboarding: None,
+            sorafs_por,
+            sorafs_appeal_finance_settlement: iroha_config::parameters::actual::SorafsAppealFinanceSettlement::default(),
+            account_onboarding: None,
         },
         soracloud_runtime: A::SoracloudRuntime::default(),
-        kura: A::Kura {
-            init_mode: iroha_config::kura::InitMode::Strict,
-            store_dir: WithOrigin::inline(std::env::temp_dir()),
+        musubi_publication: A::MusubiPublication::default(),
+        amx_relay: A::AmxRelay::default(),
+        kura: A::Kura { init_mode: iroha_config::kura::InitMode::Strict, store_dir: WithOrigin::inline(std::env::temp_dir()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: nonzero!(10usize),
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity:
-                iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: defaults::kura::FSYNC_MODE,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
-            block_sync_roster_retention:
-                iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention:
-                iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+
+            native_context_archive_max_bytes: iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity: iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes: iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes: iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
         },
-        sumeragi: A::Sumeragi {
-            role: A::NodeRole::Validator,
-            consensus_mode: A::ConsensusMode::Permissioned,
-            mode_flip: A::SumeragiModeFlip {
-                enabled: defaults::sumeragi::MODE_FLIP_ENABLED,
-            },
-            collectors: A::SumeragiCollectors {
-                k: 1,
-                redundant_send_r: defaults::sumeragi::COLLECTORS_REDUNDANT_SEND_R,
-                parallel_topology_fanout: defaults::sumeragi::COLLECTORS_PARALLEL_TOPOLOGY_FANOUT,
-            },
-            block: A::SumeragiBlock {
-                max_transactions: defaults::sumeragi::BLOCK_MAX_TRANSACTIONS,
-                fast_gas_limit_per_block: defaults::sumeragi::FAST_FINALITY_GAS_LIMIT_PER_BLOCK,
-                max_payload_bytes: defaults::sumeragi::BLOCK_MAX_PAYLOAD_BYTES,
-                proposal_queue_scan_multiplier: defaults::sumeragi::PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            },
-            queues: A::SumeragiQueues {
-                votes: defaults::sumeragi::MSG_CHANNEL_CAP_VOTES,
-                block_payload: defaults::sumeragi::MSG_CHANNEL_CAP_BLOCK_PAYLOAD,
-                rbc_chunks: defaults::sumeragi::MSG_CHANNEL_CAP_RBC_CHUNKS,
-                blocks: defaults::sumeragi::MSG_CHANNEL_CAP_BLOCKS,
-                control: defaults::sumeragi::CONTROL_MSG_CHANNEL_CAP,
-            },
-            worker: A::SumeragiWorker {
-                iteration_budget_cap: Duration::from_millis(
-                    defaults::sumeragi::WORKER_ITERATION_BUDGET_CAP_MS,
-                ),
-                iteration_drain_budget_cap: Duration::from_millis(
-                    defaults::sumeragi::WORKER_ITERATION_DRAIN_BUDGET_CAP_MS,
-                ),
-                tick_work_budget_cap: Duration::from_millis(
-                    defaults::sumeragi::WORKER_TICK_WORK_BUDGET_CAP_MS,
-                ),
-                parallel_ingress: defaults::sumeragi::WORKER_PARALLEL_INGRESS,
-                validation_worker_threads: defaults::sumeragi::VALIDATION_WORKER_THREADS,
-                validation_work_queue_cap: defaults::sumeragi::VALIDATION_WORK_QUEUE_CAP,
-                validation_result_queue_cap: defaults::sumeragi::VALIDATION_RESULT_QUEUE_CAP,
-                validation_queue_full_inline_cutover_divisor:
-                    defaults::sumeragi::VALIDATION_QUEUE_FULL_INLINE_CUTOVER_DIVISOR,
-                qc_verify_worker_threads: defaults::sumeragi::QC_VERIFY_WORKER_THREADS,
-                qc_verify_work_queue_cap: defaults::sumeragi::QC_VERIFY_WORK_QUEUE_CAP,
-                qc_verify_result_queue_cap: defaults::sumeragi::QC_VERIFY_RESULT_QUEUE_CAP,
-                validation_pending_cap: defaults::sumeragi::VALIDATION_PENDING_CAP,
-                vote_burst_cap_with_payload_backlog:
-                    defaults::sumeragi::WORKER_VOTE_BURST_CAP_WITH_PAYLOAD_BACKLOG,
-                max_urgent_before_da_critical:
-                    defaults::sumeragi::WORKER_MAX_URGENT_BEFORE_DA_CRITICAL,
-            },
-            pacemaker: A::SumeragiPacemaker {
-                backoff_multiplier: 1,
-                rtt_floor_multiplier: 1,
-                max_backoff: core::time::Duration::from_secs(1),
-                jitter_frac_permille: 0,
-                pending_stall_grace: Duration::from_millis(
-                    defaults::sumeragi::PACEMAKER_PENDING_STALL_GRACE_MS,
-                ),
-                da_fast_reschedule: defaults::sumeragi::PACEMAKER_DA_FAST_RESCHEDULE,
-                active_pending_soft_limit: defaults::sumeragi::PACEMAKER_ACTIVE_PENDING_SOFT_LIMIT,
-                rbc_backlog_session_soft_limit:
-                    defaults::sumeragi::PACEMAKER_RBC_BACKLOG_SESSION_SOFT_LIMIT,
-                rbc_backlog_chunk_soft_limit:
-                    defaults::sumeragi::PACEMAKER_RBC_BACKLOG_CHUNK_SOFT_LIMIT,
-            },
-            pacing_governor: A::SumeragiPacingGovernor::default(),
-            da: A::SumeragiDa {
-                enabled: false,
-                quorum_timeout_multiplier: defaults::sumeragi::DA_QUORUM_TIMEOUT_MULTIPLIER,
-                availability_timeout_multiplier:
-                    defaults::sumeragi::DA_AVAILABILITY_TIMEOUT_MULTIPLIER,
-                availability_timeout_floor: Duration::from_millis(
-                    defaults::sumeragi::DA_AVAILABILITY_TIMEOUT_FLOOR_MS,
-                ),
-                max_commitments_per_block: defaults::sumeragi::DA_MAX_COMMITMENTS_PER_BLOCK,
-                max_proof_openings_per_block: defaults::sumeragi::DA_MAX_PROOF_OPENINGS_PER_BLOCK,
-            },
-            persistence: A::SumeragiPersistence {
-                kura_retry_interval: std::time::Duration::from_millis(
-                    defaults::sumeragi::KURA_STORE_RETRY_INTERVAL_MS,
-                ),
-                kura_retry_max_attempts: defaults::sumeragi::KURA_STORE_RETRY_MAX_ATTEMPTS,
-                commit_inflight_timeout: std::time::Duration::from_millis(
-                    defaults::sumeragi::COMMIT_INFLIGHT_TIMEOUT_MS,
-                ),
-                commit_work_queue_cap: defaults::sumeragi::COMMIT_WORK_QUEUE_CAP,
-                commit_result_queue_cap: defaults::sumeragi::COMMIT_RESULT_QUEUE_CAP,
-            },
-            recovery: A::SumeragiRecovery {
-                height_attempt_cap: defaults::sumeragi::RECOVERY_HEIGHT_ATTEMPT_CAP,
-                height_window: Duration::from_millis(defaults::sumeragi::RECOVERY_HEIGHT_WINDOW_MS),
-                hash_miss_cap_before_range_pull:
-                    defaults::sumeragi::RECOVERY_HASH_MISS_CAP_BEFORE_RANGE_PULL,
-                missing_qc_reacquire_window: Duration::from_millis(
-                    defaults::sumeragi::RECOVERY_MISSING_QC_REACQUIRE_WINDOW_MS,
-                ),
-                max_forced_proposal_attempts_per_view:
-                    defaults::sumeragi::RECOVERY_MAX_FORCED_PROPOSAL_ATTEMPTS_PER_VIEW,
-                rotate_after_reacquire_exhausted:
-                    defaults::sumeragi::RECOVERY_ROTATE_AFTER_REACQUIRE_EXHAUSTED,
-                missing_block_signer_fallback_attempts:
-                    defaults::sumeragi::MISSING_BLOCK_SIGNER_FALLBACK_ATTEMPTS,
-                missing_block_retry_backoff_multiplier:
-                    defaults::sumeragi::RECOVERY_MISSING_BLOCK_RETRY_BACKOFF_MULTIPLIER,
-                missing_block_retry_backoff_cap: Duration::from_millis(
-                    defaults::sumeragi::RECOVERY_MISSING_BLOCK_RETRY_BACKOFF_CAP_MS,
-                ),
-                view_change_backlog_extension_factor:
-                    defaults::sumeragi::VIEW_CHANGE_BACKLOG_EXTENSION_FACTOR,
-                view_change_backlog_extension_cap: Duration::from_millis(
-                    defaults::sumeragi::VIEW_CHANGE_BACKLOG_EXTENSION_CAP_MS,
-                ),
-                deferred_qc_ttl: Duration::from_millis(defaults::sumeragi::DEFERRED_QC_TTL_MS),
-                missing_block_height_attempt_cap:
-                    defaults::sumeragi::MISSING_BLOCK_HEIGHT_ATTEMPT_CAP,
-                missing_block_height_ttl: Duration::from_millis(
-                    defaults::sumeragi::MISSING_BLOCK_HEIGHT_TTL_MS,
-                ),
-                sidecar_mismatch_retry_cap: defaults::sumeragi::SIDECAR_MISMATCH_RETRY_CAP,
-                sidecar_mismatch_ttl: Duration::from_millis(
-                    defaults::sumeragi::SIDECAR_MISMATCH_TTL_MS,
-                ),
-                range_pull_escalation_after_hash_misses:
-                    defaults::sumeragi::RANGE_PULL_ESCALATION_AFTER_HASH_MISSES,
-                missing_request_stale_height_margin:
-                    defaults::sumeragi::RECOVERY_MISSING_REQUEST_STALE_HEIGHT_MARGIN,
-                pending_block_sync_cap: defaults::sumeragi::RECOVERY_PENDING_BLOCK_SYNC_CAP,
-                pending_proposal_cap: defaults::sumeragi::RECOVERY_PENDING_PROPOSAL_CAP,
-                missing_fetch_aggressive_after_attempts:
-                    defaults::sumeragi::RECOVERY_MISSING_FETCH_AGGRESSIVE_AFTER_ATTEMPTS,
-            },
-            fanout: A::SumeragiFanout {
-                large_set_threshold: defaults::sumeragi::FANOUT_LARGE_SET_THRESHOLD,
-                activity_lookback_blocks: defaults::sumeragi::FANOUT_ACTIVITY_LOOKBACK_BLOCKS,
-            },
-            gating: A::SumeragiGating {
-                future_height_window: defaults::sumeragi::CONSENSUS_FUTURE_HEIGHT_WINDOW,
-                future_view_window: defaults::sumeragi::CONSENSUS_FUTURE_VIEW_WINDOW,
-                invalid_sig_penalty_threshold: defaults::sumeragi::INVALID_SIG_PENALTY_THRESHOLD,
-                invalid_sig_penalty_window: Duration::from_millis(
-                    defaults::sumeragi::INVALID_SIG_PENALTY_WINDOW_MS,
-                ),
-                invalid_sig_penalty_cooldown: Duration::from_millis(
-                    defaults::sumeragi::INVALID_SIG_PENALTY_COOLDOWN_MS,
-                ),
-                membership_mismatch_alert_threshold:
-                    defaults::sumeragi::MEMBERSHIP_MISMATCH_ALERT_THRESHOLD,
-                membership_mismatch_fail_closed:
-                    defaults::sumeragi::MEMBERSHIP_MISMATCH_FAIL_CLOSED,
-            },
-            rbc: A::SumeragiRbc {
-                chunk_max_bytes: 32 * 1024,
-                encoding: iroha_data_model::block::consensus::RbcEncoding::Plain,
-                data_shards: 0,
-                parity_shards: 0,
-                chunk_fanout: defaults::sumeragi::RBC_CHUNK_FANOUT,
-                rs16_initial_fanout: A::RbcRs16InitialFanout::Full,
-                pending_max_chunks: defaults::sumeragi::RBC_PENDING_MAX_CHUNKS,
-                pending_max_bytes: defaults::sumeragi::RBC_PENDING_MAX_BYTES,
-                pending_session_limit: defaults::sumeragi::RBC_PENDING_SESSION_LIMIT,
-                pending_ttl: Duration::from_millis(defaults::sumeragi::RBC_PENDING_TTL_MS),
-                session_ttl: core::time::Duration::from_secs(10),
-                rebroadcast_sessions_per_tick:
-                    defaults::sumeragi::RBC_REBROADCAST_SESSIONS_PER_TICK,
-                payload_chunks_per_tick: defaults::sumeragi::RBC_PAYLOAD_CHUNKS_PER_TICK,
-                store_max_sessions: defaults::sumeragi::RBC_STORE_MAX_SESSIONS,
-                store_soft_sessions: defaults::sumeragi::RBC_STORE_SOFT_SESSIONS,
-                store_max_bytes: defaults::sumeragi::RBC_STORE_MAX_BYTES,
-                store_soft_bytes: defaults::sumeragi::RBC_STORE_SOFT_BYTES,
-                disk_store_ttl: core::time::Duration::from_millis(
-                    defaults::sumeragi::RBC_DISK_STORE_TTL_MS,
-                ),
-                disk_store_max_bytes: defaults::sumeragi::RBC_DISK_STORE_MAX_BYTES,
-            },
-            finality: A::SumeragiFinality {
-                proof_policy: A::ProofPolicy::Off,
-                commit_cert_history_cap: defaults::sumeragi::COMMIT_CERT_HISTORY_CAP,
-                zk_finality_k: defaults::sumeragi::ZK_FINALITY_K,
-                require_precommit_qc: defaults::sumeragi::REQUIRE_PRECOMMIT_QC,
-            },
-            keys: A::SumeragiKeys {
-                activation_lead_blocks: defaults::sumeragi::KEY_ACTIVATION_LEAD_BLOCKS,
-                overlap_grace_blocks: defaults::sumeragi::KEY_OVERLAP_GRACE_BLOCKS,
-                expiry_grace_blocks: defaults::sumeragi::KEY_EXPIRY_GRACE_BLOCKS,
-                require_hsm: defaults::sumeragi::KEY_REQUIRE_HSM,
-                allowed_algorithms: defaults::sumeragi::key_allowed_algorithms()
-                    .into_iter()
-                    .collect::<BTreeSet<Algorithm>>(),
-                allowed_hsm_providers: defaults::sumeragi::key_allowed_hsm_providers()
-                    .into_iter()
-                    .collect(),
-            },
-            npos: A::SumeragiNpos {
-                timeouts_overrides: A::SumeragiNposTimeoutOverrides::default(),
-                vrf: A::SumeragiNposVrf {
-                    commit_window_blocks: defaults::sumeragi::npos::VRF_COMMIT_WINDOW_BLOCKS,
-                    reveal_window_blocks: defaults::sumeragi::npos::VRF_REVEAL_WINDOW_BLOCKS,
-                    commit_deadline_offset_blocks: 0,
-                    reveal_deadline_offset_blocks: 0,
-                },
-                election: A::SumeragiNposElection::default(),
-                reconfig: A::SumeragiNposReconfig::default(),
-                epoch_length_blocks: 0,
-                use_stake_snapshot_roster: false,
-            },
-            resilience: A::SumeragiResilience::default(),
-            adaptive_observability: A::AdaptiveObservability::default(),
-            debug: A::SumeragiDebug {
-                force_soft_fork: false,
-                disable_background_worker: false,
-                rbc: A::SumeragiDebugRbc {
-                    drop_every_nth_chunk: None,
-                    shuffle_chunks: false,
-                    duplicate_inits: false,
-                    force_deliver_quorum_one: false,
-                    corrupt_witness_ack: false,
-                    corrupt_ready_signature: false,
-                    drop_validator_mask: 0,
-                    equivocate_chunk_mask: 0,
-                    equivocate_validator_mask: 0,
-                    conflicting_ready_mask: 0,
-                    partial_chunk_mask: 0,
-                },
-            },
-        },
+        sumeragi: A::Sumeragi::default(),
         block_sync: A::BlockSync {
             gossip_period: core::time::Duration::from_millis(200),
             gossip_max_period: core::time::Duration::from_millis(200),
@@ -990,7 +1125,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             gossip_period: core::time::Duration::from_millis(200),
             gossip_size: nonzero!(32u32),
             gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
-            dataspace: Default::default(),
+            dataspace: iroha_config::parameters::actual::DataspaceGossip::default(),
         },
         live_query_store: A::LiveQueryStore::default(),
         logger: A::Logger {
@@ -1008,24 +1143,21 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             )),
             store_dir: WithOrigin::inline(std::env::temp_dir()),
             merkle_chunk_size_bytes: defaults::snapshot::MERKLE_CHUNK_SIZE_BYTES,
+            max_payload_bytes: defaults::snapshot::MAX_PAYLOAD_BYTES,
+            max_read_buffer_bytes: defaults::snapshot::MAX_READ_BUFFER_BYTES,
+            resources: iroha_config::parameters::actual::SnapshotResourcePolicy::default(),
             verification_public_key: None,
             signing_private_key: None,
+            upgrade_checkpoint: iroha_config::parameters::user::SnapshotUpgradeCheckpoint::default(),
         },
-        telemetry_enabled: false,
         telemetry_profile: A::TelemetryProfile::Disabled,
         telemetry: None,
-        telemetry_redaction: A::TelemetryRedaction::default(),
         telemetry_integrity: A::TelemetryIntegrity::default(),
         dev_telemetry: iroha_config::parameters::user::DevTelemetry {
             out_file: None,
             panic_on_duplicate_metrics: defaults::telemetry::PANIC_ON_DUPLICATE_METRICS,
         },
         pipeline: A::Pipeline {
-            ivm_proved: A::IvmProvedExecution {
-                enabled: defaults::pipeline::ivm_proved::ENABLED,
-                skip_replay: defaults::pipeline::ivm_proved::SKIP_REPLAY,
-                allowed_circuits: Vec::new(),
-            },
             dynamic_prepass: false,
             access_set_cache_enabled: defaults::pipeline::ACCESS_SET_CACHE_ENABLED,
             parallel_overlay: false,
@@ -1036,7 +1168,6 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             gpu_key_bucket: defaults::pipeline::GPU_KEY_BUCKET,
             debug_trace_scheduler_inputs: defaults::pipeline::DEBUG_TRACE_SCHEDULER_INPUTS,
             debug_trace_tx_eval: defaults::pipeline::DEBUG_TRACE_TX_EVAL,
-            signature_batch_max: defaults::pipeline::SIGNATURE_BATCH_MAX,
             signature_batch_max_ed25519: defaults::pipeline::SIGNATURE_BATCH_MAX_ED25519,
             signature_batch_max_secp256k1: defaults::pipeline::SIGNATURE_BATCH_MAX_SECP256K1,
             signature_batch_max_pqc: defaults::pipeline::SIGNATURE_BATCH_MAX_PQC,
@@ -1044,12 +1175,14 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             cache_size: defaults::pipeline::CACHE_SIZE,
             ivm_cache_max_decoded_ops: defaults::pipeline::IVM_CACHE_MAX_DECODED_OPS,
             ivm_cache_max_bytes: defaults::pipeline::IVM_CACHE_MAX_BYTES,
+            state_capture: iroha_config::parameters::actual::StateCapture::default(),
+            ivm_execution_max_bytes: defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
             ivm_prover_threads: defaults::pipeline::IVM_PROVER_THREADS,
             overlay_max_instructions: defaults::pipeline::OVERLAY_MAX_INSTRUCTIONS,
             overlay_max_bytes: defaults::pipeline::OVERLAY_MAX_BYTES,
             overlay_chunk_instructions: defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
             gas: A::Gas {
-                tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_string(),
+                tech_account_id: defaults::pipeline::gas_tech_account(),
                 accepted_assets: Vec::new(),
                 units_per_gas: Vec::new(),
             },
@@ -1057,8 +1190,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             ivm_max_decoded_instructions: defaults::pipeline::IVM_MAX_DECODED_INSTRUCTIONS,
             ivm_max_decoded_bytes: defaults::pipeline::IVM_MAX_DECODED_BYTES,
             quarantine_max_txs_per_block: defaults::pipeline::QUARANTINE_MAX_TXS_PER_BLOCK,
-            quarantine_tx_max_cycles: defaults::pipeline::QUARANTINE_TX_MAX_CYCLES,
-            quarantine_tx_max_millis: defaults::pipeline::QUARANTINE_TX_MAX_MILLIS,
+            quarantine_tx_max_gas: defaults::pipeline::QUARANTINE_TX_MAX_GAS,
             query_default_cursor_mode: A::QueryCursorMode::Ephemeral,
             query_max_fetch_size: defaults::pipeline::QUERY_MAX_FETCH_SIZE,
             query_stored_min_gas_units: 0,
@@ -1119,12 +1251,11 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             max_path_len: defaults::content::MAX_PATH_LEN,
             max_retention_blocks: defaults::content::MAX_RETENTION_BLOCKS,
             chunk_size_bytes: defaults::content::CHUNK_SIZE_BYTES,
-            publish_allow_accounts: Vec::new(),
             limits: A::ContentLimits {
                 max_requests_per_second: nonzero!(defaults::content::MAX_REQUESTS_PER_SECOND),
                 request_burst: nonzero!(defaults::content::REQUEST_BURST),
                 max_egress_bytes_per_second: NonZeroU64::new(
-                    defaults::content::MAX_EGRESS_BYTES_PER_SECOND as u64,
+                    u64::from(defaults::content::MAX_EGRESS_BYTES_PER_SECOND),
                 )
                 .expect("default egress limit"),
                 egress_burst_bytes: NonZeroU64::new(defaults::content::EGRESS_BURST_BYTES)
@@ -1133,7 +1264,6 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             default_cache_max_age_secs: defaults::content::DEFAULT_CACHE_MAX_AGE_SECS,
             max_cache_max_age_secs: defaults::content::MAX_CACHE_MAX_AGE_SECS,
             immutable_bundles: defaults::content::IMMUTABLE_BUNDLES,
-            default_auth_mode: ContentAuthMode::Public,
             slo: A::ContentSlo {
                 target_p50_latency_ms: nonzero!(defaults::content::TARGET_P50_LATENCY_MS),
                 target_p99_latency_ms: nonzero!(defaults::content::TARGET_P99_LATENCY_MS),
@@ -1190,45 +1320,36 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 min_update_spacing_ms: defaults::oracle::twitter_binding_min_update_spacing_ms(),
             },
         },
-        hijiri: A::Hijiri::new(None),
         fraud_monitoring: iroha_config::parameters::actual::FraudMonitoring::new(
-            defaults::fraud_monitoring::ENABLED,
             Vec::new(),
             defaults::fraud_monitoring::CONNECT_TIMEOUT,
             defaults::fraud_monitoring::REQUEST_TIMEOUT,
-            defaults::fraud_monitoring::MISSING_ASSESSMENT_GRACE_SECS,
-            None,
-            Vec::new(),
         ),
         zk: A::Zk {
-            halo2: A::Halo2 {
-                enabled: false,
-                curve: A::ZkCurve::Pallas,
-                backend: A::Halo2Backend::Ipa,
-                max_k: 16,
-                verifier_budget_ms: 1000,
-                verifier_max_batch: 8,
-                ..A::Halo2::default()
-            },
+            pipa_r: iroha_config::parameters::actual::PipaR::default(),
+            trace: iroha_config::parameters::actual::DiagnosticTrace::default(),
+        ipa_commitment: iroha_config::parameters::actual::IpaCommitment::default(),
+            max_verify_batch: iroha_config::parameters::defaults::zk::MAX_VERIFY_BATCH,
             fastpq: A::Fastpq {
-                execution_mode: A::FastpqExecutionMode::Auto,
+                producer: iroha_config::parameters::actual::FastpqProducer::default(),
+                execution_mode: A::FastpqExecutionMode::Cpu,
+                poseidon_mode: A::FastpqPoseidonMode::Cpu,
+                proof_sidecar_queue_cap: fastpq::PROOF_SIDECAR_QUEUE_CAP,
+                proof_sidecar_max_bytes: fastpq::PROOF_SIDECAR_MAX_BYTES,
+                proof_sidecar_max_retries: fastpq::PROOF_SIDECAR_MAX_RETRIES,
                 device_class: None,
                 chip_family: None,
                 gpu_kind: None,
                 metal_queue_fanout: None,
                 metal_queue_column_threshold: None,
-                poseidon_mode: A::FastpqPoseidonMode::Auto,
                 metal_max_in_flight: fastpq::METAL_MAX_IN_FLIGHT,
                 metal_threadgroup_width: fastpq::METAL_THREADGROUP_WIDTH,
                 metal_trace: fastpq::METAL_TRACE,
                 metal_debug_enum: fastpq::METAL_DEBUG_ENUM,
-                metal_debug_fused: fastpq::METAL_DEBUG_FUSED,
             },
             stark: A::Stark::default(),
-            root_history_cap: defaults::zk::ledger::ROOT_HISTORY_CAP,
+            sccp: A::Sccp::default(),
             ballot_history_cap: defaults::zk::vote::BALLOT_HISTORY_CAP,
-            empty_root_on_empty: defaults::zk::ledger::EMPTY_ROOT_ON_EMPTY,
-            merkle_depth: defaults::zk::ledger::EMPTY_ROOT_DEPTH,
             preverify_max_bytes: defaults::zk::preverify::MAX_BYTES,
             preverify_budget_bytes: defaults::zk::preverify::BUDGET_BYTES,
             proof_history_cap: defaults::zk::proof::RECORD_HISTORY_CAP,
@@ -1240,8 +1361,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 defaults::zk::proof::BRIDGE_MAX_FUTURE_DRIFT_BLOCKS,
             poseidon_params_id: defaults::confidential::POSEIDON_PARAMS_ID,
             pedersen_params_id: defaults::confidential::PEDERSEN_PARAMS_ID,
-            kaigi_roster_join_vk: None,
-            kaigi_roster_leave_vk: None,
+            kaigi_authorization_vk: None,
             kaigi_usage_vk: None,
             max_proof_size_bytes: defaults::confidential::MAX_PROOF_SIZE_BYTES,
             max_nullifiers_per_tx: defaults::confidential::MAX_NULLIFIERS_PER_TX,
@@ -1257,6 +1377,8 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             policy_transition_delay_blocks: defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS,
             policy_transition_window_blocks:
                 defaults::confidential::POLICY_TRANSITION_WINDOW_BLOCKS,
+            policy_transition_max_per_height:
+                defaults::confidential::POLICY_TRANSITION_MAX_PER_HEIGHT,
             tree_roots_history_len: defaults::confidential::TREE_ROOTS_HISTORY_LEN,
             tree_frontier_checkpoint_interval:
                 defaults::confidential::TREE_FRONTIER_CHECKPOINT_INTERVAL,
@@ -1280,27 +1402,21 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             citizenship_asset_id: defaults::governance::citizenship_asset_id()
                 .parse()
                 .expect("valid default citizenship asset id"),
-            citizenship_bond_amount: defaults::governance::CITIZENSHIP_BOND_AMOUNT,
+            citizenship_bond_amount: defaults::governance::CITIZENSHIP_BOND_AMOUNT.into(),
             citizenship_escrow_account: defaults::governance::citizenship_escrow_account_id(),
-            min_bond_amount: 150,
+            min_bond_amount: 150_u64.into(),
             bond_escrow_account: defaults::governance::bond_escrow_account_id(),
             slash_receiver_account: defaults::governance::slash_receiver_account_id(),
             slash_double_vote_bps: 0,
             slash_invalid_proof_bps: 0,
             slash_ineligible_proof_bps: 0,
-            parliament_quorum_bps: defaults::governance::PARLIAMENT_QUORUM_BPS,
-            citizen_service: A::CitizenServiceDiscipline {
-                seat_cooldown_blocks: defaults::governance::citizen_service::SEAT_COOLDOWN_BLOCKS,
-                max_seats_per_epoch: defaults::governance::citizen_service::MAX_SEATS_PER_EPOCH,
-                free_declines_per_epoch:
-                    defaults::governance::citizen_service::FREE_DECLINES_PER_EPOCH,
-                decline_slash_bps: defaults::governance::citizen_service::DECLINE_SLASH_BPS,
-                no_show_slash_bps: defaults::governance::citizen_service::NO_SHOW_SLASH_BPS,
-                misconduct_slash_bps: defaults::governance::citizen_service::MISCONDUCT_SLASH_BPS,
-                role_bond_multipliers: defaults::governance::citizen_service::role_bond_multipliers(
-                ),
-            },
             sorafs_pin_policy: A::SorafsPinPolicyConstraints::default(),
+            sorafs_pin_fee_asset_id: defaults::governance::sorafs_pin_fee::asset_id()
+                .parse()
+                .expect("valid default SoraFS pin fee asset id"),
+            sorafs_pin_fee_treasury_account:
+                AccountId::parse_encoded(&defaults::governance::sorafs_pin_fee::treasury_account())
+                    .expect("valid default SoraFS pin fee treasury account"),
             alias_teu_minimum: defaults::governance::alias_teu_minimum(),
             alias_frontier_telemetry: defaults::governance::alias_frontier_telemetry(),
             debug_trace_pipeline: defaults::governance::DEBUG_TRACE_PIPELINE,
@@ -1312,53 +1428,49 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                         .expect("valid default JDG signature scheme")
                 })
                 .collect(),
-            runtime_upgrade_provenance: A::RuntimeUpgradeProvenancePolicy::default(),
             sorafs_pricing: PricingScheduleRecord::launch_default(),
             sorafs_penalty: A::SorafsPenaltyPolicy::default(),
-            sorafs_repair_escalation: A::RepairEscalationPolicyV1::default(),
             sorafs_telemetry: A::SorafsTelemetryPolicy::default(),
             sorafs_provider_owners: BTreeMap::new(),
             conviction_step_blocks: 10,
             max_conviction: 4,
             min_enactment_delay: 0,
             window_span: 10,
+            max_active_referenda: defaults::governance::MAX_ACTIVE_REFERENDA,
+            max_lock_owners_per_referendum:
+                defaults::governance::MAX_LOCK_OWNERS_PER_REFERENDUM,
             plain_voting_enabled: false,
             approval_threshold_q_num: 1,
             approval_threshold_q_den: 2,
             min_turnout: 0,
-            parliament_committee_size: defaults::governance::PARLIAMENT_COMMITTEE_SIZE,
-            parliament_term_blocks: defaults::governance::PARLIAMENT_TERM_BLOCKS,
-            parliament_min_stake: defaults::governance::PARLIAMENT_MIN_STAKE,
-            parliament_eligibility_asset_id: defaults::governance::parliament_eligibility_asset_id(
-            )
-            .parse()
-            .expect("valid default governance asset id"),
             parliament_alternate_size: defaults::governance::PARLIAMENT_ALTERNATE_SIZE,
+            parliament_sortition_pulse_delay_blocks:
+                defaults::governance::PARLIAMENT_SORTITION_PULSE_DELAY_BLOCKS,
+            parliament_invitation_phase_blocks:
+                defaults::governance::PARLIAMENT_INVITATION_PHASE_BLOCKS,
+            parliament_public_finding_phase_blocks:
+                defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
+            parliament_timed_ovn: A::ParliamentTimedOvn::default(),
+            parliament_tle_key_lifecycle: A::ParliamentTleKeyLifecycle::default(),
+            parliament_tle_partial_release_signer_provider_handle: None,
+            parliament_tle_partial_release_signer_provider_revision: None,
+            parliament_tle_partial_release_signer_provider_policy_digest: None,
             rules_committee_size: defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
             agenda_council_size: defaults::governance::PARLIAMENT_AGENDA_COUNCIL_SIZE,
             interest_panel_size: defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
             review_panel_size: defaults::governance::PARLIAMENT_REVIEW_PANEL_SIZE,
+            coordination_council_size:
+                defaults::governance::PARLIAMENT_COORDINATION_COUNCIL_SIZE,
             policy_jury_size: defaults::governance::PARLIAMENT_POLICY_JURY_SIZE,
+            confirmation_jury_size: defaults::governance::PARLIAMENT_CONFIRMATION_JURY_SIZE,
             oversight_committee_size: defaults::governance::PARLIAMENT_OVERSIGHT_COMMITTEE_SIZE,
+            mpc_committee_size: defaults::governance::PARLIAMENT_MPC_COMMITTEE_SIZE,
             fma_committee_size: defaults::governance::PARLIAMENT_FMA_COMMITTEE_SIZE,
             viral_incentives: A::ViralIncentives::default(),
-            pipeline_study_sla_blocks: 0,
-            pipeline_review_sla_blocks: 10,
-            pipeline_decision_sla_blocks: 1,
-            pipeline_enactment_sla_blocks: 20,
-            pipeline_rules_sla_blocks: defaults::governance::PIPELINE_RULES_SLA_BLOCKS,
-            pipeline_agenda_sla_blocks: defaults::governance::PIPELINE_AGENDA_SLA_BLOCKS,
         },
         norito: A::Norito {
-            min_compress_bytes_cpu: defaults::norito::MIN_COMPRESS_BYTES_CPU,
-            min_compress_bytes_gpu: defaults::norito::MIN_COMPRESS_BYTES_GPU,
-            zstd_level_small: defaults::norito::ZSTD_LEVEL_SMALL,
-            zstd_level_large: defaults::norito::ZSTD_LEVEL_LARGE,
-            zstd_level_gpu: defaults::norito::ZSTD_LEVEL_GPU,
-            large_threshold: defaults::norito::LARGE_THRESHOLD,
             allow_gpu_compression: defaults::norito::ALLOW_GPU_COMPRESSION,
             max_archive_len: defaults::norito::MAX_ARCHIVE_LEN,
-            aos_ncb_small_n: defaults::norito::AOS_NCB_SMALL_N,
         },
         nts: A::Nts {
             sample_interval: defaults::time::NTS_SAMPLE_INTERVAL,
@@ -1375,6 +1487,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             enforcement_mode: A::NtsEnforcementMode::Warn,
         },
         accel: A::Acceleration {
+            resource_limits: iroha_config::parameters::defaults::accel::RESOURCE_LIMITS,
             enable_simd: false,
             enable_cuda: false,
             enable_metal: false,
@@ -1390,122 +1503,495 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             scheduler_min_threads: 0,
             scheduler_max_threads: 0,
             rayon_global_threads: 0,
+            tokio_stack_bytes: defaults::concurrency::TOKIO_STACK_BYTES,
             scheduler_stack_bytes: defaults::concurrency::SCHEDULER_STACK_BYTES,
             prover_stack_bytes: defaults::concurrency::PROVER_STACK_BYTES,
-            guest_stack_bytes: defaults::concurrency::GUEST_STACK_BYTES,
-            gas_to_stack_multiplier: defaults::concurrency::GAS_TO_STACK_MULTIPLIER,
+            sumeragi_stack_bytes: defaults::concurrency::SUMERAGI_STACK_BYTES,
         },
         confidential: A::Confidential {
             enabled: defaults::confidential::ENABLED,
             assume_valid: defaults::confidential::ASSUME_VALID,
             verifier_backend: defaults::confidential::VERIFIER_BACKEND.to_string(),
-            max_proof_size_bytes: defaults::confidential::MAX_PROOF_SIZE_BYTES,
-            max_nullifiers_per_tx: defaults::confidential::MAX_NULLIFIERS_PER_TX,
-            max_commitments_per_tx: defaults::confidential::MAX_COMMITMENTS_PER_TX,
-            max_confidential_ops_per_block: defaults::confidential::MAX_CONFIDENTIAL_OPS_PER_BLOCK,
             verify_timeout: defaults::confidential::VERIFY_TIMEOUT,
-            max_anchor_age_blocks: defaults::confidential::MAX_ANCHOR_AGE_BLOCKS,
-            max_proof_bytes_block: defaults::confidential::MAX_PROOF_BYTES_BLOCK,
-            max_verify_calls_per_tx: defaults::confidential::MAX_VERIFY_CALLS_PER_TX,
-            max_verify_calls_per_block: defaults::confidential::MAX_VERIFY_CALLS_PER_BLOCK,
-            max_public_inputs: defaults::confidential::MAX_PUBLIC_INPUTS,
-            reorg_depth_bound: defaults::confidential::REORG_DEPTH_BOUND,
-            policy_transition_delay_blocks: defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS,
-            policy_transition_window_blocks:
-                defaults::confidential::POLICY_TRANSITION_WINDOW_BLOCKS,
-            tree_roots_history_len: defaults::confidential::TREE_ROOTS_HISTORY_LEN,
-            tree_frontier_checkpoint_interval:
-                defaults::confidential::TREE_FRONTIER_CHECKPOINT_INTERVAL,
-            registry_max_vk_entries: defaults::confidential::REGISTRY_MAX_VK_ENTRIES,
-            registry_max_params_entries: defaults::confidential::REGISTRY_MAX_PARAMS_ENTRIES,
-            registry_max_delta_per_block: defaults::confidential::REGISTRY_MAX_DELTA_PER_BLOCK,
-            gas: A::ConfidentialGas {
-                proof_base: defaults::confidential::gas::PROOF_BASE,
-                per_public_input: defaults::confidential::gas::PER_PUBLIC_INPUT,
-                per_proof_byte: defaults::confidential::gas::PER_PROOF_BYTE,
-                per_nullifier: defaults::confidential::gas::PER_NULLIFIER,
-                per_commitment: defaults::confidential::gas::PER_COMMITMENT,
-            },
         },
         crypto: A::Crypto::default(),
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
-            key_material: StreamingKeyMaterial::new(KeyPair::random())
-                .expect("streaming key material"),
+            // Streaming identities sign `KeyUpdate` frames and must be Ed25519.
+            key_material: StreamingKeyMaterial::new(
+                iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                    .expect("minimal root streaming key fixture"),
+            )
+            .expect("streaming key material"),
             session_store_dir: PathBuf::from(defaults::streaming::SESSION_STORE_DIR),
             feature_bits: defaults::streaming::FEATURE_BITS,
-            soranet: A::StreamingSoranet::from_defaults(),
-            soravpn: A::StreamingSoravpn::from_defaults(),
             sync: A::StreamingSync::from_defaults(),
             codec: A::StreamingCodec {
                 cabac_mode: A::CabacMode::Disabled,
                 trellis_block_sizes: defaults::streaming::codec::trellis_blocks(),
-                rans_tables_path: defaults::streaming::codec::rans_tables_path(),
+                rans_tables_path: None,
                 entropy_mode: norito::streaming::EntropyMode::RansBundled,
                 bundle_width: defaults::streaming::codec::bundle_width(),
                 bundle_accel: A::BundleAcceleration::None,
             },
         },
+        data_dir: None,
+        lifecycle: A::Lifecycle::default(),
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{borrow::Cow, sync::Arc};
-
+    use super::{
+        TestDataDirGuard, apply_queued_in_one_block, contract_code_hash_hex, minimal_ivm_program,
+    };
+    use super::{checked_random_ed25519_keypair, checked_random_keypair};
     use iroha_core::{
-        kura::Kura,
-        query::store::LiveQueryStore,
         queue::Queue,
-        state::{State, StateReadOnly, World},
+        state::{StateReadOnly, World},
         tx::AcceptedTransaction,
     };
+
     use iroha_data_model::{
-        ChainId, account::AccountId, metadata::Metadata, transaction::TransactionBuilder,
+        Level, Registrable,
+        account::{Account, AccountId},
+        isi::Log,
+        transaction::TransactionBuilder,
     };
-    use iroha_primitives::json::Json;
+    use iroha_model_base::chain::ChainId;
 
-    use super::{apply_queued_in_one_block, body_code_hash_hex, minimal_ivm_program};
-
+    use std::{borrow::Cow, sync::Arc};
     #[test]
-    fn body_code_hash_hex_matches_post_header_hash() {
-        let code = minimal_ivm_program(1);
-        let parsed = ivm::ProgramMetadata::parse(&code).expect("parse contract artifact");
-        let expected = hex::encode(<[u8; 32]>::from(iroha_crypto::Hash::new(
-            &code[parsed.header_len..],
-        )));
-        assert_eq!(body_code_hash_hex(&code), expected);
+    fn private_settlement_test_node_key_is_explicit_deterministic_bls() {
+        let first = super::private_settlement_test_node_key();
+        let second = super::private_settlement_test_node_key();
+        assert_eq!(first.algorithm(), iroha_crypto::Algorithm::BlsNormal);
+        assert_eq!(first.public_key(), second.public_key());
+    }
+
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn private_settlement_test_signers_retain_the_exact_supplied_node_identity() {
+        let node_key = iroha_crypto::KeyPair::try_from_seed(
+            b"iroha:torii:test-fixture:alternate-private-settlement-node:v1".to_vec(),
+            iroha_crypto::Algorithm::BlsNormal,
+        )
+        .expect("alternate original BLS node identity");
+        assert_ne!(
+            node_key.public_key(),
+            super::private_settlement_test_node_key().public_key()
+        );
+        let unrelated_signer = checked_random_keypair("unrelated retained runtime role");
+        let deps = crate::ToriiRuntimeDeps::new(
+            crate::build_identity_test_fixture::build_identity(),
+            crate::routing::MaybeTelemetry::disabled(),
+        )
+        .with_torii_proxy_bridge_signer(unrelated_signer.clone());
+        let deps = super::with_private_settlement_test_signers(deps, &node_key);
+        let expected = iroha_model_base::peer::PeerId::new(node_key.public_key().clone());
+        assert_eq!(
+            deps.private_settlement_availability_signer
+                .as_ref()
+                .unwrap()
+                .peer_id(),
+            &expected
+        );
+        assert_eq!(
+            deps.private_settlement_phase_signer
+                .as_ref()
+                .unwrap()
+                .peer_id(),
+            &expected
+        );
+        assert_eq!(
+            deps.torii_proxy_bridge_signer
+                .as_ref()
+                .unwrap()
+                .public_key(),
+            unrelated_signer.public_key()
+        );
+    }
+
+    #[cfg(feature = "app_api")]
+    #[test]
+    #[should_panic(expected = "private-settlement test node key must be BLS-normal")]
+    fn private_settlement_test_signers_refuse_non_bls_node_identity() {
+        let node_key = iroha_crypto::KeyPair::try_from_seed(
+            b"iroha:torii:test-fixture:not-a-private-settlement-node:v1".to_vec(),
+            iroha_crypto::Algorithm::Ed25519,
+        )
+        .expect("explicit non-BLS fixture");
+        let deps = crate::ToriiRuntimeDeps::new(
+            crate::build_identity_test_fixture::build_identity(),
+            crate::routing::MaybeTelemetry::disabled(),
+        );
+        let _ = super::with_private_settlement_test_signers(deps, &node_key);
+    }
+
+    #[cfg(not(feature = "app_api"))]
+    #[test]
+    fn absent_private_settlement_component_preserves_other_runtime_capabilities() {
+        let node_key = checked_random_keypair("unused key for absent private-settlement component");
+        let deps = crate::ToriiRuntimeDeps::new(
+            crate::build_identity_test_fixture::build_identity(),
+            crate::routing::MaybeTelemetry::disabled(),
+        )
+        .with_torii_proxy_bridge_signer(node_key.clone());
+        let deps = super::with_private_settlement_test_signers(deps, &node_key);
+        assert_eq!(
+            deps.torii_proxy_bridge_signer
+                .as_ref()
+                .unwrap()
+                .public_key(),
+            node_key.public_key()
+        );
     }
 
     #[test]
-    fn apply_queued_in_one_block_overrides_chain_id() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::default(), kura, query));
+    fn minimal_root_cfg_keeps_durable_torii_paths_in_the_test_data_dir() {
+        let data_dir = TestDataDirGuard::new();
+        let cfg = super::mk_minimal_root_cfg();
+        let sorafs_dir = data_dir.path().join("sorafs");
+        let por_dir = sorafs_dir.join("por");
+
+        assert_eq!(cfg.torii.data_dir, data_dir.path());
+        assert_eq!(
+            cfg.torii.da_ingest.replay_cache_store_dir,
+            data_dir.path().join("da_replay")
+        );
+        assert_eq!(
+            cfg.torii.da_ingest.manifest_store_dir,
+            data_dir.path().join("da_manifests")
+        );
+        assert_eq!(cfg.torii.sorafs_storage.data_dir, sorafs_dir);
+        assert_eq!(cfg.torii.sorafs_por.state_dir, por_dir);
+        assert_eq!(
+            cfg.torii.sorafs_por.drand.state_path,
+            por_dir.join(iroha_config::parameters::defaults::sorafs::por::DRAND_STATE_FILE)
+        );
+        assert_eq!(
+            cfg.torii.sorafs_por.vrf_state_path,
+            por_dir.join(iroha_config::parameters::defaults::sorafs::por::VRF_STATE_FILE)
+        );
+    }
+    #[test]
+    fn minimal_root_cfg_streaming_identity_is_ed25519_whatever_the_default() {
+        let cfg = super::mk_minimal_root_cfg();
+        assert_eq!(
+            cfg.streaming.key_material.identity().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
+    }
+    #[test]
+    fn contract_code_hash_hex_matches_domain_separated_full_artifact_hash() {
+        let code = minimal_ivm_program(1);
+        let expected = hex::encode(<[u8; 32]>::from(ivm::contract_code_hash(&code)));
+        assert_eq!(contract_code_hash_hex(&code), expected);
+    }
+    #[test]
+    fn shared_random_fixture_helpers_emit_expected_key_algorithms() {
+        // Transaction signers stay Ed25519: the shared test chain does not admit ML-DSA.
+        let creds = super::random_authority();
+        assert_eq!(
+            creds.account.single_key_algorithm(),
+            Ok(iroha_crypto::Algorithm::Ed25519)
+        );
+        let cfg = super::mk_minimal_root_cfg();
+        assert_eq!(
+            cfg.common.key_pair.algorithm(),
+            iroha_crypto::Algorithm::default()
+        );
+        assert_eq!(
+            cfg.genesis.public_key.algorithm(),
+            iroha_crypto::Algorithm::default()
+        );
+    }
+    #[test]
+    fn apply_queued_in_one_block_preserves_native_chain_and_indexes() {
+        let keypair = checked_random_ed25519_keypair("queued transaction signer fixture");
+        let authority = AccountId::new(keypair.public_key().clone());
+        let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
         let chain_id: ChainId = "chain".parse().expect("chain id");
-
-        assert_ne!(&state.chain_id, &chain_id);
-
+        let mut config = iroha_core::sumeragi::test_chain::TestChainConfig::new(world, 1);
+        config.chain_id = chain_id.clone();
+        let mut chain =
+            iroha_core::sumeragi::test_chain::CertifiedTestChain::start(config).unwrap();
+        let state = Arc::clone(chain.state());
+        let network_id = *state.network_id_ref();
+        assert_eq!(&state.chain_id, &chain_id);
         let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
         let queue = Arc::new(Queue::from_config(
             iroha_config::parameters::actual::Queue::default(),
             events,
         ));
-
-        let keypair = iroha_crypto::KeyPair::random();
-        let authority = AccountId::new(keypair.public_key().clone());
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            "sumeragi_heartbeat".parse().expect("metadata key"),
-            Json::new(true),
-        );
-        let tx = TransactionBuilder::new(chain_id.clone(), authority)
-            .with_metadata(metadata)
-            .sign(keypair.private_key());
+        let tx = TransactionBuilder::new(
+            network_id,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(
+            Level::INFO,
+            "queued transaction fixture".to_owned(),
+        )])
+        .sign(keypair.private_key());
+        let first_entrypoint_hash = tx.hash_as_entrypoint();
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
         queue.push(accepted, state.view()).expect("queue push");
-
-        let applied = apply_queued_in_one_block(&state, &queue, &chain_id, 1);
+        let applied = apply_queued_in_one_block(&mut chain, &queue);
         assert_eq!(applied, 1);
+        let view = state.view();
+        assert_eq!(view.height(), 2);
+        let first_block = view
+            .latest_block()
+            .expect("funded canonical history read")
+            .expect("committed test block remains readable from Kura");
+        let first_block_hash = first_block.hash();
+        assert_eq!(first_block.header().height().get(), 2);
+        assert_eq!(
+            view.kura().get_block_height_by_hash(first_block_hash),
+            core::num::NonZeroUsize::new(2)
+        );
+        assert_eq!(
+            view.kura()
+                .get_block_heights_by_entrypoint_hash(first_entrypoint_hash)
+                .expect("transaction index is complete"),
+            [core::num::NonZeroUsize::new(2).expect("nonzero")]
+                .into_iter()
+                .collect()
+        );
+        drop(view);
+        let second_tx = TransactionBuilder::new(
+            network_id,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(
+            Level::INFO,
+            "second queued transaction fixture".to_owned(),
+        )])
+        .sign(keypair.private_key());
+        let second_entrypoint_hash = second_tx.hash_as_entrypoint();
+        queue
+            .push(
+                AcceptedTransaction::new_unchecked(Cow::Owned(second_tx)),
+                state.view(),
+            )
+            .expect("second queue push");
+        assert_eq!(apply_queued_in_one_block(&mut chain, &queue), 1);
+        let view = state.view();
+        assert_eq!(view.height(), 3);
+        let second_block = view
+            .latest_block()
+            .expect("funded canonical history read")
+            .expect("second committed test block remains readable from Kura");
+        assert_eq!(second_block.header().height().get(), 3);
+        assert_eq!(
+            second_block.header().prev_block_hash(),
+            Some(first_block_hash),
+            "the native test chain must preserve canonical parent linkage"
+        );
+        assert_eq!(
+            view.kura().get_block_height_by_hash(second_block.hash()),
+            core::num::NonZeroUsize::new(3)
+        );
+        assert_eq!(
+            view.kura()
+                .get_block_heights_by_entrypoint_hash(second_entrypoint_hash)
+                .expect("transaction index is complete"),
+            [core::num::NonZeroUsize::new(3).expect("nonzero")]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            view.kura()
+                .get_block_heights_by_entrypoint_hash(first_entrypoint_hash)
+                .expect("transaction index remains complete"),
+            [core::num::NonZeroUsize::new(2).expect("nonzero")]
+                .into_iter()
+                .collect(),
+            "storing the successor must preserve the first transaction index"
+        );
     }
+}
+
+#[cfg(test)]
+/// Test-only wire twin of the private core committee record.
+///
+/// The explicit frame identity keeps its Norito header identical to the record
+/// decoded by `State`; field order and types intentionally mirror that record.
+#[derive(norito::Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_torii::test_utils::AutoscaleLaneCommitteeFixtureV1",
+    frame = "iroha_core::state::AutoscaleLaneCommitteeV1"
+)]
+pub(crate) struct AutoscaleLaneCommitteeFixtureV1 {
+    version: u8,
+    validator_set_hash_version: u16,
+    validator_set_hash: HashOf<Vec<iroha_model_base::peer::PeerId>>,
+    validator_set: Vec<iroha_model_base::peer::PeerId>,
+    validator_pops: Vec<Vec<u8>>,
+    validator_count: u32,
+    min_quorum: u32,
+}
+
+#[cfg(test)]
+/// Attach a canonical, PoP-valid immutable committee to an autoscale fixture.
+pub(crate) fn pin_autoscale_lane_committee_for_test(
+    lane: &mut iroha_data_model::nexus::LaneConfig,
+    keypairs: &[KeyPair],
+) -> Vec<iroha_model_base::peer::PeerId> {
+    let mut members = keypairs
+        .iter()
+        .map(|keypair| {
+            let peer_id = iroha_model_base::peer::PeerId::new(keypair.public_key().clone());
+            let pop = iroha_crypto::bls_normal_pop_prove(keypair.private_key())
+                .expect("autoscale fixture committee PoP");
+            (peer_id, pop)
+        })
+        .collect::<Vec<_>>();
+    members.sort_by(|left, right| left.0.cmp(&right.0));
+    members.dedup_by(|left, right| left.0 == right.0);
+    assert_eq!(
+        members.len(),
+        keypairs.len(),
+        "autoscale fixture committee keys must be unique"
+    );
+    let (validator_set, validator_pops): (Vec<_>, Vec<_>) = members.into_iter().unzip();
+    let committee = AutoscaleLaneCommitteeFixtureV1 {
+        version: 1,
+        validator_set_hash_version: iroha_data_model::consensus::VALIDATOR_SET_HASH_VERSION_V1,
+        validator_set_hash: HashOf::new(&validator_set),
+        validator_count: u32::try_from(validator_set.len())
+            .expect("autoscale fixture committee length fits u32"),
+        min_quorum: u32::try_from(iroha_sumeragi::types::quorum(validator_set.len()))
+            .expect("autoscale fixture committee quorum fits u32"),
+        validator_set: validator_set.clone(),
+        validator_pops,
+    };
+    let encoded = norito::to_bytes(&committee).expect("encode autoscale fixture committee");
+    lane.metadata.insert(
+        iroha_data_model::nexus::AUTOSCALE_META_COMMITTEE.to_owned(),
+        hex::encode(encoded),
+    );
+    validator_set
+}
+
+/// Explicit root authority for routing-only fixtures; this never supplies native finality.
+#[cfg(test)]
+pub(crate) fn bind_fixture_root(
+    world: &mut iroha_core::state::World,
+    scope: iroha_data_model::block::consensus::SumeragiRootScope,
+) {
+    use iroha_data_model::parameter::{
+        Parameter,
+        custom::CustomParameter,
+        system::{
+            ConsensusFingerprint, ConsensusHandshakeMetadata, SumeragiConsensusMode,
+            consensus_metadata,
+        },
+    };
+    use std::num::NonZeroU64;
+    let mut context =
+        iroha_data_model::block::consensus::SumeragiGenesisContextParameters::recommended();
+    context.root_scope = scope;
+    let metadata = ConsensusHandshakeMetadata {
+        mode: SumeragiConsensusMode::Permissioned,
+        block_cadence_ms: NonZeroU64::new(1_000).unwrap(),
+        wire_protocol_version: u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION),
+        consensus_fingerprint: ConsensusFingerprint::new([0xC7; 32]),
+        sumeragi_context: context,
+    };
+    metadata.validate().unwrap();
+    let mut block = world.block();
+    block
+        .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+            consensus_metadata::handshake_meta_id(),
+            iroha_primitives::json::Json::new(metadata),
+        )))
+        .expect("install the routing fixture root authority");
+    block.commit();
+}
+
+/// Configure the original future-created autoscale lane for shared authority refusals.
+#[cfg(all(test, any(feature = "app_api", feature = "connect")))]
+pub(crate) fn configure_future_created_autoscale_route_for_test(
+    app: &mut crate::SharedAppState,
+) -> (iroha_model_base::topology::LaneId, DataSpaceId) {
+    use iroha_model_base::topology::LaneId;
+    use std::num::NonZeroU32;
+    let future_lane = LaneId::new(1);
+    let future_dataspace = DataSpaceId::UNIVERSAL;
+    let mut lane = iroha_data_model::nexus::LaneConfig {
+        id: future_lane,
+        dataspace_id: future_dataspace,
+        alias: "elastic-lane-1".to_owned(),
+        visibility: iroha_data_model::nexus::LaneVisibility::Public,
+        ..iroha_data_model::nexus::LaneConfig::default()
+    };
+    lane.metadata.insert(
+        iroha_data_model::nexus::AUTOSCALE_META_MANAGED.to_owned(),
+        "true".to_owned(),
+    );
+    lane.metadata.insert(
+        iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT.to_owned(),
+        "7".to_owned(),
+    );
+    assert!(
+        lane.is_autoscale_managed_elastic(),
+        "fixture must be a valid-looking autoscale elastic lane"
+    );
+    let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
+        NonZeroU32::new(2).expect("nonzero lane count"),
+        vec![iroha_data_model::nexus::LaneConfig::default(), lane],
+    )
+    .expect("future-created lane catalog");
+    let mut nexus = iroha_config::parameters::actual::Nexus {
+        lane_catalog,
+        ..iroha_config::parameters::actual::Nexus::default()
+    };
+    nexus.autoscale.enabled = true;
+    nexus.autoscale.min_lane_id = NonZeroU32::new(1).expect("nonzero min lanes");
+    nexus.autoscale.max_lane_id_exclusive = NonZeroU32::new(3).expect("nonzero max lanes");
+    nexus.lane_config =
+        iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
+    let app_state = Arc::get_mut(app).expect("unique app state");
+    let state = Arc::get_mut(&mut app_state.state).expect("unique state");
+    // This is an isolated malformed read model, never executed or restored authority.
+    state.install_synthetic_routing_snapshot_for_testing(nexus);
+    state.update_latest_block_header_cache_for_tests(BlockHeader::new(
+        NonZeroU64::new(1).expect("nonzero authority height"),
+        None,
+        None,
+        0,
+        0,
+    ));
+    assert!(
+        !state.is_lane_active_for_authority(future_lane),
+        "future-created autoscale fixture must be inactive before creation height"
+    );
+    (future_lane, future_dataspace)
+}
+
+/// Author the selected Ed25519/secp256k1 policy for initialized Torii fixtures.
+/// An already authored policy is preserved, including negative-test policies.
+/// Pristine-State readiness controls deliberately do not call this helper.
+#[cfg(test)]
+pub(crate) fn author_ready_fixture_crypto_policy(world: &mut iroha_core::state::World) {
+    use iroha_core::state::WorldReadOnly as _;
+    use iroha_crypto::Algorithm;
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+    if world
+        .view()
+        .parameters()
+        .custom()
+        .contains_key(&CryptoAdmissionPolicyV1::parameter_id())
+    {
+        return;
+    }
+    let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1])
+        .expect("explicit Torii fixture signing policy");
+    let mut block = world.block();
+    block
+        .set_parameter_for_testing(policy.into_parameter().expect("canonical fixture policy"))
+        .expect("initialize fixture policy projection");
+    block.commit();
 }

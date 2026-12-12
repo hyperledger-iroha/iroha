@@ -1,20 +1,22 @@
 //! Tests for user-defined function calls in Kotodama.
-
-use ivm::{IVM, KotodamaCompiler};
-
+use crate::common;
+use ivm::IVM;
+use kotodama_lang::compiler::Compiler as KotodamaCompiler;
 #[test]
 fn user_defined_call_returns_42() {
-    // Define two functions: `add` and `main` calling `add(20, 22)`.
+    // Repeated parameter types make the call named-only in V1.
     let src = r#"
-        fn add(a, b) -> int { return a + b; }
-        fn main() -> int { let z = add(20, 22); return z; }
+        seiyaku UserCalls {
+            fn add(int a, int b) -> int { return a + b; }
+            view fn main() authorize(anyone) -> int { let z = add(a: 20, b: 22); return z; }
+        }
     "#;
-    let compiler = KotodamaCompiler::new();
+    let compiler = KotodamaCompiler::new_c10();
     let program = compiler.compile_source(src).expect("compile kotodama");
-
     let mut vm = IVM::new(10_000);
     vm.load_program(&program).expect("load program");
+    common::select_kotodama_entrypoint(&mut vm, &program, "main");
     vm.run().expect("run VM");
-    // Entry function returns via r10
-    assert_eq!(vm.register(10), 42);
+    // Source `int` values return through typed pointer-ABI registers.
+    assert_eq!(common::decode_i64_return_word(&vm, 0), 42);
 }

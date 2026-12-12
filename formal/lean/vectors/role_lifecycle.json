@@ -1,0 +1,3160 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 1,
+     "permissions": [],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-empty-to-self",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanManageRoles",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 9,
+       "permissions": []
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 9
+      },
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 2,
+     "permissions": [
+      {
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "permission": "CanMintAssetWithDefinition",
+       "scope": [
+        10
+       ]
+      }
+     ],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-multiple-permissions-to-other",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanManageRoles",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 9,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        },
+        {
+         "permission": "CanMintAssetWithDefinition",
+         "scope": [
+          10
+         ]
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 9
+      },
+      {
+       "account": 2,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 0,
+     "permissions": [
+      {
+       "permission": "CanSetParameters",
+       "scope": []
+      }
+     ],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-role-manager-and-permission-through-membership",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanManageRoles",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 9,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 0,
+       "role": 9
+      },
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 0,
+     "permissions": [],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-domain-owner-without-management",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 3,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 1,
+     "permissions": [],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 3,
+     "permissions": [],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-unknown-grantee",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 0,
+     "permissions": [],
+     "role": 7
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-existing-role",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "already_exists"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 3,
+     "permissions": [],
+     "role": 7
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-duplicate-precedes-missing-grantee",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "already_exists"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 2,
+     "permissions": [
+      {
+       "permission": "CanManageSmartContractCode",
+       "scope": []
+      }
+     ],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-code-management-needs-grant-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 2,
+     "permissions": [
+      {
+       "permission": "CanManageSmartContractCode",
+       "scope": []
+      }
+     ],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-code-management-with-grant-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanGrantSmartContractCodeManagement",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanManageRoles",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 9,
+       "permissions": [
+        {
+         "permission": "CanManageSmartContractCode",
+         "scope": []
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 9
+      },
+      {
+       "account": 2,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanGrantSmartContractCodeManagement",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 2,
+     "permissions": [
+      {
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-genesis-only-permission",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 0,
+     "permissions": [
+      {
+       "permission": "CanMintAssetWithDefinition",
+       "scope": [
+        10
+       ]
+      }
+     ],
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-undelegable-definition",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 2,
+     "permissions": [],
+     "role": 90
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-reserved-name",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     90
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "register_role": {
+     "account": 2,
+     "permissions": [],
+     "role": 91
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.RegisterRole.exec",
+   "name": "role/register-reserved-descendant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     91
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.register"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 7
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-removes-all-memberships",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanManageRoles",
+         "scope": []
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 2,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 8
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-inherited-manager-removes-own-role",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 7
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 8
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-role-manager-without-membership",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 7
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-code-management-needs-grant-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 9,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageSmartContractCode",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-code-management-with-grant-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 1,
+       "permission": "CanSetParameters",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanManageRoles",
+       "scope": []
+      },
+      {
+       "account": 1,
+       "permission": "CanGrantSmartContractCodeManagement",
+       "scope": []
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 7,
+       "permissions": [
+        {
+         "permission": "CanSetParameters",
+         "scope": []
+        }
+       ]
+      },
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanManageRoles",
+         "scope": []
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 1,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 7
+      },
+      {
+       "account": 2,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "100"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanGrantSmartContractCodeManagement",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 9,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageSmartContractCode",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-missing-role",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8,
+     9
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 7
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-domain-owner-without-management",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  },
+  {
+   "authority": 3,
+   "block_time_ms": 10,
+   "call": {
+    "unregister_role": {
+     "role": 7
+    }
+   },
+   "model": "Iroha.Isi.Registry.Permissions.UnregisterRole.exec",
+   "name": "role/unregister-unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     10
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     7,
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     }
+    ],
+    "grants": [
+     {
+      "account": 1,
+      "permission": "CanSetParameters",
+      "scope": []
+     },
+     {
+      "account": 1,
+      "permission": "CanManageRoles",
+      "scope": []
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 7,
+      "members": [
+       1,
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetParameters",
+        "scope": []
+       }
+      ]
+     },
+     {
+      "id": 8,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanManageRoles",
+        "scope": []
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "Role",
+   "wire": "iroha.unregister"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

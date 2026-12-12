@@ -3,76 +3,62 @@
 //! This module provides a deterministic control-plane surface for
 //! `deploy`/`upgrade`/`rollback` workflows plus SCR host-admission snapshots.
 //! Requests must carry signed payloads so admission can verify manifest
-//! provenance before mutating authoritative control-plane state.
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    num::NonZeroU64,
-    path::PathBuf,
-    time::Duration,
-};
-
+//! provenance before returning canonical transaction-instruction drafts. Torii
+//! does not submit or confirm those drafts. Every top-level POST request schema
+//! is strict and excludes inline account authority/private-key fields; caller
+//! identity comes only from the verified HTTP signature or witness headers.
+use crate::{JsonBody, NoritoJson, NoritoQuery, SharedAppState};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use iroha_core::soracloud_runtime::{
-    HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS, HF_GENERATED_AGENT_LEASE_TICKS,
-    SoracloudApartmentAutonomyExecutionSummaryV1, SoracloudApartmentExecutionRequest,
-    SoracloudLocalReadKind, SoracloudPrivateInferenceExecutionAction,
-    SoracloudPrivateInferenceExecutionRequest, SoracloudPrivateInferenceExecutionResult,
-    SoracloudRuntimeHfSourcePlan, SoracloudRuntimeHfSourceStatus,
-    SoracloudUploadedModelEncryptionRecipient, build_soracloud_hf_generated_agent_manifest,
-    build_soracloud_hf_generated_service_bundle, soracloud_hf_generated_source_binding,
-};
+use iroha_core::soracloud_runtime::{SoracloudLocalReadKind, authoritative_soracloud_sequence};
 use iroha_core::state::{StateReadOnly, WorldReadOnly};
-use iroha_crypto::{Hash, HashOf, PublicKey, Signature};
+use iroha_crypto::{Algorithm, Hash, PublicKey, Signature};
+#[cfg(test)]
+use iroha_data_model::soracloud::SoraServiceExactCurrentRevisionPreconditionV1;
 use iroha_data_model::{
     Encode,
     account::AccountId,
     asset::AssetDefinitionId,
     isi::{self, InstructionBox},
-    name::Name,
-    prelude::ExposedPrivateKey,
     smart_contract::manifest::ManifestProvenance,
     soracloud::{
         AgentApartmentManifestV1, CIPHERTEXT_QUERY_PROOF_VERSION_V1,
         CIPHERTEXT_QUERY_RESPONSE_VERSION_V1, CiphertextInclusionProofV1,
         CiphertextQueryMetadataLevelV1, CiphertextQueryResponseV1, CiphertextQueryResultItemV1,
-        CiphertextQuerySpecV1, DecryptionAuthorityPolicyV1, DecryptionRequestV1,
-        FheExecutionPolicyV1, FheGovernanceBundleV1, FheJobSpecV1, FheParamSetV1,
-        SecretEnvelopeEncryptionV1, SecretEnvelopeV1, SoraAgentApartmentActionV1,
-        SoraAgentApartmentAuditEventV1, SoraAgentApartmentRecordV1, SoraAgentArtifactAllowRuleV1,
-        SoraAgentAutonomyRunRecordV1, SoraAgentMailboxMessageV1, SoraAgentRuntimeStatusV1,
-        SoraCertifiedResponsePolicyV1, SoraConfigExportV1, SoraContainerRuntimeV1,
-        SoraDecryptionRequestRecordV1, SoraDeploymentBundleV1, SoraHfBackendFamilyV1,
-        SoraHfModelFormatV1, SoraHfPlacementRecordV1, SoraHfResourceProfileV1,
-        SoraHfSharedLeaseActionV1, SoraHfSharedLeaseAuditEventV1, SoraHfSharedLeaseMemberStatusV1,
-        SoraHfSharedLeaseMemberV1, SoraHfSharedLeasePoolV1, SoraHfSharedLeaseStatusV1,
-        SoraHfSourceRecordV1, SoraHfSourceStatusV1, SoraLeaseVolumeBindingV1,
-        SoraModelArtifactActionV1, SoraModelArtifactAuditEventV1, SoraModelArtifactRecordV1,
-        SoraModelHostCapabilityRecordV1, SoraModelPrivacyModeV1, SoraModelProvenanceKindV1,
-        SoraModelRegistryV1, SoraModelWeightActionV1, SoraModelWeightAuditEventV1,
-        SoraModelWeightVersionRecordV1, SoraNetworkPolicyV1, SoraPrivateCompileProfileV1,
-        SoraPrivateInferenceCheckpointV1, SoraPrivateInferenceSessionStatusV1,
-        SoraPrivateInferenceSessionV1, SoraRolloutStageV1, SoraRuntimeReceiptV1,
-        SoraServiceAuditEventV1, SoraServiceConfigEntryV1, SoraServiceDeploymentStateV1,
-        SoraServiceExecutionPlaneV1, SoraServiceHandlerClassV1, SoraServiceLeaseStatusV1,
-        SoraServiceLifecycleActionV1, SoraServiceRolloutStateV1, SoraServiceSecretEntryV1,
-        SoraStateBindingV1, SoraStateEncryptionV1, SoraStateMutabilityV1,
-        SoraStateMutationOperationV1, SoraTlsModeV1, SoraTrainingJobActionV1,
-        SoraTrainingJobAuditEventV1, SoraTrainingJobRecordV1, SoraTrainingJobStatusV1,
-        SoraUploadedModelBindingV1, SoraUploadedModelBundleV1, SoraUploadedModelChunkV1,
-        SoraUploadedModelEncryptionRecipientV1, encode_agent_artifact_allow_provenance_payload,
-        encode_agent_autonomy_run_provenance_payload, encode_agent_deploy_provenance_payload,
+        CiphertextQuerySpecV1, DecryptionAuthorityPolicyV1, DecryptionRequestV1, FheJobSpecV1,
+        SORA_AGENT_WALLET_REQUEST_ID_MAX_BYTES_V1, SecretEnvelopeEncryptionV1, SecretEnvelopeV1,
+        SoraAgentApartmentActionV1, SoraAgentApartmentAuditEventV1, SoraAgentApartmentRecordV1,
+        SoraAgentArtifactAllowRuleV1, SoraAgentAutonomyRunRecordV1, SoraAgentMailboxMessageV1,
+        SoraAgentRuntimeStatusV1, SoraAppInfraAuditEventV1, SoraAppInfraManifestV1,
+        SoraAppInfraMutationPreconditionV1, SoraAppInfraStateV1, SoraCertifiedResponsePolicyV1,
+        SoraConfigExportV1, SoraContainerRuntimeV1, SoraDeploymentBundleV1,
+        SoraHfSharedLeaseAuditEventV1, SoraHfSharedLeaseMemberV1, SoraHfSharedLeasePoolV1,
+        SoraHfSourceRecordV1, SoraInrouHostCapabilityRecordV1, SoraLeaseVolumeBindingV1,
+        SoraModelArtifactRecordV1, SoraModelProvenanceKindV1, SoraModelRegistryV1,
+        SoraModelWeightVersionRecordV1, SoraNetworkPolicyV1, SoraRolloutStageV1,
+        SoraRuntimeDeterministicValidatorHostV1, SoraRuntimeReceiptV1, SoraServiceAuditEventV1,
+        SoraServiceConfigEntryV1, SoraServiceConfigMutationV1, SoraServiceDeploymentStateV1,
+        SoraServiceExecutionPlaneV1, SoraServiceHandlerClassV1,
+        SoraServiceLeaseReportingEpochRolloverV1, SoraServiceLeaseStateV1,
+        SoraServiceLeaseStatusV1, SoraServiceLeaseUsageAuditV1, SoraServiceLifecycleActionV1,
+        SoraServiceMutationPreconditionV1, SoraServiceRolloutStateV1, SoraServiceSecretEntryV1,
+        SoraServiceSecretMutationV1, SoraStateBindingV1, SoraStateEncryptionV1,
+        SoraStateMutabilityV1, SoraStateMutationOperationV1, SoraTlsModeV1,
+        SoraTrainingJobRecordV1, SoraTrainingJobStatusV1, SoraUploadedModelBundleV1,
+        SoracloudFheBootstrapKeyProofV1, SoracloudFheFullBootstrapExecutionProofV1,
+        SoracloudFheInputAdmissionProofV1, SoracloudFhePolicyReferenceV1,
+        SoracloudFhePublicKeyProofV1, SoracloudMutationDraftResponse, SoracloudTxInstruction,
+        derive_hf_shared_lease_pool_id_v1, derive_hf_source_id_v1,
+        encode_agent_artifact_allow_provenance_payload, encode_agent_deploy_provenance_payload,
         encode_agent_lease_renew_provenance_payload, encode_agent_message_ack_provenance_payload,
         encode_agent_message_send_provenance_payload,
         encode_agent_policy_revoke_provenance_payload, encode_agent_restart_provenance_payload,
         encode_agent_wallet_approve_provenance_payload,
-        encode_agent_wallet_spend_provenance_payload, encode_bundle_provenance_payload,
+        encode_agent_wallet_spend_provenance_payload, encode_app_infra_provenance_payload,
         encode_ciphertext_query_provenance_payload, encode_decryption_request_provenance_payload,
         encode_delete_service_config_provenance_payload,
         encode_delete_service_secret_provenance_payload, encode_fhe_job_run_provenance_payload,
@@ -80,80 +66,63 @@ use iroha_data_model::{
         encode_hf_shared_lease_leave_provenance_payload,
         encode_hf_shared_lease_renew_provenance_payload,
         encode_model_artifact_register_provenance_payload,
-        encode_model_host_advertise_provenance_payload,
-        encode_model_host_heartbeat_provenance_payload,
-        encode_model_host_withdraw_provenance_payload,
         encode_model_weight_promote_provenance_payload,
         encode_model_weight_register_provenance_payload,
-        encode_model_weight_rollback_provenance_payload,
-        encode_private_compile_profile_provenance_payload,
-        encode_private_inference_output_release_provenance_payload,
-        encode_private_inference_start_provenance_payload, encode_rollback_provenance_payload,
+        encode_model_weight_rollback_provenance_payload, encode_rollback_provenance_payload,
         encode_rollout_provenance_payload, encode_set_service_config_provenance_payload,
         encode_set_service_secret_provenance_payload, encode_state_mutation_provenance_payload,
         encode_training_job_checkpoint_provenance_payload,
         encode_training_job_retry_provenance_payload, encode_training_job_start_provenance_payload,
-        encode_uploaded_model_allow_provenance_payload,
         encode_uploaded_model_bundle_register_provenance_payload,
-        encode_uploaded_model_chunk_append_provenance_payload,
-        encode_uploaded_model_finalize_provenance_payload,
+        encode_uploaded_model_finalize_provenance_payload, is_canonical_agent_wallet_request_id_v1,
+        is_canonical_hf_commit_oid_v1, is_canonical_hf_repo_id_v1,
     },
-    sorafs::pin_registry::StorageClass,
+    sorafs::pin_registry::{
+        ManifestDigest, ManifestRootCid, PinManifestRecord, PinStatus, StorageClass,
+    },
 };
-use iroha_primitives::json::Json;
+use iroha_model_base::name::Name;
+use iroha_primitives::{
+    json::Json,
+    numeric::{NumericOperationError, Quantity},
+};
 use mv::storage::StorageReadOnly;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
-#[cfg(test)]
-use tokio::sync::RwLock;
-
-use crate::{JsonBody, NoritoJson, NoritoQuery, SharedAppState};
-
+use sorafs_car::{CarBuildPlan, CarWriter, FileEntry};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
+mod bounded_public_response;
 const CONTROL_PLANE_SCHEMA_VERSION: u16 = 1;
 const PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME: &str = "soracloud/public_service_discovery";
 const PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1: u16 = 1;
+pub const PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT: &str = "index.json";
 const DEFAULT_AUDIT_LIMIT: usize = 20;
 const MAX_AUDIT_LIMIT: usize = 500;
-const AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS: u64 = 1_000;
-const AGENT_WALLET_DAY_TICKS: u64 = 10_000;
-const AGENT_MAILBOX_MAX_PAYLOAD_BYTES: usize = 8 * 1024;
-const AGENT_AUTONOMY_MAX_HASH_BYTES: usize = 256;
-const AGENT_AUTONOMY_MAX_LABEL_BYTES: usize = 128;
 const AGENT_AUTONOMY_RECENT_RUN_LIMIT: usize = 20;
 const CIPHERTEXT_QUERY_PROOF_SCHEME_V1: &str = "soracloud.audit_anchor.v1";
 const HEALTH_COMPLIANCE_REPORT_VERSION_V1: u16 = 1;
 const DEFAULT_HEALTH_COMPLIANCE_LIMIT: usize = 50;
 const MAX_HEALTH_COMPLIANCE_LIMIT: usize = 500;
 const TRAINING_JOB_STATUS_SCHEMA_VERSION_V1: u16 = 1;
-const TRAINING_MAX_RETRIES: u8 = 16;
-const TRAINING_MAX_WORKER_GROUP_SIZE: u16 = 1024;
-const TRAINING_MAX_REASON_BYTES: usize = 512;
-pub(crate) const VERIFIED_ACCOUNT_HEADER: &str = "x-iroha-internal-soracloud-account";
-pub(crate) const VERIFIED_SIGNER_HEADER: &str = "x-iroha-internal-soracloud-signer";
-pub(crate) const VERIFIED_SIGNERS_HEADER: &str = "x-iroha-internal-soracloud-signers";
-
-pub(crate) fn requires_signed_mutation_request(method: &axum::http::Method, path: &str) -> bool {
-    method == axum::http::Method::POST && path.starts_with("/v1/soracloud/")
-}
+pub const VERIFIED_ACCOUNT_HEADER: &str = "x-iroha-internal-soracloud-account";
+pub const VERIFIED_SIGNER_HEADER: &str = "x-iroha-internal-soracloud-signer";
+pub const VERIFIED_SIGNERS_HEADER: &str = "x-iroha-internal-soracloud-signers";
 const TRAINING_MAX_IDENTIFIER_BYTES: usize = 128;
 const MODEL_WEIGHT_STATUS_SCHEMA_VERSION_V1: u16 = 1;
-const MODEL_WEIGHT_MAX_DATASET_REF_BYTES: usize = 512;
-const MODEL_WEIGHT_MAX_REASON_BYTES: usize = 512;
 const MODEL_ARTIFACT_STATUS_SCHEMA_VERSION_V1: u16 = 1;
 const UPLOADED_MODEL_STATUS_SCHEMA_VERSION_V1: u16 = 1;
-const PRIVATE_INFERENCE_STATUS_SCHEMA_VERSION_V1: u16 = 1;
 const HF_SHARED_LEASE_STATUS_SCHEMA_VERSION_V1: u16 = 1;
-const HF_REPO_ID_MAX_BYTES: usize = 256;
-const HF_REVISION_MAX_BYTES: usize = 160;
-const HF_MODEL_NAME_MAX_BYTES: usize = 128;
-const HF_DEFAULT_RESOLVED_REVISION: &str = "main";
 const SCR_HOST_MAX_CPU_MILLIS: u32 = 64_000;
 const SCR_HOST_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024 * 1024;
 const SCR_HOST_MAX_EPHEMERAL_STORAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
-const SCR_HOST_MAX_OPEN_FILES: u32 = 131_072;
+const SCR_HOST_MAX_OPEN_FILES_PER_PROCESS: u32 = 131_072;
 const SCR_HOST_MAX_TASKS: u16 = 16_384;
 const SCR_HOST_MAX_START_GRACE_SECS: u32 = 600;
 const SCR_HOST_MAX_STOP_GRACE_SECS: u32 = 600;
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SoracloudAction")]
 #[derive(
     Clone,
     Copy,
@@ -166,7 +135,8 @@ const SCR_HOST_MAX_STOP_GRACE_SECS: u32 = 600;
     NoritoSerialize,
 )]
 #[norito(tag = "action", content = "value")]
-pub(crate) enum SoracloudAction {
+#[norito(deny_unknown_fields)]
+pub enum SoracloudAction {
     Deploy,
     Upgrade,
     Rollback,
@@ -174,37 +144,17 @@ pub(crate) enum SoracloudAction {
     SecretMutation,
     StateMutation,
     FheJobRun,
+    FhePolicyRegister,
+    FhePolicyRotate,
+    FhePolicyRevoke,
     DecryptionRequest,
     CiphertextQuery,
     Rollout,
+    LeaseUsage,
+    LeaseReportingEpochRollover,
 }
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum AgentApartmentAction {
-    Deploy,
-    LeaseRenew,
-    Restart,
-    WalletSpendRequested,
-    WalletSpendApproved,
-    PolicyRevoked,
-    MessageEnqueued,
-    MessageAcknowledged,
-    ArtifactAllowed,
-    AutonomyRunApproved,
-    AutonomyRunExecuted,
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentRuntimeStatus")]
 #[derive(
     Clone,
     Copy,
@@ -217,29 +167,13 @@ pub(crate) enum AgentApartmentAction {
     NoritoSerialize,
 )]
 #[norito(tag = "status", content = "value")]
-pub(crate) enum AgentRuntimeStatus {
+#[norito(deny_unknown_fields)]
+pub enum AgentRuntimeStatus {
     Running,
     LeaseExpired,
 }
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum TrainingJobAction {
-    Start,
-    Checkpoint,
-    Retry,
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::TrainingJobStatus")]
 #[derive(
     Clone,
     Copy,
@@ -252,136 +186,78 @@ pub(crate) enum TrainingJobAction {
     NoritoSerialize,
 )]
 #[norito(tag = "status", content = "value")]
-pub(crate) enum TrainingJobStatus {
+#[norito(deny_unknown_fields)]
+pub enum TrainingJobStatus {
     Running,
     Completed,
     RetryPending,
     Exhausted,
 }
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum ModelWeightAction {
-    Register,
-    Promote,
-    Rollback,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum ModelArtifactAction {
-    Register,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum UploadedModelAction {
-    Init,
-    Chunk,
-    Finalize,
-    Compile,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum UploadedModelBindingAction {
-    Allow,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum PrivateInferenceAction {
-    Start,
-    OutputRelease,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MutationMode {
     Deploy,
     Upgrade,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedBundleRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedBundleRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedBundleRequest {
     pub bundle: SoraDeploymentBundleV1,
-    #[norito(default)]
     pub initial_service_configs: BTreeMap<String, Json>,
-    #[norito(default)]
     pub initial_service_secrets: BTreeMap<String, SecretEnvelopeV1>,
+    pub precondition: SoraServiceMutationPreconditionV1,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAppInfraRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct RollbackPayload {
+#[norito(deny_unknown_fields)]
+pub struct SignedAppInfraRequest {
+    pub deploy_services: Vec<SignedBundleRequest>,
+    pub upgrade_services: Vec<SignedBundleRequest>,
+    pub manifest: SoraAppInfraManifestV1,
+    pub precondition: SoraAppInfraMutationPreconditionV1,
+    pub provenance: ManifestProvenance,
+}
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AppInfraStatusQuery")]
+#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct AppInfraStatusQuery {
+    #[norito(default)]
+    pub app_name: Option<String>,
+    #[norito(default)]
+    pub audit_limit: Option<usize>,
+}
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AppInfraStatusResponse")]
+#[derive(Clone, Debug, JsonSerialize, NoritoSerialize)]
+pub struct AppInfraStatusResponse {
+    pub schema_version: u16,
+    pub app_count: u32,
+    pub audit_event_count: u32,
+    pub apps: Vec<SoraAppInfraStateV1>,
+    pub recent_audit_events: Vec<SoraAppInfraAuditEventV1>,
+}
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::RollbackPayload")]
+#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct RollbackPayload {
     pub service_name: String,
-    #[norito(default)]
-    pub target_version: Option<String>,
+    pub target_version: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedRollbackRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedRollbackRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedRollbackRequest {
     pub payload: RollbackPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::StateMutationOperation")]
 #[derive(
     Clone,
     Copy,
@@ -394,99 +270,105 @@ pub(crate) struct SignedRollbackRequest {
     NoritoSerialize,
 )]
 #[norito(tag = "operation", content = "value")]
-pub(crate) enum StateMutationOperation {
+#[norito(deny_unknown_fields)]
+pub enum StateMutationOperation {
     Upsert,
     Delete,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::StateMutationRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct StateMutationRequest {
+#[norito(deny_unknown_fields)]
+pub struct StateMutationRequest {
     pub service_name: String,
     pub binding_name: String,
     pub key: String,
     pub operation: StateMutationOperation,
-    #[norito(default)]
+    #[norito(required)]
     pub value_size_bytes: Option<u64>,
+    #[norito(required)]
+    pub value_payload_hex: Option<String>,
     pub encryption: SoraStateEncryptionV1,
     pub governance_tx_hash: Hash,
+    #[norito(required)]
+    pub fhe_input_admission_proof: Option<SoracloudFheInputAdmissionProofV1>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedStateMutationRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedStateMutationRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedStateMutationRequest {
     pub payload: StateMutationRequest,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ServiceConfigSetRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ServiceConfigSetRequest {
+#[norito(deny_unknown_fields)]
+pub struct ServiceConfigSetRequest {
     pub service_name: String,
     pub config_name: String,
     pub value_json: Json,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedServiceConfigSetRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedServiceConfigSetRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedServiceConfigSetRequest {
     pub payload: ServiceConfigSetRequest,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ServiceConfigDeleteRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ServiceConfigDeleteRequest {
+#[norito(deny_unknown_fields)]
+pub struct ServiceConfigDeleteRequest {
     pub service_name: String,
     pub config_name: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedServiceConfigDeleteRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedServiceConfigDeleteRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedServiceConfigDeleteRequest {
     pub payload: ServiceConfigDeleteRequest,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ServiceSecretSetRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ServiceSecretSetRequest {
+#[norito(deny_unknown_fields)]
+pub struct ServiceSecretSetRequest {
     pub service_name: String,
     pub secret_name: String,
     pub secret: SecretEnvelopeV1,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedServiceSecretSetRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedServiceSecretSetRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedServiceSecretSetRequest {
     pub payload: ServiceSecretSetRequest,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ServiceSecretDeleteRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ServiceSecretDeleteRequest {
+#[norito(deny_unknown_fields)]
+pub struct ServiceSecretDeleteRequest {
     pub service_name: String,
     pub secret_name: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedServiceSecretDeleteRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedServiceSecretDeleteRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedServiceSecretDeleteRequest {
     pub payload: ServiceSecretDeleteRequest,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::RolloutStage")]
 #[derive(
     Clone,
     Copy,
@@ -499,362 +381,281 @@ pub(crate) struct SignedServiceSecretDeleteRequest {
     NoritoSerialize,
 )]
 #[norito(tag = "stage", content = "value")]
-pub(crate) enum RolloutStage {
+#[norito(deny_unknown_fields)]
+pub enum RolloutStage {
     Canary,
     Promoted,
     RolledBack,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::RolloutAdvancePayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct RolloutAdvancePayload {
+#[norito(deny_unknown_fields)]
+pub struct RolloutAdvancePayload {
     pub service_name: String,
     pub rollout_handle: String,
     pub healthy: bool,
-    #[norito(default)]
+    #[norito(required)]
     pub promote_to_percent: Option<u8>,
     pub governance_tx_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedRolloutAdvanceRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedRolloutAdvanceRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedRolloutAdvanceRequest {
     pub payload: RolloutAdvancePayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentDeployPayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentDeployPayload")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct AgentDeployPayload {
     pub manifest: AgentApartmentManifestV1,
-    pub lease_ticks: u64,
-    #[norito(default)]
-    pub autonomy_budget_units: Option<u64>,
+    pub lease_blocks: u64,
+    pub autonomy_budget_units: u64,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentDeployRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentDeployRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentDeployRequest {
     pub payload: AgentDeployPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentLeaseRenewPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentLeaseRenewPayload {
+#[norito(deny_unknown_fields)]
+pub struct AgentLeaseRenewPayload {
     pub apartment_name: String,
-    pub lease_ticks: u64,
+    pub lease_blocks: u64,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentLeaseRenewRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentLeaseRenewRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentLeaseRenewRequest {
     pub payload: AgentLeaseRenewPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct HfDeployPayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::HfSharedLeaseJoinPayload")]
+#[derive(Clone, Debug, JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct HfSharedLeaseJoinPayload {
     pub repo_id: String,
-    #[norito(default)]
-    pub revision: Option<String>,
-    pub model_name: String,
+    pub revision: String,
     pub service_name: String,
-    #[norito(default)]
+    #[norito(required)]
     pub apartment_name: Option<String>,
     pub storage_class: StorageClass,
     pub lease_term_ms: u64,
     pub lease_asset_definition_id: AssetDefinitionId,
-    pub base_fee_nanos: u128,
+    pub base_fee: Quantity,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedHfDeployRequest {
-    pub payload: HfDeployPayload,
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedHfSharedLeaseJoinRequest")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct SignedHfSharedLeaseJoinRequest {
+    pub payload: HfSharedLeaseJoinPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub generated_service_provenance: Option<ManifestProvenance>,
-    #[norito(default)]
-    pub generated_apartment_provenance: Option<ManifestProvenance>,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct HfLeaseLeavePayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::HfLeaseLeavePayload")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct HfLeaseLeavePayload {
     pub repo_id: String,
-    #[norito(default)]
-    pub revision: Option<String>,
+    pub revision: String,
     pub storage_class: StorageClass,
     pub lease_term_ms: u64,
-    #[norito(default)]
+    #[norito(required)]
     pub service_name: Option<String>,
-    #[norito(default)]
+    #[norito(required)]
     pub apartment_name: Option<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedHfLeaseLeaveRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedHfLeaseLeaveRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedHfLeaseLeaveRequest {
     pub payload: HfLeaseLeavePayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct HfLeaseRenewPayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::HfLeaseRenewPayload")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct HfLeaseRenewPayload {
     pub repo_id: String,
-    #[norito(default)]
-    pub revision: Option<String>,
-    pub model_name: String,
+    pub revision: String,
     pub service_name: String,
-    #[norito(default)]
+    #[norito(required)]
     pub apartment_name: Option<String>,
     pub storage_class: StorageClass,
     pub lease_term_ms: u64,
     pub lease_asset_definition_id: AssetDefinitionId,
-    pub base_fee_nanos: u128,
+    pub base_fee: Quantity,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedHfLeaseRenewRequest {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedHfLeaseRenewRequest")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct SignedHfLeaseRenewRequest {
     pub payload: HfLeaseRenewPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub generated_service_provenance: Option<ManifestProvenance>,
-    #[norito(default)]
-    pub generated_apartment_provenance: Option<ManifestProvenance>,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentRestartPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelHostAdvertisePayload {
-    pub capability: SoraModelHostCapabilityRecordV1,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelHostAdvertiseRequest {
-    pub payload: ModelHostAdvertisePayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelHostHeartbeatPayload {
-    pub validator_account_id: AccountId,
-    pub heartbeat_expires_at_ms: u64,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelHostHeartbeatRequest {
-    pub payload: ModelHostHeartbeatPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelHostWithdrawPayload {
-    pub validator_account_id: AccountId,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelHostWithdrawRequest {
-    pub payload: ModelHostWithdrawPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentRestartPayload {
+#[norito(deny_unknown_fields)]
+pub struct AgentRestartPayload {
     pub apartment_name: String,
     pub reason: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentRestartRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentRestartRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentRestartRequest {
     pub payload: AgentRestartPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentPolicyRevokePayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentPolicyRevokePayload")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct AgentPolicyRevokePayload {
     pub apartment_name: String,
     pub capability: String,
-    #[norito(default)]
+    #[norito(required)]
     pub reason: Option<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentPolicyRevokeRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentPolicyRevokeRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentPolicyRevokeRequest {
     pub payload: AgentPolicyRevokePayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentWalletSpendPayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentWalletSpendPayload")]
+#[derive(Clone, Debug, JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct AgentWalletSpendPayload {
     pub apartment_name: String,
+    pub request_id: String,
     pub asset_definition: String,
-    pub amount_nanos: u64,
+    pub amount: Quantity,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentWalletSpendRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentWalletSpendRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentWalletSpendRequest {
     pub payload: AgentWalletSpendPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentWalletApprovePayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentWalletApprovePayload {
+#[norito(deny_unknown_fields)]
+pub struct AgentWalletApprovePayload {
     pub apartment_name: String,
     pub request_id: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentWalletApproveRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentWalletApproveRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentWalletApproveRequest {
     pub payload: AgentWalletApprovePayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentMessageSendPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentMessageSendPayload {
+#[norito(deny_unknown_fields)]
+pub struct AgentMessageSendPayload {
     pub from_apartment: String,
     pub to_apartment: String,
     pub channel: String,
     pub payload: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentMessageSendRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentMessageSendRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentMessageSendRequest {
     pub payload: AgentMessageSendPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentMessageAckPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentMessageAckPayload {
+#[norito(deny_unknown_fields)]
+pub struct AgentMessageAckPayload {
     pub apartment_name: String,
     pub message_id: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentMessageAckRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentMessageAckRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentMessageAckRequest {
     pub payload: AgentMessageAckPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentArtifactAllowPayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentArtifactAllowPayload")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct AgentArtifactAllowPayload {
     pub apartment_name: String,
     pub artifact_hash: String,
-    #[norito(default)]
+    #[norito(required)]
     pub provenance_hash: Option<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedAgentArtifactAllowRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentArtifactAllowRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedAgentArtifactAllowRequest {
     pub payload: AgentArtifactAllowPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::FheJobRunPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentAutonomyRunPayload {
-    pub apartment_name: String,
-    pub artifact_hash: String,
-    #[norito(default)]
-    pub provenance_hash: Option<String>,
-    pub budget_units: u64,
-    pub run_label: String,
-    #[norito(default)]
-    pub workflow_input_json: Option<String>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedAgentAutonomyRunRequest {
-    pub payload: AgentAutonomyRunPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentAutonomyFinalizeRequest {
-    pub apartment_name: String,
-    pub run_id: String,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct FheJobRunPayload {
+#[norito(deny_unknown_fields)]
+pub struct FheJobRunPayload {
     pub service_name: String,
     pub binding_name: String,
     pub job: FheJobSpecV1,
-    pub policy: FheExecutionPolicyV1,
-    pub param_set: FheParamSetV1,
-    pub governance_tx_hash: Hash,
+    pub policy_reference: SoracloudFhePolicyReferenceV1,
+    #[norito(required)]
+    pub public_key_proof: Option<SoracloudFhePublicKeyProofV1>,
+    #[norito(required)]
+    pub bootstrap_key_zero_refresh_proof: Option<SoracloudFheBootstrapKeyProofV1>,
+    pub full_bootstrap_execution_proofs: Vec<SoracloudFheFullBootstrapExecutionProofV1>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedFheJobRunRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedFheJobRunRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedFheJobRunRequest {
     pub payload: FheJobRunPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::TrainingJobStartPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct TrainingJobStartPayload {
+#[norito(deny_unknown_fields)]
+pub struct TrainingJobStartPayload {
     pub service_name: String,
     pub model_name: String,
     pub job_id: String,
@@ -866,60 +667,60 @@ pub(crate) struct TrainingJobStartPayload {
     pub compute_budget_units: u64,
     pub storage_budget_bytes: u64,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedTrainingJobStartRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedTrainingJobStartRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedTrainingJobStartRequest {
     pub payload: TrainingJobStartPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::TrainingJobCheckpointPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct TrainingJobCheckpointPayload {
+#[norito(deny_unknown_fields)]
+pub struct TrainingJobCheckpointPayload {
     pub service_name: String,
     pub job_id: String,
     pub completed_step: u32,
     pub checkpoint_size_bytes: u64,
     pub metrics_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedTrainingJobCheckpointRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedTrainingJobCheckpointRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedTrainingJobCheckpointRequest {
     pub payload: TrainingJobCheckpointPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::TrainingJobRetryPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct TrainingJobRetryPayload {
+#[norito(deny_unknown_fields)]
+pub struct TrainingJobRetryPayload {
     pub service_name: String,
     pub job_id: String,
     pub reason: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedTrainingJobRetryRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedTrainingJobRetryRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedTrainingJobRetryRequest {
     pub payload: TrainingJobRetryPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelWeightRegisterPayload {
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ModelWeightRegisterPayload")]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightRegisterPayload {
     pub service_name: String,
     pub model_name: String,
     pub weight_version: String,
     pub training_job_id: String,
-    #[norito(default)]
+    #[norito(required)]
     pub parent_version: Option<String>,
     pub weight_artifact_hash: Hash,
     pub dataset_ref: String,
@@ -927,56 +728,56 @@ pub(crate) struct ModelWeightRegisterPayload {
     pub reproducibility_hash: Hash,
     pub provenance_attestation_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedModelWeightRegisterRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelWeightRegisterRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedModelWeightRegisterRequest {
     pub payload: ModelWeightRegisterPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ModelWeightPromotePayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelWeightPromotePayload {
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightPromotePayload {
     pub service_name: String,
     pub model_name: String,
     pub weight_version: String,
     pub gate_approved: bool,
     pub gate_report_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedModelWeightPromoteRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelWeightPromoteRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedModelWeightPromoteRequest {
     pub payload: ModelWeightPromotePayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ModelWeightRollbackPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelWeightRollbackPayload {
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightRollbackPayload {
     pub service_name: String,
     pub model_name: String,
     pub target_version: String,
     pub reason: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedModelWeightRollbackRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelWeightRollbackRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedModelWeightRollbackRequest {
     pub payload: ModelWeightRollbackPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ModelArtifactRegisterPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ModelArtifactRegisterPayload {
+#[norito(deny_unknown_fields)]
+pub struct ModelArtifactRegisterPayload {
     pub service_name: String,
     pub model_name: String,
     pub training_job_id: String,
@@ -986,287 +787,82 @@ pub(crate) struct ModelArtifactRegisterPayload {
     pub reproducibility_hash: Hash,
     pub provenance_attestation_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedModelArtifactRegisterRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedModelArtifactRegisterRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedModelArtifactRegisterRequest {
     pub payload: ModelArtifactRegisterPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::UploadedModelRegisterPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct UploadedModelBundleInitPayload {
+#[norito(deny_unknown_fields)]
+pub struct UploadedModelRegisterPayload {
     pub bundle: SoraUploadedModelBundleV1,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedUploadedModelBundleInitRequest {
-    pub payload: UploadedModelBundleInitPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct UploadedModelChunkPayload {
-    pub chunk: SoraUploadedModelChunkV1,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedUploadedModelChunkRequest {
-    pub payload: UploadedModelChunkPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct UploadedModelFinalizePayload {
-    pub service_name: String,
     pub model_name: String,
-    pub model_id: String,
     pub artifact_id: String,
-    pub weight_version: String,
-    pub bundle_root: Hash,
-    pub privacy_mode: SoraModelPrivacyModeV1,
     pub weight_artifact_hash: Hash,
     pub dataset_ref: String,
     pub training_config_hash: Hash,
     pub reproducibility_hash: Hash,
     pub provenance_attestation_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedUploadedModelRegisterRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedUploadedModelFinalizeRequest {
-    pub payload: UploadedModelFinalizePayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
+#[norito(deny_unknown_fields)]
+pub struct SignedUploadedModelRegisterRequest {
+    pub payload: UploadedModelRegisterPayload,
+    pub bundle_provenance: ManifestProvenance,
+    pub finalize_provenance: ManifestProvenance,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::DecryptionRequestPayload")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct PrivateCompilePayload {
-    pub service_name: String,
-    pub model_id: String,
-    pub weight_version: String,
-    pub bundle_root: Hash,
-    pub compile_profile: SoraPrivateCompileProfileV1,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedPrivateCompileRequest {
-    pub payload: PrivateCompilePayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct UploadedModelAllowPayload {
-    pub apartment_name: String,
-    pub service_name: String,
-    pub model_name: String,
-    pub model_id: String,
-    pub artifact_id: String,
-    pub weight_version: String,
-    pub bundle_root: Hash,
-    pub compile_profile_hash: Hash,
-    pub privacy_mode: SoraModelPrivacyModeV1,
-    pub require_model_inference: bool,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedUploadedModelAllowRequest {
-    pub payload: UploadedModelAllowPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct PrivateInferenceRunPayload {
-    pub session: SoraPrivateInferenceSessionV1,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedPrivateInferenceRunRequest {
-    pub payload: PrivateInferenceRunPayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct PrivateInferenceOutputReleasePayload {
-    pub session_id: String,
-    pub decrypt_request_id: String,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedPrivateInferenceOutputReleaseRequest {
-    pub payload: PrivateInferenceOutputReleasePayload,
-    pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct PrivateInferenceFinalizeRequest {
-    pub session_id: String,
-}
-
-#[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct DecryptionRequestPayload {
+#[norito(deny_unknown_fields)]
+pub struct DecryptionRequestPayload {
     pub service_name: String,
     pub policy: DecryptionAuthorityPolicyV1,
     pub request: DecryptionRequestV1,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedDecryptionRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedDecryptionRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedDecryptionRequest {
     pub payload: DecryptionRequestPayload,
     pub provenance: ManifestProvenance,
-    #[norito(default)]
-    pub authority: Option<AccountId>,
-    #[norito(default)]
-    pub private_key: Option<ExposedPrivateKey>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::SignedCiphertextQueryRequest")]
 #[derive(Clone, Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct SignedCiphertextQueryRequest {
+#[norito(deny_unknown_fields)]
+pub struct SignedCiphertextQueryRequest {
     pub query: CiphertextQuerySpecV1,
     pub provenance: ManifestProvenance,
 }
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct RolloutResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    pub rollout_handle: String,
-    pub stage: RolloutStage,
-    pub current_version: String,
-    pub traffic_percent: u8,
-    pub health_failures: u32,
-    pub max_health_failures: u32,
-    pub sequence: u64,
-    pub governance_tx_hash: Hash,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct StateMutationResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    pub binding_name: String,
-    pub key: String,
-    pub operation: StateMutationOperation,
-    pub sequence: u64,
-    pub governance_tx_hash: Hash,
-    pub current_version: String,
-    pub binding_total_bytes: u64,
-    pub binding_key_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    JsonSerialize,
-    JsonDeserialize,
-    NoritoDeserialize,
-    NoritoSerialize,
-)]
-#[norito(tag = "operation", content = "value")]
-pub(crate) enum ServiceMaterialMutationOperation {
-    Upsert,
-    Delete,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServiceConfigMutationResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    pub config_name: String,
-    pub operation: ServiceMaterialMutationOperation,
-    pub sequence: u64,
-    pub current_version: String,
-    pub config_generation: u64,
-    pub config_entry_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub value_hash: Option<Hash>,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServiceSecretMutationResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    pub secret_name: String,
-    pub operation: ServiceMaterialMutationOperation,
-    pub sequence: u64,
-    pub current_version: String,
-    pub secret_generation: u64,
-    pub secret_entry_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub encryption: Option<SecretEnvelopeEncryptionV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub key_version: Option<u32>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub commitment: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub ciphertext_bytes: Option<u64>,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ServiceConfigStatusQuery")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ServiceConfigStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct ServiceConfigStatusQuery {
     pub service_name: String,
     #[norito(default)]
     pub config_name: Option<String>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServiceConfigStatusEntry {
+#[norito(deny_unknown_fields)]
+pub struct ServiceConfigStatusEntry {
     pub config_name: String,
     pub value_hash: Hash,
     pub value_json: norito::json::Value,
     pub last_update_sequence: u64,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServiceConfigStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct ServiceConfigStatusResponse {
     pub schema_version: u16,
     pub service_name: String,
     pub current_version: String,
@@ -1274,16 +870,18 @@ pub(crate) struct ServiceConfigStatusResponse {
     pub config_entry_count: u32,
     pub configs: Vec<ServiceConfigStatusEntry>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ServiceSecretStatusQuery")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ServiceSecretStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct ServiceSecretStatusQuery {
     pub service_name: String,
     #[norito(default)]
     pub secret_name: Option<String>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServiceSecretStatusEntry {
+#[norito(deny_unknown_fields)]
+pub struct ServiceSecretStatusEntry {
     pub secret_name: String,
     pub encryption: SecretEnvelopeEncryptionV1,
     pub key_id: String,
@@ -1292,9 +890,9 @@ pub(crate) struct ServiceSecretStatusEntry {
     pub ciphertext_bytes: u64,
     pub last_update_sequence: u64,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServiceSecretStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct ServiceSecretStatusResponse {
     pub schema_version: u16,
     pub service_name: String,
     pub current_version: String,
@@ -1302,100 +900,22 @@ pub(crate) struct ServiceSecretStatusResponse {
     pub secret_entry_count: u32,
     pub secrets: Vec<ServiceSecretStatusEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct FheJobRunResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    pub binding_name: String,
-    pub job_id: String,
-    pub operation: iroha_data_model::soracloud::FheJobOperationV1,
-    pub sequence: u64,
-    pub governance_tx_hash: Hash,
-    pub output_state_key: String,
-    pub output_payload_bytes: u64,
-    pub output_commitment: Hash,
-    pub current_version: String,
-    pub binding_total_bytes: u64,
-    pub binding_key_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct DecryptionRequestResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    pub policy_name: Name,
-    pub request_id: String,
-    pub binding_name: Name,
-    pub state_key: String,
-    pub jurisdiction_tag: String,
-    pub policy_snapshot_hash: Hash,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub consent_evidence_hash: Option<Hash>,
-    pub break_glass: bool,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub break_glass_reason: Option<String>,
-    pub sequence: u64,
-    pub governance_tx_hash: Hash,
-    pub current_version: String,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct CiphertextQueryResponse {
+#[norito(deny_unknown_fields)]
+pub struct CiphertextQueryResponse {
     pub action: SoracloudAction,
     pub response: CiphertextQueryResponseV1,
     pub signed_by: String,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct TrainingJobMutationResponse {
-    pub action: TrainingJobAction,
-    pub service_name: String,
-    pub model_name: String,
-    pub job_id: String,
-    pub sequence: u64,
-    pub status: TrainingJobStatus,
-    pub worker_group_size: u16,
-    pub target_steps: u32,
-    pub completed_steps: u32,
-    pub checkpoint_interval_steps: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_checkpoint_step: Option<u32>,
-    pub checkpoint_count: u32,
-    pub retry_count: u8,
-    pub max_retries: u8,
-    pub step_compute_units: u64,
-    pub compute_budget_units: u64,
-    pub compute_consumed_units: u64,
-    pub compute_remaining_units: u64,
-    pub storage_budget_bytes: u64,
-    pub storage_consumed_bytes: u64,
-    pub storage_remaining_bytes: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub latest_metrics_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_failure_reason: Option<String>,
-    pub training_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct TrainingJobStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct TrainingJobStatusResponse {
     pub schema_version: u16,
     pub job: TrainingJobStatusEntry,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct TrainingJobStatusEntry {
+#[norito(deny_unknown_fields)]
+pub struct TrainingJobStatusEntry {
     pub service_name: String,
     pub model_name: String,
     pub job_id: String,
@@ -1404,8 +924,7 @@ pub(crate) struct TrainingJobStatusEntry {
     pub target_steps: u32,
     pub completed_steps: u32,
     pub checkpoint_interval_steps: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_checkpoint_step: Option<u32>,
     pub checkpoint_count: u32,
     pub retry_count: u8,
@@ -1417,57 +936,34 @@ pub(crate) struct TrainingJobStatusEntry {
     pub storage_budget_bytes: u64,
     pub storage_consumed_bytes: u64,
     pub storage_remaining_bytes: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub latest_metrics_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_failure_reason: Option<String>,
     pub created_sequence: u64,
     pub updated_sequence: u64,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelWeightMutationResponse {
-    pub action: ModelWeightAction,
-    pub service_name: String,
-    pub model_name: String,
-    pub target_version: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub current_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub parent_version: Option<String>,
-    pub sequence: u64,
-    pub version_count: u32,
-    pub model_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelWeightStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightStatusResponse {
     pub schema_version: u16,
     pub model: ModelWeightStatusEntry,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelWeightStatusEntry {
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightStatusEntry {
     pub service_name: String,
     pub model_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub current_version: Option<String>,
     pub version_count: u32,
-    #[norito(default)]
     pub versions: Vec<ModelWeightVersionEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelWeightVersionEntry {
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightVersionEntry {
     pub weight_version: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub parent_version: Option<String>,
     pub training_job_id: String,
     pub weight_artifact_hash: Hash,
@@ -1476,50 +972,29 @@ pub(crate) struct ModelWeightVersionEntry {
     pub reproducibility_hash: Hash,
     pub provenance_attestation_hash: Hash,
     pub registered_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub promoted_sequence: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub gate_report_hash: Option<Hash>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelArtifactMutationResponse {
-    pub action: ModelArtifactAction,
-    pub service_name: String,
-    pub model_name: String,
-    pub training_job_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "String::is_empty")]
-    pub artifact_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub weight_version: Option<String>,
-    pub sequence: u64,
-    pub model_artifact_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelArtifactStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct ModelArtifactStatusResponse {
     pub schema_version: u16,
     pub service_name: String,
     pub model_name: String,
     pub artifact_count: u32,
     pub artifact: ModelArtifactStatusEntry,
-    #[norito(default)]
     pub artifacts: Vec<ModelArtifactStatusEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelArtifactStatusEntry {
+#[norito(deny_unknown_fields)]
+pub struct ModelArtifactStatusEntry {
     pub service_name: String,
     pub model_name: String,
     pub artifact_id: String,
     pub training_job_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub weight_version: Option<String>,
     pub weight_artifact_hash: Hash,
     pub dataset_ref: String,
@@ -1527,152 +1002,36 @@ pub(crate) struct ModelArtifactStatusEntry {
     pub reproducibility_hash: Hash,
     pub provenance_attestation_hash: Hash,
     pub registered_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub consumed_by_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub private_bundle_root: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub compile_profile_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub chunk_manifest_root: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub privacy_mode: Option<iroha_data_model::soracloud::SoraModelPrivacyModeV1>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct UploadedModelStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct UploadedModelStatusResponse {
     pub schema_version: u16,
     pub bundle: SoraUploadedModelBundleV1,
-    pub uploaded_chunk_count: u32,
-    #[norito(default)]
-    pub chunk_ordinals: Vec<u32>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub compile_profile: Option<SoraPrivateCompileProfileV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub artifact: Option<ModelArtifactStatusEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct UploadedModelEncryptionRecipientResponse {
-    pub recipient: SoraUploadedModelEncryptionRecipientV1,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct UploadedModelMutationResponse {
-    pub action: UploadedModelAction,
-    pub status: UploadedModelStatusResponse,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct UploadedModelBindingMutationResponse {
-    pub action: UploadedModelBindingAction,
-    pub apartment_name: String,
-    pub binding: SoraUploadedModelBindingV1,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct PrivateInferenceStatusResponse {
-    pub schema_version: u16,
-    pub session: SoraPrivateInferenceSessionV1,
-    pub checkpoint_count: u32,
-    #[norito(default)]
-    pub checkpoints: Vec<SoraPrivateInferenceCheckpointV1>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct PrivateInferenceMutationResponse {
-    pub action: PrivateInferenceAction,
-    pub status: PrivateInferenceStatusResponse,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HfSharedLeaseStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct HfSharedLeaseStatusResponse {
     pub schema_version: u16,
     pub source: SoraHfSourceRecordV1,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub runtime_projection: Option<SoracloudRuntimeHfSourcePlan>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub pool: Option<SoraHfSharedLeasePoolV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub member: Option<SoraHfSharedLeaseMemberV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub placement: Option<SoraHfPlacementRecordV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub latest_audit_event: Option<SoraHfSharedLeaseAuditEventV1>,
     pub audit_event_count: u32,
-    pub storage_base_fee_nanos: u128,
-    pub compute_reservation_fee_nanos: u128,
-    pub eligible_host_count: u32,
-    pub warm_host_count: u32,
-    pub importer_pending: bool,
+    pub storage_base_fee: Quantity,
 }
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HfSharedLeaseMutationResponse {
-    pub schema_version: u16,
-    pub action: SoraHfSharedLeaseActionV1,
-    pub source: SoraHfSourceRecordV1,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub runtime_projection: Option<SoracloudRuntimeHfSourcePlan>,
-    pub pool: SoraHfSharedLeasePoolV1,
-    pub member: SoraHfSharedLeaseMemberV1,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub placement: Option<SoraHfPlacementRecordV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub latest_audit_event: Option<SoraHfSharedLeaseAuditEventV1>,
-    pub storage_base_fee_nanos: u128,
-    pub compute_reservation_fee_nanos: u128,
-    pub eligible_host_count: u32,
-    pub warm_host_count: u32,
-    pub importer_pending: bool,
-}
-
-#[derive(Clone, Copy, Debug, JsonSerialize, JsonDeserialize)]
-#[norito(tag = "action", content = "value")]
-pub(crate) enum ModelHostMutationAction {
-    Advertise,
-    Heartbeat,
-    Withdraw,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelHostStatusResponse {
-    pub schema_version: u16,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub validator_account_id: Option<AccountId>,
-    pub active_host_count: u32,
-    #[norito(default)]
-    pub hosts: Vec<SoraModelHostCapabilityRecordV1>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ModelHostMutationResponse {
-    pub action: ModelHostMutationAction,
-    pub status: ModelHostStatusResponse,
-    pub signed_by: String,
-}
-
 #[derive(Clone, Debug, Default, JsonDeserialize)]
-pub(crate) struct HealthComplianceReportQuery {
+#[norito(deny_unknown_fields)]
+pub struct HealthComplianceReportQuery {
     #[norito(default)]
     pub service_name: Option<String>,
     #[norito(default)]
@@ -1680,21 +1039,21 @@ pub(crate) struct HealthComplianceReportQuery {
     #[norito(default)]
     pub limit: Option<u32>,
 }
-
 #[derive(Clone, Debug, JsonDeserialize)]
-pub(crate) struct TrainingJobStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct TrainingJobStatusQuery {
     pub service_name: String,
     pub job_id: String,
 }
-
 #[derive(Clone, Debug, JsonDeserialize)]
-pub(crate) struct ModelWeightStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct ModelWeightStatusQuery {
     pub service_name: String,
     pub model_name: String,
 }
-
 #[derive(Clone, Debug, Default, JsonDeserialize)]
-pub(crate) struct ModelArtifactStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct ModelArtifactStatusQuery {
     pub service_name: String,
     #[norito(default)]
     pub model_name: Option<String>,
@@ -1705,9 +1064,9 @@ pub(crate) struct ModelArtifactStatusQuery {
     #[norito(default)]
     pub weight_version: Option<String>,
 }
-
 #[derive(Clone, Debug, Default, JsonDeserialize)]
-pub(crate) struct UploadedModelStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct UploadedModelStatusQuery {
     pub service_name: String,
     pub weight_version: String,
     #[norito(default)]
@@ -1716,104 +1075,60 @@ pub(crate) struct UploadedModelStatusQuery {
     pub model_name: Option<String>,
     #[norito(default)]
     pub bundle_root: Option<Hash>,
-    #[norito(default)]
-    pub compile_profile_hash: Option<Hash>,
 }
-
 #[derive(Clone, Debug, JsonDeserialize)]
-pub(crate) struct PrivateInferenceStatusQuery {
-    pub session_id: String,
-}
-
-#[derive(Clone, Debug, JsonDeserialize)]
-pub(crate) struct HfSharedLeaseStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct HfSharedLeaseStatusQuery {
     pub repo_id: String,
-    #[norito(default)]
-    pub revision: Option<String>,
+    pub revision: String,
     pub storage_class: String,
     pub lease_term_ms: u64,
     #[norito(default)]
     /// Optional account filter as canonical I105 or on-chain account alias.
     pub account_id: Option<String>,
 }
-
-#[derive(Clone, Debug, Default, JsonDeserialize)]
-pub(crate) struct ModelHostStatusQuery {
-    #[norito(default)]
-    /// Optional validator filter as canonical I105 or on-chain account alias.
-    pub account_id: Option<String>,
-}
-
 #[derive(Clone, Debug, JsonDeserialize)]
-pub(crate) struct AgentAutonomyStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct AgentAutonomyStatusQuery {
     pub apartment_name: String,
 }
-
 #[derive(Clone, Debug, Default, JsonDeserialize)]
-pub(crate) struct AgentStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct AgentStatusQuery {
     #[norito(default)]
     pub apartment_name: Option<String>,
 }
-
 #[derive(Clone, Debug, JsonDeserialize)]
-pub(crate) struct AgentMailboxStatusQuery {
+#[norito(deny_unknown_fields)]
+pub struct AgentMailboxStatusQuery {
     pub apartment_name: String,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct MutationResponse {
-    pub action: SoracloudAction,
-    pub service_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub previous_version: Option<String>,
-    pub current_version: String,
-    pub sequence: u64,
-    pub service_manifest_hash: Hash,
-    pub container_manifest_hash: Hash,
-    pub revision_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub rollout_handle: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub rollout_stage: Option<RolloutStage>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub rollout_percent: Option<u8>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ControlPlaneSnapshot {
+#[norito(deny_unknown_fields)]
+pub struct ControlPlaneSnapshot {
     pub schema_version: u16,
     pub service_count: u32,
     pub audit_event_count: u32,
-    #[norito(default)]
+    pub active_inrou_hosts: Vec<SoraInrouHostCapabilityRecordV1>,
     pub services: Vec<ControlPlaneServiceSnapshot>,
-    #[norito(default)]
     pub recent_audit_events: Vec<ControlPlaneAuditEvent>,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LocalReadRouteMatch {
+pub struct LocalReadRouteMatch {
     pub service_name: String,
     pub service_version: String,
     pub handler_name: String,
     pub handler_class: SoracloudLocalReadKind,
     pub handler_path: String,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostedHttpRouteMatch {
+pub struct HostedHttpRouteMatch {
     pub service_name: String,
     pub service_version: String,
     pub request_path: String,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OrderedMailboxRouteMatch {
+pub struct OrderedMailboxRouteMatch {
     pub service_name: String,
     pub service_version: String,
     pub handler_name: String,
@@ -1823,22 +1138,19 @@ pub(crate) struct OrderedMailboxRouteMatch {
     pub bundle: SoraDeploymentBundleV1,
     pub handler: iroha_data_model::soracloud::SoraServiceHandlerV1,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PublicRouteMatch {
+pub enum PublicRouteMatch {
     LocalRead(LocalReadRouteMatch),
     HostedHttp(HostedHttpRouteMatch),
-    OrderedMailbox(OrderedMailboxRouteMatch),
+    OrderedMailbox(Box<OrderedMailboxRouteMatch>),
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HealthComplianceReportResponse {
+#[norito(deny_unknown_fields)]
+pub struct HealthComplianceReportResponse {
     pub schema_version: u16,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub service_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub jurisdiction_tag: Option<String>,
     pub generated_at_sequence: u64,
     pub total_access_events: u32,
@@ -1846,44 +1158,38 @@ pub(crate) struct HealthComplianceReportResponse {
     pub non_break_glass_events: u32,
     pub consent_evidence_present_events: u32,
     pub consent_evidence_coverage_bps: u16,
-    #[norito(default)]
     pub recent_access_events: Vec<HealthAccessAuditEntry>,
-    #[norito(default)]
     pub jurisdiction_stats: Vec<HealthJurisdictionStat>,
-    #[norito(default)]
     pub data_flow_attestations: Vec<HealthDataFlowAttestation>,
-    #[norito(default)]
     pub policy_diff_history: Vec<HealthPolicyDiffEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HealthAccessAuditEntry {
+#[norito(deny_unknown_fields)]
+pub struct HealthAccessAuditEntry {
     pub sequence: u64,
     pub service_name: String,
     pub binding_name: String,
     pub state_key: String,
     pub policy_name: String,
     pub jurisdiction_tag: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub consent_evidence_hash: Option<Hash>,
     pub break_glass: bool,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub break_glass_reason: Option<String>,
     pub governance_tx_hash: Hash,
     pub signed_by: String,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HealthJurisdictionStat {
+#[norito(deny_unknown_fields)]
+pub struct HealthJurisdictionStat {
     pub jurisdiction_tag: String,
     pub access_event_count: u32,
     pub break_glass_event_count: u32,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HealthDataFlowAttestation {
+#[norito(deny_unknown_fields)]
+pub struct HealthDataFlowAttestation {
     pub service_name: String,
     pub current_version: String,
     pub binding_name: String,
@@ -1891,9 +1197,9 @@ pub(crate) struct HealthDataFlowAttestation {
     pub encryption: SoraStateEncryptionV1,
     pub mutability: SoraStateMutabilityV1,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct HealthPolicyDiffEntry {
+#[norito(deny_unknown_fields)]
+pub struct HealthPolicyDiffEntry {
     pub policy_name: String,
     pub jurisdiction_tag: String,
     pub policy_snapshot_hash: Hash,
@@ -1901,9 +1207,9 @@ pub(crate) struct HealthPolicyDiffEntry {
     pub last_seen_sequence: u64,
     pub event_count: u32,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct SoracloudPublicServiceDiscoveryV1 {
+#[norito(deny_unknown_fields)]
+pub struct SoracloudPublicServiceDiscoveryV1 {
     pub schema_version: u16,
     pub service_name: String,
     pub service_version: String,
@@ -1912,92 +1218,89 @@ pub(crate) struct SoracloudPublicServiceDiscoveryV1 {
     pub route_host: String,
     pub path_prefix: String,
     pub base_url: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub healthcheck_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub healthcheck_url: Option<String>,
     pub service_manifest_hash: Hash,
     pub container_manifest_hash: Hash,
     pub deployment_bundle_hash: Hash,
+    pub document_hash: Hash,
     pub content_cid: String,
     pub public_discovery_url: String,
     pub public_discovery_cid_host_url: String,
     pub manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub manifest_id_hex: Option<String>,
 }
-
+#[derive(Clone, Debug, JsonSerialize)]
+struct SoracloudPublicServiceDiscoveryDocumentV1 {
+    schema_version: u16,
+    service_name: String,
+    service_version: String,
+    execution_plane: String,
+    runtime: String,
+    route_host: String,
+    path_prefix: String,
+    base_url: String,
+    #[norito(required)]
+    healthcheck_path: Option<String>,
+    #[norito(required)]
+    healthcheck_url: Option<String>,
+    service_manifest_hash: Hash,
+    container_manifest_hash: Hash,
+    deployment_bundle_hash: Hash,
+}
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct SoracloudPublicServiceDiscoveryRegistryV1 {
+#[norito(deny_unknown_fields)]
+pub struct SoracloudPublicServiceDiscoveryRegistryV1 {
     pub schema_version: u16,
     pub service_name: String,
     pub current_version: String,
     pub revisions: BTreeMap<String, SoracloudPublicServiceDiscoveryV1>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ServicePublicDiscoveryResponse {
+#[norito(deny_unknown_fields)]
+pub struct ServicePublicDiscoveryResponse {
     pub schema_version: u16,
     pub service_name: String,
     pub current_version: String,
     pub requested_version: String,
     pub discovery: SoracloudPublicServiceDiscoveryV1,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ControlPlaneServiceSnapshot {
+#[norito(deny_unknown_fields)]
+pub struct ControlPlaneServiceLeaseSnapshot {
+    pub authoritative_state: SoraServiceLeaseStateV1,
+    pub effective_status: SoraServiceLeaseStatusV1,
+    pub remaining_runtime_balance: Quantity,
+}
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct ControlPlaneServiceSnapshot {
     pub service_name: String,
     pub current_version: String,
     pub revision_count: u32,
-    #[norito(default)]
     pub config_generation: u64,
-    #[norito(default)]
     pub secret_generation: u64,
-    #[norito(default)]
     pub config_entry_count: u32,
-    #[norito(default)]
     pub secret_entry_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub quota_class: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub service_lease_status: Option<SoraServiceLeaseStatusV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub lease_expires_sequence: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub prepaid_runtime_balance_nanos: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub remaining_runtime_balance_nanos: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
+    pub service_lease: Option<ControlPlaneServiceLeaseSnapshot>,
+    #[norito(required)]
     pub public_discovery_content_cid: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub public_discovery_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub public_discovery_cid_host_url: Option<String>,
-    #[norito(default)]
+    #[norito(required)]
     pub latest_revision: Option<ControlPlaneServiceRevision>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub active_rollout: Option<RolloutRuntimeState>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_rollout: Option<RolloutRuntimeState>,
 }
-
 #[derive(Clone, Debug)]
 struct ScrHostAdmission {
     runtime: SoraContainerRuntimeV1,
-    allow_wallet_signing: bool,
     allow_state_writes: bool,
     allow_model_inference: bool,
     allow_model_training: bool,
@@ -2005,16 +1308,18 @@ struct ScrHostAdmission {
     cpu_millis: u32,
     memory_bytes: u64,
     ephemeral_storage_bytes: u64,
-    max_open_files: u32,
+    max_open_files_per_process: u32,
     max_tasks: u16,
     start_grace_secs: u32,
     stop_grace_secs: u32,
     healthcheck_path: Option<String>,
     sandbox_profile_hash: Hash,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ControlPlaneServiceRevision")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ControlPlaneServiceRevision {
+#[norito(deny_unknown_fields)]
+pub struct ControlPlaneServiceRevision {
     pub sequence: u64,
     pub action: SoracloudAction,
     pub service_version: String,
@@ -2022,40 +1327,33 @@ pub(crate) struct ControlPlaneServiceRevision {
     pub container_manifest_hash: Hash,
     pub replicas: u16,
     pub execution_plane: SoraServiceExecutionPlaneV1,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
+    pub route_service_port: Option<u16>,
+    #[norito(required)]
+    pub route_visibility: Option<String>,
+    #[norito(required)]
+    pub route_tls_mode: Option<String>,
+    #[norito(required)]
     pub base_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub healthcheck_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub public_discovery_content_cid: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub public_discovery_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub public_discovery_cid_host_url: Option<String>,
     pub state_binding_count: u32,
-    #[norito(default)]
     pub state_bindings: Vec<SoraStateBindingV1>,
-    #[norito(default)]
     pub lease_volumes: Vec<SoraLeaseVolumeBindingV1>,
-    #[norito(default)]
     pub allow_model_inference: bool,
-    #[norito(default)]
     pub allow_model_training: bool,
     /// Runtime type admitted by SCR for this revision.
     pub runtime: SoraContainerRuntimeV1,
-    /// Whether wallet-signing syscalls are exposed to the service.
-    pub allow_wallet_signing: bool,
     /// Whether non-readonly state bindings are permitted.
     pub allow_state_writes: bool,
     /// Egress network policy admitted for the revision.
@@ -2066,8 +1364,8 @@ pub(crate) struct ControlPlaneServiceRevision {
     pub memory_bytes: u64,
     /// Admitted ephemeral-storage budget in bytes.
     pub ephemeral_storage_bytes: u64,
-    /// Admitted maximum open file descriptors.
-    pub max_open_files: u32,
+    /// Admitted maximum open file descriptors for each tenant process.
+    pub max_open_files_per_process: u32,
     /// Admitted maximum cooperative tasks/threads.
     pub max_tasks: u16,
     /// SCR startup grace period in seconds.
@@ -2075,17 +1373,13 @@ pub(crate) struct ControlPlaneServiceRevision {
     /// SCR shutdown grace period in seconds.
     pub stop_grace_secs: u32,
     /// Optional healthcheck path enforced by SCR.
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub healthcheck_path: Option<String>,
     /// Required service-scoped configs declared by the container manifest.
-    #[norito(default)]
     pub required_config_names: Vec<String>,
     /// Required service-scoped secrets declared by the container manifest.
-    #[norito(default)]
     pub required_secret_names: Vec<String>,
     /// Explicit config exports declared by the container manifest.
-    #[norito(default)]
     pub config_exports: Vec<SoraConfigExportV1>,
     /// Deterministic hash of sandbox/capability/resource admission inputs.
     pub sandbox_profile_hash: Hash,
@@ -2095,69 +1389,58 @@ pub(crate) struct ControlPlaneServiceRevision {
     pub process_started_sequence: u64,
     pub signed_by: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::ControlPlaneAuditEvent")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct ControlPlaneAuditEvent {
+#[norito(deny_unknown_fields)]
+pub struct ControlPlaneAuditEvent {
     pub sequence: u64,
     pub action: SoracloudAction,
     pub service_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub from_version: Option<String>,
     pub to_version: String,
     pub service_manifest_hash: Hash,
     pub container_manifest_hash: Hash,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    pub process_generation: u64,
+    pub config_generation: u64,
+    pub secret_generation: u64,
+    pub config_snapshot_hash: Hash,
+    pub secret_snapshot_hash: Hash,
+    #[norito(required)]
     pub binding_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub state_key: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub config_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub secret_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    pub config_mutations: Vec<SoraServiceConfigMutationV1>,
+    pub secret_mutations: Vec<SoraServiceSecretMutationV1>,
+    #[norito(required)]
     pub governance_tx_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub rollout_handle: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
+    pub rollout_state: Option<RolloutRuntimeState>,
+    #[norito(required)]
     pub policy_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub policy_snapshot_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub jurisdiction_tag: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub consent_evidence_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub break_glass: Option<bool>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub break_glass_reason: Option<String>,
+    #[norito(required)]
+    pub lease_usage: Option<SoraServiceLeaseUsageAuditV1>,
+    #[norito(required)]
+    pub service_lease_commitment: Option<Hash>,
+    #[norito(required)]
+    pub lease_reporting_epoch_rollover: Option<SoraServiceLeaseReportingEpochRolloverV1>,
     pub signed_by: String,
 }
-
-#[derive(
-    Clone, Debug, Default, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize,
-)]
-struct BindingRuntimeState {
-    total_bytes: u64,
-    #[norito(default)]
-    key_sizes: BTreeMap<String, u64>,
-    #[norito(default)]
-    ciphertext_records: BTreeMap<String, CiphertextRuntimeRecord>,
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::CiphertextRuntimeRecord")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
+#[norito(deny_unknown_fields)]
 struct CiphertextRuntimeRecord {
     encryption: SoraStateEncryptionV1,
     payload_bytes: u64,
@@ -2166,303 +1449,13 @@ struct CiphertextRuntimeRecord {
     governance_tx_hash: Hash,
     source_action: SoracloudAction,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::RolloutRuntimeState")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct TrainingJobRuntimeState {
-    model_name: String,
-    job_id: String,
-    status: TrainingJobStatus,
-    worker_group_size: u16,
-    target_steps: u32,
-    completed_steps: u32,
-    checkpoint_interval_steps: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_checkpoint_step: Option<u32>,
-    checkpoint_count: u32,
-    retry_count: u8,
-    max_retries: u8,
-    step_compute_units: u64,
-    compute_budget_units: u64,
-    compute_consumed_units: u64,
-    storage_budget_bytes: u64,
-    storage_consumed_bytes: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    latest_metrics_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_failure_reason: Option<String>,
-    created_sequence: u64,
-    updated_sequence: u64,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct TrainingJobAuditEvent {
-    sequence: u64,
-    action: TrainingJobAction,
-    service_name: String,
-    model_name: String,
-    job_id: String,
-    status: TrainingJobStatus,
-    completed_steps: u32,
-    checkpoint_count: u32,
-    retry_count: u8,
-    compute_consumed_units: u64,
-    storage_consumed_bytes: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_checkpoint_step: Option<u32>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    latest_metrics_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_failure_reason: Option<String>,
-    signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct ModelWeightVersionState {
-    weight_version: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    parent_version: Option<String>,
-    training_job_id: String,
-    weight_artifact_hash: Hash,
-    dataset_ref: String,
-    training_config_hash: Hash,
-    reproducibility_hash: Hash,
-    provenance_attestation_hash: Hash,
-    registered_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    promoted_sequence: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    gate_report_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    promoted_by: Option<String>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-#[cfg(test)]
-struct ModelWeightRegistryState {
-    model_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    current_version: Option<String>,
-    #[norito(default)]
-    versions: BTreeMap<String, ModelWeightVersionState>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct ModelWeightAuditEvent {
-    sequence: u64,
-    action: ModelWeightAction,
-    service_name: String,
-    model_name: String,
-    target_version: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    current_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    parent_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    gate_approved: Option<bool>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    rollback_reason: Option<String>,
-    signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct ModelArtifactState {
-    model_name: String,
-    training_job_id: String,
-    #[norito(default)]
-    artifact_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    weight_version: Option<String>,
-    weight_artifact_hash: Hash,
-    dataset_ref: String,
-    training_config_hash: Hash,
-    reproducibility_hash: Hash,
-    provenance_attestation_hash: Hash,
-    registered_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    consumed_by_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    private_bundle_root: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    compile_profile_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    chunk_manifest_root: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    privacy_mode: Option<iroha_data_model::soracloud::SoraModelPrivacyModeV1>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct ModelArtifactAuditEvent {
-    sequence: u64,
-    action: ModelArtifactAction,
-    service_name: String,
-    model_name: String,
-    training_job_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    consumed_by_version: Option<String>,
-    signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct AgentWalletSpendRequest {
-    request_id: String,
-    asset_definition: String,
-    amount_nanos: u64,
-    created_sequence: u64,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct AgentWalletDailySpendEntry {
-    asset_definition: String,
-    day_bucket: u64,
-    spent_nanos: u64,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct AgentMailboxMessage {
-    message_id: String,
-    from_apartment: String,
-    channel: String,
-    payload: String,
-    payload_hash: Hash,
-    enqueued_sequence: u64,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct AgentArtifactAllowRule {
-    artifact_hash: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    provenance_hash: Option<String>,
-    added_sequence: u64,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct AgentApartmentRuntimeState {
-    manifest: AgentApartmentManifestV1,
-    manifest_hash: Hash,
-    status: AgentRuntimeStatus,
-    deployed_sequence: u64,
-    lease_started_sequence: u64,
-    lease_expires_sequence: u64,
-    last_renewed_sequence: u64,
-    restart_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_restart_sequence: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_restart_reason: Option<String>,
-    #[norito(default)]
-    process_generation: u64,
-    #[norito(default)]
-    process_started_sequence: u64,
-    #[norito(default)]
-    last_active_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    last_checkpoint_sequence: Option<u64>,
-    #[norito(default)]
-    checkpoint_count: u32,
-    #[norito(default)]
-    persistent_state: BindingRuntimeState,
-    #[norito(default)]
-    revoked_policy_capabilities: BTreeSet<String>,
-    #[norito(default)]
-    pending_wallet_requests: BTreeMap<String, AgentWalletSpendRequest>,
-    #[norito(default)]
-    wallet_daily_spend: BTreeMap<String, AgentWalletDailySpendEntry>,
-    #[norito(default)]
-    mailbox_queue: Vec<AgentMailboxMessage>,
-    autonomy_budget_ceiling_units: u64,
-    autonomy_budget_remaining_units: u64,
-    #[norito(default)]
-    artifact_allowlist: BTreeMap<String, AgentArtifactAllowRule>,
-    #[norito(default)]
-    autonomy_run_history: Vec<AgentAutonomyRunRecord>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-struct AgentApartmentAuditEvent {
-    sequence: u64,
-    action: AgentApartmentAction,
-    apartment_name: String,
-    status: AgentRuntimeStatus,
-    lease_expires_sequence: u64,
-    manifest_hash: Hash,
-    restart_count: u32,
-    signed_by: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    asset_definition: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    amount_nanos: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    capability: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    from_apartment: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    to_apartment: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    channel: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    payload_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    artifact_hash: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    provenance_hash: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    run_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    run_label: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    budget_units: Option<u64>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct RolloutRuntimeState {
+#[norito(deny_unknown_fields)]
+pub struct RolloutRuntimeState {
     pub rollout_handle: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub baseline_version: Option<String>,
+    pub baseline_version: String,
     pub candidate_version: String,
     pub canary_percent: u8,
     pub traffic_percent: u8,
@@ -2473,64 +1466,23 @@ pub(crate) struct RolloutRuntimeState {
     pub created_sequence: u64,
     pub updated_sequence: u64,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentMutationResponse {
-    pub action: AgentApartmentAction,
-    pub apartment_name: String,
-    pub sequence: u64,
-    pub status: AgentRuntimeStatus,
-    pub lease_expires_sequence: u64,
-    pub lease_remaining_ticks: u64,
-    pub manifest_hash: Hash,
-    pub restart_count: u32,
-    pub pending_wallet_request_count: u32,
-    pub revoked_policy_capability_count: u32,
-    pub budget_remaining_units: u64,
-    pub allowlist_count: u32,
-    pub run_count: u32,
-    pub process_generation: u64,
-    pub process_started_sequence: u64,
-    pub last_active_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_checkpoint_sequence: Option<u64>,
-    pub checkpoint_count: u32,
-    pub persistent_state_total_bytes: u64,
-    pub persistent_state_key_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub capability: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_restart_sequence: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_restart_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct AgentStatusResponse {
     pub schema_version: u16,
     pub apartment_count: u32,
     pub event_count: u32,
-    #[norito(default)]
     pub apartments: Vec<AgentApartmentStatusEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentApartmentStatusEntry {
+#[norito(deny_unknown_fields)]
+pub struct AgentApartmentStatusEntry {
     pub apartment_name: String,
     pub manifest_hash: Hash,
     pub status: AgentRuntimeStatus,
-    pub lease_started_sequence: u64,
-    pub lease_expires_sequence: u64,
-    pub lease_remaining_ticks: u64,
+    pub lease_started_height: u64,
+    pub lease_expires_height: u64,
+    pub lease_remaining_blocks: u64,
     pub restart_count: u32,
     pub state_quota_bytes: u64,
     pub tool_capability_count: u32,
@@ -2545,126 +1497,31 @@ pub(crate) struct AgentApartmentStatusEntry {
     pub process_generation: u64,
     pub process_started_sequence: u64,
     pub last_active_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_checkpoint_sequence: Option<u64>,
     pub checkpoint_count: u32,
     pub persistent_state_total_bytes: u64,
     pub persistent_state_key_count: u32,
     pub spend_limit_count: u32,
     pub upgrade_policy: iroha_data_model::soracloud::AgentUpgradePolicyV1,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_restart_sequence: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_restart_reason: Option<String>,
 }
-
-impl AgentApartmentStatusEntry {
-    fn from_state(apartment_name: &str, state: &AgentApartmentRuntimeState, sequence: u64) -> Self {
-        Self {
-            apartment_name: apartment_name.to_owned(),
-            manifest_hash: state.manifest_hash,
-            status: agent_runtime_status_for_sequence(state, sequence),
-            lease_started_sequence: state.lease_started_sequence,
-            lease_expires_sequence: state.lease_expires_sequence,
-            lease_remaining_ticks: agent_lease_remaining_ticks(state, sequence),
-            restart_count: state.restart_count,
-            state_quota_bytes: state.manifest.state_quota_bytes.get(),
-            tool_capability_count: u32::try_from(state.manifest.tool_capabilities.len())
-                .unwrap_or(u32::MAX),
-            policy_capability_count: u32::try_from(state.manifest.policy_capabilities.len())
-                .unwrap_or(u32::MAX),
-            revoked_policy_capability_count: agent_revoked_capability_count(state),
-            pending_wallet_request_count: agent_pending_wallet_request_count(state),
-            pending_mailbox_message_count: agent_pending_mailbox_message_count(state),
-            autonomy_budget_ceiling_units: state.autonomy_budget_ceiling_units,
-            autonomy_budget_remaining_units: state.autonomy_budget_remaining_units,
-            artifact_allowlist_count: agent_allowlist_count(state),
-            autonomy_run_count: agent_run_count(state),
-            process_generation: state.process_generation,
-            process_started_sequence: state.process_started_sequence,
-            last_active_sequence: state.last_active_sequence,
-            last_checkpoint_sequence: state.last_checkpoint_sequence,
-            checkpoint_count: state.checkpoint_count,
-            persistent_state_total_bytes: state.persistent_state.total_bytes,
-            persistent_state_key_count: agent_persistent_state_key_count(state),
-            spend_limit_count: u32::try_from(state.manifest.spend_limits.len()).unwrap_or(u32::MAX),
-            upgrade_policy: state.manifest.upgrade_policy.clone(),
-            last_restart_sequence: state.last_restart_sequence,
-            last_restart_reason: state.last_restart_reason.clone(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentWalletMutationResponse {
-    pub action: AgentApartmentAction,
-    pub apartment_name: String,
-    pub sequence: u64,
-    pub manifest_hash: Hash,
-    pub status: AgentRuntimeStatus,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub asset_definition: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub amount_nanos: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub day_bucket: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub day_spent_nanos: Option<u64>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub capability: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub pending_request_count: u32,
-    pub revoked_policy_capability_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentMailboxMutationResponse {
-    pub action: AgentApartmentAction,
-    pub apartment_name: String,
-    pub sequence: u64,
-    pub message_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub from_apartment: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub to_apartment: Option<String>,
-    pub channel: String,
-    pub payload_hash: Hash,
-    pub status: AgentRuntimeStatus,
-    pub pending_message_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentMailboxStatusResponse {
+#[norito(deny_unknown_fields)]
+pub struct AgentMailboxStatusResponse {
     pub schema_version: u16,
     pub apartment_name: String,
     pub status: AgentRuntimeStatus,
     pub pending_message_count: u32,
     pub event_count: u32,
-    #[norito(default)]
     pub messages: Vec<AgentMailboxMessageEntry>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentMailboxMessageEntry {
+#[norito(deny_unknown_fields)]
+pub struct AgentMailboxMessageEntry {
     pub message_id: String,
     pub from_apartment: String,
     pub channel: String,
@@ -2672,22 +1529,11 @@ pub(crate) struct AgentMailboxMessageEntry {
     pub payload_hash: Hash,
     pub enqueued_sequence: u64,
 }
-
-impl AgentMailboxMessageEntry {
-    fn from_message(message: &AgentMailboxMessage) -> Self {
-        Self {
-            message_id: message.message_id.clone(),
-            from_apartment: message.from_apartment.clone(),
-            channel: message.channel.clone(),
-            payload: message.payload.clone(),
-            payload_hash: message.payload_hash,
-            enqueued_sequence: message.enqueued_sequence,
-        }
-    }
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentRuntimeReceiptRecord")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentRuntimeReceiptRecord {
+#[norito(deny_unknown_fields)]
+pub struct AgentRuntimeReceiptRecord {
     pub receipt_id: Hash,
     pub service_name: String,
     pub service_version: String,
@@ -2697,177 +1543,46 @@ pub(crate) struct AgentRuntimeReceiptRecord {
     pub result_commitment: Hash,
     pub certified_by: SoraCertifiedResponsePolicyV1,
     pub emitted_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub placement_id: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub selected_validator_account_id: Option<AccountId>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub selected_peer_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
+    pub execution_host: Option<SoraRuntimeDeterministicValidatorHostV1>,
+    #[norito(required)]
+    pub mailbox_message_id: Option<Hash>,
+    #[norito(required)]
     pub journal_artifact_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub checkpoint_artifact_hash: Option<Hash>,
 }
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentRuntimeWorkflowStepSummary {
-    pub step_index: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub step_id: Option<String>,
-    pub request_commitment: Hash,
-    pub result_commitment: Hash,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub runtime_receipt: Option<AgentRuntimeReceiptRecord>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub response_json: Option<norito::json::Value>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub response_text: Option<String>,
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentAutonomyExecutionAuditRecord")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentAutonomyExecutionAuditRecord {
+#[norito(deny_unknown_fields)]
+pub struct AgentAutonomyExecutionAuditRecord {
     pub sequence: u64,
     pub succeeded: bool,
     pub result_commitment: Hash,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub service_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub service_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub handler_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub runtime_receipt_id: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub journal_artifact_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub checkpoint_artifact_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub reason: Option<String>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentRuntimeExecutionSummary {
-    pub apartment_name: String,
-    pub run_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub service_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub service_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub handler_name: Option<String>,
-    pub succeeded: bool,
-    pub result_commitment: Hash,
-    pub journal_artifact_hash: Hash,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub checkpoint_artifact_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub runtime_receipt: Option<AgentRuntimeReceiptRecord>,
-    #[norito(default)]
-    pub workflow_steps: Vec<AgentRuntimeWorkflowStepSummary>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub response_json: Option<norito::json::Value>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub response_text: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentAutonomyMutationResponse {
-    pub action: AgentApartmentAction,
+#[norito(deny_unknown_fields)]
+pub struct AgentAutonomyStatusResponse {
     pub apartment_name: String,
     pub sequence: u64,
     pub status: AgentRuntimeStatus,
-    pub lease_expires_sequence: u64,
-    pub lease_remaining_ticks: u64,
-    pub manifest_hash: Hash,
-    pub artifact_hash: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub provenance_hash: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub run_label: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub workflow_input_json: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub budget_units: Option<u64>,
-    pub budget_remaining_units: u64,
-    pub allowlist_count: u32,
-    pub run_count: u32,
-    pub process_generation: u64,
-    pub process_started_sequence: u64,
-    pub last_active_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_checkpoint_sequence: Option<u64>,
-    pub checkpoint_count: u32,
-    pub persistent_state_total_bytes: u64,
-    pub persistent_state_key_count: u32,
-    pub audit_event_count: u32,
-    pub signed_by: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub runtime_execution: Option<AgentRuntimeExecutionSummary>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub runtime_execution_error: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub authoritative_runtime_receipt: Option<AgentRuntimeReceiptRecord>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub authoritative_runtime_receipt_error: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub authoritative_execution_audit: Option<AgentAutonomyExecutionAuditRecord>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub authoritative_execution_audit_error: Option<String>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentAutonomyStatusResponse {
-    pub apartment_name: String,
-    pub sequence: u64,
-    pub status: AgentRuntimeStatus,
-    pub lease_expires_sequence: u64,
-    pub lease_remaining_ticks: u64,
+    pub lease_expires_height: u64,
+    pub lease_remaining_blocks: u64,
     pub manifest_hash: Hash,
     pub revoked_policy_capability_count: u32,
     pub budget_ceiling_units: u64,
@@ -2877,60 +1592,41 @@ pub(crate) struct AgentAutonomyStatusResponse {
     pub process_generation: u64,
     pub process_started_sequence: u64,
     pub last_active_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub last_checkpoint_sequence: Option<u64>,
     pub checkpoint_count: u32,
     pub persistent_state_total_bytes: u64,
     pub persistent_state_key_count: u32,
-    #[norito(default)]
     pub allowlist: Vec<AgentAutonomyAllowlistEntry>,
-    #[norito(default)]
     pub recent_runs: Vec<AgentAutonomyRunRecord>,
-    #[norito(default)]
-    pub runtime_recent_runs: Vec<AgentRuntimeExecutionSummary>,
 }
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct AgentAutonomyAllowlistEntry {
+#[norito(deny_unknown_fields)]
+pub struct AgentAutonomyAllowlistEntry {
     pub artifact_hash: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub provenance_hash: Option<String>,
     pub added_sequence: u64,
 }
-
-impl AgentAutonomyAllowlistEntry {
-    fn from_rule(rule: &AgentArtifactAllowRule) -> Self {
-        Self {
-            artifact_hash: rule.artifact_hash.clone(),
-            provenance_hash: rule.provenance_hash.clone(),
-            added_sequence: rule.added_sequence,
-        }
-    }
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::soracloud::AgentAutonomyRunRecord")]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
-pub(crate) struct AgentAutonomyRunRecord {
+#[norito(deny_unknown_fields)]
+pub struct AgentAutonomyRunRecord {
     pub run_id: String,
     pub artifact_hash: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub provenance_hash: Option<String>,
     pub budget_units: u64,
     pub run_label: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub workflow_input_json: Option<String>,
     pub approved_sequence: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub authoritative_runtime_receipt: Option<AgentRuntimeReceiptRecord>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub authoritative_execution_audit: Option<AgentAutonomyExecutionAuditRecord>,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SoracloudErrorKind {
     BadRequest,
@@ -2939,19 +1635,16 @@ enum SoracloudErrorKind {
     Conflict,
     Internal,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct SoracloudErrorBody {
     code: &'static str,
     message: String,
 }
-
 #[derive(Debug)]
-pub(crate) struct SoracloudError {
+pub struct SoracloudError {
     kind: SoracloudErrorKind,
     message: String,
 }
-
 impl SoracloudError {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
@@ -2959,35 +1652,30 @@ impl SoracloudError {
             message: message.into(),
         }
     }
-
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             kind: SoracloudErrorKind::Unauthorized,
             message: message.into(),
         }
     }
-
     fn not_found(message: impl Into<String>) -> Self {
         Self {
             kind: SoracloudErrorKind::NotFound,
             message: message.into(),
         }
     }
-
     fn conflict(message: impl Into<String>) -> Self {
         Self {
             kind: SoracloudErrorKind::Conflict,
             message: message.into(),
         }
     }
-
     fn internal(message: impl Into<String>) -> Self {
         Self {
             kind: SoracloudErrorKind::Internal,
             message: message.into(),
         }
     }
-
     fn code(&self) -> &'static str {
         match self.kind {
             SoracloudErrorKind::BadRequest => "bad_request",
@@ -2997,7 +1685,6 @@ impl SoracloudError {
             SoracloudErrorKind::Internal => "internal",
         }
     }
-
     fn status(&self) -> StatusCode {
         match self.kind {
             SoracloudErrorKind::BadRequest => StatusCode::BAD_REQUEST,
@@ -3008,7 +1695,19 @@ impl SoracloudError {
         }
     }
 }
-
+impl std::fmt::Display for SoracloudError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl std::error::Error for SoracloudError {}
+impl From<NumericOperationError> for SoracloudError {
+    fn from(error: NumericOperationError) -> Self {
+        Self::internal(format!(
+            "failed to project authoritative Soracloud economic state: {error}"
+        ))
+    }
+}
 impl IntoResponse for SoracloudError {
     fn into_response(self) -> Response {
         let status = self.status();
@@ -3019,14 +1718,12 @@ impl IntoResponse for SoracloudError {
         (status, JsonBody(body)).into_response()
     }
 }
-
 fn admit_scr_host_bundle(
     bundle: &SoraDeploymentBundleV1,
 ) -> Result<ScrHostAdmission, SoracloudError> {
     let container = &bundle.container;
     let resources = container.resources;
     let lifecycle = &container.lifecycle;
-
     if resources.cpu_millis.get() > SCR_HOST_MAX_CPU_MILLIS {
         return Err(SoracloudError::bad_request(format!(
             "container.resources.cpu_millis exceeds SCR cap ({SCR_HOST_MAX_CPU_MILLIS})"
@@ -3042,9 +1739,9 @@ fn admit_scr_host_bundle(
             "container.resources.ephemeral_storage_bytes exceeds SCR cap ({SCR_HOST_MAX_EPHEMERAL_STORAGE_BYTES})"
         )));
     }
-    if resources.max_open_files.get() > SCR_HOST_MAX_OPEN_FILES {
+    if resources.max_open_files_per_process.get() > SCR_HOST_MAX_OPEN_FILES_PER_PROCESS {
         return Err(SoracloudError::bad_request(format!(
-            "container.resources.max_open_files exceeds SCR cap ({SCR_HOST_MAX_OPEN_FILES})"
+            "container.resources.max_open_files_per_process exceeds SCR cap ({SCR_HOST_MAX_OPEN_FILES_PER_PROCESS})"
         )));
     }
     if resources.max_tasks.get() > SCR_HOST_MAX_TASKS {
@@ -3062,7 +1759,6 @@ fn admit_scr_host_bundle(
             "container.lifecycle.stop_grace_secs exceeds SCR cap ({SCR_HOST_MAX_STOP_GRACE_SECS})"
         )));
     }
-
     if !container.capabilities.allow_state_writes
         && bundle
             .service
@@ -3074,7 +1770,6 @@ fn admit_scr_host_bundle(
             "container capability `allow_state_writes=false` conflicts with non-readonly state bindings",
         ));
     }
-
     if let SoraNetworkPolicyV1::Allowlist(entries) = &container.capabilities.network {
         if entries.is_empty() {
             return Err(SoracloudError::bad_request(
@@ -3083,20 +1778,20 @@ fn admit_scr_host_bundle(
         }
         let mut seen = BTreeSet::new();
         for entry in entries {
-            let normalized = entry.host.trim();
-            if normalized.is_empty() {
+            if entry.host.is_empty() {
                 return Err(SoracloudError::bad_request(
                     "container capability network allowlist contains an empty host",
                 ));
             }
-            if normalized.chars().any(char::is_control)
-                || normalized.chars().any(char::is_whitespace)
+            if entry.host.trim() != entry.host
+                || entry.host.chars().any(char::is_control)
+                || entry.host.chars().any(char::is_whitespace)
             {
                 return Err(SoracloudError::bad_request(
                     "container capability network allowlist contains invalid host characters",
                 ));
             }
-            if !seen.insert(normalized.to_ascii_lowercase()) {
+            if !seen.insert(entry.host.to_ascii_lowercase()) {
                 return Err(SoracloudError::bad_request(
                     "container capability network allowlist must not contain duplicates",
                 ));
@@ -3121,13 +1816,11 @@ fn admit_scr_host_bundle(
             }
         }
     }
-
-    let network_policy = container.capabilities.network.to_owned();
+    let network_policy = container.capabilities.network.clone();
     let healthcheck_path = lifecycle.healthcheck_path.as_deref().map(str::to_owned);
     let sandbox_profile = (
         container.runtime,
         network_policy.clone(),
-        container.capabilities.allow_wallet_signing,
         container.capabilities.allow_state_writes,
         container.capabilities.allow_model_inference,
         container.capabilities.allow_model_training,
@@ -3135,7 +1828,7 @@ fn admit_scr_host_bundle(
             resources.cpu_millis.get(),
             resources.memory_bytes.get(),
             resources.ephemeral_storage_bytes.get(),
-            resources.max_open_files.get(),
+            resources.max_open_files_per_process.get(),
             resources.max_tasks.get(),
         ),
         (
@@ -3148,10 +1841,8 @@ fn admit_scr_host_bundle(
         Hash::new(&norito::to_bytes(&sandbox_profile).map_err(|err| {
             SoracloudError::internal(format!("failed to encode SCR profile: {err}"))
         })?);
-
     Ok(ScrHostAdmission {
         runtime: container.runtime,
-        allow_wallet_signing: container.capabilities.allow_wallet_signing,
         allow_state_writes: container.capabilities.allow_state_writes,
         allow_model_inference: container.capabilities.allow_model_inference,
         allow_model_training: container.capabilities.allow_model_training,
@@ -3159,7 +1850,7 @@ fn admit_scr_host_bundle(
         cpu_millis: resources.cpu_millis.get(),
         memory_bytes: resources.memory_bytes.get(),
         ephemeral_storage_bytes: resources.ephemeral_storage_bytes.get(),
-        max_open_files: resources.max_open_files.get(),
+        max_open_files_per_process: resources.max_open_files_per_process.get(),
         max_tasks: resources.max_tasks.get(),
         start_grace_secs: lifecycle.start_grace_secs.get(),
         stop_grace_secs: lifecycle.stop_grace_secs.get(),
@@ -3167,103 +1858,143 @@ fn admit_scr_host_bundle(
         sandbox_profile_hash,
     })
 }
-
-fn normalize_agent_runtime_defaults(runtime: &mut AgentApartmentRuntimeState) {
-    if runtime.process_generation == 0 {
-        runtime.process_generation = 1;
+fn parse_exact_name_identifier(
+    field_name: &'static str,
+    raw: &str,
+) -> Result<Name, SoracloudError> {
+    let parsed: Name = raw
+        .parse()
+        .map_err(|err| SoracloudError::bad_request(format!("invalid {field_name}: {err}")))?;
+    if parsed.as_ref() != raw {
+        return Err(SoracloudError::bad_request(format!(
+            "{field_name} must use its exact canonical V1 spelling"
+        )));
     }
-    if runtime.process_started_sequence == 0 {
-        runtime.process_started_sequence = runtime.deployed_sequence;
-    }
-    if runtime.last_active_sequence == 0 {
-        runtime.last_active_sequence = runtime
-            .last_renewed_sequence
-            .max(runtime.process_started_sequence);
-    }
+    Ok(parsed)
 }
-
+fn parse_agent_apartment_identifier(
+    field_name: &'static str,
+    apartment_name: &str,
+) -> Result<Name, SoracloudError> {
+    parse_exact_name_identifier(field_name, apartment_name)
+}
 fn parse_agent_apartment_name(apartment_name: &str) -> Result<String, SoracloudError> {
-    let normalized = apartment_name.trim();
-    let parsed: Name = normalized
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid apartment_name: {err}")))?;
-    Ok(parsed.to_string())
+    parse_agent_apartment_identifier("apartment_name", apartment_name)?;
+    Ok(apartment_name.to_owned())
 }
-
+fn validate_agent_wallet_request_id(request_id: &str) -> Result<(), SoracloudError> {
+    if !is_canonical_agent_wallet_request_id_v1(request_id) {
+        return Err(SoracloudError::bad_request(format!(
+            "request_id must be canonical V1 text of 1..={SORA_AGENT_WALLET_REQUEST_ID_MAX_BYTES_V1} bytes with no surrounding whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+fn validate_agent_wallet_asset_definition(asset_definition: &str) -> Result<(), SoracloudError> {
+    if asset_definition.is_empty() {
+        return Err(SoracloudError::bad_request(
+            "asset_definition must not be empty",
+        ));
+    }
+    if asset_definition.trim() != asset_definition {
+        return Err(SoracloudError::bad_request(
+            "asset_definition must not contain surrounding whitespace",
+        ));
+    }
+    Ok(())
+}
 fn parse_service_name(service_name: &str) -> Result<Name, SoracloudError> {
-    service_name
-        .trim()
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))
+    parse_exact_name_identifier("service_name", service_name)
 }
-
 fn parse_optional_service_name(service_name: Option<&str>) -> Result<Option<Name>, SoracloudError> {
     service_name.map(parse_service_name).transpose()
 }
-
-fn parse_agent_capability_name(capability: &str) -> Result<String, SoracloudError> {
-    let normalized = capability.trim();
-    let parsed: Name = normalized
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid capability: {err}")))?;
-    Ok(parsed.to_string())
-}
-
-fn parse_training_model_name(model_name: &str) -> Result<String, SoracloudError> {
-    let normalized = model_name.trim();
-    let parsed: Name = normalized
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid model_name: {err}")))?;
-    Ok(parsed.to_string())
-}
-
-fn normalize_hf_token(
+fn parse_service_material_name(
     field_name: &'static str,
     value: &str,
-    max_bytes: usize,
 ) -> Result<String, SoracloudError> {
-    let normalized = value.trim();
-    if normalized.is_empty() {
+    if value.is_empty() {
         return Err(SoracloudError::bad_request(format!(
             "{field_name} must not be empty"
         )));
     }
-    if normalized.len() > max_bytes {
+    if value.trim() != value {
         return Err(SoracloudError::bad_request(format!(
-            "{field_name} exceeds max bytes ({max_bytes})"
+            "{field_name} must not contain surrounding whitespace"
         )));
     }
-    if normalized.chars().any(char::is_control) || normalized.chars().any(char::is_whitespace) {
+    if value.len() > 256 {
         return Err(SoracloudError::bad_request(format!(
-            "{field_name} must not contain control characters or whitespace"
+            "{field_name} exceeds max bytes (256)"
         )));
     }
-    Ok(normalized.to_owned())
+    if value.starts_with('/') || value.contains("..") || value.chars().any(char::is_control) {
+        return Err(SoracloudError::bad_request(format!(
+            "{field_name} must use one exact canonical V1 material name"
+        )));
+    }
+    Ok(value.to_owned())
 }
-
+fn parse_exact_nonempty_text(
+    field_name: &'static str,
+    value: &str,
+) -> Result<String, SoracloudError> {
+    if value.is_empty() {
+        return Err(SoracloudError::bad_request(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if value.trim() != value {
+        return Err(SoracloudError::bad_request(format!(
+            "{field_name} must not contain surrounding whitespace"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(SoracloudError::bad_request(format!(
+            "{field_name} must not contain control characters"
+        )));
+    }
+    Ok(value.to_owned())
+}
+fn parse_exact_query_limit(
+    field_name: &'static str,
+    value: usize,
+    maximum: usize,
+) -> Result<usize, SoracloudError> {
+    if value == 0 || value > maximum {
+        return Err(SoracloudError::bad_request(format!(
+            "{field_name} must be in the inclusive V1 range 1..={maximum}"
+        )));
+    }
+    Ok(value)
+}
+fn parse_training_model_name(model_name: &str) -> Result<String, SoracloudError> {
+    let parsed: Name = model_name
+        .parse()
+        .map_err(|err| SoracloudError::bad_request(format!("invalid model_name: {err}")))?;
+    if parsed.as_ref() != model_name {
+        return Err(SoracloudError::bad_request(
+            "model_name must use its exact canonical V1 spelling",
+        ));
+    }
+    Ok(model_name.to_owned())
+}
 fn parse_hf_repo_id(repo_id: &str) -> Result<String, SoracloudError> {
-    normalize_hf_token("repo_id", repo_id, HF_REPO_ID_MAX_BYTES)
+    if !is_canonical_hf_repo_id_v1(repo_id) {
+        return Err(SoracloudError::bad_request(
+            "repo_id must be one exact fully-qualified `namespace/repository` identifier",
+        ));
+    }
+    Ok(repo_id.to_owned())
 }
-
 fn parse_hf_revision(resolved_revision: &str) -> Result<String, SoracloudError> {
-    normalize_hf_token(
-        "resolved_revision",
-        resolved_revision,
-        HF_REVISION_MAX_BYTES,
-    )
+    if !is_canonical_hf_commit_oid_v1(resolved_revision) {
+        return Err(SoracloudError::bad_request(
+            "resolved_revision must be the full 40-character lowercase hexadecimal commit OID",
+        ));
+    }
+    Ok(resolved_revision.to_owned())
 }
-
-fn parse_hf_resolved_revision(resolved_revision: Option<&str>) -> Result<String, SoracloudError> {
-    resolved_revision
-        .map(parse_hf_revision)
-        .transpose()
-        .map(|resolved| resolved.unwrap_or_else(|| HF_DEFAULT_RESOLVED_REVISION.to_owned()))
-}
-
-fn parse_hf_model_name(model_name: &str) -> Result<String, SoracloudError> {
-    normalize_hf_token("model_name", model_name, HF_MODEL_NAME_MAX_BYTES)
-}
-
 fn parse_optional_account_id(
     state: &iroha_core::state::State,
     telemetry: &crate::routing::MaybeTelemetry,
@@ -3272,698 +2003,115 @@ fn parse_optional_account_id(
 ) -> Result<Option<AccountId>, SoracloudError> {
     account_id
         .map(|literal| {
-            crate::routing::parse_account_literal_with_state(
-                state,
-                literal.trim(),
-                telemetry,
-                context,
-            )
-            .map(|(account_id, _)| account_id)
-            .map_err(|err| SoracloudError::bad_request(format!("invalid account_id: {err}")))
+            if literal.trim() != literal {
+                return Err(SoracloudError::bad_request(
+                    "account_id must not contain surrounding whitespace",
+                ));
+            }
+            crate::routing::parse_account_literal_with_state(state, literal, telemetry, context)
+                .map(|(account_id, _)| account_id)
+                .map_err(|err| SoracloudError::bad_request(format!("invalid account_id: {err}")))
         })
         .transpose()
 }
-
 fn parse_storage_class_query(storage_class: &str) -> Result<StorageClass, SoracloudError> {
-    match storage_class.trim().to_ascii_lowercase().as_str() {
+    match storage_class {
         "hot" => Ok(StorageClass::Hot),
         "warm" => Ok(StorageClass::Warm),
         "cold" => Ok(StorageClass::Cold),
         _ => Err(SoracloudError::bad_request(
-            "invalid storage_class: expected one of hot, warm, or cold",
+            "invalid storage_class: expected the exact lowercase value hot, warm, or cold",
         )),
     }
 }
-
 fn hf_source_id(repo_id: &str, resolved_revision: &str) -> Result<Hash, SoracloudError> {
-    let payload = norito::to_bytes(&(repo_id, resolved_revision))
-        .map_err(|err| SoracloudError::internal(format!("failed to encode hf source id: {err}")))?;
-    Ok(Hash::new(payload))
+    derive_hf_source_id_v1(repo_id, resolved_revision)
+        .map_err(|error| SoracloudError::bad_request(error.to_string()))
 }
-
 fn hf_shared_lease_pool_id(
     source_id: Hash,
     storage_class: StorageClass,
     lease_term_ms: u64,
 ) -> Result<Hash, SoracloudError> {
-    let payload = norito::to_bytes(&(source_id, storage_class, lease_term_ms)).map_err(|err| {
-        SoracloudError::internal(format!("failed to encode hf shared lease pool id: {err}"))
-    })?;
-    Ok(Hash::new(payload))
+    derive_hf_shared_lease_pool_id_v1(source_id, storage_class, lease_term_ms)
+        .map_err(|error| SoracloudError::bad_request(error.to_string()))
 }
-
-fn hf_profile_http_client(
-    config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
-) -> Result<reqwest::Client, SoracloudError> {
-    reqwest::Client::builder()
-        .timeout(config.request_timeout)
-        .build()
-        .map_err(|err| {
-            SoracloudError::internal(format!(
-                "failed to build Hugging Face profile-derivation client: {err}"
-            ))
-        })
-}
-
-fn normalize_hf_base_url(base_url: &str) -> Result<reqwest::Url, SoracloudError> {
-    let trimmed = base_url.trim();
-    let with_scheme = if trimmed.contains("://") {
-        trimmed.to_owned()
-    } else {
-        format!("https://{trimmed}")
-    };
-    let mut url = reqwest::Url::parse(&with_scheme).map_err(|err| {
-        SoracloudError::bad_request(format!("invalid Hugging Face base URL: {err}"))
-    })?;
-    let normalized_path = match url.path().trim_end_matches('/') {
-        "" => "/".to_owned(),
-        path => path.to_owned(),
-    };
-    url.set_path(&normalized_path);
-    Ok(url)
-}
-
-fn hf_model_info_url(
-    config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
-    repo_id: &str,
-    resolved_revision: &str,
-) -> Result<reqwest::Url, SoracloudError> {
-    let mut url = normalize_hf_base_url(&config.api_base_url)?;
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| SoracloudError::bad_request("invalid Hugging Face API base URL"))?;
-        for component in ["models"]
-            .into_iter()
-            .chain(repo_id.split('/'))
-            .chain(["revision", resolved_revision].into_iter())
-        {
-            segments.push(component);
+fn verify_signature_for_signer(
+    signature: &Signature,
+    signer: &PublicKey,
+    payload: &[u8],
+) -> Result<(), iroha_crypto::Error> {
+    match signer.try_algorithm() {
+        Ok(Algorithm::Ed25519) => {
+            iroha_crypto::ed25519_parse_signature(signature.payload())?;
         }
-    }
-    Ok(url)
-}
-
-fn hf_repo_file_url(
-    config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
-    repo_id: &str,
-    resolved_revision: &str,
-    file_path: &str,
-) -> Result<reqwest::Url, SoracloudError> {
-    let mut url = normalize_hf_base_url(&config.hub_base_url)?;
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| SoracloudError::bad_request("invalid Hugging Face Hub base URL"))?;
-        for component in repo_id
-            .split('/')
-            .chain(["resolve", resolved_revision].into_iter())
-            .chain(file_path.split('/'))
-        {
-            segments.push(component);
+        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())?;
         }
+        _ => {}
     }
-    Ok(url)
+    signature.verify(signer, payload)
 }
-
-async fn hf_content_length_bytes(
-    client: &reqwest::Client,
-    config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
-    repo_id: &str,
-    resolved_revision: &str,
-    file_path: &str,
-) -> Result<u64, SoracloudError> {
-    let file_url = hf_repo_file_url(config, repo_id, resolved_revision, file_path)?;
-    let response = client.head(file_url.clone()).send().await.map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to query Hugging Face file headers from {file_url}: {err}"
-        ))
-    })?;
-    if !response.status().is_success() {
-        return Err(SoracloudError::conflict(format!(
-            "Hugging Face file `{file_path}` for `{repo_id}@{resolved_revision}` returned {}",
-            response.status()
-        )));
-    }
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "Hugging Face file `{file_path}` for `{repo_id}@{resolved_revision}` is missing Content-Length"
-            ))
-        })
-}
-
-async fn derive_hf_resource_profile(
-    config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
-    repo_id: &str,
-    resolved_revision: &str,
-) -> Result<SoraHfResourceProfileV1, SoracloudError> {
-    let client = hf_profile_http_client(config)?;
-    let info_url = hf_model_info_url(config, repo_id, resolved_revision)?;
-    let response = client.get(info_url.clone()).send().await.map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to fetch Hugging Face model info from {info_url}: {err}"
-        ))
-    })?;
-    if !response.status().is_success() {
-        return Err(SoracloudError::conflict(format!(
-            "Hugging Face model info request for `{repo_id}@{resolved_revision}` returned {}",
-            response.status()
-        )));
-    }
-    let body = response.bytes().await.map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to read Hugging Face model info response from {info_url}: {err}"
-        ))
-    })?;
-    let model_info: norito::json::Value = norito::json::from_slice(&body).map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to decode Hugging Face model info JSON for `{repo_id}@{resolved_revision}`: {err}"
-        ))
-    })?;
-    let sibling_paths = model_info
-        .get("siblings")
-        .and_then(norito::json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.get("rfilename").and_then(norito::json::Value::as_str))
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-
-    let select_paths = |extensions: &[&str]| {
-        sibling_paths
-            .iter()
-            .filter(|path| {
-                let normalized = path.to_ascii_lowercase();
-                extensions
-                    .iter()
-                    .any(|extension| normalized.ends_with(extension))
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let (backend_family, model_format, weight_files) = if let files @ [_first, ..] =
-        select_paths(&[".gguf"]).as_slice()
-    {
-        (
-            SoraHfBackendFamilyV1::Gguf,
-            SoraHfModelFormatV1::Gguf,
-            files.to_vec(),
-        )
-    } else if let files @ [_first, ..] = select_paths(&[".safetensors"]).as_slice() {
-        (
-            SoraHfBackendFamilyV1::Transformers,
-            SoraHfModelFormatV1::Safetensors,
-            files.to_vec(),
-        )
-    } else if let files @ [_first, ..] = select_paths(&[".bin", ".pt", ".pth"]).as_slice() {
-        (
-            SoraHfBackendFamilyV1::Transformers,
-            SoraHfModelFormatV1::PyTorch,
-            files.to_vec(),
-        )
-    } else {
-        return Err(SoracloudError::conflict(format!(
-            "no supported Hugging Face model weights were found for `{repo_id}@{resolved_revision}`"
-        )));
-    };
-
-    let mut required_model_bytes = 0_u64;
-    for file_path in &weight_files {
-        required_model_bytes = required_model_bytes.saturating_add(
-            hf_content_length_bytes(&client, config, repo_id, resolved_revision, file_path).await?,
-        );
-    }
-    if required_model_bytes == 0 {
-        return Err(SoracloudError::conflict(format!(
-            "derived Hugging Face model size for `{repo_id}@{resolved_revision}` was zero bytes"
-        )));
-    }
-
-    let disk_cache_bytes_floor = required_model_bytes;
-    let ram_bytes_floor = match backend_family {
-        SoraHfBackendFamilyV1::Gguf => required_model_bytes
-            .saturating_mul(3)
-            .saturating_div(2)
-            .max(required_model_bytes),
-        SoraHfBackendFamilyV1::Transformers => required_model_bytes
-            .saturating_mul(2)
-            .max(required_model_bytes),
-    };
-
-    Ok(SoraHfResourceProfileV1 {
-        required_model_bytes,
-        backend_family,
-        model_format,
-        disk_cache_bytes_floor,
-        ram_bytes_floor,
-        vram_bytes_floor: 0,
-    })
-}
-
-fn verify_auxiliary_provenance_payload(
-    signer: &SoracloudMutationSigner,
-    provenance: &ManifestProvenance,
-    payload: Vec<u8>,
-    signer_error: &'static str,
-    signature_error: &'static str,
-) -> Result<(), SoracloudError> {
-    if provenance.signer != signer.request_signer {
-        return Err(SoracloudError::unauthorized(signer_error));
-    }
-    provenance
-        .signature
-        .verify(&provenance.signer, &payload)
-        .map_err(|_| SoracloudError::bad_request(signature_error))?;
-    Ok(())
-}
-
-fn required_generated_bundle_provenance(
-    bundle: &SoraDeploymentBundleV1,
-    signer: &SoracloudMutationSigner,
-    provenance: Option<&ManifestProvenance>,
-) -> Result<ManifestProvenance, SoracloudError> {
-    let provenance = provenance.ok_or_else(|| {
-        SoracloudError::bad_request(
-            "generated_service_provenance is required when deploying a new HF-generated service",
-        )
-    })?;
-    let payload = encode_bundle_signature_payload(bundle, &BTreeMap::new(), &BTreeMap::new())?;
-    verify_auxiliary_provenance_payload(
-        signer,
-        provenance,
-        payload,
-        "generated service provenance signer must match the signed request signer",
-        "generated service provenance signature verification failed",
-    )?;
-    Ok(provenance.clone())
-}
-
-fn required_generated_agent_deploy_provenance(
-    manifest: &AgentApartmentManifestV1,
-    signer: &SoracloudMutationSigner,
-    provenance: Option<&ManifestProvenance>,
-) -> Result<ManifestProvenance, SoracloudError> {
-    let provenance = provenance.ok_or_else(|| {
-        SoracloudError::bad_request(
-            "generated_apartment_provenance is required when deploying a new HF-generated apartment",
-        )
-    })?;
-    let payload = encode_agent_deploy_provenance_payload(
-        manifest.clone(),
-        HF_GENERATED_AGENT_LEASE_TICKS,
-        Some(HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS),
-    )
-    .map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode generated HF agent deploy payload: {err}"
-        ))
-    })?;
-    verify_auxiliary_provenance_payload(
-        signer,
-        provenance,
-        payload,
-        "generated apartment provenance signer must match the signed request signer",
-        "generated apartment provenance signature verification failed",
-    )?;
-    Ok(provenance.clone())
-}
-
-fn authoritative_active_service_bundle(
-    world: &impl WorldReadOnly,
-    service_name: &Name,
-) -> Result<Option<SoraDeploymentBundleV1>, SoracloudError> {
-    let Some(deployment) = world
-        .soracloud_service_deployments()
-        .get(service_name)
-        .cloned()
-    else {
-        return Ok(None);
-    };
-    world
-        .soracloud_service_revisions()
-        .get(&(
-            service_name.to_string(),
-            deployment.current_service_version.clone(),
-        ))
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| {
-            SoracloudError::internal(format!(
-                "service `{service_name}` points to missing admitted revision `{}`",
-                deployment.current_service_version
-            ))
-        })
-}
-
-fn ensure_hf_generated_service_instruction(
-    app: &SharedAppState,
-    signer: &SoracloudMutationSigner,
-    bundle: &SoraDeploymentBundleV1,
-    source_id: &Hash,
-    repo_id: &str,
-    resolved_revision: &str,
-    model_name: &str,
-    generated_provenance: Option<&ManifestProvenance>,
-) -> Result<Option<InstructionBox>, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    if let Some(existing_bundle) =
-        authoritative_active_service_bundle(world, &bundle.service.service_name)?
-    {
-        let Some(binding) = soracloud_hf_generated_source_binding(&existing_bundle) else {
-            return Err(SoracloudError::conflict(format!(
-                "service `{}` is already deployed and is not an auto-generated HF inference service",
-                bundle.service.service_name
-            )));
-        };
-        if binding.source_id == source_id.to_string()
-            && binding.repo_id == repo_id
-            && binding.resolved_revision == resolved_revision
-            && binding.model_name == model_name
-        {
-            return Ok(None);
-        }
-        return Err(SoracloudError::conflict(format!(
-            "service `{}` is already bound to HF source `{}` and cannot be reused for `{repo_id}@{resolved_revision}`",
-            bundle.service.service_name, binding.source_id
-        )));
-    }
-
-    admit_scr_host_bundle(bundle)?;
-    let provenance = required_generated_bundle_provenance(bundle, signer, generated_provenance)?;
-    Ok(Some(InstructionBox::from(
-        isi::soracloud::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance,
-        },
-    )))
-}
-
-fn ensure_hf_generated_agent_instruction(
-    app: &SharedAppState,
-    signer: &SoracloudMutationSigner,
-    manifest: &AgentApartmentManifestV1,
-    generated_provenance: Option<&ManifestProvenance>,
-) -> Result<Option<InstructionBox>, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    if let Some(record) = world
-        .soracloud_agent_apartments()
-        .get(manifest.apartment_name.as_ref())
-        .cloned()
-    {
-        if record.manifest == *manifest {
-            return Ok(None);
-        }
-        return Err(SoracloudError::conflict(format!(
-            "apartment `{}` is already deployed and is not the generated HF apartment for this service",
-            manifest.apartment_name
-        )));
-    }
-
-    let provenance =
-        required_generated_agent_deploy_provenance(manifest, signer, generated_provenance)?;
-    Ok(Some(InstructionBox::from(
-        isi::soracloud::DeploySoracloudAgentApartment {
-            manifest: manifest.clone(),
-            lease_ticks: HF_GENERATED_AGENT_LEASE_TICKS,
-            autonomy_budget_units: HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS,
-            provenance,
-        },
-    )))
-}
-
 fn parse_training_job_id(job_id: &str) -> Result<String, SoracloudError> {
-    let normalized = job_id.trim();
-    if normalized.is_empty() {
+    if job_id.is_empty() {
         return Err(SoracloudError::bad_request("job_id must not be empty"));
     }
-    if normalized.len() > TRAINING_MAX_IDENTIFIER_BYTES {
+    if job_id.len() > TRAINING_MAX_IDENTIFIER_BYTES {
         return Err(SoracloudError::bad_request(format!(
             "job_id exceeds max bytes ({TRAINING_MAX_IDENTIFIER_BYTES})"
         )));
     }
-    if normalized.chars().any(char::is_control) {
+    if job_id.chars().any(char::is_control) {
         return Err(SoracloudError::bad_request(
             "job_id must not contain control characters",
         ));
     }
-    if normalized.chars().any(|ch| ch.is_ascii_whitespace()) {
+    if job_id.chars().any(char::is_whitespace) {
         return Err(SoracloudError::bad_request(
             "job_id must not contain whitespace",
         ));
     }
-    if !normalized
+    if !job_id
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':' | '#'))
     {
         return Err(SoracloudError::bad_request(
-            "job_id must use only ASCII letters, digits, or [- _ . : #]",
+            "job_id must use only ASCII letters, digits, or [-_.:#]",
         ));
     }
-    Ok(normalized.to_owned())
+    Ok(job_id.to_owned())
 }
-
 fn parse_model_weight_version(weight_version: &str) -> Result<String, SoracloudError> {
-    let normalized = weight_version.trim();
-    if normalized.is_empty() {
+    if weight_version.is_empty() {
         return Err(SoracloudError::bad_request(
             "weight_version must not be empty",
         ));
     }
-    if normalized.len() > TRAINING_MAX_IDENTIFIER_BYTES {
+    if weight_version.len() > TRAINING_MAX_IDENTIFIER_BYTES {
         return Err(SoracloudError::bad_request(format!(
             "weight_version exceeds max bytes ({TRAINING_MAX_IDENTIFIER_BYTES})"
         )));
     }
-    if normalized.chars().any(char::is_control) {
+    if weight_version.chars().any(char::is_control) {
         return Err(SoracloudError::bad_request(
             "weight_version must not contain control characters",
         ));
     }
-    if normalized.chars().any(|ch| ch.is_ascii_whitespace()) {
+    if weight_version.chars().any(char::is_whitespace) {
         return Err(SoracloudError::bad_request(
             "weight_version must not contain whitespace",
         ));
     }
-    if !normalized
+    if !weight_version
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':' | '#'))
     {
         return Err(SoracloudError::bad_request(
-            "weight_version must use only ASCII letters, digits, or [- _ . : #]",
+            "weight_version must use only ASCII letters, digits, or [-_.:#]",
         ));
     }
-    Ok(normalized.to_owned())
+    Ok(weight_version.to_owned())
 }
-
-fn parse_model_weight_dataset_ref(dataset_ref: &str) -> Result<String, SoracloudError> {
-    let normalized = dataset_ref.trim();
-    if normalized.is_empty() {
-        return Err(SoracloudError::bad_request("dataset_ref must not be empty"));
-    }
-    if normalized.len() > MODEL_WEIGHT_MAX_DATASET_REF_BYTES {
-        return Err(SoracloudError::bad_request(format!(
-            "dataset_ref exceeds max bytes ({MODEL_WEIGHT_MAX_DATASET_REF_BYTES})"
-        )));
-    }
-    if normalized.chars().any(char::is_control) {
-        return Err(SoracloudError::bad_request(
-            "dataset_ref must not contain control characters",
-        ));
-    }
-    Ok(normalized.to_owned())
-}
-
-fn normalize_model_weight_reason(reason: &str) -> Result<String, SoracloudError> {
-    let normalized = reason.trim();
-    if normalized.is_empty() {
-        return Err(SoracloudError::bad_request("reason must not be empty"));
-    }
-    if normalized.len() > MODEL_WEIGHT_MAX_REASON_BYTES {
-        return Err(SoracloudError::bad_request(format!(
-            "reason exceeds max bytes ({MODEL_WEIGHT_MAX_REASON_BYTES})"
-        )));
-    }
-    if normalized.chars().any(char::is_control) {
-        return Err(SoracloudError::bad_request(
-            "reason must not contain control characters",
-        ));
-    }
-    Ok(normalized.to_owned())
-}
-
-fn training_job_mutation_response(
-    action: TrainingJobAction,
-    service_name: &str,
-    runtime_state: &TrainingJobRuntimeState,
-    sequence: u64,
-    training_event_count: u32,
-    signed_by: String,
-) -> TrainingJobMutationResponse {
-    TrainingJobMutationResponse {
-        action,
-        service_name: service_name.to_owned(),
-        model_name: runtime_state.model_name.clone(),
-        job_id: runtime_state.job_id.clone(),
-        sequence,
-        status: runtime_state.status,
-        worker_group_size: runtime_state.worker_group_size,
-        target_steps: runtime_state.target_steps,
-        completed_steps: runtime_state.completed_steps,
-        checkpoint_interval_steps: runtime_state.checkpoint_interval_steps,
-        last_checkpoint_step: runtime_state.last_checkpoint_step,
-        checkpoint_count: runtime_state.checkpoint_count,
-        retry_count: runtime_state.retry_count,
-        max_retries: runtime_state.max_retries,
-        step_compute_units: runtime_state.step_compute_units,
-        compute_budget_units: runtime_state.compute_budget_units,
-        compute_consumed_units: runtime_state.compute_consumed_units,
-        compute_remaining_units: runtime_state
-            .compute_budget_units
-            .saturating_sub(runtime_state.compute_consumed_units),
-        storage_budget_bytes: runtime_state.storage_budget_bytes,
-        storage_consumed_bytes: runtime_state.storage_consumed_bytes,
-        storage_remaining_bytes: runtime_state
-            .storage_budget_bytes
-            .saturating_sub(runtime_state.storage_consumed_bytes),
-        latest_metrics_hash: runtime_state.latest_metrics_hash,
-        last_failure_reason: runtime_state.last_failure_reason.clone(),
-        training_event_count,
-        signed_by,
-    }
-}
-
-fn training_job_status_entry(
-    service_name: &str,
-    runtime_state: &TrainingJobRuntimeState,
-) -> TrainingJobStatusEntry {
-    TrainingJobStatusEntry {
-        service_name: service_name.to_owned(),
-        model_name: runtime_state.model_name.clone(),
-        job_id: runtime_state.job_id.clone(),
-        status: runtime_state.status,
-        worker_group_size: runtime_state.worker_group_size,
-        target_steps: runtime_state.target_steps,
-        completed_steps: runtime_state.completed_steps,
-        checkpoint_interval_steps: runtime_state.checkpoint_interval_steps,
-        last_checkpoint_step: runtime_state.last_checkpoint_step,
-        checkpoint_count: runtime_state.checkpoint_count,
-        retry_count: runtime_state.retry_count,
-        max_retries: runtime_state.max_retries,
-        step_compute_units: runtime_state.step_compute_units,
-        compute_budget_units: runtime_state.compute_budget_units,
-        compute_consumed_units: runtime_state.compute_consumed_units,
-        compute_remaining_units: runtime_state
-            .compute_budget_units
-            .saturating_sub(runtime_state.compute_consumed_units),
-        storage_budget_bytes: runtime_state.storage_budget_bytes,
-        storage_consumed_bytes: runtime_state.storage_consumed_bytes,
-        storage_remaining_bytes: runtime_state
-            .storage_budget_bytes
-            .saturating_sub(runtime_state.storage_consumed_bytes),
-        latest_metrics_hash: runtime_state.latest_metrics_hash,
-        last_failure_reason: runtime_state.last_failure_reason.clone(),
-        created_sequence: runtime_state.created_sequence,
-        updated_sequence: runtime_state.updated_sequence,
-    }
-}
-
-fn model_weight_mutation_response(
-    action: ModelWeightAction,
-    service_name: &str,
-    model_name: &str,
-    target_version: &str,
-    current_version: Option<String>,
-    parent_version: Option<String>,
-    sequence: u64,
-    version_count: u32,
-    model_event_count: u32,
-    signed_by: String,
-) -> ModelWeightMutationResponse {
-    ModelWeightMutationResponse {
-        action,
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        target_version: target_version.to_owned(),
-        current_version,
-        parent_version,
-        sequence,
-        version_count,
-        model_event_count,
-        signed_by,
-    }
-}
-
-#[cfg(test)]
-fn model_weight_status_entry(
-    service_name: &str,
-    model_registry: &ModelWeightRegistryState,
-) -> ModelWeightStatusEntry {
-    let versions = model_registry
-        .versions
-        .values()
-        .map(model_weight_version_entry)
-        .collect::<Vec<_>>();
-    ModelWeightStatusEntry {
-        service_name: service_name.to_owned(),
-        model_name: model_registry.model_name.clone(),
-        current_version: model_registry.current_version.clone(),
-        version_count: u32::try_from(versions.len()).unwrap_or(u32::MAX),
-        versions,
-    }
-}
-
-fn model_weight_version_entry(version: &ModelWeightVersionState) -> ModelWeightVersionEntry {
-    ModelWeightVersionEntry {
-        weight_version: version.weight_version.clone(),
-        parent_version: version.parent_version.clone(),
-        training_job_id: version.training_job_id.clone(),
-        weight_artifact_hash: version.weight_artifact_hash,
-        dataset_ref: version.dataset_ref.clone(),
-        training_config_hash: version.training_config_hash,
-        reproducibility_hash: version.reproducibility_hash,
-        provenance_attestation_hash: version.provenance_attestation_hash,
-        registered_sequence: version.registered_sequence,
-        promoted_sequence: version.promoted_sequence,
-        gate_report_hash: version.gate_report_hash,
-    }
-}
-
-fn model_artifact_status_entry(
-    service_name: &str,
-    artifact: &ModelArtifactState,
-) -> ModelArtifactStatusEntry {
-    ModelArtifactStatusEntry {
-        service_name: service_name.to_owned(),
-        model_name: artifact.model_name.clone(),
-        artifact_id: artifact
-            .artifact_id
-            .clone()
-            .unwrap_or_else(|| artifact.training_job_id.clone()),
-        training_job_id: artifact.training_job_id.clone(),
-        weight_version: artifact.weight_version.clone(),
-        weight_artifact_hash: artifact.weight_artifact_hash,
-        dataset_ref: artifact.dataset_ref.clone(),
-        training_config_hash: artifact.training_config_hash,
-        reproducibility_hash: artifact.reproducibility_hash,
-        provenance_attestation_hash: artifact.provenance_attestation_hash,
-        registered_sequence: artifact.registered_sequence,
-        consumed_by_version: artifact.consumed_by_version.clone(),
-        private_bundle_root: artifact.private_bundle_root,
-        compile_profile_hash: artifact.compile_profile_hash,
-        chunk_manifest_root: artifact.chunk_manifest_root,
-        privacy_mode: artifact.privacy_mode,
-    }
-}
-
 fn authoritative_training_job_status(status: SoraTrainingJobStatusV1) -> TrainingJobStatus {
     match status {
         SoraTrainingJobStatusV1::Running => TrainingJobStatus::Running,
@@ -3972,7 +2120,6 @@ fn authoritative_training_job_status(status: SoraTrainingJobStatusV1) -> Trainin
         SoraTrainingJobStatusV1::Exhausted => TrainingJobStatus::Exhausted,
     }
 }
-
 fn authoritative_training_job_status_entry(
     service_name: &str,
     record: &SoraTrainingJobRecordV1,
@@ -4007,7 +2154,6 @@ fn authoritative_training_job_status_entry(
         updated_sequence: record.updated_sequence,
     }
 }
-
 fn authoritative_model_weight_version_entry(
     version: &SoraModelWeightVersionRecordV1,
 ) -> ModelWeightVersionEntry {
@@ -4025,7 +2171,6 @@ fn authoritative_model_weight_version_entry(
         gate_report_hash: version.gate_report_hash,
     }
 }
-
 fn authoritative_model_weight_status_entry(
     service_name: &str,
     registry: &SoraModelRegistryV1,
@@ -4039,7 +2184,6 @@ fn authoritative_model_weight_status_entry(
         versions,
     }
 }
-
 fn authoritative_model_artifact_status_entry(
     service_name: &str,
     artifact: &SoraModelArtifactRecordV1,
@@ -4057,228 +2201,9 @@ fn authoritative_model_artifact_status_entry(
         provenance_attestation_hash: artifact.provenance_attestation_hash,
         registered_sequence: artifact.registered_sequence,
         consumed_by_version: artifact.consumed_by_version.clone(),
-        private_bundle_root: artifact.private_bundle_root,
-        compile_profile_hash: artifact.compile_profile_hash,
         chunk_manifest_root: artifact.chunk_manifest_root,
-        privacy_mode: artifact.privacy_mode,
     }
 }
-
-fn validate_agent_hash_like(flag_name: &str, value: &str) -> Result<(), SoracloudError> {
-    if value.is_empty() {
-        return Err(SoracloudError::bad_request(format!(
-            "{flag_name} must not be empty"
-        )));
-    }
-    if value.len() > AGENT_AUTONOMY_MAX_HASH_BYTES {
-        return Err(SoracloudError::bad_request(format!(
-            "{flag_name} exceeds max bytes ({AGENT_AUTONOMY_MAX_HASH_BYTES})"
-        )));
-    }
-    if value.chars().any(|ch| ch.is_ascii_whitespace()) {
-        return Err(SoracloudError::bad_request(format!(
-            "{flag_name} must not contain whitespace"
-        )));
-    }
-    if !value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_' | '.' | '#'))
-    {
-        return Err(SoracloudError::bad_request(format!(
-            "{flag_name} must use only ASCII letters, digits, or [: - _ . #]"
-        )));
-    }
-    Ok(())
-}
-
-fn normalize_agent_hash_like(flag_name: &str, value: &str) -> Result<String, SoracloudError> {
-    let normalized = value.trim();
-    validate_agent_hash_like(flag_name, normalized)?;
-    Ok(normalized.to_owned())
-}
-
-fn normalize_optional_agent_hash_like(
-    flag_name: &str,
-    value: Option<&str>,
-) -> Result<Option<String>, SoracloudError> {
-    value
-        .map(|raw| normalize_agent_hash_like(flag_name, raw))
-        .transpose()
-}
-
-fn normalize_run_label(run_label: &str) -> Result<String, SoracloudError> {
-    let normalized = run_label.trim();
-    if normalized.is_empty() {
-        return Err(SoracloudError::bad_request("run_label must not be empty"));
-    }
-    if normalized.len() > AGENT_AUTONOMY_MAX_LABEL_BYTES {
-        return Err(SoracloudError::bad_request(format!(
-            "run_label exceeds max bytes ({AGENT_AUTONOMY_MAX_LABEL_BYTES})"
-        )));
-    }
-    if normalized.chars().any(char::is_control) {
-        return Err(SoracloudError::bad_request(
-            "run_label must not contain control characters",
-        ));
-    }
-    Ok(normalized.to_owned())
-}
-
-fn agent_policy_capability_active(state: &AgentApartmentRuntimeState, capability: &str) -> bool {
-    let declared = state
-        .manifest
-        .policy_capabilities
-        .iter()
-        .any(|candidate| candidate.as_ref() == capability);
-    declared && !state.revoked_policy_capabilities.contains(capability)
-}
-
-fn agent_runtime_status_for_sequence(
-    state: &AgentApartmentRuntimeState,
-    current_sequence: u64,
-) -> AgentRuntimeStatus {
-    if current_sequence >= state.lease_expires_sequence {
-        AgentRuntimeStatus::LeaseExpired
-    } else {
-        state.status
-    }
-}
-
-fn agent_lease_remaining_ticks(state: &AgentApartmentRuntimeState, current_sequence: u64) -> u64 {
-    state
-        .lease_expires_sequence
-        .saturating_sub(current_sequence)
-}
-
-fn agent_revoked_capability_count(state: &AgentApartmentRuntimeState) -> u32 {
-    u32::try_from(state.revoked_policy_capabilities.len()).unwrap_or(u32::MAX)
-}
-
-fn agent_pending_wallet_request_count(state: &AgentApartmentRuntimeState) -> u32 {
-    u32::try_from(state.pending_wallet_requests.len()).unwrap_or(u32::MAX)
-}
-
-fn agent_pending_mailbox_message_count(state: &AgentApartmentRuntimeState) -> u32 {
-    u32::try_from(state.mailbox_queue.len()).unwrap_or(u32::MAX)
-}
-
-fn agent_allowlist_count(state: &AgentApartmentRuntimeState) -> u32 {
-    u32::try_from(state.artifact_allowlist.len()).unwrap_or(u32::MAX)
-}
-
-fn agent_run_count(state: &AgentApartmentRuntimeState) -> u32 {
-    u32::try_from(state.autonomy_run_history.len()).unwrap_or(u32::MAX)
-}
-
-fn agent_persistent_state_key_count(state: &AgentApartmentRuntimeState) -> u32 {
-    u32::try_from(state.persistent_state.key_sizes.len()).unwrap_or(u32::MAX)
-}
-
-fn touch_agent_runtime_activity(state: &mut AgentApartmentRuntimeState, sequence: u64) {
-    state.last_active_sequence = state.last_active_sequence.max(sequence);
-}
-
-fn projected_persistent_state_total_bytes(
-    state: &AgentApartmentRuntimeState,
-    key: &str,
-    value_size_bytes: u64,
-) -> Result<u64, SoracloudError> {
-    let existing_size = state
-        .persistent_state
-        .key_sizes
-        .get(key)
-        .copied()
-        .unwrap_or(0);
-    state
-        .persistent_state
-        .total_bytes
-        .saturating_sub(existing_size)
-        .checked_add(value_size_bytes)
-        .ok_or_else(|| {
-            SoracloudError::internal(format!(
-                "persistent state accounting overflow for apartment `{}`",
-                state.manifest.apartment_name
-            ))
-        })
-}
-
-fn autonomy_checkpoint_key(apartment_name: &str, run_id: &str) -> String {
-    format!("/{apartment_name}/autonomy/{run_id}")
-}
-
-fn autonomy_checkpoint_value_size(
-    artifact_hash: &str,
-    provenance_hash: Option<&str>,
-    run_label: &str,
-    budget_units: u64,
-) -> u64 {
-    let mut value_size = u64::try_from(artifact_hash.len()).unwrap_or(u64::MAX);
-    value_size = value_size.saturating_add(u64::try_from(run_label.len()).unwrap_or(u64::MAX));
-    value_size = value_size
-        .saturating_add(u64::try_from(budget_units.to_string().len()).unwrap_or(u64::MAX));
-    if let Some(hash) = provenance_hash {
-        value_size = value_size.saturating_add(u64::try_from(hash.len()).unwrap_or(u64::MAX));
-    }
-    value_size.saturating_add(32)
-}
-
-fn wallet_day_bucket(sequence: u64) -> u64 {
-    sequence / AGENT_WALLET_DAY_TICKS
-}
-
-fn wallet_day_spent(
-    state: &AgentApartmentRuntimeState,
-    asset_definition: &str,
-    day_bucket: u64,
-) -> u64 {
-    let key = format!("{asset_definition}:{day_bucket}");
-    state
-        .wallet_daily_spend
-        .get(&key)
-        .map(|entry| entry.spent_nanos)
-        .unwrap_or(0)
-}
-
-fn wallet_record_spend(
-    state: &mut AgentApartmentRuntimeState,
-    asset_definition: &str,
-    day_bucket: u64,
-    spent_nanos: u64,
-) {
-    let key = format!("{asset_definition}:{day_bucket}");
-    state.wallet_daily_spend.insert(
-        key,
-        AgentWalletDailySpendEntry {
-            asset_definition: asset_definition.to_owned(),
-            day_bucket,
-            spent_nanos,
-        },
-    );
-}
-
-fn rollout_handle(service_name: &str, sequence: u64) -> String {
-    format!("{service_name}:rollout:{sequence}")
-}
-
-fn derive_ciphertext_commitment_for_state_mutation(
-    service_name: &str,
-    binding_name: &str,
-    state_key: &str,
-    payload_bytes: u64,
-    encryption: SoraStateEncryptionV1,
-    governance_tx_hash: Hash,
-) -> Hash {
-    Hash::new(Encode::encode(&(
-        "soracloud.state_mutation.ciphertext.v1",
-        service_name,
-        binding_name,
-        state_key,
-        payload_bytes,
-        encryption,
-        governance_tx_hash,
-    )))
-}
-
 fn derive_state_key_digest(service_name: &str, binding_name: &str, state_key: &str) -> Hash {
     Hash::new(Encode::encode(&(
         "soracloud.ciphertext.query.key_digest.v1",
@@ -4287,7 +2212,6 @@ fn derive_state_key_digest(service_name: &str, binding_name: &str, state_key: &s
         state_key,
     )))
 }
-
 fn soracloud_action_label(action: SoracloudAction) -> &'static str {
     match action {
         SoracloudAction::Deploy => "deploy",
@@ -4297,12 +2221,16 @@ fn soracloud_action_label(action: SoracloudAction) -> &'static str {
         SoracloudAction::SecretMutation => "secret_mutation",
         SoracloudAction::StateMutation => "state_mutation",
         SoracloudAction::FheJobRun => "fhe_job_run",
+        SoracloudAction::FhePolicyRegister => "fhe_policy_register",
+        SoracloudAction::FhePolicyRotate => "fhe_policy_rotate",
+        SoracloudAction::FhePolicyRevoke => "fhe_policy_revoke",
         SoracloudAction::DecryptionRequest => "decryption_request",
         SoracloudAction::CiphertextQuery => "ciphertext_query",
         SoracloudAction::Rollout => "rollout",
+        SoracloudAction::LeaseUsage => "lease_usage",
+        SoracloudAction::LeaseReportingEpochRollover => "lease_reporting_epoch_rollover",
     }
 }
-
 fn audit_event_leaf_hash(event: &ControlPlaneAuditEvent) -> Hash {
     Hash::new(Encode::encode(&(
         "soracloud.audit.leaf.v1",
@@ -4314,15 +2242,20 @@ fn audit_event_leaf_hash(event: &ControlPlaneAuditEvent) -> Hash {
             event.to_version.as_str(),
             event.service_manifest_hash,
             event.container_manifest_hash,
+            event.process_generation,
+            event.config_generation,
+            event.secret_generation,
+            event.config_snapshot_hash,
+            event.secret_snapshot_hash,
         ),
         (
             (
                 event.binding_name.as_deref(),
                 event.state_key.as_deref(),
-                event.config_name.as_deref(),
-                event.secret_name.as_deref(),
+                event.config_mutations.clone(),
+                event.secret_mutations.clone(),
                 event.governance_tx_hash,
-                event.rollout_handle.as_deref(),
+                event.rollout_state.clone(),
             ),
             (
                 event.policy_name.as_deref(),
@@ -4331,12 +2264,14 @@ fn audit_event_leaf_hash(event: &ControlPlaneAuditEvent) -> Hash {
                 event.consent_evidence_hash,
                 event.break_glass,
                 event.break_glass_reason.as_deref(),
+                event.lease_usage.clone(),
+                event.service_lease_commitment,
+                event.lease_reporting_epoch_rollover.clone(),
                 event.signed_by.as_str(),
             ),
         ),
     )))
 }
-
 fn audit_anchor_hash(audit_log: &[ControlPlaneAuditEvent], anchor_sequence: u64) -> Hash {
     let mut accumulator = Hash::new(Encode::encode(&"soracloud.audit.anchor.seed.v1"));
     for event in audit_log
@@ -4353,7 +2288,6 @@ fn audit_anchor_hash(audit_log: &[ControlPlaneAuditEvent], anchor_sequence: u64)
     }
     accumulator
 }
-
 fn build_ciphertext_inclusion_proof(
     audit_log: &[ControlPlaneAuditEvent],
     service_name: &str,
@@ -4369,24 +2303,25 @@ fn build_ciphertext_inclusion_proof(
             && event.binding_name.as_deref() == Some(binding_name)
             && event.state_key.as_deref() == Some(state_key)
     });
-    let (leaf_hash, event_sequence) = if let Some(event) = maybe_event {
-        (audit_event_leaf_hash(event), event.sequence)
-    } else {
-        (
-            Hash::new(Encode::encode(&(
-                "soracloud.audit.synthetic_leaf.v1",
-                service_name,
-                binding_name,
-                state_key,
-                record.payload_bytes,
-                record.commitment,
+    let (leaf_hash, event_sequence) = maybe_event.map_or_else(
+        || {
+            (
+                Hash::new(Encode::encode(&(
+                    "soracloud.audit.synthetic_leaf.v1",
+                    service_name,
+                    binding_name,
+                    state_key,
+                    record.payload_bytes,
+                    record.commitment,
+                    record.last_update_sequence,
+                    record.governance_tx_hash,
+                    soracloud_action_label(record.source_action),
+                ))),
                 record.last_update_sequence,
-                record.governance_tx_hash,
-                soracloud_action_label(record.source_action),
-            ))),
-            record.last_update_sequence,
-        )
-    };
+            )
+        },
+        |event| (audit_event_leaf_hash(event), event.sequence),
+    );
     CiphertextInclusionProofV1 {
         schema_version: CIPHERTEXT_QUERY_PROOF_VERSION_V1,
         proof_scheme: CIPHERTEXT_QUERY_PROOF_SCHEME_V1.to_string(),
@@ -4396,73 +2331,299 @@ fn build_ciphertext_inclusion_proof(
         event_sequence,
     }
 }
-
 fn verify_bundle_signature(request: &SignedBundleRequest) -> Result<(), SoracloudError> {
+    admit_scr_host_bundle(&request.bundle)?;
     let payload = encode_bundle_signature_payload(
         &request.bundle,
         &request.initial_service_configs,
         &request.initial_service_secrets,
+        &request.precondition,
     )?;
+    verify_signature_for_signer(
+        &request.provenance.signature,
+        &request.provenance.signer,
+        &payload,
+    )
+    .map_err(|_| SoracloudError::unauthorized("bundle provenance signature verification failed"))?;
+    Ok(())
+}
+fn verify_app_infra_signature(request: &SignedAppInfraRequest) -> Result<(), SoracloudError> {
     request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("bundle provenance signature verification failed")
+        .manifest
+        .validate()
+        .map_err(|err| SoracloudError::bad_request(err.to_string()))?;
+    let payload = encode_app_infra_provenance_payload(&request.manifest, &request.precondition)
+        .map_err(|err| {
+            SoracloudError::internal(format!("failed to encode app infra payload: {err}"))
         })?;
+    verify_signature_for_signer(
+        &request.provenance.signature,
+        &request.provenance.signer,
+        &payload,
+    )
+    .map_err(|_| {
+        SoracloudError::unauthorized("app infra provenance signature verification failed")
+    })?;
     Ok(())
 }
 
+macro_rules! define_provenance_signature_verifiers {
+    ($(
+        $verify_fn:ident(
+            $request_ty:ty,
+            $payload_field:ident,
+            $encode_fn:ident,
+            $failure:literal
+        );
+    )*) => {
+        $(
+            fn $verify_fn(request: &$request_ty) -> Result<(), SoracloudError> {
+                let payload = $encode_fn(&request.$payload_field)?;
+                verify_signature_for_signer(
+                    &request.provenance.signature,
+                    &request.provenance.signer,
+                    &payload,
+                )
+                .map_err(|_| SoracloudError::unauthorized($failure))?;
+                Ok(())
+            }
+        )*
+    };
+}
+
+define_provenance_signature_verifiers! {
+    verify_rollback_signature(
+        SignedRollbackRequest,
+        payload,
+        encode_rollback_signature_payload,
+        "rollback provenance signature verification failed"
+    );
+    verify_service_config_set_signature(
+        SignedServiceConfigSetRequest,
+        payload,
+        encode_service_config_set_signature_payload,
+        "service config provenance signature verification failed"
+    );
+    verify_service_config_delete_signature(
+        SignedServiceConfigDeleteRequest,
+        payload,
+        encode_service_config_delete_signature_payload,
+        "service config delete provenance signature verification failed"
+    );
+    verify_service_secret_set_signature(
+        SignedServiceSecretSetRequest,
+        payload,
+        encode_service_secret_set_signature_payload,
+        "service secret provenance signature verification failed"
+    );
+    verify_service_secret_delete_signature(
+        SignedServiceSecretDeleteRequest,
+        payload,
+        encode_service_secret_delete_signature_payload,
+        "service secret delete provenance signature verification failed"
+    );
+    verify_state_mutation_signature(
+        SignedStateMutationRequest,
+        payload,
+        encode_state_mutation_signature_payload,
+        "state mutation provenance signature verification failed"
+    );
+    verify_fhe_job_run_signature(
+        SignedFheJobRunRequest,
+        payload,
+        encode_fhe_job_run_signature_payload,
+        "fhe job run provenance signature verification failed"
+    );
+    verify_training_job_start_signature(
+        SignedTrainingJobStartRequest,
+        payload,
+        encode_training_job_start_signature_payload,
+        "training job start provenance signature verification failed"
+    );
+    verify_training_job_checkpoint_signature(
+        SignedTrainingJobCheckpointRequest,
+        payload,
+        encode_training_job_checkpoint_signature_payload,
+        "training checkpoint provenance signature verification failed"
+    );
+    verify_training_job_retry_signature(
+        SignedTrainingJobRetryRequest,
+        payload,
+        encode_training_job_retry_signature_payload,
+        "training retry provenance signature verification failed"
+    );
+    verify_model_weight_register_signature(
+        SignedModelWeightRegisterRequest,
+        payload,
+        encode_model_weight_register_signature_payload,
+        "model weight register provenance signature verification failed"
+    );
+    verify_model_weight_promote_signature(
+        SignedModelWeightPromoteRequest,
+        payload,
+        encode_model_weight_promote_signature_payload,
+        "model weight promote provenance signature verification failed"
+    );
+    verify_model_weight_rollback_signature(
+        SignedModelWeightRollbackRequest,
+        payload,
+        encode_model_weight_rollback_signature_payload,
+        "model weight rollback provenance signature verification failed"
+    );
+    verify_model_artifact_register_signature(
+        SignedModelArtifactRegisterRequest,
+        payload,
+        encode_model_artifact_register_signature_payload,
+        "model artifact register provenance signature verification failed"
+    );
+    verify_decryption_request_signature(
+        SignedDecryptionRequest,
+        payload,
+        encode_decryption_request_signature_payload,
+        "decryption request provenance signature verification failed"
+    );
+    verify_ciphertext_query_signature(
+        SignedCiphertextQueryRequest,
+        query,
+        encode_ciphertext_query_signature_payload,
+        "ciphertext query provenance signature verification failed"
+    );
+    verify_rollout_signature(
+        SignedRolloutAdvanceRequest,
+        payload,
+        encode_rollout_signature_payload,
+        "rollout provenance signature verification failed"
+    );
+    verify_agent_deploy_signature(
+        SignedAgentDeployRequest,
+        payload,
+        encode_agent_deploy_signature_payload,
+        "agent deploy provenance signature verification failed"
+    );
+    verify_agent_lease_renew_signature(
+        SignedAgentLeaseRenewRequest,
+        payload,
+        encode_agent_lease_renew_signature_payload,
+        "agent lease renew provenance signature verification failed"
+    );
+    verify_agent_restart_signature(
+        SignedAgentRestartRequest,
+        payload,
+        encode_agent_restart_signature_payload,
+        "agent restart provenance signature verification failed"
+    );
+    verify_agent_policy_revoke_signature(
+        SignedAgentPolicyRevokeRequest,
+        payload,
+        encode_agent_policy_revoke_signature_payload,
+        "agent policy revoke provenance signature verification failed"
+    );
+    verify_agent_wallet_spend_signature(
+        SignedAgentWalletSpendRequest,
+        payload,
+        encode_agent_wallet_spend_signature_payload,
+        "agent wallet spend provenance signature verification failed"
+    );
+    verify_agent_wallet_approve_signature(
+        SignedAgentWalletApproveRequest,
+        payload,
+        encode_agent_wallet_approve_signature_payload,
+        "agent wallet approve provenance signature verification failed"
+    );
+    verify_agent_message_send_signature(
+        SignedAgentMessageSendRequest,
+        payload,
+        encode_agent_message_send_signature_payload,
+        "agent message send provenance signature verification failed"
+    );
+    verify_agent_message_ack_signature(
+        SignedAgentMessageAckRequest,
+        payload,
+        encode_agent_message_ack_signature_payload,
+        "agent message ack provenance signature verification failed"
+    );
+    verify_agent_artifact_allow_signature(
+        SignedAgentArtifactAllowRequest,
+        payload,
+        encode_agent_artifact_allow_signature_payload,
+        "agent artifact allow provenance signature verification failed"
+    );
+    verify_hf_shared_lease_join_signature(
+        SignedHfSharedLeaseJoinRequest,
+        payload,
+        encode_hf_shared_lease_join_signature_payload,
+        "hf shared-lease join provenance signature verification failed"
+    );
+    verify_hf_lease_leave_signature(
+        SignedHfLeaseLeaveRequest,
+        payload,
+        encode_hf_lease_leave_signature_payload,
+        "hf shared-lease leave provenance signature verification failed"
+    );
+    verify_hf_lease_renew_signature(
+        SignedHfLeaseRenewRequest,
+        payload,
+        encode_hf_lease_renew_signature_payload,
+        "hf shared-lease renew provenance signature verification failed"
+    );
+}
+
+fn app_service_bundle_instruction(
+    request: SignedBundleRequest,
+    mode: MutationMode,
+    app_signer: &PublicKey,
+) -> Result<InstructionBox, SoracloudError> {
+    if &request.provenance.signer != app_signer {
+        return Err(SoracloudError::unauthorized(
+            "app infra service bundle signer must match the app infra provenance signer",
+        ));
+    }
+    verify_bundle_signature(&request)?;
+    admit_scr_host_bundle(&request.bundle)?;
+    Ok(match mode {
+        MutationMode::Deploy => InstructionBox::from(isi::soracloud::DeploySoracloudService {
+            bundle: request.bundle,
+            initial_service_configs: request.initial_service_configs,
+            initial_service_secrets: request.initial_service_secrets,
+            precondition: request.precondition,
+            provenance: request.provenance,
+        }),
+        MutationMode::Upgrade => InstructionBox::from(isi::soracloud::UpgradeSoracloudService {
+            bundle: request.bundle,
+            initial_service_configs: request.initial_service_configs,
+            initial_service_secrets: request.initial_service_secrets,
+            precondition: request.precondition,
+            provenance: request.provenance,
+        }),
+    })
+}
 fn encode_bundle_signature_payload(
     bundle: &SoraDeploymentBundleV1,
     initial_service_configs: &BTreeMap<String, Json>,
     initial_service_secrets: &BTreeMap<String, SecretEnvelopeV1>,
+    precondition: &SoraServiceMutationPreconditionV1,
 ) -> Result<Vec<u8>, SoracloudError> {
     iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload(
         bundle,
         initial_service_configs,
         initial_service_secrets,
+        precondition,
     )
     .map_err(|err| SoracloudError::internal(format!("failed to encode bundle payload: {err}")))
 }
-
-fn verify_rollback_signature(request: &SignedRollbackRequest) -> Result<(), SoracloudError> {
-    let payload = encode_rollback_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("rollback provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
 fn encode_rollback_signature_payload(payload: &RollbackPayload) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
     encode_rollback_provenance_payload(
         payload.service_name.as_str(),
-        payload.target_version.as_deref(),
+        payload.target_version.as_str(),
     )
     .map_err(|err| SoracloudError::internal(format!("failed to encode rollback payload: {err}")))
 }
-
-fn verify_service_config_set_signature(
-    request: &SignedServiceConfigSetRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_service_config_set_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("service config provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
 fn encode_service_config_set_signature_payload(
     payload: &ServiceConfigSetRequest,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_service_material_name("config_name", &payload.config_name)?;
     encode_set_service_config_provenance_payload(
         payload.service_name.as_str(),
         payload.config_name.as_str(),
@@ -4472,26 +2633,11 @@ fn encode_service_config_set_signature_payload(
         SoracloudError::internal(format!("failed to encode service config payload: {err}"))
     })
 }
-
-fn verify_service_config_delete_signature(
-    request: &SignedServiceConfigDeleteRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_service_config_delete_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "service config delete provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
 fn encode_service_config_delete_signature_payload(
     payload: &ServiceConfigDeleteRequest,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_service_material_name("config_name", &payload.config_name)?;
     encode_delete_service_config_provenance_payload(
         payload.service_name.as_str(),
         payload.config_name.as_str(),
@@ -4502,24 +2648,11 @@ fn encode_service_config_delete_signature_payload(
         ))
     })
 }
-
-fn verify_service_secret_set_signature(
-    request: &SignedServiceSecretSetRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_service_secret_set_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("service secret provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
 fn encode_service_secret_set_signature_payload(
     payload: &ServiceSecretSetRequest,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_service_material_name("secret_name", &payload.secret_name)?;
     encode_set_service_secret_provenance_payload(
         payload.service_name.as_str(),
         payload.secret_name.as_str(),
@@ -4529,26 +2662,11 @@ fn encode_service_secret_set_signature_payload(
         SoracloudError::internal(format!("failed to encode service secret payload: {err}"))
     })
 }
-
-fn verify_service_secret_delete_signature(
-    request: &SignedServiceSecretDeleteRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_service_secret_delete_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "service secret delete provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
 fn encode_service_secret_delete_signature_payload(
     payload: &ServiceSecretDeleteRequest,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_service_material_name("secret_name", &payload.secret_name)?;
     encode_delete_service_secret_provenance_payload(
         payload.service_name.as_str(),
         payload.secret_name.as_str(),
@@ -4559,597 +2677,181 @@ fn encode_service_secret_delete_signature_payload(
         ))
     })
 }
-
-fn verify_state_mutation_signature(
-    request: &SignedStateMutationRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_state_mutation_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("state mutation provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
 fn encode_state_mutation_signature_payload(
     payload: &StateMutationRequest,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_exact_name_identifier("binding_name", &payload.binding_name)?;
+    let (value_size_bytes, payload_commitment) = state_mutation_payload_metadata(payload)?;
     encode_state_mutation_provenance_payload(
         payload.service_name.as_str(),
         payload.binding_name.as_str(),
         payload.key.as_str(),
         state_mutation_operation_label(payload.operation),
-        payload.value_size_bytes,
+        value_size_bytes,
+        payload_commitment,
         payload.encryption,
         payload.governance_tx_hash,
+        payload.fhe_input_admission_proof.clone(),
     )
     .map_err(|err| {
         SoracloudError::internal(format!("failed to encode state mutation payload: {err}"))
     })
 }
-
+fn decode_state_mutation_payload(
+    payload: &StateMutationRequest,
+) -> Result<Option<Vec<u8>>, SoracloudError> {
+    match payload.operation {
+        StateMutationOperation::Upsert => {
+            let Some(payload_hex) = payload.value_payload_hex.as_deref() else {
+                return Err(SoracloudError::bad_request(
+                    "value_payload_hex is required for state upserts",
+                ));
+            };
+            let bytes = hex::decode(payload_hex).map_err(|err| {
+                SoracloudError::bad_request(format!("invalid value_payload_hex: {err}"))
+            })?;
+            if bytes.is_empty() {
+                return Err(SoracloudError::bad_request(
+                    "value_payload_hex must encode a non-empty payload",
+                ));
+            }
+            let actual_size = u64::try_from(bytes.len())
+                .map_err(|_| SoracloudError::bad_request("value_payload_hex is too large"))?;
+            if let Some(declared_size) = payload.value_size_bytes
+                && declared_size != actual_size
+            {
+                return Err(SoracloudError::bad_request(format!(
+                    "value_size_bytes {declared_size} does not match value_payload_hex length {actual_size}",
+                )));
+            }
+            Ok(Some(bytes))
+        }
+        StateMutationOperation::Delete => {
+            if payload.value_size_bytes.is_some() || payload.value_payload_hex.is_some() {
+                return Err(SoracloudError::bad_request(
+                    "delete mutations must not include value_size_bytes or value_payload_hex",
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+fn state_mutation_payload_metadata(
+    payload: &StateMutationRequest,
+) -> Result<(Option<u64>, Option<Hash>), SoracloudError> {
+    Ok(match decode_state_mutation_payload(payload)? {
+        Some(bytes) => (
+            Some(
+                u64::try_from(bytes.len())
+                    .map_err(|_| SoracloudError::bad_request("value_payload_hex is too large"))?,
+            ),
+            Some(Hash::new(&bytes)),
+        ),
+        None => (None, None),
+    })
+}
 fn state_mutation_operation_label(operation: StateMutationOperation) -> &'static str {
     match operation {
         StateMutationOperation::Upsert => "upsert",
         StateMutationOperation::Delete => "delete",
     }
 }
-
-fn verify_fhe_job_run_signature(request: &SignedFheJobRunRequest) -> Result<(), SoracloudError> {
-    let payload = encode_fhe_job_run_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("fhe job run provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_training_job_start_signature(
-    request: &SignedTrainingJobStartRequest,
+fn validate_fhe_job_run_proof_attachments(
+    payload: &FheJobRunPayload,
 ) -> Result<(), SoracloudError> {
-    let payload = encode_training_job_start_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "training job start provenance signature verification failed",
-            )
+    payload
+        .policy_reference
+        .validate()
+        .map_err(|err| SoracloudError::bad_request(format!("invalid policy_reference: {err}")))?;
+    if let Some(proof) = &payload.public_key_proof {
+        proof.validate().map_err(|err| {
+            SoracloudError::bad_request(format!("invalid public_key_proof: {err}"))
         })?;
+    }
+    if let Some(proof) = &payload.bootstrap_key_zero_refresh_proof {
+        proof.validate().map_err(|err| {
+            SoracloudError::bad_request(format!("invalid bootstrap_key_zero_refresh_proof: {err}"))
+        })?;
+    }
+    for (index, proof) in payload.full_bootstrap_execution_proofs.iter().enumerate() {
+        proof.validate().map_err(|err| {
+            SoracloudError::bad_request(format!(
+                "invalid full_bootstrap_execution_proofs[{index}]: {err}"
+            ))
+        })?;
+    }
     Ok(())
 }
-
-fn verify_training_job_checkpoint_signature(
-    request: &SignedTrainingJobCheckpointRequest,
+fn verify_uploaded_model_register_signature(
+    request: &SignedUploadedModelRegisterRequest,
 ) -> Result<(), SoracloudError> {
-    let payload = encode_training_job_checkpoint_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "training checkpoint provenance signature verification failed",
-            )
-        })?;
+    if request.bundle_provenance.signer != request.finalize_provenance.signer {
+        return Err(SoracloudError::unauthorized(
+            "uploaded model register bundle and finalize provenance signers must match",
+        ));
+    }
+    let bundle_payload = encode_uploaded_model_register_bundle_signature_payload(&request.payload)?;
+    verify_signature_for_signer(
+        &request.bundle_provenance.signature,
+        &request.bundle_provenance.signer,
+        &bundle_payload,
+    )
+    .map_err(|_| {
+        SoracloudError::unauthorized(
+            "uploaded model register bundle provenance signature verification failed",
+        )
+    })?;
+    let finalize_payload =
+        encode_uploaded_model_register_finalize_signature_payload(&request.payload)?;
+    verify_signature_for_signer(
+        &request.finalize_provenance.signature,
+        &request.finalize_provenance.signer,
+        &finalize_payload,
+    )
+    .map_err(|_| {
+        SoracloudError::unauthorized(
+            "uploaded model register finalize provenance signature verification failed",
+        )
+    })?;
     Ok(())
 }
-
-fn verify_training_job_retry_signature(
-    request: &SignedTrainingJobRetryRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_training_job_retry_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("training retry provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_model_weight_register_signature(
-    request: &SignedModelWeightRegisterRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_weight_register_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model weight register provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_model_weight_promote_signature(
-    request: &SignedModelWeightPromoteRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_weight_promote_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model weight promote provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_model_weight_rollback_signature(
-    request: &SignedModelWeightRollbackRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_weight_rollback_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model weight rollback provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_model_artifact_register_signature(
-    request: &SignedModelArtifactRegisterRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_artifact_register_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model artifact register provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_uploaded_model_bundle_init_signature(
-    request: &SignedUploadedModelBundleInitRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_uploaded_model_bundle_init_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "uploaded model init provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_uploaded_model_chunk_signature(
-    request: &SignedUploadedModelChunkRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_uploaded_model_chunk_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "uploaded model chunk provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_uploaded_model_finalize_signature(
-    request: &SignedUploadedModelFinalizeRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_uploaded_model_finalize_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "uploaded model finalize provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_private_compile_signature(
-    request: &SignedPrivateCompileRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_private_compile_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("private compile provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_uploaded_model_allow_signature(
-    request: &SignedUploadedModelAllowRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_uploaded_model_allow_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "uploaded model allow provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_private_inference_run_signature(
-    request: &SignedPrivateInferenceRunRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_private_inference_run_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "private inference run provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_private_inference_output_release_signature(
-    request: &SignedPrivateInferenceOutputReleaseRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_private_inference_output_release_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "private inference output release provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_decryption_request_signature(
-    request: &SignedDecryptionRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_decryption_request_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "decryption request provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_ciphertext_query_signature(
-    request: &SignedCiphertextQueryRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_ciphertext_query_signature_payload(&request.query)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "ciphertext query provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_rollout_signature(request: &SignedRolloutAdvanceRequest) -> Result<(), SoracloudError> {
-    let payload = encode_rollout_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("rollout provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_agent_deploy_signature(request: &SignedAgentDeployRequest) -> Result<(), SoracloudError> {
-    let payload = encode_agent_deploy_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("agent deploy provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_agent_lease_renew_signature(
-    request: &SignedAgentLeaseRenewRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_lease_renew_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent lease renew provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_restart_signature(
-    request: &SignedAgentRestartRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_restart_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("agent restart provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_agent_policy_revoke_signature(
-    request: &SignedAgentPolicyRevokeRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_policy_revoke_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent policy revoke provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_wallet_spend_signature(
-    request: &SignedAgentWalletSpendRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_wallet_spend_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent wallet spend provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_wallet_approve_signature(
-    request: &SignedAgentWalletApproveRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_wallet_approve_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent wallet approve provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_message_send_signature(
-    request: &SignedAgentMessageSendRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_message_send_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent message send provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_message_ack_signature(
-    request: &SignedAgentMessageAckRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_message_ack_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent message ack provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_artifact_allow_signature(
-    request: &SignedAgentArtifactAllowRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_artifact_allow_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent artifact allow provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_agent_autonomy_run_signature(
-    request: &SignedAgentAutonomyRunRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_agent_autonomy_run_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "agent autonomy run provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_hf_deploy_signature(request: &SignedHfDeployRequest) -> Result<(), SoracloudError> {
-    let payload = encode_hf_deploy_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized("hf deploy provenance signature verification failed")
-        })?;
-    Ok(())
-}
-
-fn verify_hf_lease_leave_signature(
-    request: &SignedHfLeaseLeaveRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_hf_lease_leave_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "hf shared-lease leave provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_hf_lease_renew_signature(
-    request: &SignedHfLeaseRenewRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_hf_lease_renew_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "hf shared-lease renew provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_model_host_advertise_signature(
-    request: &SignedModelHostAdvertiseRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_host_advertise_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model host advertise provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_model_host_heartbeat_signature(
-    request: &SignedModelHostHeartbeatRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_host_heartbeat_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model host heartbeat provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
-fn verify_model_host_withdraw_signature(
-    request: &SignedModelHostWithdrawRequest,
-) -> Result<(), SoracloudError> {
-    let payload = encode_model_host_withdraw_signature_payload(&request.payload)?;
-    request
-        .provenance
-        .signature
-        .verify(&request.provenance.signer, &payload)
-        .map_err(|_| {
-            SoracloudError::unauthorized(
-                "model host withdraw provenance signature verification failed",
-            )
-        })?;
-    Ok(())
-}
-
 fn encode_rollout_signature_payload(
     payload: &RolloutAdvancePayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_exact_nonempty_text("rollout_handle", &payload.rollout_handle)?;
     encode_rollout_provenance_payload(
         payload.service_name.as_str(),
         payload.rollout_handle.as_str(),
         payload.healthy,
         payload.promote_to_percent,
-        payload.governance_tx_hash.clone(),
+        payload.governance_tx_hash,
     )
     .map_err(|err| SoracloudError::internal(format!("failed to encode rollout payload: {err}")))
 }
-
 fn encode_fhe_job_run_signature_payload(
     payload: &FheJobRunPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_exact_name_identifier("binding_name", &payload.binding_name)?;
     encode_fhe_job_run_provenance_payload(
         payload.service_name.as_str(),
         payload.binding_name.as_str(),
         payload.job.clone(),
-        payload.policy.clone(),
-        payload.param_set.clone(),
-        payload.governance_tx_hash.clone(),
+        payload.policy_reference.clone(),
+        payload.public_key_proof.clone(),
+        payload.bootstrap_key_zero_refresh_proof.clone(),
+        payload.full_bootstrap_execution_proofs.clone(),
     )
     .map_err(|err| SoracloudError::internal(format!("failed to encode fhe job payload: {err}")))
 }
-
 fn encode_training_job_start_signature_payload(
     payload: &TrainingJobStartPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_model_name(&payload.model_name)?;
+    parse_training_job_id(&payload.job_id)?;
     encode_training_job_start_provenance_payload(
         payload.service_name.as_str(),
         payload.model_name.as_str(),
@@ -5166,16 +2868,17 @@ fn encode_training_job_start_signature_payload(
         SoracloudError::internal(format!("failed to encode training start payload: {err}"))
     })
 }
-
 fn encode_training_job_checkpoint_signature_payload(
     payload: &TrainingJobCheckpointPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_job_id(&payload.job_id)?;
     encode_training_job_checkpoint_provenance_payload(
         payload.service_name.as_str(),
         payload.job_id.as_str(),
         payload.completed_step,
         payload.checkpoint_size_bytes,
-        payload.metrics_hash.clone(),
+        payload.metrics_hash,
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
@@ -5183,10 +2886,11 @@ fn encode_training_job_checkpoint_signature_payload(
         ))
     })
 }
-
 fn encode_training_job_retry_signature_payload(
     payload: &TrainingJobRetryPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_job_id(&payload.job_id)?;
     encode_training_job_retry_provenance_payload(
         payload.service_name.as_str(),
         payload.job_id.as_str(),
@@ -5196,21 +2900,29 @@ fn encode_training_job_retry_signature_payload(
         SoracloudError::internal(format!("failed to encode training retry payload: {err}"))
     })
 }
-
 fn encode_model_weight_register_signature_payload(
     payload: &ModelWeightRegisterPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_model_name(&payload.model_name)?;
+    parse_model_weight_version(&payload.weight_version)?;
+    parse_training_job_id(&payload.training_job_id)?;
+    payload
+        .parent_version
+        .as_deref()
+        .map(parse_model_weight_version)
+        .transpose()?;
     encode_model_weight_register_provenance_payload(
         payload.service_name.as_str(),
         payload.model_name.as_str(),
         payload.weight_version.as_str(),
         payload.training_job_id.as_str(),
         payload.parent_version.as_deref(),
-        payload.weight_artifact_hash.clone(),
+        payload.weight_artifact_hash,
         payload.dataset_ref.as_str(),
-        payload.training_config_hash.clone(),
-        payload.reproducibility_hash.clone(),
-        payload.provenance_attestation_hash.clone(),
+        payload.training_config_hash,
+        payload.reproducibility_hash,
+        payload.provenance_attestation_hash,
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
@@ -5218,16 +2930,18 @@ fn encode_model_weight_register_signature_payload(
         ))
     })
 }
-
 fn encode_model_weight_promote_signature_payload(
     payload: &ModelWeightPromotePayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_model_name(&payload.model_name)?;
+    parse_model_weight_version(&payload.weight_version)?;
     encode_model_weight_promote_provenance_payload(
         payload.service_name.as_str(),
         payload.model_name.as_str(),
         payload.weight_version.as_str(),
         payload.gate_approved,
-        payload.gate_report_hash.clone(),
+        payload.gate_report_hash,
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
@@ -5235,10 +2949,12 @@ fn encode_model_weight_promote_signature_payload(
         ))
     })
 }
-
 fn encode_model_weight_rollback_signature_payload(
     payload: &ModelWeightRollbackPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_model_name(&payload.model_name)?;
+    parse_model_weight_version(&payload.target_version)?;
     encode_model_weight_rollback_provenance_payload(
         payload.service_name.as_str(),
         payload.model_name.as_str(),
@@ -5251,60 +2967,16 @@ fn encode_model_weight_rollback_signature_payload(
         ))
     })
 }
-
 fn encode_model_artifact_register_signature_payload(
     payload: &ModelArtifactRegisterPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
+    parse_training_model_name(&payload.model_name)?;
+    parse_training_job_id(&payload.training_job_id)?;
     encode_model_artifact_register_provenance_payload(
         payload.service_name.as_str(),
         payload.model_name.as_str(),
         payload.training_job_id.as_str(),
-        payload.weight_artifact_hash.clone(),
-        payload.dataset_ref.as_str(),
-        payload.training_config_hash.clone(),
-        payload.reproducibility_hash.clone(),
-        payload.provenance_attestation_hash.clone(),
-    )
-    .map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode model artifact register payload: {err}"
-        ))
-    })
-}
-
-fn encode_uploaded_model_bundle_init_signature_payload(
-    payload: &UploadedModelBundleInitPayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_uploaded_model_bundle_register_provenance_payload(payload.bundle.clone()).map_err(
-        |err| {
-            SoracloudError::internal(format!(
-                "failed to encode uploaded model init payload: {err}"
-            ))
-        },
-    )
-}
-
-fn encode_uploaded_model_chunk_signature_payload(
-    payload: &UploadedModelChunkPayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_uploaded_model_chunk_append_provenance_payload(payload.chunk.clone()).map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode uploaded model chunk payload: {err}"
-        ))
-    })
-}
-
-fn encode_uploaded_model_finalize_signature_payload(
-    payload: &UploadedModelFinalizePayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_uploaded_model_finalize_provenance_payload(
-        payload.service_name.as_str(),
-        payload.model_name.as_str(),
-        payload.model_id.as_str(),
-        payload.artifact_id.as_str(),
-        payload.weight_version.as_str(),
-        payload.bundle_root,
-        payload.privacy_mode,
         payload.weight_artifact_hash,
         payload.dataset_ref.as_str(),
         payload.training_config_hash,
@@ -5313,75 +2985,55 @@ fn encode_uploaded_model_finalize_signature_payload(
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
-            "failed to encode uploaded model finalize payload: {err}"
+            "failed to encode model artifact register payload: {err}"
         ))
     })
 }
-
-fn encode_private_compile_signature_payload(
-    payload: &PrivateCompilePayload,
+fn encode_uploaded_model_register_bundle_signature_payload(
+    payload: &UploadedModelRegisterPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
-    encode_private_compile_profile_provenance_payload(
-        payload.service_name.as_str(),
-        payload.model_id.as_str(),
-        payload.weight_version.as_str(),
-        payload.bundle_root,
-        payload.compile_profile.clone(),
+    payload.bundle.validate().map_err(|err| {
+        SoracloudError::bad_request(format!("invalid uploaded model bundle: {err}"))
+    })?;
+    encode_uploaded_model_bundle_register_provenance_payload(payload.bundle.clone()).map_err(
+        |err| {
+            SoracloudError::internal(format!(
+                "failed to encode uploaded model register bundle payload: {err}"
+            ))
+        },
     )
-    .map_err(|err| {
-        SoracloudError::internal(format!("failed to encode private compile payload: {err}"))
-    })
 }
-
-fn encode_uploaded_model_allow_signature_payload(
-    payload: &UploadedModelAllowPayload,
+fn encode_uploaded_model_register_finalize_signature_payload(
+    payload: &UploadedModelRegisterPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
-    encode_uploaded_model_allow_provenance_payload(
-        payload.apartment_name.as_str(),
-        payload.service_name.as_str(),
+    parse_training_model_name(&payload.model_name)?;
+    parse_training_job_id(&payload.artifact_id)?;
+    parse_training_job_id(&payload.bundle.model_id)?;
+    parse_model_weight_version(&payload.bundle.weight_version)?;
+    parse_exact_nonempty_text("dataset_ref", &payload.dataset_ref)?;
+    encode_uploaded_model_finalize_provenance_payload(
+        payload.bundle.service_name.as_ref(),
         payload.model_name.as_str(),
-        payload.model_id.as_str(),
+        payload.bundle.model_id.as_str(),
         payload.artifact_id.as_str(),
-        payload.weight_version.as_str(),
-        payload.bundle_root,
-        payload.compile_profile_hash,
-        payload.privacy_mode,
-        payload.require_model_inference,
+        payload.bundle.weight_version.as_str(),
+        payload.bundle.bundle_root,
+        payload.weight_artifact_hash,
+        payload.dataset_ref.as_str(),
+        payload.training_config_hash,
+        payload.reproducibility_hash,
+        payload.provenance_attestation_hash,
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
-            "failed to encode uploaded model allow payload: {err}"
+            "failed to encode uploaded model register finalize payload: {err}"
         ))
     })
 }
-
-fn encode_private_inference_run_signature_payload(
-    payload: &PrivateInferenceRunPayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_private_inference_start_provenance_payload(payload.session.clone()).map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode private inference run payload: {err}"
-        ))
-    })
-}
-
-fn encode_private_inference_output_release_signature_payload(
-    payload: &PrivateInferenceOutputReleasePayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_private_inference_output_release_provenance_payload(
-        payload.session_id.as_str(),
-        payload.decrypt_request_id.as_str(),
-    )
-    .map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode private inference output release payload: {err}"
-        ))
-    })
-}
-
 fn encode_decryption_request_signature_payload(
     payload: &DecryptionRequestPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_service_name(&payload.service_name)?;
     encode_decryption_request_provenance_payload(
         payload.service_name.as_str(),
         payload.policy.clone(),
@@ -5393,7 +3045,6 @@ fn encode_decryption_request_signature_payload(
         ))
     })
 }
-
 fn encode_ciphertext_query_signature_payload(
     payload: &CiphertextQuerySpecV1,
 ) -> Result<Vec<u8>, SoracloudError> {
@@ -5401,35 +3052,34 @@ fn encode_ciphertext_query_signature_payload(
         SoracloudError::internal(format!("failed to encode ciphertext query payload: {err}"))
     })
 }
-
 fn encode_agent_deploy_signature_payload(
     payload: &AgentDeployPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
     encode_agent_deploy_provenance_payload(
         payload.manifest.clone(),
-        payload.lease_ticks,
+        payload.lease_blocks,
         payload.autonomy_budget_units,
     )
     .map_err(|err| {
         SoracloudError::internal(format!("failed to encode agent deploy payload: {err}"))
     })
 }
-
 fn encode_agent_lease_renew_signature_payload(
     payload: &AgentLeaseRenewPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_lease_renew_provenance_payload(
         payload.apartment_name.as_str(),
-        payload.lease_ticks,
+        payload.lease_blocks,
     )
     .map_err(|err| {
         SoracloudError::internal(format!("failed to encode agent lease renew payload: {err}"))
     })
 }
-
 fn encode_agent_restart_signature_payload(
     payload: &AgentRestartPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_restart_provenance_payload(
         payload.apartment_name.as_str(),
         payload.reason.as_str(),
@@ -5438,10 +3088,10 @@ fn encode_agent_restart_signature_payload(
         SoracloudError::internal(format!("failed to encode agent restart payload: {err}"))
     })
 }
-
 fn encode_agent_policy_revoke_signature_payload(
     payload: &AgentPolicyRevokePayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_policy_revoke_provenance_payload(
         payload.apartment_name.as_str(),
         payload.capability.as_str(),
@@ -5453,14 +3103,15 @@ fn encode_agent_policy_revoke_signature_payload(
         ))
     })
 }
-
 fn encode_agent_wallet_spend_signature_payload(
     payload: &AgentWalletSpendPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_wallet_spend_provenance_payload(
         payload.apartment_name.as_str(),
+        payload.request_id.as_str(),
         payload.asset_definition.as_str(),
-        payload.amount_nanos,
+        &payload.amount,
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
@@ -5468,10 +3119,10 @@ fn encode_agent_wallet_spend_signature_payload(
         ))
     })
 }
-
 fn encode_agent_wallet_approve_signature_payload(
     payload: &AgentWalletApprovePayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_wallet_approve_provenance_payload(
         payload.apartment_name.as_str(),
         payload.request_id.as_str(),
@@ -5482,10 +3133,11 @@ fn encode_agent_wallet_approve_signature_payload(
         ))
     })
 }
-
 fn encode_agent_message_send_signature_payload(
     payload: &AgentMessageSendPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_identifier("from_apartment", &payload.from_apartment)?;
+    parse_agent_apartment_identifier("to_apartment", &payload.to_apartment)?;
     encode_agent_message_send_provenance_payload(
         payload.from_apartment.as_str(),
         payload.to_apartment.as_str(),
@@ -5498,10 +3150,10 @@ fn encode_agent_message_send_signature_payload(
         ))
     })
 }
-
 fn encode_agent_message_ack_signature_payload(
     payload: &AgentMessageAckPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_message_ack_provenance_payload(
         payload.apartment_name.as_str(),
         payload.message_id.as_str(),
@@ -5510,10 +3162,10 @@ fn encode_agent_message_ack_signature_payload(
         SoracloudError::internal(format!("failed to encode agent message ack payload: {err}"))
     })
 }
-
 fn encode_agent_artifact_allow_signature_payload(
     payload: &AgentArtifactAllowPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
+    parse_agent_apartment_name(&payload.apartment_name)?;
     encode_agent_artifact_allow_provenance_payload(
         payload.apartment_name.as_str(),
         payload.artifact_hash.as_str(),
@@ -5525,31 +3177,11 @@ fn encode_agent_artifact_allow_signature_payload(
         ))
     })
 }
-
-fn encode_agent_autonomy_run_signature_payload(
-    payload: &AgentAutonomyRunPayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_agent_autonomy_run_provenance_payload(
-        payload.apartment_name.as_str(),
-        payload.artifact_hash.as_str(),
-        payload.provenance_hash.as_deref(),
-        payload.budget_units,
-        payload.run_label.as_str(),
-        payload.workflow_input_json.as_deref(),
-    )
-    .map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode agent autonomy run payload: {err}"
-        ))
-    })
-}
-
-fn encode_hf_deploy_signature_payload(
-    payload: &HfDeployPayload,
+fn encode_hf_shared_lease_join_signature_payload(
+    payload: &HfSharedLeaseJoinPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
     let repo_id = parse_hf_repo_id(&payload.repo_id)?;
-    let resolved_revision = parse_hf_resolved_revision(payload.revision.as_deref())?;
-    let model_name = parse_hf_model_name(&payload.model_name)?;
+    let resolved_revision = parse_hf_revision(&payload.revision)?;
     let service_name = parse_service_name(&payload.service_name)?.to_string();
     let apartment_name = payload
         .apartment_name
@@ -5561,30 +3193,32 @@ fn encode_hf_deploy_signature_payload(
             "lease_term_ms must be greater than zero",
         ));
     }
-    if payload.base_fee_nanos == 0 {
+    if payload.base_fee.is_zero() {
         return Err(SoracloudError::bad_request(
-            "base_fee_nanos must be greater than zero",
+            "base_fee must be greater than zero",
         ));
     }
     encode_hf_shared_lease_join_provenance_payload(
         &repo_id,
         &resolved_revision,
-        &model_name,
         &service_name,
         apartment_name.as_deref(),
         payload.storage_class,
         payload.lease_term_ms,
         &payload.lease_asset_definition_id,
-        payload.base_fee_nanos,
+        &payload.base_fee,
     )
-    .map_err(|err| SoracloudError::internal(format!("failed to encode hf deploy payload: {err}")))
+    .map_err(|err| {
+        SoracloudError::internal(format!(
+            "failed to encode hf shared-lease join payload: {err}"
+        ))
+    })
 }
-
 fn encode_hf_lease_leave_signature_payload(
     payload: &HfLeaseLeavePayload,
 ) -> Result<Vec<u8>, SoracloudError> {
     let repo_id = parse_hf_repo_id(&payload.repo_id)?;
-    let resolved_revision = parse_hf_resolved_revision(payload.revision.as_deref())?;
+    let resolved_revision = parse_hf_revision(&payload.revision)?;
     let service_name = payload
         .service_name
         .as_deref()
@@ -5614,13 +3248,11 @@ fn encode_hf_lease_leave_signature_payload(
         ))
     })
 }
-
 fn encode_hf_lease_renew_signature_payload(
     payload: &HfLeaseRenewPayload,
 ) -> Result<Vec<u8>, SoracloudError> {
     let repo_id = parse_hf_repo_id(&payload.repo_id)?;
-    let resolved_revision = parse_hf_resolved_revision(payload.revision.as_deref())?;
-    let model_name = parse_hf_model_name(&payload.model_name)?;
+    let resolved_revision = parse_hf_revision(&payload.revision)?;
     let service_name = parse_service_name(&payload.service_name)?.to_string();
     let apartment_name = payload
         .apartment_name
@@ -5632,21 +3264,20 @@ fn encode_hf_lease_renew_signature_payload(
             "lease_term_ms must be greater than zero",
         ));
     }
-    if payload.base_fee_nanos == 0 {
+    if payload.base_fee.is_zero() {
         return Err(SoracloudError::bad_request(
-            "base_fee_nanos must be greater than zero",
+            "base_fee must be greater than zero",
         ));
     }
     encode_hf_shared_lease_renew_provenance_payload(
         &repo_id,
         &resolved_revision,
-        &model_name,
         &service_name,
         apartment_name.as_deref(),
         payload.storage_class,
         payload.lease_term_ms,
         &payload.lease_asset_definition_id,
-        payload.base_fee_nanos,
+        &payload.base_fee,
     )
     .map_err(|err| {
         SoracloudError::internal(format!(
@@ -5654,111 +3285,15 @@ fn encode_hf_lease_renew_signature_payload(
         ))
     })
 }
-
-fn encode_model_host_advertise_signature_payload(
-    payload: &ModelHostAdvertisePayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    payload
-        .capability
-        .validate()
-        .map_err(|err| SoracloudError::bad_request(err.to_string()))?;
-    encode_model_host_advertise_provenance_payload(&payload.capability).map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode model host advertise payload: {err}"
-        ))
-    })
-}
-
-fn encode_model_host_heartbeat_signature_payload(
-    payload: &ModelHostHeartbeatPayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    if payload.heartbeat_expires_at_ms == 0 {
-        return Err(SoracloudError::bad_request(
-            "heartbeat_expires_at_ms must be greater than zero",
-        ));
-    }
-    encode_model_host_heartbeat_provenance_payload(
-        &payload.validator_account_id,
-        payload.heartbeat_expires_at_ms,
-    )
-    .map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode model host heartbeat payload: {err}"
-        ))
-    })
-}
-
-fn encode_model_host_withdraw_signature_payload(
-    payload: &ModelHostWithdrawPayload,
-) -> Result<Vec<u8>, SoracloudError> {
-    encode_model_host_withdraw_provenance_payload(&payload.validator_account_id).map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to encode model host withdraw payload: {err}"
-        ))
-    })
-}
-
 #[derive(Clone)]
 struct SoracloudMutationSigner {
     authority: AccountId,
     request_signer: PublicKey,
 }
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SoracloudMutationDraftResponse {
-    ok: bool,
-    authority: String,
-    signed_by: String,
-    tx_instructions: Vec<SoracloudTxInstr>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SoracloudTxInstr {
-    wire_id: String,
-    payload_hex: String,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct SoracloudAuditBaseline {
-    service_max: u64,
-    training_job_max: u64,
-    model_weight_max: u64,
-    model_artifact_max: u64,
-    hf_shared_lease_max: u64,
-    agent_apartment_max: u64,
-}
-
-#[derive(Debug)]
-enum SoracloudMutationError {
-    Torii(crate::Error),
-    Soracloud(SoracloudError),
-}
-
-impl From<crate::Error> for SoracloudMutationError {
-    fn from(err: crate::Error) -> Self {
-        Self::Torii(err)
-    }
-}
-
-impl From<SoracloudError> for SoracloudMutationError {
-    fn from(err: SoracloudError) -> Self {
-        Self::Soracloud(err)
-    }
-}
-
-impl IntoResponse for SoracloudMutationError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Torii(err) => err.into_response(),
-            Self::Soracloud(err) => err.into_response(),
-        }
-    }
-}
-
 fn verified_soracloud_request_identity(
     headers: &HeaderMap,
 ) -> Result<(AccountId, PublicKey, Vec<PublicKey>), SoracloudError> {
-    let account = headers
+    let account_literal = headers
         .get(VERIFIED_ACCOUNT_HEADER)
         .ok_or_else(|| {
             SoracloudError::unauthorized(
@@ -5771,57 +3306,67 @@ fn verified_soracloud_request_identity(
                     "failed to decode verified Soracloud account header".to_owned(),
                 )
             })
-        })
-        .and_then(|literal| {
-            AccountId::parse_encoded(literal.trim())
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .map_err(|_| {
-                    SoracloudError::internal(
-                        "failed to parse verified Soracloud account header".to_owned(),
-                    )
-                })
         })?;
-    let signer = headers
+    let account = AccountId::parse_encoded(account_literal).map_err(|_| {
+        SoracloudError::internal("failed to parse verified Soracloud account header".to_owned())
+    })?;
+    if account.to_string() != account_literal {
+        return Err(SoracloudError::internal(
+            "verified Soracloud account header must use exact canonical V1 text".to_owned(),
+        ));
+    }
+    let signer_literal = headers
         .get(VERIFIED_SIGNER_HEADER)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| {
             SoracloudError::unauthorized(
                 "signed request headers are required for Soracloud mutation endpoints",
             )
-        })
-        .and_then(|literal| {
-            literal.trim().parse::<PublicKey>().map_err(|_| {
-                SoracloudError::internal(
-                    "failed to parse verified Soracloud signer header".to_owned(),
-                )
-            })
         })?;
-    let verified_signers = match headers.get(VERIFIED_SIGNERS_HEADER) {
-        Some(value) => {
-            let literal = value.to_str().map(str::trim).map_err(|_| {
-                SoracloudError::internal(
-                    "failed to parse verified Soracloud signer-set header".to_owned(),
-                )
-            })?;
-            let decoded = BASE64_STANDARD.decode(literal).map_err(|_| {
-                SoracloudError::internal(
-                    "failed to decode verified Soracloud signer-set header".to_owned(),
-                )
-            })?;
-            let signers: Vec<PublicKey> = norito::decode_from_bytes(&decoded).map_err(|_| {
-                SoracloudError::internal(
-                    "failed to decode verified Soracloud signer-set payload".to_owned(),
-                )
-            })?;
-            if signers.is_empty() {
-                return Err(SoracloudError::internal(
-                    "verified Soracloud signer-set header must not be empty".to_owned(),
-                ));
-            }
-            signers
-        }
-        None => vec![signer.clone()],
-    };
+    let signer = signer_literal.parse::<PublicKey>().map_err(|_| {
+        SoracloudError::internal("failed to parse verified Soracloud signer header".to_owned())
+    })?;
+    if signer.to_string() != signer_literal {
+        return Err(SoracloudError::internal(
+            "verified Soracloud signer header must use exact canonical V1 text".to_owned(),
+        ));
+    }
+    let signer_set_literal = headers
+        .get(VERIFIED_SIGNERS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            SoracloudError::unauthorized(
+                "signed request headers are required for Soracloud mutation endpoints",
+            )
+        })?;
+    let decoded = BASE64_STANDARD.decode(signer_set_literal).map_err(|_| {
+        SoracloudError::internal("failed to decode verified Soracloud signer-set header".to_owned())
+    })?;
+    if BASE64_STANDARD.encode(&decoded) != signer_set_literal {
+        return Err(SoracloudError::internal(
+            "verified Soracloud signer-set header must use exact canonical V1 base64".to_owned(),
+        ));
+    }
+    let verified_signers: Vec<PublicKey> = norito::decode_from_bytes(&decoded).map_err(|_| {
+        SoracloudError::internal(
+            "failed to decode verified Soracloud signer-set payload".to_owned(),
+        )
+    })?;
+    let canonical_signer_set = norito::to_bytes(&verified_signers).map_err(|_| {
+        SoracloudError::internal(
+            "failed to encode verified Soracloud signer-set payload".to_owned(),
+        )
+    })?;
+    if canonical_signer_set != decoded {
+        return Err(SoracloudError::internal(
+            "verified Soracloud signer-set header must use exact canonical V1 Norito".to_owned(),
+        ));
+    }
+    if verified_signers.is_empty() {
+        return Err(SoracloudError::internal(
+            "verified Soracloud signer-set header must not be empty".to_owned(),
+        ));
+    }
     if !verified_signers.iter().any(|verified| verified == &signer) {
         return Err(SoracloudError::internal(
             "verified Soracloud signer-set header does not include the primary signer".to_owned(),
@@ -5829,18 +3374,10 @@ fn verified_soracloud_request_identity(
     }
     Ok((account, signer, verified_signers))
 }
-
 fn require_soracloud_mutation_signer(
     headers: &HeaderMap,
     provenance: &ManifestProvenance,
-    authority: Option<AccountId>,
-    private_key: Option<ExposedPrivateKey>,
 ) -> Result<SoracloudMutationSigner, SoracloudError> {
-    if authority.is_some() || private_key.is_some() {
-        return Err(SoracloudError::bad_request(
-            "authority/private_key fields are no longer accepted; sign the HTTP request with X-Iroha-Account plus X-Iroha-Signature/X-Iroha-Timestamp-Ms/X-Iroha-Nonce or X-Iroha-Witness",
-        ));
-    }
     let (authority, _request_signer, verified_signers) =
         verified_soracloud_request_identity(headers)?;
     if !verified_signers
@@ -5856,144 +3393,49 @@ fn require_soracloud_mutation_signer(
         request_signer: provenance.signer.clone(),
     })
 }
-
-fn require_soracloud_request_signer(
-    headers: &HeaderMap,
-) -> Result<SoracloudMutationSigner, SoracloudError> {
-    let (authority, request_signer, _verified_signers) =
-        verified_soracloud_request_identity(headers)?;
-    Ok(SoracloudMutationSigner {
-        authority,
-        request_signer,
-    })
-}
-
 fn soracloud_draft_response(
     signer: &SoracloudMutationSigner,
     instructions: Vec<InstructionBox>,
 ) -> Response {
+    match build_soracloud_mutation_draft(signer, instructions) {
+        Ok(draft) => JsonBody(draft).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+fn build_soracloud_mutation_draft(
+    signer: &SoracloudMutationSigner,
+    instructions: Vec<InstructionBox>,
+) -> Result<SoracloudMutationDraftResponse, SoracloudError> {
+    if instructions.is_empty() {
+        return Err(SoracloudError::conflict(
+            "Soracloud mutation draft produced no transaction instructions",
+        ));
+    }
     let tx_instructions = instructions
         .into_iter()
-        .map(soracloud_tx_instr_from_box)
+        .map(|value| soracloud_tx_instr_from_box(&value))
         .collect();
-    JsonBody(SoracloudMutationDraftResponse {
+    let draft = SoracloudMutationDraftResponse {
         ok: true,
-        authority: signer.authority.to_string(),
-        signed_by: signer.request_signer.to_string(),
+        authority: signer.authority.clone(),
+        signed_by: signer.request_signer.clone(),
         tx_instructions,
-    })
-    .into_response()
+    };
+    draft.validate().map_err(|error| {
+        SoracloudError::internal(format!(
+            "failed to build canonical Soracloud mutation draft: {error}"
+        ))
+    })?;
+    Ok(draft)
 }
-
-fn soracloud_tx_instr_from_box(boxed: InstructionBox) -> SoracloudTxInstr {
-    use iroha_data_model::isi::Instruction;
-
-    let type_name = Instruction::id(&*boxed);
-    let payload = Instruction::dyn_encode(&*boxed);
-    let framed = iroha_data_model::isi::frame_instruction_payload(type_name, &payload)
-        .expect("instruction payload must use canonical Norito framing");
-    SoracloudTxInstr {
-        wire_id: type_name.to_string(),
+fn soracloud_tx_instr_from_box(boxed: &InstructionBox) -> SoracloudTxInstruction {
+    let (wire_id, framed) = iroha_data_model::isi::framed_instruction_payload(boxed)
+        .expect("instruction must have a canonical V1 wire identifier and Norito frame");
+    SoracloudTxInstruction {
+        wire_id: wire_id.to_owned(),
         payload_hex: hex::encode(framed),
     }
 }
-
-fn latest_service_audit_event_after<'a, P>(
-    world: &'a impl WorldReadOnly,
-    after_sequence: u64,
-    predicate: P,
-) -> Option<&'a SoraServiceAuditEventV1>
-where
-    P: Fn(&SoraServiceAuditEventV1) -> bool,
-{
-    world
-        .soracloud_service_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| event.sequence > after_sequence && predicate(event))
-        .map(|(_sequence, event)| event)
-        .max_by_key(|event| event.sequence)
-}
-
-fn latest_training_job_audit_event_after<'a, P>(
-    world: &'a impl WorldReadOnly,
-    after_sequence: u64,
-    predicate: P,
-) -> Option<&'a SoraTrainingJobAuditEventV1>
-where
-    P: Fn(&SoraTrainingJobAuditEventV1) -> bool,
-{
-    world
-        .soracloud_training_job_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| event.sequence > after_sequence && predicate(event))
-        .map(|(_sequence, event)| event)
-        .max_by_key(|event| event.sequence)
-}
-
-fn latest_model_weight_audit_event_after<'a, P>(
-    world: &'a impl WorldReadOnly,
-    after_sequence: u64,
-    predicate: P,
-) -> Option<&'a SoraModelWeightAuditEventV1>
-where
-    P: Fn(&SoraModelWeightAuditEventV1) -> bool,
-{
-    world
-        .soracloud_model_weight_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| event.sequence > after_sequence && predicate(event))
-        .map(|(_sequence, event)| event)
-        .max_by_key(|event| event.sequence)
-}
-
-fn latest_model_artifact_audit_event_after<'a, P>(
-    world: &'a impl WorldReadOnly,
-    after_sequence: u64,
-    predicate: P,
-) -> Option<&'a SoraModelArtifactAuditEventV1>
-where
-    P: Fn(&SoraModelArtifactAuditEventV1) -> bool,
-{
-    world
-        .soracloud_model_artifact_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| event.sequence > after_sequence && predicate(event))
-        .map(|(_sequence, event)| event)
-        .max_by_key(|event| event.sequence)
-}
-
-fn latest_hf_shared_lease_audit_event_after<'a, P>(
-    world: &'a impl WorldReadOnly,
-    after_sequence: u64,
-    predicate: P,
-) -> Option<&'a SoraHfSharedLeaseAuditEventV1>
-where
-    P: Fn(&SoraHfSharedLeaseAuditEventV1) -> bool,
-{
-    world
-        .soracloud_hf_shared_lease_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| event.sequence > after_sequence && predicate(event))
-        .map(|(_sequence, event)| event)
-        .max_by_key(|event| event.sequence)
-}
-
-fn latest_agent_apartment_audit_event_after<'a, P>(
-    world: &'a impl WorldReadOnly,
-    after_sequence: u64,
-    predicate: P,
-) -> Option<&'a SoraAgentApartmentAuditEventV1>
-where
-    P: Fn(&SoraAgentApartmentAuditEventV1) -> bool,
-{
-    world
-        .soracloud_agent_apartment_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| event.sequence > after_sequence && predicate(event))
-        .map(|(_sequence, event)| event)
-        .max_by_key(|event| event.sequence)
-}
-
 #[cfg(test)]
 fn error_chain_message(error: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = Vec::new();
@@ -6007,7 +3449,6 @@ fn error_chain_message(error: &(dyn std::error::Error + 'static)) -> String {
     }
     parts.join(": ")
 }
-
 #[cfg(test)]
 fn join_nested_message(primary: String, nested: String) -> String {
     if nested.is_empty() || nested == primary {
@@ -6018,13 +3459,11 @@ fn join_nested_message(primary: String, nested: String) -> String {
         format!("{primary}: {nested}")
     }
 }
-
 #[cfg(test)]
 fn instruction_execution_message(
     error: &iroha_data_model::isi::error::InstructionExecutionError,
 ) -> String {
     use iroha_data_model::isi::error::InstructionExecutionError;
-
     match error {
         InstructionExecutionError::InvalidParameter(inner) => {
             join_nested_message(error.to_string(), inner.to_string())
@@ -6032,7 +3471,6 @@ fn instruction_execution_message(
         _ => error_chain_message(error),
     }
 }
-
 #[cfg(test)]
 fn validation_fail_message(validation: &iroha_data_model::ValidationFail) -> String {
     match validation {
@@ -6042,13 +3480,11 @@ fn validation_fail_message(validation: &iroha_data_model::ValidationFail) -> Str
         _ => error_chain_message(validation),
     }
 }
-
 #[cfg(test)]
 fn transaction_rejection_message(
     reason: &iroha_data_model::transaction::error::TransactionRejectionReason,
 ) -> String {
     use iroha_data_model::transaction::error::TransactionRejectionReason;
-
     match reason {
         TransactionRejectionReason::Validation(validation) => {
             join_nested_message(reason.to_string(), validation_fail_message(validation))
@@ -6059,52 +3495,6 @@ fn transaction_rejection_message(
         _ => error_chain_message(reason),
     }
 }
-
-async fn submit_confirm_and_respond<T, F>(
-    _app: &SharedAppState,
-    signer: SoracloudMutationSigner,
-    instruction: InstructionBox,
-    _endpoint: &'static str,
-    _build_response: F,
-) -> Result<Response, SoracloudMutationError>
-where
-    T: norito::json::JsonSerialize + Send,
-    F: FnOnce(&SharedAppState, &SoracloudAuditBaseline) -> Result<T, SoracloudError>,
-{
-    submit_confirm_and_respond_instructions(
-        _app,
-        signer,
-        vec![instruction],
-        _endpoint,
-        _build_response,
-    )
-    .await
-}
-
-async fn submit_confirm_and_respond_instructions<T, F>(
-    _app: &SharedAppState,
-    signer: SoracloudMutationSigner,
-    instructions: Vec<InstructionBox>,
-    _endpoint: &'static str,
-    _build_response: F,
-) -> Result<Response, SoracloudMutationError>
-where
-    T: norito::json::JsonSerialize + Send,
-    F: FnOnce(&SharedAppState, &SoracloudAuditBaseline) -> Result<T, SoracloudError>,
-{
-    let tx_instructions = instructions
-        .into_iter()
-        .map(soracloud_tx_instr_from_box)
-        .collect();
-    Ok(JsonBody(SoracloudMutationDraftResponse {
-        ok: true,
-        authority: signer.authority.to_string(),
-        signed_by: signer.request_signer.to_string(),
-        tx_instructions,
-    })
-    .into_response())
-}
-
 fn audit_action_to_control_plane_action(action: SoraServiceLifecycleActionV1) -> SoracloudAction {
     match action {
         SoraServiceLifecycleActionV1::Deploy => SoracloudAction::Deploy,
@@ -6113,13 +3503,19 @@ fn audit_action_to_control_plane_action(action: SoraServiceLifecycleActionV1) ->
         SoraServiceLifecycleActionV1::SecretMutation => SoracloudAction::SecretMutation,
         SoraServiceLifecycleActionV1::StateMutation => SoracloudAction::StateMutation,
         SoraServiceLifecycleActionV1::FheJobRun => SoracloudAction::FheJobRun,
+        SoraServiceLifecycleActionV1::FhePolicyRegister => SoracloudAction::FhePolicyRegister,
+        SoraServiceLifecycleActionV1::FhePolicyRotate => SoracloudAction::FhePolicyRotate,
+        SoraServiceLifecycleActionV1::FhePolicyRevoke => SoracloudAction::FhePolicyRevoke,
         SoraServiceLifecycleActionV1::DecryptionRequest => SoracloudAction::DecryptionRequest,
         SoraServiceLifecycleActionV1::CiphertextQuery => SoracloudAction::CiphertextQuery,
         SoraServiceLifecycleActionV1::Rollout => SoracloudAction::Rollout,
         SoraServiceLifecycleActionV1::Rollback => SoracloudAction::Rollback,
+        SoraServiceLifecycleActionV1::LeaseUsage => SoracloudAction::LeaseUsage,
+        SoraServiceLifecycleActionV1::LeaseReportingEpochRollover => {
+            SoracloudAction::LeaseReportingEpochRollover
+        }
     }
 }
-
 fn rollout_stage_to_control_plane_stage(stage: SoraRolloutStageV1) -> RolloutStage {
     match stage {
         SoraRolloutStageV1::Canary => RolloutStage::Canary,
@@ -6127,7 +3523,6 @@ fn rollout_stage_to_control_plane_stage(stage: SoraRolloutStageV1) -> RolloutSta
         SoraRolloutStageV1::RolledBack => RolloutStage::RolledBack,
     }
 }
-
 fn rollout_state_to_runtime_state(state: &SoraServiceRolloutStateV1) -> RolloutRuntimeState {
     RolloutRuntimeState {
         rollout_handle: state.rollout_handle.clone(),
@@ -6143,7 +3538,6 @@ fn rollout_state_to_runtime_state(state: &SoraServiceRolloutStateV1) -> RolloutR
         updated_sequence: state.updated_sequence,
     }
 }
-
 fn audit_event_to_control_plane_audit_event(
     event: &SoraServiceAuditEventV1,
 ) -> ControlPlaneAuditEvent {
@@ -6155,22 +3549,32 @@ fn audit_event_to_control_plane_audit_event(
         to_version: event.to_version.clone(),
         service_manifest_hash: event.service_manifest_hash,
         container_manifest_hash: event.container_manifest_hash,
+        process_generation: event.process_generation,
+        config_generation: event.config_generation,
+        secret_generation: event.secret_generation,
+        config_snapshot_hash: event.config_snapshot_hash,
+        secret_snapshot_hash: event.secret_snapshot_hash,
         binding_name: event.binding_name.as_ref().map(ToString::to_string),
         state_key: event.state_key.clone(),
-        config_name: event.config_name.clone(),
-        secret_name: event.secret_name.clone(),
+        config_mutations: event.config_mutations.clone(),
+        secret_mutations: event.secret_mutations.clone(),
         governance_tx_hash: event.governance_tx_hash,
-        rollout_handle: event.rollout_handle.clone(),
+        rollout_state: event
+            .rollout_state
+            .as_ref()
+            .map(rollout_state_to_runtime_state),
         policy_name: event.policy_name.as_ref().map(ToString::to_string),
         policy_snapshot_hash: event.policy_snapshot_hash,
         jurisdiction_tag: event.jurisdiction_tag.clone(),
         consent_evidence_hash: event.consent_evidence_hash,
         break_glass: event.break_glass,
         break_glass_reason: event.break_glass_reason.clone(),
+        lease_usage: event.lease_usage.clone(),
+        service_lease_commitment: event.service_lease_commitment,
+        lease_reporting_epoch_rollover: event.lease_reporting_epoch_rollover.clone(),
         signed_by: event.signer.to_string(),
     }
 }
-
 fn state_mutation_operation_to_model(
     operation: StateMutationOperation,
 ) -> SoraStateMutationOperationV1 {
@@ -6179,32 +3583,39 @@ fn state_mutation_operation_to_model(
         StateMutationOperation::Delete => SoraStateMutationOperationV1::Delete,
     }
 }
-
-fn authoritative_audit_log(app: &SharedAppState) -> Vec<ControlPlaneAuditEvent> {
+fn authoritative_audit_log(
+    app: &SharedAppState,
+) -> Result<Vec<ControlPlaneAuditEvent>, SoracloudError> {
     let state_view = app.state.view();
     let world = state_view.world();
-    let mut audit_log = world
-        .soracloud_service_audit_events()
-        .iter()
-        .map(|(_sequence, event)| audit_event_to_control_plane_audit_event(event))
-        .collect::<Vec<_>>();
+    let mut audit_log = Vec::new();
+    for (sequence, event) in world.soracloud_service_audit_events().iter() {
+        if *sequence != event.sequence {
+            return Err(SoracloudError::internal(format!(
+                "authoritative Soracloud audit event key {sequence} does not bind event sequence {}",
+                event.sequence
+            )));
+        }
+        event.validate().map_err(|error| {
+            SoracloudError::internal(format!(
+                "authoritative Soracloud audit event {sequence} is invalid: {error}"
+            ))
+        })?;
+        audit_log.push(audit_event_to_control_plane_audit_event(event));
+    }
     audit_log.sort_by_key(|event| event.sequence);
-    audit_log
+    Ok(audit_log)
 }
-
 fn authoritative_training_job_status_response(
     app: &SharedAppState,
     service_name: &str,
     job_id: &str,
 ) -> Result<TrainingJobStatusResponse, SoracloudError> {
-    let service_name: Name = service_name
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))?;
-    let service_name = service_name.to_string();
+    let service_name = parse_service_name(service_name)?.to_string();
+
     let job_id = parse_training_job_id(job_id)?;
     let state_view = app.state.view();
     let world = state_view.world();
-
     let record = world
         .soracloud_training_jobs()
         .get(&(service_name.clone(), job_id))
@@ -6214,26 +3625,20 @@ fn authoritative_training_job_status_response(
                 "training job not found for service `{service_name}` in authoritative Soracloud state"
             ))
         })?;
-
     Ok(TrainingJobStatusResponse {
         schema_version: TRAINING_JOB_STATUS_SCHEMA_VERSION_V1,
         job: authoritative_training_job_status_entry(&service_name, &record),
     })
 }
-
 fn authoritative_model_weight_status_response(
     app: &SharedAppState,
     service_name: &str,
     model_name: &str,
 ) -> Result<ModelWeightStatusResponse, SoracloudError> {
-    let service_name: Name = service_name
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))?;
-    let service_name = service_name.to_string();
+    let service_name = parse_service_name(service_name)?.to_string();
     let model_name = parse_training_model_name(model_name)?;
     let state_view = app.state.view();
     let world = state_view.world();
-
     let registry = world
         .soracloud_model_registries()
         .get(&(service_name.clone(), model_name.clone()))
@@ -6251,13 +3656,11 @@ fn authoritative_model_weight_status_response(
         })
         .map(|(_key, record)| authoritative_model_weight_version_entry(record))
         .collect::<Vec<_>>();
-
     Ok(ModelWeightStatusResponse {
         schema_version: MODEL_WEIGHT_STATUS_SCHEMA_VERSION_V1,
         model: authoritative_model_weight_status_entry(&service_name, &registry, versions),
     })
 }
-
 fn authoritative_model_artifact_status_response(
     app: &SharedAppState,
     service_name: &str,
@@ -6266,10 +3669,7 @@ fn authoritative_model_artifact_status_response(
     training_job_id: Option<&str>,
     weight_version: Option<&str>,
 ) -> Result<ModelArtifactStatusResponse, SoracloudError> {
-    let service_name: Name = service_name
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))?;
-    let service_name = service_name.to_string();
+    let service_name = parse_service_name(service_name)?.to_string();
     let model_name = model_name.map(parse_training_model_name).transpose()?;
     let training_job_id = training_job_id.map(parse_training_job_id).transpose()?;
     let artifact_id = artifact_id
@@ -6284,7 +3684,6 @@ fn authoritative_model_artifact_status_response(
     }
     let state_view = app.state.view();
     let world = state_view.world();
-
     let mut artifacts = world
         .soracloud_model_artifacts()
         .iter()
@@ -6331,7 +3730,6 @@ fn authoritative_model_artifact_status_response(
         .iter()
         .map(|entry| authoritative_model_artifact_status_entry(&service_name, entry))
         .collect::<Vec<_>>();
-
     Ok(ModelArtifactStatusResponse {
         schema_version: MODEL_ARTIFACT_STATUS_SCHEMA_VERSION_V1,
         service_name: service_name.clone(),
@@ -6341,22 +3739,18 @@ fn authoritative_model_artifact_status_response(
         artifacts: artifact_entries,
     })
 }
-
 fn authoritative_uploaded_model_status_response(
     app: &SharedAppState,
     service_name: &str,
     model_id: &str,
     weight_version: &str,
 ) -> Result<UploadedModelStatusResponse, SoracloudError> {
-    let service_name: Name = service_name
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))?;
-    let service_name = service_name.to_string();
+    let service_name = parse_service_name(service_name)?.to_string();
+
     let model_id = parse_training_job_id(model_id)?;
     let weight_version = parse_model_weight_version(weight_version)?;
     let state_view = app.state.view();
     let world = state_view.world();
-
     let bundle = world
         .soracloud_uploaded_model_bundles()
         .get(&(service_name.clone(), model_id.clone(), weight_version.clone()))
@@ -6366,59 +3760,81 @@ fn authoritative_uploaded_model_status_response(
                 "uploaded model `{model_id}` version `{weight_version}` not found for service `{service_name}`"
             ))
         })?;
-    let mut chunks = world
-        .soracloud_uploaded_model_chunks()
-        .iter()
-        .filter_map(|(_key, chunk)| {
-            (chunk.service_name.as_ref() == service_name.as_str()
-                && chunk.model_id == model_id
-                && chunk.weight_version == weight_version)
-                .then(|| chunk.clone())
-        })
-        .collect::<Vec<_>>();
-    chunks.sort_by_key(|chunk| chunk.ordinal);
-    let chunk_ordinals = chunks.iter().map(|chunk| chunk.ordinal).collect::<Vec<_>>();
-    let compile_profile = world
-        .soracloud_private_compile_profiles()
-        .get(&bundle.compile_profile_hash)
-        .cloned();
     let artifact = world.soracloud_model_artifacts().iter().find_map(
         |((stored_service, _artifact_id), record)| {
             (stored_service == &service_name
                 && record.weight_version.as_deref() == Some(weight_version.as_str())
-                && record.private_bundle_root == Some(bundle.bundle_root)
-                && record
-                    .source_provenance
-                    .as_ref()
-                    .is_some_and(|provenance| provenance.id == model_id))
+                && record.source_provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == SoraModelProvenanceKindV1::UserUpload
+                        && provenance.id == model_id
+                }))
             .then(|| authoritative_model_artifact_status_entry(&service_name, record))
         },
     );
-
     Ok(UploadedModelStatusResponse {
         schema_version: UPLOADED_MODEL_STATUS_SCHEMA_VERSION_V1,
         bundle,
-        uploaded_chunk_count: u32::try_from(chunk_ordinals.len()).unwrap_or(u32::MAX),
-        chunk_ordinals,
-        compile_profile,
         artifact,
     })
+}
+fn require_active_sorafs_uploaded_model_pin(
+    app: &SharedAppState,
+    bundle: &SoraUploadedModelBundleV1,
+) -> Result<(), SoracloudError> {
+    let state_view = app.state.view();
+    let world = state_view.world();
+    let Some(pin) = world.pin_manifests().get(&bundle.sorafs_manifest_digest) else {
+        return Err(SoracloudError::conflict(format!(
+            "SoraFS manifest {:?} for uploaded model `{}` version `{}` is not registered",
+            bundle.sorafs_manifest_digest, bundle.model_id, bundle.weight_version
+        )));
+    };
+    require_active_sorafs_uploaded_model_pin_record(pin, bundle)
+}
+fn require_active_sorafs_uploaded_model_pin_record(
+    pin: &PinManifestRecord,
+    bundle: &SoraUploadedModelBundleV1,
+) -> Result<(), SoracloudError> {
+    match pin.status {
+        PinStatus::Approved(_) => Ok(()),
+        PinStatus::Pending => Err(SoracloudError::conflict(format!(
+            "SoraFS manifest {:?} for uploaded model `{}` version `{}` is not approved",
+            bundle.sorafs_manifest_digest, bundle.model_id, bundle.weight_version
+        ))),
+        PinStatus::Retired(epoch) => Err(SoracloudError::conflict(format!(
+            "SoraFS manifest {:?} for uploaded model `{}` version `{}` retired at epoch {epoch}",
+            bundle.sorafs_manifest_digest, bundle.model_id, bundle.weight_version
+        ))),
+    }?;
+    if pin.digest != bundle.sorafs_manifest_digest {
+        return Err(SoracloudError::conflict(format!(
+            "SoraFS manifest record digest {:?} does not match uploaded model digest {:?}",
+            pin.digest, bundle.sorafs_manifest_digest
+        )));
+    }
+    if pin.content_length != bundle.ciphertext_bytes {
+        return Err(SoracloudError::conflict(format!(
+            "SoraFS manifest {:?} content_length {} does not match uploaded model ciphertext_bytes {}",
+            bundle.sorafs_manifest_digest, pin.content_length, bundle.ciphertext_bytes
+        )));
+    }
+    Ok(())
 }
 
 fn authoritative_uploaded_model_status_from_query(
     app: &SharedAppState,
     query: &UploadedModelStatusQuery,
-    require_compile_profile: bool,
 ) -> Result<UploadedModelStatusResponse, SoracloudError> {
-    let service_name: Name = query
-        .service_name
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))?;
-    let service_name = service_name.to_string();
+    let service_name = parse_service_name(&query.service_name)?.to_string();
+
     let weight_version = parse_model_weight_version(&query.weight_version)?;
+    if query.model_id.is_some() && query.model_name.is_some() {
+        return Err(SoracloudError::bad_request(
+            "exactly one of model_id or model_name must be provided for uploaded model status",
+        ));
+    }
     let state_view = app.state.view();
     let world = state_view.world();
-
     let model_id = if let Some(model_id) = query.model_id.as_deref() {
         let model_id = parse_training_job_id(model_id)?;
         let bundle = world
@@ -6435,13 +3851,6 @@ fn authoritative_uploaded_model_status_from_query(
         {
             return Err(SoracloudError::conflict(format!(
                 "uploaded model `{model_id}` version `{weight_version}` bundle_root does not match query"
-            )));
-        }
-        if let Some(compile_profile_hash) = query.compile_profile_hash
-            && bundle.compile_profile_hash != compile_profile_hash
-        {
-            return Err(SoracloudError::conflict(format!(
-                "uploaded model `{model_id}` version `{weight_version}` compile_profile_hash does not match query"
             )));
         }
         model_id
@@ -6463,12 +3872,21 @@ fn authoritative_uploaded_model_status_from_query(
                         .source_provenance
                         .as_ref()
                         .is_some_and(|provenance| provenance.kind == SoraModelProvenanceKindV1::UserUpload)
-                    && query
-                        .bundle_root
-                        .is_none_or(|bundle_root| record.private_bundle_root == Some(bundle_root))
-                    && query
-                        .compile_profile_hash
-                        .is_none_or(|compile_profile_hash| record.compile_profile_hash == Some(compile_profile_hash)))
+                    && query.bundle_root.is_none_or(|bundle_root| {
+                        record
+                            .source_provenance
+                            .as_ref()
+                            .and_then(|provenance| {
+                                world
+                                    .soracloud_uploaded_model_bundles()
+                                    .get(&(
+                                        service_name.clone(),
+                                        provenance.id.clone(),
+                                        weight_version.clone(),
+                                    ))
+                            })
+                            .is_some_and(|bundle| bundle.bundle_root == bundle_root)
+                    }))
                 .then(|| record.source_provenance.as_ref().map(|provenance| provenance.id.clone()))
                 .flatten()
             })
@@ -6478,55 +3896,8 @@ fn authoritative_uploaded_model_status_from_query(
                 ))
             })?
     };
-
-    let response = authoritative_uploaded_model_status_response(
-        app,
-        &service_name,
-        &model_id,
-        &weight_version,
-    )?;
-    if require_compile_profile && response.compile_profile.is_none() {
-        return Err(SoracloudError::not_found(format!(
-            "compile profile not yet admitted for uploaded model `{model_id}` version `{weight_version}`"
-        )));
-    }
-    Ok(response)
+    authoritative_uploaded_model_status_response(app, &service_name, &model_id, &weight_version)
 }
-
-fn authoritative_private_inference_status_response(
-    app: &SharedAppState,
-    session_id: &str,
-) -> Result<PrivateInferenceStatusResponse, SoracloudError> {
-    let session_id = parse_training_job_id(session_id)?;
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let session = world
-        .soracloud_private_inference_sessions()
-        .iter()
-        .find_map(|((_apartment_name, stored_session_id), session)| {
-            (stored_session_id == &session_id).then(|| session.clone())
-        })
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "private session `{session_id}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let mut checkpoints = world
-        .soracloud_private_inference_checkpoints()
-        .iter()
-        .filter_map(|((stored_session_id, _step), checkpoint)| {
-            (stored_session_id == &session_id).then(|| checkpoint.clone())
-        })
-        .collect::<Vec<_>>();
-    checkpoints.sort_by_key(|checkpoint| checkpoint.step);
-    Ok(PrivateInferenceStatusResponse {
-        schema_version: PRIVATE_INFERENCE_STATUS_SCHEMA_VERSION_V1,
-        session,
-        checkpoint_count: u32::try_from(checkpoints.len()).unwrap_or(u32::MAX),
-        checkpoints,
-    })
-}
-
 fn authoritative_hf_shared_lease_status_response(
     app: &SharedAppState,
     repo_id: &str,
@@ -6540,11 +3911,9 @@ fn authoritative_hf_shared_lease_status_response(
             "lease_term_ms must be greater than zero",
         ));
     }
-
     let source_id = hf_source_id(repo_id, resolved_revision)?;
     let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
     let member_key = account_id.map(|account_id| (pool_id.to_string(), account_id.to_string()));
-
     let state_view = app.state.view();
     let world = state_view.world();
     let source = world
@@ -6566,88 +3935,28 @@ fn authoritative_hf_shared_lease_status_response(
             .get(member_key)
             .cloned()
     });
-    let placement = world.soracloud_hf_placements().get(&pool_id).cloned();
     let latest_audit_event = world
         .soracloud_hf_shared_lease_audit_events()
         .iter()
-        .filter(|(_sequence, event)| event.pool_id == pool_id)
+        .filter(|(_sequence, event)| {
+            event.pool_id == pool_id
+                && account_id.is_none_or(|account_id| event.account_id == *account_id)
+        })
         .map(|(_sequence, event)| event.clone())
         .max_by_key(|event| event.sequence);
-    let runtime_projection = authoritative_hf_runtime_projection(app, &source_id);
-    let storage_base_fee_nanos = pool.as_ref().map_or(0, |pool| pool.base_fee_nanos);
-    let compute_reservation_fee_nanos = placement
+    let storage_base_fee = pool
         .as_ref()
-        .map_or(0, |placement| placement.total_reservation_fee_nanos);
-    let eligible_host_count = placement
-        .as_ref()
-        .map_or(0, |placement| placement.eligible_validator_count);
-    let warm_host_count = placement
-        .as_ref()
-        .map_or(0, |placement| placement.warm_host_count());
-
+        .map_or_else(Quantity::zero, |pool| pool.base_fee.clone());
     Ok(HfSharedLeaseStatusResponse {
         schema_version: HF_SHARED_LEASE_STATUS_SCHEMA_VERSION_V1,
-        source: source.clone(),
-        runtime_projection: runtime_projection.clone(),
+        source,
         pool,
         member,
-        placement: placement.clone(),
         latest_audit_event,
         audit_event_count: authoritative_hf_shared_lease_event_count(world, &pool_id),
-        storage_base_fee_nanos,
-        compute_reservation_fee_nanos,
-        eligible_host_count,
-        warm_host_count,
-        importer_pending: hf_importer_pending(&source, runtime_projection.as_ref()),
+        storage_base_fee,
     })
 }
-
-fn authoritative_model_host_status_response(
-    app: &SharedAppState,
-    validator_account_id: Option<&AccountId>,
-) -> ModelHostStatusResponse {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let mut hosts = world
-        .soracloud_model_host_capabilities()
-        .iter()
-        .filter_map(|(account_id, capability)| {
-            validator_account_id
-                .is_none_or(|validator_account_id| account_id == validator_account_id)
-                .then(|| capability.clone())
-        })
-        .collect::<Vec<_>>();
-    hosts.sort_by(|left, right| left.validator_account_id.cmp(&right.validator_account_id));
-    ModelHostStatusResponse {
-        schema_version: CONTROL_PLANE_SCHEMA_VERSION,
-        validator_account_id: validator_account_id.cloned(),
-        active_host_count: u32::try_from(hosts.len()).unwrap_or(u32::MAX),
-        hosts,
-    }
-}
-
-fn authoritative_training_job_action(action: SoraTrainingJobActionV1) -> TrainingJobAction {
-    match action {
-        SoraTrainingJobActionV1::Start => TrainingJobAction::Start,
-        SoraTrainingJobActionV1::Checkpoint => TrainingJobAction::Checkpoint,
-        SoraTrainingJobActionV1::Retry => TrainingJobAction::Retry,
-    }
-}
-
-fn authoritative_model_weight_action(action: SoraModelWeightActionV1) -> ModelWeightAction {
-    match action {
-        SoraModelWeightActionV1::Register => ModelWeightAction::Register,
-        SoraModelWeightActionV1::Promote => ModelWeightAction::Promote,
-        SoraModelWeightActionV1::Rollback => ModelWeightAction::Rollback,
-    }
-}
-
-fn authoritative_model_artifact_action(action: SoraModelArtifactActionV1) -> ModelArtifactAction {
-    match action {
-        SoraModelArtifactActionV1::Register => ModelArtifactAction::Register,
-    }
-}
-
 fn authoritative_hf_shared_lease_event_count(world: &impl WorldReadOnly, pool_id: &Hash) -> u32 {
     u32::try_from(
         world
@@ -6658,69 +3967,11 @@ fn authoritative_hf_shared_lease_event_count(world: &impl WorldReadOnly, pool_id
     )
     .unwrap_or(u32::MAX)
 }
-
-fn authoritative_hf_runtime_projection(
-    app: &SharedAppState,
-    source_id: &Hash,
-) -> Option<SoracloudRuntimeHfSourcePlan> {
-    app.soracloud_runtime
-        .as_ref()?
-        .snapshot()
-        .hf_sources
-        .get(&source_id.to_string())
-        .cloned()
-}
-
-fn hf_importer_pending(
-    source: &SoraHfSourceRecordV1,
-    runtime_projection: Option<&SoracloudRuntimeHfSourcePlan>,
-) -> bool {
-    runtime_projection.map_or(
-        matches!(source.status, SoraHfSourceStatusV1::PendingImport),
-        |projection| {
-            matches!(
-                projection.runtime_status,
-                SoracloudRuntimeHfSourceStatus::PendingImport
-                    | SoracloudRuntimeHfSourceStatus::PendingDeployment
-                    | SoracloudRuntimeHfSourceStatus::Hydrating
-            )
-        },
-    )
-}
-
-fn authoritative_agent_action(action: SoraAgentApartmentActionV1) -> AgentApartmentAction {
-    match action {
-        SoraAgentApartmentActionV1::Deploy => AgentApartmentAction::Deploy,
-        SoraAgentApartmentActionV1::LeaseRenew => AgentApartmentAction::LeaseRenew,
-        SoraAgentApartmentActionV1::Restart => AgentApartmentAction::Restart,
-        SoraAgentApartmentActionV1::WalletSpendRequested => {
-            AgentApartmentAction::WalletSpendRequested
-        }
-        SoraAgentApartmentActionV1::WalletSpendApproved => {
-            AgentApartmentAction::WalletSpendApproved
-        }
-        SoraAgentApartmentActionV1::PolicyRevoked => AgentApartmentAction::PolicyRevoked,
-        SoraAgentApartmentActionV1::MessageEnqueued => AgentApartmentAction::MessageEnqueued,
-        SoraAgentApartmentActionV1::MessageAcknowledged => {
-            AgentApartmentAction::MessageAcknowledged
-        }
-        SoraAgentApartmentActionV1::ArtifactAllowed => AgentApartmentAction::ArtifactAllowed,
-        SoraAgentApartmentActionV1::AutonomyRunApproved => {
-            AgentApartmentAction::AutonomyRunApproved
-        }
-        SoraAgentApartmentActionV1::AutonomyRunExecuted => {
-            AgentApartmentAction::AutonomyRunExecuted
-        }
-    }
-}
-
 fn authoritative_service_deployment_bundle(
     world: &impl WorldReadOnly,
     service_name: &str,
 ) -> Result<(SoraServiceDeploymentStateV1, SoraDeploymentBundleV1), SoracloudError> {
-    let service_id: Name = service_name
-        .parse()
-        .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))?;
+    let service_id = parse_service_name(service_name)?;
     let deployment = world
         .soracloud_service_deployments()
         .get(&service_id)
@@ -6730,6 +3981,12 @@ fn authoritative_service_deployment_bundle(
                 "service `{service_name}` not found in authoritative Soracloud state"
             ))
         })?;
+    if deployment.service_name != service_id {
+        return Err(SoracloudError::internal(format!(
+            "service `{service_name}` deployment record has substituted identity `{}`",
+            deployment.service_name
+        )));
+    }
     let bundle = world
         .soracloud_service_revisions()
         .get(&(
@@ -6738,17 +3995,53 @@ fn authoritative_service_deployment_bundle(
         ))
         .cloned()
         .ok_or_else(|| {
-            SoracloudError::conflict(format!(
+            SoracloudError::internal(format!(
                 "service `{service_name}` active revision `{}` is missing from authoritative state",
                 deployment.current_service_version
             ))
         })?;
+    if bundle.service.service_name != deployment.service_name
+        || bundle.service.service_version != deployment.current_service_version
+        || bundle.service_manifest_hash() != deployment.current_service_manifest_hash
+        || bundle.container_manifest_hash() != deployment.current_container_manifest_hash
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{service_name}` deployment record does not bind active revision `{}`",
+            deployment.current_service_version
+        )));
+    }
+    bundle.validate_for_admission().map_err(|error| {
+        SoracloudError::internal(format!(
+            "service `{service_name}` active revision `{}` is not an admitted V1 bundle: {error}",
+            deployment.current_service_version
+        ))
+    })?;
     Ok((deployment, bundle))
 }
-
+fn ensure_authoritative_rollout_draft_supported(
+    world: &impl WorldReadOnly,
+    service_name: &str,
+) -> Result<(), SoracloudError> {
+    let (deployment, bundle) = authoritative_service_deployment_bundle(world, service_name)?;
+    if bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
+        && bundle.container.runtime == SoraContainerRuntimeV1::Inrou
+    {
+        return Err(SoracloudError::bad_request(format!(
+            "service `{}` uses the first-release HttpService+Inrou runtime; staged rollout drafts are not supported; publish an atomic upgrade as the sole current revision",
+            deployment.service_name
+        )));
+    }
+    Ok(())
+}
 fn decode_public_service_discovery_registry(
     entry: &SoraServiceConfigEntryV1,
 ) -> Result<SoracloudPublicServiceDiscoveryRegistryV1, SoracloudError> {
+    if entry.config_name != PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME {
+        return Err(SoracloudError::internal(format!(
+            "authoritative public discovery config has substituted name `{}`",
+            entry.config_name
+        )));
+    }
     let value_json = entry
         .value_json
         .clone()
@@ -6758,25 +4051,62 @@ fn decode_public_service_discovery_registry(
                 "failed to decode authoritative public discovery config json: {err}"
             ))
         })?;
+    let canonical_bytes = norito::json::to_vec(&value_json).map_err(|err| {
+        SoracloudError::internal(format!(
+            "failed to encode authoritative public discovery config json: {err}"
+        ))
+    })?;
+    if Hash::new(&canonical_bytes) != entry.value_hash {
+        return Err(SoracloudError::internal(
+            "authoritative public discovery config hash does not bind its JSON value",
+        ));
+    }
     let registry: SoracloudPublicServiceDiscoveryRegistryV1 = norito::json::from_value(value_json)
         .map_err(|err| {
             SoracloudError::internal(format!(
                 "failed to parse authoritative public discovery registry: {err}"
             ))
         })?;
+    if registry.schema_version != PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1 {
+        return Err(SoracloudError::internal(format!(
+            "authoritative public discovery registry uses schema version {}; expected {}",
+            registry.schema_version, PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1
+        )));
+    }
+    for (version, discovery) in &registry.revisions {
+        if discovery.schema_version != PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1
+            || discovery.service_name != registry.service_name
+            || discovery.service_version != *version
+        {
+            return Err(SoracloudError::internal(format!(
+                "authoritative public discovery revision `{version}` is not bound to its registry identity"
+            )));
+        }
+    }
     Ok(registry)
 }
-
 fn authoritative_public_service_discovery_registry(
     deployment: &SoraServiceDeploymentStateV1,
 ) -> Result<Option<SoracloudPublicServiceDiscoveryRegistryV1>, SoracloudError> {
-    deployment
+    let registry = deployment
         .service_configs
         .get(PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME)
         .map(decode_public_service_discovery_registry)
-        .transpose()
+        .transpose()?;
+    if let Some(registry) = registry.as_ref()
+        && (registry.service_name != deployment.service_name.as_ref()
+            || registry.current_version != deployment.current_service_version
+            || !registry
+                .revisions
+                .contains_key(&deployment.current_service_version))
+    {
+        return Err(SoracloudError::internal(format!(
+            "authoritative public discovery registry for service `{}` does not bind its active revision `{}`",
+            deployment.service_name, deployment.current_service_version
+        )));
+    }
+    Ok(registry)
 }
-
 fn authoritative_public_service_discovery_for_version(
     deployment: &SoraServiceDeploymentStateV1,
     service_version: &str,
@@ -6786,7 +4116,362 @@ fn authoritative_public_service_discovery_for_version(
     };
     Ok(registry.revisions.get(service_version).cloned())
 }
+fn public_service_discovery_document(
+    discovery: &SoracloudPublicServiceDiscoveryV1,
+) -> SoracloudPublicServiceDiscoveryDocumentV1 {
+    SoracloudPublicServiceDiscoveryDocumentV1 {
+        schema_version: discovery.schema_version,
+        service_name: discovery.service_name.clone(),
+        service_version: discovery.service_version.clone(),
+        execution_plane: discovery.execution_plane.clone(),
+        runtime: discovery.runtime.clone(),
+        route_host: discovery.route_host.clone(),
+        path_prefix: discovery.path_prefix.clone(),
+        base_url: discovery.base_url.clone(),
+        healthcheck_path: discovery.healthcheck_path.clone(),
+        healthcheck_url: discovery.healthcheck_url.clone(),
+        service_manifest_hash: discovery.service_manifest_hash,
+        container_manifest_hash: discovery.container_manifest_hash,
+        deployment_bundle_hash: discovery.deployment_bundle_hash,
+    }
+}
+fn public_service_discovery_document_bytes(
+    discovery: &SoracloudPublicServiceDiscoveryV1,
+) -> Result<Vec<u8>, SoracloudError> {
+    norito::json::to_vec(&public_service_discovery_document(discovery)).map_err(|error| {
+        SoracloudError::internal(format!(
+            "failed to encode canonical public discovery document: {error}"
+        ))
+    })
+}
+#[cfg(test)]
+fn public_service_discovery_document_hash(
+    discovery: &SoracloudPublicServiceDiscoveryV1,
+) -> Result<Hash, SoracloudError> {
+    public_service_discovery_document_bytes(discovery).map(Hash::new)
+}
+fn public_service_discovery_artifact_root_cid(
+    document_bytes: Vec<u8>,
+) -> Result<ManifestRootCid, SoracloudError> {
+    let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
+    let (plan, payload) = CarBuildPlan::from_files_with_profile(
+        vec![FileEntry {
+            path: vec![PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT.to_owned()],
+            data: document_bytes,
+        }],
+        descriptor.profile,
+    )
+    .map_err(|error| {
+        SoracloudError::internal(format!(
+            "failed to plan canonical public discovery artifact: {error}"
+        ))
+    })?;
+    let mut sink = Vec::new();
+    let car_stats = CarWriter::new(&plan, &payload)
+        .and_then(|writer| writer.write_to(&mut sink))
+        .map_err(|error| {
+            SoracloudError::internal(format!(
+                "failed to derive canonical public discovery artifact root: {error}"
+            ))
+        })?;
+    let [root_cid] = car_stats.root_cids.as_slice() else {
+        return Err(SoracloudError::internal(
+            "canonical public discovery artifact did not produce exactly one root CID",
+        ));
+    };
+    ManifestRootCid::try_from_slice(root_cid).map_err(|error| {
+        SoracloudError::internal(format!(
+            "canonical public discovery artifact produced an invalid root CID: {error}"
+        ))
+    })
+}
+fn is_canonical_public_service_discovery_content_cid(content_cid: &str) -> bool {
+    let Some(bytes) = crate::sorafs::site::decode_content_cid(content_cid) else {
+        return false;
+    };
+    crate::sorafs::site::encode_content_cid(&bytes) == content_cid
+        && ManifestRootCid::try_from_slice(&bytes).is_ok()
+}
+fn is_canonical_public_service_discovery_manifest_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+fn sorafs_cid_host_suffix_for_public_service(hostname: &str) -> String {
+    let hostname = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    if hostname == "taira.sora.org" || hostname.ends_with(".taira.sora.org") {
+        return "sorafs.taira.sora.org".to_owned();
+    }
+    if hostname == "sora.org" || hostname.ends_with(".sora.org") {
+        return "sorafs.sora.org".to_owned();
+    }
+    if let Some((_, suffix)) = hostname.split_once('.') {
+        return format!("sorafs.{suffix}");
+    }
+    format!("sorafs.{hostname}")
+}
+fn canonical_public_service_discovery_urls(
+    base_url: &str,
+    route_host: &str,
+    content_cid: &str,
+) -> Result<(String, String), SoracloudError> {
+    let mut public_discovery_url = reqwest::Url::parse(base_url).map_err(|error| {
+        SoracloudError::internal(format!(
+            "authoritative public discovery base URL is invalid: {error}"
+        ))
+    })?;
+    public_discovery_url.set_path(&format!(
+        "/sorafs/cid/{content_cid}/{PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT}"
+    ));
+    public_discovery_url.set_query(None);
+    public_discovery_url.set_fragment(None);
+    let cid_host_suffix = sorafs_cid_host_suffix_for_public_service(route_host);
+    let public_discovery_cid_host_url = format!(
+        "https://{content_cid}.{cid_host_suffix}/{PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT}"
+    );
+    Ok((
+        public_discovery_url.to_string(),
+        public_discovery_cid_host_url,
+    ))
+}
+#[derive(Debug)]
+struct ValidatedPublicServiceDiscoveryArtifactV1 {
+    document_bytes: Vec<u8>,
+    manifest_digest: ManifestDigest,
+    root_cid: ManifestRootCid,
+}
+fn validate_public_service_discovery_for_bundle(
+    world: &impl WorldReadOnly,
+    deployment: &SoraServiceDeploymentStateV1,
+    bundle: &SoraDeploymentBundleV1,
+    discovery: &SoracloudPublicServiceDiscoveryV1,
+) -> Result<ValidatedPublicServiceDiscoveryArtifactV1, SoracloudError> {
+    bundle.validate_for_admission().map_err(|error| {
+        SoracloudError::internal(format!(
+            "service `{}` public discovery revision `{}` is not an admitted V1 bundle: {error}",
+            deployment.service_name, bundle.service.service_version
+        ))
+    })?;
+    admit_scr_host_bundle(bundle).map_err(|error| {
+        SoracloudError::internal(format!(
+            "service `{}` public discovery revision `{}` fails authoritative SCR admission: {}",
+            deployment.service_name, bundle.service.service_version, error.message
+        ))
+    })?;
+    let route = bundle.service.route.as_ref().ok_or_else(|| {
+        SoracloudError::internal(format!(
+            "service `{}` has public discovery without an admitted route",
+            deployment.service_name
+        ))
+    })?;
+    if bundle.service.execution_plane != SoraServiceExecutionPlaneV1::HttpService
+        || bundle.container.runtime != SoraContainerRuntimeV1::Inrou
+        || route.visibility != iroha_data_model::soracloud::SoraRouteVisibilityV1::Public
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery is not bound to a public HttpService+Inrou revision",
+            deployment.service_name
+        )));
+    }
+    let expected_base_url = bundle_base_url(bundle).ok_or_else(|| {
+        SoracloudError::internal(format!(
+            "service `{}` active route cannot form its authoritative base URL",
+            deployment.service_name
+        ))
+    })?;
+    let expected_healthcheck_url = bundle_healthcheck_url(bundle);
+    let expected_bundle_hash = Hash::new(Encode::encode(bundle));
+    let fields_match = discovery.schema_version == PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1
+        && discovery.service_name == deployment.service_name.as_ref()
+        && bundle.service.service_name == deployment.service_name
+        && discovery.service_version == bundle.service.service_version
+        && discovery.execution_plane == format!("{:?}", bundle.service.execution_plane)
+        && discovery.runtime == format!("{:?}", bundle.container.runtime)
+        && discovery.route_host == route.host
+        && discovery.path_prefix == route.path_prefix
+        && discovery.base_url == expected_base_url
+        && discovery.healthcheck_path == bundle.container.lifecycle.healthcheck_path
+        && discovery.healthcheck_url == expected_healthcheck_url
+        && discovery.service_manifest_hash == bundle.service_manifest_hash()
+        && discovery.container_manifest_hash == bundle.container_manifest_hash()
+        && discovery.deployment_bundle_hash == expected_bundle_hash;
+    if !fields_match {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery record does not bind admitted revision `{}`",
+            deployment.service_name, bundle.service.service_version
+        )));
+    }
+    let document_bytes = public_service_discovery_document_bytes(discovery)?;
+    if Hash::new(&document_bytes) != discovery.document_hash {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery document hash does not bind its canonical index document",
+            deployment.service_name
+        )));
+    }
+    if !is_canonical_public_service_discovery_content_cid(&discovery.content_cid) {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery content CID is not a canonical SoraFS manifest root CID",
+            deployment.service_name
+        )));
+    }
+    let artifact_root_cid = public_service_discovery_artifact_root_cid(document_bytes.clone())?;
+    let expected_content_cid =
+        crate::sorafs::site::encode_content_cid(artifact_root_cid.as_bytes());
+    if discovery.content_cid != expected_content_cid {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery content CID does not bind its canonical index document",
+            deployment.service_name
+        )));
+    }
+    if !is_canonical_public_service_discovery_manifest_digest(&discovery.manifest_digest_hex) {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery manifest digest is not canonical lowercase 32-byte hexadecimal",
+            deployment.service_name
+        )));
+    }
+    let manifest_digest_bytes: [u8; 32] = hex::decode(&discovery.manifest_digest_hex)
+        .map_err(|error| {
+            SoracloudError::internal(format!(
+                "service `{}` authoritative public discovery manifest digest cannot be decoded: {error}",
+                deployment.service_name
+            ))
+        })?
+        .try_into()
+        .map_err(|bytes: Vec<u8>| {
+            SoracloudError::internal(format!(
+                "service `{}` authoritative public discovery manifest digest decoded to {} bytes instead of 32",
+                deployment.service_name,
+                bytes.len()
+            ))
+        })?;
+    let manifest_digest = ManifestDigest::new(manifest_digest_bytes);
+    let pin = world.pin_manifests().get(&manifest_digest).ok_or_else(|| {
+        SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery manifest digest is absent from the SoraFS pin registry",
+            deployment.service_name
+        ))
+    })?;
+    if pin.digest != manifest_digest || pin.root_cid != artifact_root_cid {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery pin record does not bind its manifest digest and canonical index root CID",
+            deployment.service_name
+        )));
+    }
+    let expected_content_length = u64::try_from(document_bytes.len()).map_err(|_| {
+        SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery document exceeds the V1 u64 content-length domain",
+            deployment.service_name
+        ))
+    })?;
+    if pin.content_length != expected_content_length {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery pin record content length does not bind its canonical index document",
+            deployment.service_name
+        )));
+    }
+    match pin.status {
+        PinStatus::Approved(epoch) if pin.approved_epoch == Some(epoch) => {}
+        PinStatus::Approved(epoch) => {
+            return Err(SoracloudError::internal(format!(
+                "service `{}` authoritative public discovery manifest approval epoch {epoch} does not match its immutable approval history",
+                deployment.service_name
+            )));
+        }
+        PinStatus::Pending => {
+            return Err(SoracloudError::internal(format!(
+                "service `{}` authoritative public discovery manifest is pending governance approval and is not eligible for replication",
+                deployment.service_name
+            )));
+        }
+        PinStatus::Retired(epoch) => {
+            return Err(SoracloudError::internal(format!(
+                "service `{}` authoritative public discovery manifest was retired at epoch {epoch}",
+                deployment.service_name
+            )));
+        }
+    }
+    let (expected_public_discovery_url, expected_public_discovery_cid_host_url) =
+        canonical_public_service_discovery_urls(
+            &discovery.base_url,
+            &discovery.route_host,
+            &discovery.content_cid,
+        )?;
+    if discovery.public_discovery_url != expected_public_discovery_url
+        || discovery.public_discovery_cid_host_url != expected_public_discovery_cid_host_url
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` authoritative public discovery URLs do not bind its canonical content CID and route",
+            deployment.service_name
+        )));
+    }
+    Ok(ValidatedPublicServiceDiscoveryArtifactV1 {
+        document_bytes,
+        manifest_digest,
+        root_cid: artifact_root_cid,
+    })
+}
 
+fn authoritative_public_service_discovery_artifact_for_content_cid(
+    world: &impl WorldReadOnly,
+    content_cid: &str,
+) -> Result<Option<ValidatedPublicServiceDiscoveryArtifactV1>, SoracloudError> {
+    let mut authorized: Option<ValidatedPublicServiceDiscoveryArtifactV1> = None;
+    for (service_id, deployment) in world.soracloud_service_deployments().iter() {
+        if service_id != &deployment.service_name {
+            return Err(SoracloudError::internal(format!(
+                "authoritative service deployment key `{service_id}` does not bind embedded service name `{}`",
+                deployment.service_name
+            )));
+        }
+        let Some(registry) = authoritative_public_service_discovery_registry(deployment)? else {
+            continue;
+        };
+        for (service_version, discovery) in &registry.revisions {
+            if discovery.content_cid != content_cid {
+                continue;
+            }
+            let bundle = world
+                .soracloud_service_revisions()
+                .get(&(service_id.to_string(), service_version.clone()))
+                .ok_or_else(|| {
+                    SoracloudError::internal(format!(
+                        "service `{service_id}` public discovery revision `{service_version}` is missing its admitted bundle"
+                    ))
+                })?;
+            let candidate =
+                validate_public_service_discovery_for_bundle(world, deployment, bundle, discovery)?;
+            if let Some(existing) = authorized.as_ref() {
+                if existing.document_bytes.as_slice() != candidate.document_bytes.as_slice()
+                    || existing.manifest_digest != candidate.manifest_digest
+                    || existing.root_cid != candidate.root_cid
+                {
+                    return Err(SoracloudError::internal(format!(
+                        "canonical public discovery content CID `{content_cid}` has conflicting authoritative service revision bindings"
+                    )));
+                }
+            } else {
+                authorized = Some(candidate);
+            }
+        }
+    }
+    Ok(authorized)
+}
+
+/// Reconstruct the one authoritative Inrou public-discovery document from committed state.
+///
+/// This deliberately does not provide a generic `SoraFS` lookup. The requested CID must be present
+/// in the committed Soracloud discovery registry, bind an admitted public HttpService+Inrou
+/// revision, and reference an exactly matching approved pin record. Returning the canonical bytes
+/// reconstructed from that state keeps public read availability independent of which validator
+/// receives the request while exposing no other preseeded or embedded-storage content.
+pub fn authoritative_public_discovery_document_for_content_cid(
+    world: &impl WorldReadOnly,
+    content_cid: &str,
+) -> Result<Option<Vec<u8>>, SoracloudError> {
+    authoritative_public_service_discovery_artifact_for_content_cid(world, content_cid)
+        .map(|artifact| artifact.map(|artifact| artifact.document_bytes))
+}
 fn bundle_base_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
     let route = bundle.service.route.as_ref()?;
     let scheme = match route.tls_mode {
@@ -6806,7 +4491,6 @@ fn bundle_base_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
     base_url.set_fragment(None);
     Some(base_url.to_string())
 }
-
 fn bundle_healthcheck_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
     let route = bundle.service.route.as_ref()?;
     let healthcheck_path = bundle.container.lifecycle.healthcheck_path.as_ref()?;
@@ -6824,487 +4508,6 @@ fn bundle_healthcheck_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
     Some(url.to_string())
 }
 
-fn authoritative_binding_runtime_summary(
-    world: &impl WorldReadOnly,
-    service_name: &str,
-    binding_name: &str,
-) -> (u64, u32) {
-    let (total_bytes, key_count) = world
-        .soracloud_service_state_entries()
-        .iter()
-        .filter(|((stored_service, stored_binding, _state_key), _entry)| {
-            stored_service == service_name && stored_binding == binding_name
-        })
-        .fold((0_u64, 0_u32), |(bytes, count), (_key, entry)| {
-            (
-                bytes.saturating_add(entry.payload_bytes.get()),
-                count.saturating_add(1),
-            )
-        });
-    (total_bytes, key_count)
-}
-
-fn authoritative_service_event_count(world: &impl WorldReadOnly, service_name: &str) -> u32 {
-    u32::try_from(
-        world
-            .soracloud_service_audit_events()
-            .iter()
-            .filter(|(_sequence, event)| event.service_name.as_ref() == service_name)
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-fn authoritative_training_job_event_count(
-    world: &impl WorldReadOnly,
-    service_name: &str,
-    job_id: &str,
-) -> u32 {
-    u32::try_from(
-        world
-            .soracloud_training_job_audit_events()
-            .iter()
-            .filter(|(_sequence, event)| {
-                event.service_name.as_ref() == service_name && event.job_id == job_id
-            })
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-fn authoritative_model_event_count(
-    world: &impl WorldReadOnly,
-    service_name: &str,
-    model_name: &str,
-) -> u32 {
-    u32::try_from(
-        world
-            .soracloud_model_weight_audit_events()
-            .iter()
-            .filter(|(_sequence, event)| {
-                event.service_name.as_ref() == service_name && event.model_name == model_name
-            })
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-fn authoritative_model_version_count(
-    world: &impl WorldReadOnly,
-    service_name: &str,
-    model_name: &str,
-) -> u32 {
-    u32::try_from(
-        world
-            .soracloud_model_weight_versions()
-            .iter()
-            .filter(|((stored_service, stored_model, _version), _record)| {
-                stored_service == service_name && stored_model == model_name
-            })
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-fn authoritative_model_artifact_count(
-    world: &impl WorldReadOnly,
-    service_name: &str,
-    model_name: &str,
-) -> u32 {
-    u32::try_from(
-        world
-            .soracloud_model_artifacts()
-            .iter()
-            .filter(|((_stored_service, _job_id), record)| {
-                record.service_name.as_ref() == service_name && record.model_name == model_name
-            })
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-fn authoritative_agent_event_count(world: &impl WorldReadOnly, apartment_name: &str) -> u32 {
-    u32::try_from(
-        world
-            .soracloud_agent_apartment_audit_events()
-            .iter()
-            .filter(|(_sequence, event)| event.apartment_name.as_ref() == apartment_name)
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-fn authoritative_agent_current_sequence(app: &SharedAppState) -> u64 {
-    authoritative_soracloud_sequence(app)
-}
-
-fn authoritative_agent_mutation_response(
-    app: &SharedAppState,
-    record: &SoraAgentApartmentRecordV1,
-    event: &SoraAgentApartmentAuditEventV1,
-) -> AgentMutationResponse {
-    let current_sequence = authoritative_agent_current_sequence(app);
-    AgentMutationResponse {
-        action: authoritative_agent_action(event.action),
-        apartment_name: record.manifest.apartment_name.to_string(),
-        sequence: event.sequence,
-        status: authoritative_agent_runtime_status_for_sequence(record, current_sequence),
-        lease_expires_sequence: record.lease_expires_sequence,
-        lease_remaining_ticks: record
-            .lease_expires_sequence
-            .saturating_sub(current_sequence),
-        manifest_hash: record.manifest_hash,
-        restart_count: record.restart_count,
-        pending_wallet_request_count: u32::try_from(record.pending_wallet_requests.len())
-            .unwrap_or(u32::MAX),
-        revoked_policy_capability_count: u32::try_from(record.revoked_policy_capabilities.len())
-            .unwrap_or(u32::MAX),
-        budget_remaining_units: record.autonomy_budget_remaining_units,
-        allowlist_count: u32::try_from(record.artifact_allowlist.len()).unwrap_or(u32::MAX),
-        run_count: u32::try_from(record.autonomy_run_history.len()).unwrap_or(u32::MAX),
-        process_generation: record.process_generation,
-        process_started_sequence: record.process_started_sequence,
-        last_active_sequence: record.last_active_sequence,
-        last_checkpoint_sequence: record.last_checkpoint_sequence,
-        checkpoint_count: record.checkpoint_count,
-        persistent_state_total_bytes: record.persistent_state.total_bytes,
-        persistent_state_key_count: u32::try_from(record.persistent_state.key_sizes.len())
-            .unwrap_or(u32::MAX),
-        audit_event_count: 0,
-        signed_by: event.signer.to_string(),
-        capability: event.capability.clone(),
-        reason: event.reason.clone(),
-        last_restart_sequence: record.last_restart_sequence,
-        last_restart_reason: record.last_restart_reason.clone(),
-    }
-}
-
-fn authoritative_agent_wallet_mutation_response(
-    app: &SharedAppState,
-    record: &SoraAgentApartmentRecordV1,
-    event: &SoraAgentApartmentAuditEventV1,
-) -> AgentWalletMutationResponse {
-    let current_sequence = authoritative_agent_current_sequence(app);
-    let day_bucket = matches!(
-        event.action,
-        SoraAgentApartmentActionV1::WalletSpendApproved
-    )
-    .then(|| wallet_day_bucket(event.sequence));
-    let day_spent_nanos = match (day_bucket, event.asset_definition.as_deref()) {
-        (Some(bucket), Some(asset_definition)) => record
-            .wallet_daily_spend
-            .get(&format!("{asset_definition}:{bucket}"))
-            .map(|entry| entry.spent_nanos),
-        _ => None,
-    };
-    AgentWalletMutationResponse {
-        action: authoritative_agent_action(event.action),
-        apartment_name: record.manifest.apartment_name.to_string(),
-        sequence: event.sequence,
-        manifest_hash: record.manifest_hash,
-        status: authoritative_agent_runtime_status_for_sequence(record, current_sequence),
-        request_id: event.request_id.clone(),
-        asset_definition: event.asset_definition.clone(),
-        amount_nanos: event.amount_nanos,
-        day_bucket,
-        day_spent_nanos,
-        capability: event.capability.clone(),
-        reason: event.reason.clone(),
-        pending_request_count: u32::try_from(record.pending_wallet_requests.len())
-            .unwrap_or(u32::MAX),
-        revoked_policy_capability_count: u32::try_from(record.revoked_policy_capabilities.len())
-            .unwrap_or(u32::MAX),
-        audit_event_count: 0,
-        signed_by: event.signer.to_string(),
-    }
-}
-
-fn authoritative_agent_mailbox_mutation_response(
-    app: &SharedAppState,
-    apartment_name: &str,
-    record: &SoraAgentApartmentRecordV1,
-    event: &SoraAgentApartmentAuditEventV1,
-) -> Result<AgentMailboxMutationResponse, SoracloudError> {
-    let current_sequence = authoritative_agent_current_sequence(app);
-    let message_id = event.request_id.clone().ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "agent mailbox audit event for apartment `{apartment_name}` is missing message_id"
-        ))
-    })?;
-    let channel = event.channel.clone().ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "agent mailbox audit event for apartment `{apartment_name}` is missing channel"
-        ))
-    })?;
-    let payload_hash = event.payload_hash.ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "agent mailbox audit event for apartment `{apartment_name}` is missing payload hash"
-        ))
-    })?;
-    Ok(AgentMailboxMutationResponse {
-        action: authoritative_agent_action(event.action),
-        apartment_name: apartment_name.to_owned(),
-        sequence: event.sequence,
-        message_id,
-        from_apartment: event.from_apartment.clone(),
-        to_apartment: event.to_apartment.clone(),
-        channel,
-        payload_hash,
-        status: authoritative_agent_runtime_status_for_sequence(record, current_sequence),
-        pending_message_count: u32::try_from(record.mailbox_queue.len()).unwrap_or(u32::MAX),
-        audit_event_count: 0,
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_agent_autonomy_mutation_response(
-    app: &SharedAppState,
-    record: &SoraAgentApartmentRecordV1,
-    event: &SoraAgentApartmentAuditEventV1,
-) -> Result<AgentAutonomyMutationResponse, SoracloudError> {
-    let current_sequence = authoritative_agent_current_sequence(app);
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let artifact_hash = event.artifact_hash.clone().ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "agent autonomy audit event for apartment `{}` is missing artifact hash",
-            record.manifest.apartment_name
-        ))
-    })?;
-    let approved_run = event.run_id.as_ref().and_then(|run_id| {
-        record
-            .autonomy_run_history
-            .iter()
-            .find(|run| &run.run_id == run_id)
-    });
-    let workflow_input_json = approved_run.and_then(|run| run.workflow_input_json.clone());
-    let authoritative_runtime_receipt =
-        approved_run.and_then(|run| authoritative_agent_runtime_receipt_for_run(world, run));
-    let authoritative_execution_audit = approved_run.and_then(|run| {
-        authoritative_agent_execution_audit_for_run(
-            world,
-            record.manifest.apartment_name.as_ref(),
-            run,
-        )
-    });
-    Ok(AgentAutonomyMutationResponse {
-        action: authoritative_agent_action(event.action),
-        apartment_name: record.manifest.apartment_name.to_string(),
-        sequence: event.sequence,
-        status: authoritative_agent_runtime_status_for_sequence(record, current_sequence),
-        lease_expires_sequence: record.lease_expires_sequence,
-        lease_remaining_ticks: record
-            .lease_expires_sequence
-            .saturating_sub(current_sequence),
-        manifest_hash: record.manifest_hash,
-        artifact_hash,
-        provenance_hash: event.provenance_hash.clone(),
-        run_id: event.run_id.clone(),
-        run_label: event.run_label.clone(),
-        workflow_input_json,
-        budget_units: event.budget_units,
-        budget_remaining_units: record.autonomy_budget_remaining_units,
-        allowlist_count: u32::try_from(record.artifact_allowlist.len()).unwrap_or(u32::MAX),
-        run_count: u32::try_from(record.autonomy_run_history.len()).unwrap_or(u32::MAX),
-        process_generation: record.process_generation,
-        process_started_sequence: record.process_started_sequence,
-        last_active_sequence: record.last_active_sequence,
-        last_checkpoint_sequence: record.last_checkpoint_sequence,
-        checkpoint_count: record.checkpoint_count,
-        persistent_state_total_bytes: record.persistent_state.total_bytes,
-        persistent_state_key_count: u32::try_from(record.persistent_state.key_sizes.len())
-            .unwrap_or(u32::MAX),
-        audit_event_count: 0,
-        signed_by: event.signer.to_string(),
-        runtime_execution: None,
-        runtime_execution_error: None,
-        authoritative_runtime_receipt,
-        authoritative_runtime_receipt_error: None,
-        authoritative_execution_audit,
-        authoritative_execution_audit_error: None,
-    })
-}
-
-fn authoritative_service_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    expected_action: SoraServiceLifecycleActionV1,
-) -> Result<MutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
-    let event = world
-        .soracloud_service_audit_events()
-        .get(&deployment.process_started_sequence)
-        .cloned()
-        .filter(|event| {
-            event.sequence > baseline.service_max
-                && event.action == expected_action
-                && event.service_name == deployment.service_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "authoritative Soracloud audit event for service `{service_name}` was not observed after mutation"
-            ))
-        })?;
-    let rollout = deployment
-        .active_rollout
-        .as_ref()
-        .or(deployment.last_rollout.as_ref());
-    Ok(MutationResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: deployment.service_name.to_string(),
-        previous_version: event.from_version,
-        current_version: deployment.current_service_version.clone(),
-        sequence: event.sequence,
-        service_manifest_hash: deployment.current_service_manifest_hash,
-        container_manifest_hash: deployment.current_container_manifest_hash,
-        revision_count: deployment.revision_count,
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-        rollout_handle: rollout.map(|state| state.rollout_handle.clone()),
-        rollout_stage: rollout.map(|state| rollout_stage_to_control_plane_stage(state.stage)),
-        rollout_percent: rollout.map(|state| state.traffic_percent),
-    })
-}
-
-fn authoritative_rollout_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    requested_rollout_handle: &str,
-    governance_tx_hash: Hash,
-) -> Result<RolloutResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
-    let rollout = deployment
-        .active_rollout
-        .as_ref()
-        .or(deployment.last_rollout.as_ref())
-        .filter(|state| state.rollout_handle == requested_rollout_handle)
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "rollout `{requested_rollout_handle}` not found for service `{service_name}` in authoritative Soracloud state"
-            ))
-        })?;
-    let event = world
-        .soracloud_service_audit_events()
-        .get(&rollout.updated_sequence)
-        .cloned()
-        .filter(|event| {
-            event.sequence > baseline.service_max
-                && event.action == SoraServiceLifecycleActionV1::Rollout
-                && event.service_name == deployment.service_name
-                && event.rollout_handle.as_deref() == Some(requested_rollout_handle)
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "authoritative rollout audit event for service `{service_name}` was not observed after mutation"
-            ))
-        })?;
-    Ok(RolloutResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: deployment.service_name.to_string(),
-        rollout_handle: rollout.rollout_handle.clone(),
-        stage: rollout_stage_to_control_plane_stage(rollout.stage),
-        current_version: deployment.current_service_version.clone(),
-        traffic_percent: rollout.traffic_percent,
-        health_failures: rollout.health_failures,
-        max_health_failures: rollout.max_health_failures,
-        sequence: event.sequence,
-        governance_tx_hash: event.governance_tx_hash.unwrap_or(governance_tx_hash),
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_state_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    binding_name: &str,
-    key: &str,
-    operation: StateMutationOperation,
-) -> Result<StateMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
-    let event = latest_service_audit_event_after(world, baseline.service_max, |event| {
-        event.service_name.as_ref() == service_name
-            && event.action == SoraServiceLifecycleActionV1::StateMutation
-            && event.binding_name.as_ref().is_some_and(|name| name.as_ref() == binding_name)
-            && event.state_key.as_deref() == Some(key)
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative Soracloud state mutation event for `{service_name}`/`{binding_name}`/`{key}` was not observed after mutation"
-        ))
-    })?;
-    let (binding_total_bytes, binding_key_count) =
-        authoritative_binding_runtime_summary(world, service_name, binding_name);
-    Ok(StateMutationResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: service_name.to_owned(),
-        binding_name: binding_name.to_owned(),
-        key: key.to_owned(),
-        operation,
-        sequence: event.sequence,
-        governance_tx_hash: event.governance_tx_hash.ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "state mutation audit event for `{service_name}`/`{binding_name}`/`{key}` is missing governance_tx_hash"
-            ))
-        })?,
-        current_version: deployment.current_service_version,
-        binding_total_bytes,
-        binding_key_count,
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_service_config_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    config_name: &str,
-    operation: ServiceMaterialMutationOperation,
-) -> Result<ServiceConfigMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
-    let event = latest_service_audit_event_after(world, baseline.service_max, |event| {
-        event.service_name.as_ref() == service_name
-            && event.action == SoraServiceLifecycleActionV1::ConfigMutation
-            && event.config_name.as_deref() == Some(config_name)
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative Soracloud config mutation event for `{service_name}`/`{config_name}` was not observed after mutation"
-        ))
-    })?;
-    let value_hash = deployment
-        .service_configs
-        .get(config_name)
-        .map(|entry| entry.value_hash);
-    Ok(ServiceConfigMutationResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: service_name.to_owned(),
-        config_name: config_name.to_owned(),
-        operation,
-        sequence: event.sequence,
-        current_version: deployment.current_service_version,
-        config_generation: deployment.config_generation,
-        config_entry_count: u32::try_from(deployment.service_configs.len()).unwrap_or(u32::MAX),
-        value_hash,
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-    })
-}
-
 fn service_secret_status_entry(entry: &SoraServiceSecretEntryV1) -> ServiceSecretStatusEntry {
     ServiceSecretStatusEntry {
         secret_name: entry.secret_name.clone(),
@@ -7315,48 +4518,6 @@ fn service_secret_status_entry(entry: &SoraServiceSecretEntryV1) -> ServiceSecre
         ciphertext_bytes: u64::try_from(entry.envelope.ciphertext.len()).unwrap_or(u64::MAX),
         last_update_sequence: entry.last_update_sequence,
     }
-}
-
-fn authoritative_service_secret_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    secret_name: &str,
-    operation: ServiceMaterialMutationOperation,
-) -> Result<ServiceSecretMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
-    let event = latest_service_audit_event_after(world, baseline.service_max, |event| {
-        event.service_name.as_ref() == service_name
-            && event.action == SoraServiceLifecycleActionV1::SecretMutation
-            && event.secret_name.as_deref() == Some(secret_name)
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative Soracloud secret mutation event for `{service_name}`/`{secret_name}` was not observed after mutation"
-        ))
-    })?;
-    let secret_entry = deployment.service_secrets.get(secret_name);
-    Ok(ServiceSecretMutationResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: service_name.to_owned(),
-        secret_name: secret_name.to_owned(),
-        operation,
-        sequence: event.sequence,
-        current_version: deployment.current_service_version,
-        secret_generation: deployment.secret_generation,
-        secret_entry_count: u32::try_from(deployment.service_secrets.len()).unwrap_or(u32::MAX),
-        encryption: secret_entry.map(|entry| entry.envelope.encryption),
-        key_id: secret_entry.map(|entry| entry.envelope.key_id.clone()),
-        key_version: secret_entry.map(|entry| entry.envelope.key_version.get()),
-        commitment: secret_entry.map(|entry| entry.envelope.commitment),
-        ciphertext_bytes: secret_entry
-            .map(|entry| u64::try_from(entry.envelope.ciphertext.len()).unwrap_or(u64::MAX)),
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-    })
 }
 
 fn authoritative_service_config_status_response(
@@ -7371,22 +4532,24 @@ fn authoritative_service_config_status_response(
         .service_configs
         .values()
         .filter(|entry| config_name.is_none_or(|filter| filter == entry.config_name.as_str()))
-        .map(|entry| {
-            let value_json = entry
-                .value_json
-                .try_into_any_norito::<norito::json::Value>()
-                .map_err(|err| {
-                    SoracloudError::internal(format!(
-                        "failed to decode authoritative service config json: {err}"
-                    ))
-                })?;
-            Ok(ServiceConfigStatusEntry {
-                config_name: entry.config_name.clone(),
-                value_hash: entry.value_hash,
-                value_json,
-                last_update_sequence: entry.last_update_sequence,
-            })
-        })
+        .map(
+            |entry| -> Result<ServiceConfigStatusEntry, SoracloudError> {
+                let value_json = entry
+                    .value_json
+                    .try_into_any_norito::<norito::json::Value>()
+                    .map_err(|err| {
+                        SoracloudError::internal(format!(
+                            "failed to decode authoritative service config json: {err}"
+                        ))
+                    })?;
+                Ok::<_, SoracloudError>(ServiceConfigStatusEntry {
+                    config_name: entry.config_name.clone(),
+                    value_hash: entry.value_hash,
+                    value_json,
+                    last_update_sequence: entry.last_update_sequence,
+                })
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
     if config_name.is_some() && configs.is_empty() {
         return Err(SoracloudError::not_found(format!(
@@ -7403,7 +4566,6 @@ fn authoritative_service_config_status_response(
         configs,
     })
 }
-
 fn authoritative_service_secret_status_response(
     app: &SharedAppState,
     service_name: &str,
@@ -7433,7 +4595,6 @@ fn authoritative_service_secret_status_response(
         secrets,
     })
 }
-
 fn authoritative_service_public_discovery_response(
     app: &SharedAppState,
     service_name: &str,
@@ -7441,7 +4602,8 @@ fn authoritative_service_public_discovery_response(
 ) -> Result<ServicePublicDiscoveryResponse, SoracloudError> {
     let state_view = app.state.view();
     let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
+    let (deployment, _active_bundle) =
+        authoritative_service_deployment_bundle(world, service_name)?;
     let registry =
         authoritative_public_service_discovery_registry(&deployment)?.ok_or_else(|| {
             SoracloudError::not_found(format!(
@@ -7461,6 +4623,16 @@ fn authoritative_service_public_discovery_response(
                 "service `{service_name}` has no public discovery record for revision `{requested_version}`"
             ))
         })?;
+    let bundle = world
+        .soracloud_service_revisions()
+        .get(&(deployment.service_name.to_string(), requested_version.clone()))
+        .cloned()
+        .ok_or_else(|| {
+            SoracloudError::internal(format!(
+                "service `{service_name}` public discovery revision `{requested_version}` is missing its admitted bundle"
+            ))
+        })?;
+    validate_public_service_discovery_for_bundle(world, &deployment, &bundle, &discovery)?;
     Ok(ServicePublicDiscoveryResponse {
         schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1,
         service_name: deployment.service_name.to_string(),
@@ -7469,947 +4641,18 @@ fn authoritative_service_public_discovery_response(
         discovery,
     })
 }
-
-fn authoritative_fhe_job_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    binding_name: &str,
-    job: &FheJobSpecV1,
-    governance_tx_hash: Hash,
-) -> Result<FheJobRunResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let (deployment, _bundle) = authoritative_service_deployment_bundle(world, service_name)?;
-    let event = latest_service_audit_event_after(world, baseline.service_max, |event| {
-        event.service_name.as_ref() == service_name
-            && event.action == SoraServiceLifecycleActionV1::FheJobRun
-            && event.binding_name.as_ref().is_some_and(|name| name.as_ref() == binding_name)
-            && event.state_key.as_deref() == Some(job.output_state_key.as_str())
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative FHE audit event for service `{service_name}` job `{}` was not observed after mutation",
-            job.job_id
-        ))
-    })?;
-    let entry = world
-        .soracloud_service_state_entries()
-        .get(&(
-            service_name.to_owned(),
-            binding_name.to_owned(),
-            job.output_state_key.clone(),
-        ))
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "authoritative ciphertext state for service `{service_name}` output `{}` is missing after FHE job application",
-                job.output_state_key
-            ))
-        })?;
-    let (binding_total_bytes, binding_key_count) =
-        authoritative_binding_runtime_summary(world, service_name, binding_name);
-    Ok(FheJobRunResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: service_name.to_owned(),
-        binding_name: binding_name.to_owned(),
-        job_id: job.job_id.clone(),
-        operation: job.operation,
-        sequence: event.sequence,
-        governance_tx_hash: event.governance_tx_hash.unwrap_or(governance_tx_hash),
-        output_state_key: job.output_state_key.clone(),
-        output_payload_bytes: entry.payload_bytes.get(),
-        output_commitment: entry.payload_commitment,
-        current_version: deployment.current_service_version,
-        binding_total_bytes,
-        binding_key_count,
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_decryption_request_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    request_id: &str,
-) -> Result<DecryptionRequestResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_decryption_request_records()
-        .get(&(service_name.to_owned(), request_id.to_owned()))
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "decryption request `{request_id}` not found for service `{service_name}` in authoritative Soracloud state"
-            ))
-        })?;
-    if record.sequence <= baseline.service_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative decryption request `{request_id}` for service `{service_name}` was not observed after mutation"
-        )));
-    }
-    let event = world
-        .soracloud_service_audit_events()
-        .get(&record.sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraServiceLifecycleActionV1::DecryptionRequest
-                && event.service_name.as_ref() == service_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "decryption request audit event `{}` for service `{service_name}` is missing from authoritative state",
-                record.sequence
-            ))
-        })?;
-    Ok(DecryptionRequestResponse {
-        action: audit_action_to_control_plane_action(event.action),
-        service_name: service_name.to_owned(),
-        policy_name: record.request.policy_name.clone(),
-        request_id: record.request.request_id.clone(),
-        binding_name: record.request.binding_name.clone(),
-        state_key: record.request.state_key.clone(),
-        jurisdiction_tag: record.request.jurisdiction_tag.clone(),
-        policy_snapshot_hash: record.policy_snapshot_hash(),
-        consent_evidence_hash: record.request.consent_evidence_hash,
-        break_glass: record.request.break_glass,
-        break_glass_reason: record.request.break_glass_reason.clone(),
-        sequence: record.sequence,
-        governance_tx_hash: record.request.governance_tx_hash,
-        current_version: record.service_version.clone(),
-        audit_event_count: authoritative_service_event_count(world, service_name),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_training_job_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    job_id: &str,
-    expected_action: SoraTrainingJobActionV1,
-) -> Result<TrainingJobMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_training_jobs()
-        .get(&(service_name.to_owned(), job_id.to_owned()))
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "training job `{job_id}` not found for service `{service_name}` in authoritative Soracloud state"
-            ))
-        })?;
-    if record.updated_sequence <= baseline.training_job_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative training job `{job_id}` for service `{service_name}` was not updated by the submitted mutation"
-        )));
-    }
-    let event = world
-        .soracloud_training_job_audit_events()
-        .get(&record.updated_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == expected_action
-                && event.service_name.as_ref() == service_name
-                && event.job_id == job_id
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "training job audit event `{}` for service `{service_name}` job `{job_id}` is missing from authoritative state",
-                record.updated_sequence
-            ))
-        })?;
-    Ok(TrainingJobMutationResponse {
-        action: authoritative_training_job_action(event.action),
-        service_name: service_name.to_owned(),
-        model_name: record.model_name.clone(),
-        job_id: record.job_id.clone(),
-        sequence: event.sequence,
-        status: authoritative_training_job_status(record.status),
-        worker_group_size: record.worker_group_size,
-        target_steps: record.target_steps,
-        completed_steps: record.completed_steps,
-        checkpoint_interval_steps: record.checkpoint_interval_steps,
-        last_checkpoint_step: record.last_checkpoint_step,
-        checkpoint_count: record.checkpoint_count,
-        retry_count: record.retry_count,
-        max_retries: record.max_retries,
-        step_compute_units: record.step_compute_units,
-        compute_budget_units: record.compute_budget_units,
-        compute_consumed_units: record.compute_consumed_units,
-        compute_remaining_units: record
-            .compute_budget_units
-            .saturating_sub(record.compute_consumed_units),
-        storage_budget_bytes: record.storage_budget_bytes,
-        storage_consumed_bytes: record.storage_consumed_bytes,
-        storage_remaining_bytes: record
-            .storage_budget_bytes
-            .saturating_sub(record.storage_consumed_bytes),
-        latest_metrics_hash: record.latest_metrics_hash,
-        last_failure_reason: record.last_failure_reason.clone(),
-        training_event_count: authoritative_training_job_event_count(world, service_name, job_id),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_model_weight_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    model_name: &str,
-    target_version: &str,
-    expected_action: SoraModelWeightActionV1,
-) -> Result<ModelWeightMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let registry = world
-        .soracloud_model_registries()
-        .get(&(service_name.to_owned(), model_name.to_owned()))
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "model `{model_name}` is not registered for service `{service_name}` in authoritative Soracloud state"
-            ))
-        })?;
-    let weight_record = world
-        .soracloud_model_weight_versions()
-        .get(&(
-            service_name.to_owned(),
-            model_name.to_owned(),
-            target_version.to_owned(),
-        ))
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "weight version `{target_version}` not found for model `{model_name}` in authoritative Soracloud state"
-            ))
-        })?;
-    let event_sequence = match expected_action {
-        SoraModelWeightActionV1::Register => weight_record.registered_sequence,
-        SoraModelWeightActionV1::Promote => weight_record.promoted_sequence.ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "weight version `{target_version}` for model `{model_name}` has not been promoted in authoritative Soracloud state"
-            ))
-        })?,
-        SoraModelWeightActionV1::Rollback => registry.updated_sequence,
-    };
-    if event_sequence <= baseline.model_weight_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative model-weight event for service `{service_name}` model `{model_name}` target `{target_version}` was not observed after mutation"
-        )));
-    }
-    let event = world
-        .soracloud_model_weight_audit_events()
-        .get(&event_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == expected_action
-                && event.service_name.as_ref() == service_name
-                && event.model_name == model_name
-                && event.target_version == target_version
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "model-weight audit event `{event_sequence}` for service `{service_name}` model `{model_name}` target `{target_version}` is missing from authoritative state"
-            ))
-        })?;
-    Ok(ModelWeightMutationResponse {
-        action: authoritative_model_weight_action(event.action),
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        target_version: target_version.to_owned(),
-        current_version: registry.current_version.clone(),
-        parent_version: weight_record.parent_version.clone(),
-        sequence: event.sequence,
-        version_count: authoritative_model_version_count(world, service_name, model_name),
-        model_event_count: authoritative_model_event_count(world, service_name, model_name),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_model_artifact_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    service_name: &str,
-    training_job_id: &str,
-) -> Result<ModelArtifactMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let artifact = world
-        .soracloud_model_artifacts()
-        .get(&(service_name.to_owned(), training_job_id.to_owned()))
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "artifact metadata for training job `{training_job_id}` not found for service `{service_name}` in authoritative Soracloud state"
-            ))
-        })?;
-    if artifact.registered_sequence <= baseline.model_artifact_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative model-artifact event for service `{service_name}` training job `{training_job_id}` was not observed after mutation"
-        )));
-    }
-    let event = world
-        .soracloud_model_artifact_audit_events()
-        .get(&artifact.registered_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraModelArtifactActionV1::Register
-                && event.service_name.as_ref() == service_name
-                && event.training_job_id == training_job_id
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "model-artifact audit event `{}` for service `{service_name}` training job `{training_job_id}` is missing from authoritative state",
-                artifact.registered_sequence
-            ))
-        })?;
-    Ok(ModelArtifactMutationResponse {
-        action: authoritative_model_artifact_action(event.action),
-        service_name: service_name.to_owned(),
-        model_name: artifact.model_name.clone(),
-        training_job_id: training_job_id.to_owned(),
-        artifact_id: artifact.artifact_id.clone(),
-        weight_version: artifact.weight_version.clone(),
-        sequence: artifact.registered_sequence,
-        model_artifact_count: authoritative_model_artifact_count(
-            world,
-            service_name,
-            &artifact.model_name,
-        ),
-        signed_by: event.signer.to_string(),
-    })
-}
-
-fn authoritative_hf_shared_lease_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    repo_id: &str,
-    resolved_revision: &str,
-    storage_class: StorageClass,
-    lease_term_ms: u64,
-    account_id: &AccountId,
-    service_name: Option<&str>,
-    apartment_name: Option<&str>,
-) -> Result<HfSharedLeaseMutationResponse, SoracloudError> {
-    if lease_term_ms == 0 {
-        return Err(SoracloudError::bad_request(
-            "lease_term_ms must be greater than zero",
-        ));
-    }
-
-    let source_id = hf_source_id(repo_id, resolved_revision)?;
-    let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-    let member_key = (pool_id.to_string(), account_id.to_string());
-
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let source = world
-        .soracloud_hf_sources()
-        .get(&source_id)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "hf source `{repo_id}@{resolved_revision}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let pool = world
-        .soracloud_hf_shared_lease_pools()
-        .get(&pool_id)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "hf shared lease pool for `{repo_id}@{resolved_revision}` is missing from authoritative Soracloud state"
-            ))
-        })?;
-    let member = world
-        .soracloud_hf_shared_lease_members()
-        .get(&member_key)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "hf shared lease membership for account `{account_id}` in pool `{pool_id}` is missing from authoritative state"
-            ))
-        })?;
-    let event = latest_hf_shared_lease_audit_event_after(world, baseline.hf_shared_lease_max, |event| {
-        event.pool_id == pool_id
-            && event.account_id == *account_id
-            && service_name.is_none_or(|service_name| event.service_name.as_deref() == Some(service_name))
-            && apartment_name.is_none_or(|apartment_name| {
-                event.apartment_name.as_deref() == Some(apartment_name)
-            })
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative hf shared-lease mutation for `{repo_id}@{resolved_revision}` account `{account_id}` was not observed after mutation"
-        ))
-    })?;
-    let runtime_projection = authoritative_hf_runtime_projection(app, &source_id);
-    let active_placement = world.soracloud_hf_placements().get(&pool_id).cloned();
-    let placement = if event.action == SoraHfSharedLeaseActionV1::Renew {
-        pool.queued_next_window
-            .as_ref()
-            .filter(|next_window| {
-                next_window.sponsor_account_id == *account_id
-                    && event.lease_expires_at_ms == next_window.window_expires_at_ms
-            })
-            .map(|next_window| next_window.planned_placement.clone())
-            .or(active_placement.clone())
-    } else {
-        active_placement.clone()
-    };
-
-    let storage_base_fee_nanos = if event.action == SoraHfSharedLeaseActionV1::Renew {
-        pool.queued_next_window
-            .as_ref()
-            .filter(|next_window| {
-                next_window.sponsor_account_id == *account_id
-                    && event.lease_expires_at_ms == next_window.window_expires_at_ms
-            })
-            .map_or(pool.base_fee_nanos, |next_window| {
-                next_window.base_fee_nanos
-            })
-    } else {
-        pool.base_fee_nanos
-    };
-
-    Ok(HfSharedLeaseMutationResponse {
-        schema_version: HF_SHARED_LEASE_STATUS_SCHEMA_VERSION_V1,
-        action: event.action,
-        source: source.clone(),
-        runtime_projection: runtime_projection.clone(),
-        pool: pool.clone(),
-        member,
-        placement: placement.clone(),
-        latest_audit_event: Some(event),
-        storage_base_fee_nanos,
-        compute_reservation_fee_nanos: placement
-            .as_ref()
-            .map_or(0, |placement| placement.total_reservation_fee_nanos),
-        eligible_host_count: placement
-            .as_ref()
-            .map_or(0, |placement| placement.eligible_validator_count),
-        warm_host_count: placement
-            .as_ref()
-            .map_or(0, |placement| placement.warm_host_count()),
-        importer_pending: hf_importer_pending(&source, runtime_projection.as_ref()),
-    })
-}
-
-fn authoritative_agent_deploy_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-) -> Result<AgentMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    if record.deployed_sequence <= baseline.agent_apartment_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative agent deploy event for apartment `{apartment_name}` was not observed after mutation"
-        )));
-    }
-    let event = world
-        .soracloud_agent_apartment_audit_events()
-        .get(&record.deployed_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraAgentApartmentActionV1::Deploy
-                && event.apartment_name.as_ref() == apartment_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "agent deploy audit event `{}` for apartment `{apartment_name}` is missing from authoritative state",
-                record.deployed_sequence
-            ))
-        })?;
-    let mut response = authoritative_agent_mutation_response(app, &record, &event);
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_lease_renew_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-) -> Result<AgentMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    if record.last_renewed_sequence <= baseline.agent_apartment_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative lease-renew event for apartment `{apartment_name}` was not observed after mutation"
-        )));
-    }
-    let event = world
-        .soracloud_agent_apartment_audit_events()
-        .get(&record.last_renewed_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraAgentApartmentActionV1::LeaseRenew
-                && event.apartment_name.as_ref() == apartment_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "lease-renew audit event `{}` for apartment `{apartment_name}` is missing from authoritative state",
-                record.last_renewed_sequence
-            ))
-        })?;
-    let mut response = authoritative_agent_mutation_response(app, &record, &event);
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_restart_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-) -> Result<AgentMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let restart_sequence = record.last_restart_sequence.ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "apartment `{apartment_name}` does not have an authoritative restart sequence after mutation"
-        ))
-    })?;
-    if restart_sequence <= baseline.agent_apartment_max {
-        return Err(SoracloudError::conflict(format!(
-            "authoritative restart event for apartment `{apartment_name}` was not observed after mutation"
-        )));
-    }
-    let event = world
-        .soracloud_agent_apartment_audit_events()
-        .get(&restart_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraAgentApartmentActionV1::Restart
-                && event.apartment_name.as_ref() == apartment_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "restart audit event `{restart_sequence}` for apartment `{apartment_name}` is missing from authoritative state"
-            ))
-        })?;
-    let mut response = authoritative_agent_mutation_response(app, &record, &event);
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_policy_revoke_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-    capability: &str,
-) -> Result<AgentMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let event = latest_agent_apartment_audit_event_after(world, baseline.agent_apartment_max, |event| {
-        event.apartment_name.as_ref() == apartment_name
-            && event.action == SoraAgentApartmentActionV1::PolicyRevoked
-            && event.capability.as_deref() == Some(capability)
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative policy-revoke event for apartment `{apartment_name}` capability `{capability}` was not observed after mutation"
-        ))
-    })?;
-    let mut response = authoritative_agent_mutation_response(app, &record, &event);
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_wallet_request_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-    asset_definition: &str,
-    amount_nanos: u64,
-) -> Result<AgentWalletMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let pending_sequence = record
-        .pending_wallet_requests
-        .values()
-        .find(|request| {
-            request.created_sequence > baseline.agent_apartment_max
-                && request.asset_definition == asset_definition
-                && request.amount_nanos == amount_nanos
-        })
-        .map(|request| request.created_sequence);
-    let event = match pending_sequence {
-        Some(sequence) => world
-            .soracloud_agent_apartment_audit_events()
-            .get(&sequence)
-            .cloned()
-            .filter(|event| {
-                event.action == SoraAgentApartmentActionV1::WalletSpendRequested
-                    && event.apartment_name.as_ref() == apartment_name
-                    && event.asset_definition.as_deref() == Some(asset_definition)
-                    && event.amount_nanos == Some(amount_nanos)
-            }),
-        None => latest_agent_apartment_audit_event_after(world, baseline.agent_apartment_max, |event| {
-            event.apartment_name.as_ref() == apartment_name
-                && matches!(
-                    event.action,
-                    SoraAgentApartmentActionV1::WalletSpendRequested
-                        | SoraAgentApartmentActionV1::WalletSpendApproved
-                )
-                && event.asset_definition.as_deref() == Some(asset_definition)
-                && event.amount_nanos == Some(amount_nanos)
-        })
-        .cloned(),
-    }
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative wallet-spend event for apartment `{apartment_name}` asset `{asset_definition}` amount `{amount_nanos}` was not observed after mutation"
-        ))
-    })?;
-    let mut response = authoritative_agent_wallet_mutation_response(app, &record, &event);
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_wallet_approve_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-    request_id: &str,
-) -> Result<AgentWalletMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let event = latest_agent_apartment_audit_event_after(world, baseline.agent_apartment_max, |event| {
-        event.apartment_name.as_ref() == apartment_name
-            && event.action == SoraAgentApartmentActionV1::WalletSpendApproved
-            && event.request_id.as_deref() == Some(request_id)
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative wallet-approve event for apartment `{apartment_name}` request `{request_id}` was not observed after mutation"
-        ))
-    })?;
-    let mut response = authoritative_agent_wallet_mutation_response(app, &record, &event);
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_message_send_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    from_apartment: &str,
-    to_apartment: &str,
-    channel: &str,
-    payload: &str,
-) -> Result<AgentMailboxMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let recipient = world
-        .soracloud_agent_apartments()
-        .get(to_apartment)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{to_apartment}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let normalized_channel = channel.trim();
-    let payload_hash = Hash::new(payload.trim().as_bytes());
-    let message = recipient
-        .mailbox_queue
-        .iter()
-        .find(|message| {
-            message.enqueued_sequence > baseline.agent_apartment_max
-                && message.from_apartment == from_apartment
-                && message.channel == normalized_channel
-                && message.payload_hash == payload_hash
-        })
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "authoritative mailbox message for `{from_apartment}` -> `{to_apartment}` on channel `{normalized_channel}` was not observed after mutation"
-            ))
-        })?;
-    let event = world
-        .soracloud_agent_apartment_audit_events()
-        .get(&message.enqueued_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraAgentApartmentActionV1::MessageEnqueued
-                && event.apartment_name.as_ref() == to_apartment
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "mailbox enqueue audit event `{}` for apartment `{to_apartment}` is missing from authoritative state",
-                message.enqueued_sequence
-            ))
-        })?;
-    let mut response =
-        authoritative_agent_mailbox_mutation_response(app, to_apartment, &recipient, &event)?;
-    response.audit_event_count = authoritative_agent_event_count(world, to_apartment);
-    Ok(response)
-}
-
-fn authoritative_agent_message_ack_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-    message_id: &str,
-) -> Result<AgentMailboxMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let event = latest_agent_apartment_audit_event_after(world, baseline.agent_apartment_max, |event| {
-        event.apartment_name.as_ref() == apartment_name
-            && event.action == SoraAgentApartmentActionV1::MessageAcknowledged
-            && event.request_id.as_deref() == Some(message_id)
-    })
-    .cloned()
-    .ok_or_else(|| {
-        SoracloudError::conflict(format!(
-            "authoritative mailbox-ack event for apartment `{apartment_name}` message `{message_id}` was not observed after mutation"
-        ))
-    })?;
-    let mut response =
-        authoritative_agent_mailbox_mutation_response(app, apartment_name, &record, &event)?;
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_artifact_allow_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-    artifact_hash: &str,
-    provenance_hash: Option<&str>,
-) -> Result<AgentAutonomyMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let rule = record
-        .artifact_allowlist
-        .get(artifact_hash)
-        .cloned()
-        .filter(|rule| {
-            rule.added_sequence > baseline.agent_apartment_max
-                && rule.provenance_hash.as_deref() == provenance_hash
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "authoritative artifact-allow event for apartment `{apartment_name}` artifact `{artifact_hash}` was not observed after mutation"
-            ))
-        })?;
-    let event = world
-        .soracloud_agent_apartment_audit_events()
-        .get(&rule.added_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraAgentApartmentActionV1::ArtifactAllowed
-                && event.apartment_name.as_ref() == apartment_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "artifact-allow audit event `{}` for apartment `{apartment_name}` is missing from authoritative state",
-                rule.added_sequence
-            ))
-        })?;
-    let mut response = authoritative_agent_autonomy_mutation_response(app, &record, &event)?;
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-fn authoritative_agent_autonomy_run_mutation_response(
-    app: &SharedAppState,
-    baseline: &SoracloudAuditBaseline,
-    apartment_name: &str,
-    artifact_hash: &str,
-    provenance_hash: Option<&str>,
-    run_label: &str,
-) -> Result<AgentAutonomyMutationResponse, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let record = world
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "apartment `{apartment_name}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let run = record
-        .autonomy_run_history
-        .iter()
-        .rev()
-        .find(|run| {
-            run.approved_sequence > baseline.agent_apartment_max
-                && run.artifact_hash == artifact_hash
-                && run.provenance_hash.as_deref() == provenance_hash
-                && run.run_label == run_label
-        })
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "authoritative autonomy-run event for apartment `{apartment_name}` artifact `{artifact_hash}` label `{run_label}` was not observed after mutation"
-            ))
-        })?;
-    let event = world
-        .soracloud_agent_apartment_audit_events()
-        .get(&run.approved_sequence)
-        .cloned()
-        .filter(|event| {
-            event.action == SoraAgentApartmentActionV1::AutonomyRunApproved
-                && event.apartment_name.as_ref() == apartment_name
-        })
-        .ok_or_else(|| {
-            SoracloudError::conflict(format!(
-                "autonomy-run audit event `{}` for apartment `{apartment_name}` is missing from authoritative state",
-                run.approved_sequence
-            ))
-        })?;
-    let mut response = authoritative_agent_autonomy_mutation_response(app, &record, &event)?;
-    response.audit_event_count = authoritative_agent_event_count(world, apartment_name);
-    Ok(response)
-}
-
-pub(crate) fn authoritative_soracloud_sequence(app: &SharedAppState) -> u64 {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    [
-        world
-            .soracloud_service_audit_events()
-            .iter()
-            .map(|(sequence, _event)| *sequence)
-            .max()
-            .unwrap_or(0),
-        world
-            .soracloud_training_job_audit_events()
-            .iter()
-            .map(|(sequence, _event)| *sequence)
-            .max()
-            .unwrap_or(0),
-        world
-            .soracloud_model_weight_audit_events()
-            .iter()
-            .map(|(sequence, _event)| *sequence)
-            .max()
-            .unwrap_or(0),
-        world
-            .soracloud_model_artifact_audit_events()
-            .iter()
-            .map(|(sequence, _event)| *sequence)
-            .max()
-            .unwrap_or(0),
-        world
-            .soracloud_hf_shared_lease_audit_events()
-            .iter()
-            .map(|(sequence, _event)| *sequence)
-            .max()
-            .unwrap_or(0),
-        world
-            .soracloud_agent_apartment_audit_events()
-            .iter()
-            .map(|(sequence, _event)| *sequence)
-            .max()
-            .unwrap_or(0),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(0)
-    .saturating_add(1)
-}
-
 fn authoritative_agent_runtime_status(status: SoraAgentRuntimeStatusV1) -> AgentRuntimeStatus {
     match status {
         SoraAgentRuntimeStatusV1::Running => AgentRuntimeStatus::Running,
         SoraAgentRuntimeStatusV1::LeaseExpired => AgentRuntimeStatus::LeaseExpired,
     }
 }
-
-fn authoritative_agent_runtime_status_for_sequence(
+fn authoritative_agent_runtime_status_in_current_view(
     record: &SoraAgentApartmentRecordV1,
-    sequence: u64,
+    current_height: u64,
 ) -> AgentRuntimeStatus {
-    authoritative_agent_runtime_status(if sequence >= record.lease_expires_sequence {
-        SoraAgentRuntimeStatusV1::LeaseExpired
-    } else {
-        record.status
-    })
+    authoritative_agent_runtime_status(record.runtime_status_at_current_height(current_height))
 }
-
 fn authoritative_agent_mailbox_message_entry(
     message: &SoraAgentMailboxMessageV1,
 ) -> AgentMailboxMessageEntry {
@@ -8422,7 +4665,6 @@ fn authoritative_agent_mailbox_message_entry(
         enqueued_sequence: message.enqueued_sequence,
     }
 }
-
 fn authoritative_agent_allowlist_entry(
     rule: &SoraAgentArtifactAllowRuleV1,
 ) -> AgentAutonomyAllowlistEntry {
@@ -8432,7 +4674,6 @@ fn authoritative_agent_allowlist_entry(
         added_sequence: rule.added_sequence,
     }
 }
-
 fn authoritative_agent_runtime_receipt_record(
     receipt: &SoraRuntimeReceiptV1,
 ) -> AgentRuntimeReceiptRecord {
@@ -8446,23 +4687,31 @@ fn authoritative_agent_runtime_receipt_record(
         result_commitment: receipt.result_commitment,
         certified_by: receipt.certified_by,
         emitted_sequence: receipt.emitted_sequence,
-        placement_id: receipt.placement_id,
-        selected_validator_account_id: receipt.selected_validator_account_id.clone(),
-        selected_peer_id: receipt.selected_peer_id.clone(),
+        execution_host: receipt.execution_host.clone(),
+        mailbox_message_id: receipt.mailbox_message_id,
         journal_artifact_hash: receipt.journal_artifact_hash,
         checkpoint_artifact_hash: receipt.checkpoint_artifact_hash,
     }
 }
-
 fn authoritative_agent_execution_audit_record(
     event: &SoraAgentApartmentAuditEventV1,
-) -> AgentAutonomyExecutionAuditRecord {
-    AgentAutonomyExecutionAuditRecord {
+) -> Result<AgentAutonomyExecutionAuditRecord, SoracloudError> {
+    let succeeded = event.succeeded.ok_or_else(|| {
+        SoracloudError::internal(format!(
+            "authoritative agent execution audit event {} is missing `succeeded`",
+            event.sequence
+        ))
+    })?;
+    let result_commitment = event.result_commitment.ok_or_else(|| {
+        SoracloudError::internal(format!(
+            "authoritative agent execution audit event {} is missing `result_commitment`",
+            event.sequence
+        ))
+    })?;
+    Ok(AgentAutonomyExecutionAuditRecord {
         sequence: event.sequence,
-        succeeded: event.succeeded.unwrap_or(false),
-        result_commitment: event
-            .result_commitment
-            .expect("execution audit records must carry result commitments"),
+        succeeded,
+        result_commitment,
         service_name: event.service_name.clone(),
         service_version: event.service_version.clone(),
         handler_name: event.handler_name.clone(),
@@ -8470,23 +4719,8 @@ fn authoritative_agent_execution_audit_record(
         journal_artifact_hash: event.journal_artifact_hash,
         checkpoint_artifact_hash: event.checkpoint_artifact_hash,
         reason: event.reason.clone(),
-    }
+    })
 }
-
-fn authoritative_uploaded_model_encryption_recipient(
-    recipient: SoracloudUploadedModelEncryptionRecipient,
-) -> SoraUploadedModelEncryptionRecipientV1 {
-    SoraUploadedModelEncryptionRecipientV1 {
-        schema_version: recipient.schema_version,
-        key_id: recipient.key_id,
-        key_version: recipient.key_version,
-        kem: recipient.kem,
-        aead: recipient.aead,
-        public_key_bytes: recipient.public_key_bytes,
-        public_key_fingerprint: recipient.public_key_fingerprint,
-    }
-}
-
 fn authoritative_agent_runtime_receipt_for_run(
     world: &impl WorldReadOnly,
     run: &SoraAgentAutonomyRunRecordV1,
@@ -8504,31 +4738,46 @@ fn authoritative_agent_runtime_receipt_for_run(
         })
         .map(authoritative_agent_runtime_receipt_record)
 }
-
 fn authoritative_agent_execution_audit_for_run(
     world: &impl WorldReadOnly,
     apartment_name: &str,
     run: &SoraAgentAutonomyRunRecordV1,
-) -> Option<AgentAutonomyExecutionAuditRecord> {
-    world
-        .soracloud_agent_apartment_audit_events()
-        .iter()
-        .filter_map(|(_sequence, event)| {
-            (event.action == SoraAgentApartmentActionV1::AutonomyRunExecuted
-                && event.apartment_name.as_ref() == apartment_name
-                && event.run_id.as_deref() == Some(run.run_id.as_str()))
-            .then_some(event)
-        })
-        .max_by_key(|event| event.sequence)
+) -> Result<Option<AgentAutonomyExecutionAuditRecord>, SoracloudError> {
+    let mut latest = None;
+    for (sequence, event) in world.soracloud_agent_apartment_audit_events().iter() {
+        if event.action != SoraAgentApartmentActionV1::AutonomyRunExecuted
+            || event.apartment_name.as_ref() != apartment_name
+            || event.run_id.as_deref() != Some(run.run_id.as_str())
+        {
+            continue;
+        }
+        if *sequence != event.sequence {
+            return Err(SoracloudError::internal(format!(
+                "authoritative agent execution audit key {sequence} does not bind event sequence {}",
+                event.sequence
+            )));
+        }
+        event.validate().map_err(|error| {
+            SoracloudError::internal(format!(
+                "authoritative agent execution audit event {sequence} is invalid: {error}"
+            ))
+        })?;
+        if latest.is_none_or(|current: &SoraAgentApartmentAuditEventV1| {
+            event.sequence > current.sequence
+        }) {
+            latest = Some(event);
+        }
+    }
+    latest
         .map(authoritative_agent_execution_audit_record)
+        .transpose()
 }
-
 fn authoritative_agent_run_record(
     world: &impl WorldReadOnly,
     apartment_name: &str,
     record: &SoraAgentAutonomyRunRecordV1,
-) -> AgentAutonomyRunRecord {
-    AgentAutonomyRunRecord {
+) -> Result<AgentAutonomyRunRecord, SoracloudError> {
+    Ok(AgentAutonomyRunRecord {
         run_id: record.run_id.clone(),
         artifact_hash: record.artifact_hash.clone(),
         provenance_hash: record.provenance_hash.clone(),
@@ -8541,131 +4790,21 @@ fn authoritative_agent_run_record(
             world,
             apartment_name,
             record,
-        ),
-    }
+        )?,
+    })
 }
-
-fn authoritative_agent_runtime_recent_runs(
-    app: &SharedAppState,
-    apartment_name: &str,
-) -> Vec<AgentRuntimeExecutionSummary> {
-    let Some(runtime) = app.soracloud_runtime.as_ref() else {
-        return Vec::new();
-    };
-    let state_view = app.state.view();
-    let Some(record) = state_view
-        .world()
-        .soracloud_agent_apartments()
-        .get(apartment_name)
-        .cloned()
-    else {
-        return Vec::new();
-    };
-    record
-        .autonomy_run_history
-        .iter()
-        .rev()
-        .take(AGENT_AUTONOMY_RECENT_RUN_LIMIT)
-        .filter_map(|run| {
-            read_agent_runtime_execution_summary(
-                runtime.state_dir().as_path(),
-                apartment_name,
-                &run.run_id,
-            )
-            .ok()
-            .flatten()
-        })
-        .collect()
-}
-
-fn read_agent_runtime_execution_summary(
-    state_dir: &std::path::Path,
-    apartment_name: &str,
-    run_id: &str,
-) -> Result<Option<AgentRuntimeExecutionSummary>, SoracloudError> {
-    let summary_path = state_dir
-        .join("apartments")
-        .join(sanitize_runtime_path_component(apartment_name))
-        .join("runs")
-        .join(sanitize_runtime_path_component(run_id))
-        .join("execution_summary.json");
-    let summary_bytes = match fs::read(&summary_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(SoracloudError::internal(format!(
-                "failed to read runtime execution summary {}: {error}",
-                summary_path.display()
-            )));
-        }
-    };
-    let summary =
-        norito::json::from_slice::<SoracloudApartmentAutonomyExecutionSummaryV1>(&summary_bytes)
-            .map_err(|error| {
-                SoracloudError::internal(format!(
-                    "failed to decode runtime execution summary {}: {error}",
-                    summary_path.display()
-                ))
-            })?;
-    Ok(Some(AgentRuntimeExecutionSummary {
-        apartment_name: summary.apartment_name,
-        run_id: summary.run_id,
-        service_name: summary.service_name,
-        service_version: summary.service_version,
-        handler_name: summary.handler_name,
-        succeeded: summary.succeeded,
-        result_commitment: summary.result_commitment,
-        journal_artifact_hash: Hash::new(&summary_bytes),
-        checkpoint_artifact_hash: summary.checkpoint_artifact_hash,
-        runtime_receipt: summary
-            .runtime_receipt
-            .as_ref()
-            .map(authoritative_agent_runtime_receipt_record),
-        workflow_steps: summary
-            .workflow_steps
-            .iter()
-            .map(|step| AgentRuntimeWorkflowStepSummary {
-                step_index: step.step_index,
-                step_id: step.step_id.clone(),
-                request_commitment: step.request_commitment,
-                result_commitment: step.result_commitment,
-                runtime_receipt: step
-                    .runtime_receipt
-                    .as_ref()
-                    .map(authoritative_agent_runtime_receipt_record),
-                content_type: step.content_type.clone(),
-                response_json: step.response_json.clone(),
-                response_text: step.response_text.clone(),
-            })
-            .collect(),
-        content_type: summary.content_type,
-        response_json: summary.response_json,
-        response_text: summary.response_text,
-        error: summary.error,
-    }))
-}
-
-fn sanitize_runtime_path_component(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| match ch {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => ch,
-            _ => '_',
-        })
-        .collect()
-}
-
 fn authoritative_agent_status_entry(
     apartment_name: &str,
     record: &SoraAgentApartmentRecordV1,
-    sequence: u64,
+    current_height: u64,
 ) -> AgentApartmentStatusEntry {
     AgentApartmentStatusEntry {
         apartment_name: apartment_name.to_owned(),
         manifest_hash: record.manifest_hash,
-        status: authoritative_agent_runtime_status_for_sequence(record, sequence),
-        lease_started_sequence: record.lease_started_sequence,
-        lease_expires_sequence: record.lease_expires_sequence,
-        lease_remaining_ticks: record.lease_expires_sequence.saturating_sub(sequence),
+        status: authoritative_agent_runtime_status_in_current_view(record, current_height),
+        lease_started_height: record.lease_started_height,
+        lease_expires_height: record.lease_expires_height,
+        lease_remaining_blocks: record.lease_expires_height.saturating_sub(current_height),
         restart_count: record.restart_count,
         state_quota_bytes: record.manifest.state_quota_bytes.get(),
         tool_capability_count: u32::try_from(record.manifest.tool_capabilities.len())
@@ -8692,21 +4831,19 @@ fn authoritative_agent_status_entry(
         persistent_state_key_count: u32::try_from(record.persistent_state.key_sizes.len())
             .unwrap_or(u32::MAX),
         spend_limit_count: u32::try_from(record.manifest.spend_limits.len()).unwrap_or(u32::MAX),
-        upgrade_policy: record.manifest.upgrade_policy.clone(),
+        upgrade_policy: record.manifest.upgrade_policy,
         last_restart_sequence: record.last_restart_sequence,
         last_restart_reason: record.last_restart_reason.clone(),
     }
 }
-
 fn authoritative_agent_status_response(
     app: &SharedAppState,
     apartment_name: Option<&str>,
 ) -> Result<AgentStatusResponse, SoracloudError> {
     let apartment_filter = apartment_name.map(parse_agent_apartment_name).transpose()?;
-    let sequence = authoritative_soracloud_sequence(app);
     let state_view = app.state.view();
     let world = state_view.world();
-
+    let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let mut apartments = world
         .soracloud_agent_apartments()
         .iter()
@@ -8716,11 +4853,10 @@ fn authoritative_agent_status_response(
                 .is_none_or(|filter| filter.as_str() == apartment_name.as_str())
         })
         .map(|(apartment_name, record)| {
-            authoritative_agent_status_entry(apartment_name, record, sequence)
+            authoritative_agent_status_entry(apartment_name, record, current_height)
         })
         .collect::<Vec<_>>();
     apartments.sort_by(|left, right| left.apartment_name.cmp(&right.apartment_name));
-
     Ok(AgentStatusResponse {
         schema_version: CONTROL_PLANE_SCHEMA_VERSION,
         apartment_count: u32::try_from(apartments.len()).unwrap_or(u32::MAX),
@@ -8734,15 +4870,14 @@ fn authoritative_agent_status_response(
         apartments,
     })
 }
-
 fn authoritative_agent_mailbox_status_response(
     app: &SharedAppState,
     apartment_name: &str,
 ) -> Result<AgentMailboxStatusResponse, SoracloudError> {
     let apartment_name = parse_agent_apartment_name(apartment_name)?;
-    let sequence = authoritative_soracloud_sequence(app);
     let state_view = app.state.view();
     let world = state_view.world();
+    let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let record = world
         .soracloud_agent_apartments()
         .get(&apartment_name)
@@ -8757,11 +4892,10 @@ fn authoritative_agent_mailbox_status_response(
         .iter()
         .map(authoritative_agent_mailbox_message_entry)
         .collect::<Vec<_>>();
-
     Ok(AgentMailboxStatusResponse {
         schema_version: CONTROL_PLANE_SCHEMA_VERSION,
         apartment_name,
-        status: authoritative_agent_runtime_status_for_sequence(&record, sequence),
+        status: authoritative_agent_runtime_status_in_current_view(&record, current_height),
         pending_message_count: u32::try_from(messages.len()).unwrap_or(u32::MAX),
         event_count: u32::try_from(
             world
@@ -8773,16 +4907,16 @@ fn authoritative_agent_mailbox_status_response(
         messages,
     })
 }
-
 fn authoritative_agent_autonomy_status_response(
     app: &SharedAppState,
     apartment_name: &str,
 ) -> Result<AgentAutonomyStatusResponse, SoracloudError> {
     let apartment_name = parse_agent_apartment_name(apartment_name)?;
     let apartment_name_for_runs = apartment_name.clone();
-    let sequence = authoritative_soracloud_sequence(app);
     let state_view = app.state.view();
     let world = state_view.world();
+    let sequence = authoritative_soracloud_sequence(world);
+    let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let record = world
         .soracloud_agent_apartments()
         .get(&apartment_name)
@@ -8792,14 +4926,12 @@ fn authoritative_agent_autonomy_status_response(
                 "apartment `{apartment_name}` not found in authoritative Soracloud state"
             ))
         })?;
-    let runtime_recent_runs = authoritative_agent_runtime_recent_runs(app, apartment_name.as_ref());
-
     Ok(AgentAutonomyStatusResponse {
         apartment_name,
         sequence,
-        status: authoritative_agent_runtime_status_for_sequence(&record, sequence),
-        lease_expires_sequence: record.lease_expires_sequence,
-        lease_remaining_ticks: record.lease_expires_sequence.saturating_sub(sequence),
+        status: authoritative_agent_runtime_status_in_current_view(&record, current_height),
+        lease_expires_height: record.lease_expires_height,
+        lease_remaining_blocks: record.lease_expires_height.saturating_sub(current_height),
         manifest_hash: record.manifest_hash,
         revoked_policy_capability_count: u32::try_from(record.revoked_policy_capabilities.len())
             .unwrap_or(u32::MAX),
@@ -8826,20 +4958,17 @@ fn authoritative_agent_autonomy_status_response(
             .rev()
             .take(AGENT_AUTONOMY_RECENT_RUN_LIMIT)
             .map(|run| authoritative_agent_run_record(world, apartment_name_for_runs.as_ref(), run))
-            .collect(),
-        runtime_recent_runs,
+            .collect::<Result<Vec<_>, _>>()?,
     })
 }
-
 fn authoritative_ciphertext_query_response(
     app: &SharedAppState,
-    request: SignedCiphertextQueryRequest,
+    request: &SignedCiphertextQueryRequest,
 ) -> Result<CiphertextQueryResponse, SoracloudError> {
-    verify_ciphertext_query_signature(&request)?;
+    verify_ciphertext_query_signature(request)?;
     request.query.validate().map_err(|err| {
         SoracloudError::bad_request(format!("ciphertext query failed validation: {err}"))
     })?;
-
     let state_view = app.state.view();
     let world = state_view.world();
     let service_name = request.query.service_name.clone();
@@ -8847,7 +4976,6 @@ fn authoritative_ciphertext_query_response(
     let signer = request.provenance.signer.to_string();
     let query_hash = Hash::new(Encode::encode(&request.query));
     let limit = usize::from(request.query.max_results.get());
-
     let deployment = world
         .soracloud_service_deployments()
         .get(&service_name)
@@ -8895,8 +5023,7 @@ fn authoritative_ciphertext_query_response(
             request.query.state_key_prefix, binding.key_prefix
         )));
     }
-
-    let audit_log = authoritative_audit_log(app);
+    let audit_log = authoritative_audit_log(app)?;
     let served_sequence = audit_log
         .iter()
         .map(|event| event.sequence)
@@ -8905,7 +5032,6 @@ fn authoritative_ciphertext_query_response(
     let anchor_hash = audit_anchor_hash(&audit_log, served_sequence);
     let mut rows = Vec::new();
     let mut truncated = false;
-
     for ((stored_service, stored_binding, state_key), entry) in
         world.soracloud_service_state_entries().iter()
     {
@@ -8922,7 +5048,6 @@ fn authoritative_ciphertext_query_response(
             truncated = true;
             break;
         }
-
         let runtime_record = CiphertextRuntimeRecord {
             encryption: entry.encryption,
             payload_bytes: entry.payload_bytes.get(),
@@ -8963,7 +5088,6 @@ fn authoritative_ciphertext_query_response(
             proof,
         });
     }
-
     let response = CiphertextQueryResponseV1 {
         schema_version: CIPHERTEXT_QUERY_RESPONSE_VERSION_V1,
         query_hash,
@@ -8980,14 +5104,12 @@ fn authoritative_ciphertext_query_response(
             "ciphertext query response validation failed unexpectedly: {err}"
         ))
     })?;
-
     Ok(CiphertextQueryResponse {
         action: SoracloudAction::CiphertextQuery,
         response,
         signed_by: signer,
     })
 }
-
 fn authoritative_health_compliance_report(
     app: &SharedAppState,
     service_name: Option<&str>,
@@ -8995,21 +5117,18 @@ fn authoritative_health_compliance_report(
     limit: usize,
 ) -> Result<HealthComplianceReportResponse, SoracloudError> {
     let service_name = service_name
-        .map(|literal| {
-            literal
-                .parse::<Name>()
-                .map(|name| name.to_string())
-                .map_err(|err| SoracloudError::bad_request(format!("invalid service_name: {err}")))
-        })
+        .map(|value| parse_service_name(value).map(|name| name.to_string()))
         .transpose()?;
-    let limit = limit.max(1).min(MAX_HEALTH_COMPLIANCE_LIMIT);
-    let audit_log = authoritative_audit_log(app);
+    let jurisdiction_tag = jurisdiction_tag
+        .map(|literal| parse_exact_nonempty_text("jurisdiction_tag", literal))
+        .transpose()?;
+    let limit = parse_exact_query_limit("limit", limit, MAX_HEALTH_COMPLIANCE_LIMIT)?;
+    let audit_log = authoritative_audit_log(app)?;
     let generated_at_sequence = audit_log
         .iter()
         .map(|event| event.sequence)
         .max()
         .unwrap_or(0);
-
     let access_events = audit_log
         .iter()
         .filter(|event| event.action == SoracloudAction::DecryptionRequest)
@@ -9019,66 +5138,119 @@ fn authoritative_health_compliance_report(
                 .is_none_or(|filter| filter == event.service_name.as_str())
         })
         .filter(|event| {
-            jurisdiction_tag.is_none_or(|filter| event.jurisdiction_tag.as_deref() == Some(filter))
+            jurisdiction_tag
+                .as_deref()
+                .is_none_or(|filter| event.jurisdiction_tag.as_deref() == Some(filter))
         })
         .collect::<Vec<_>>();
-
-    let total_access_events = u32::try_from(access_events.len()).unwrap_or(u32::MAX);
+    for event in &access_events {
+        for (field, present) in [
+            ("binding_name", event.binding_name.is_some()),
+            ("state_key", event.state_key.is_some()),
+            ("policy_name", event.policy_name.is_some()),
+            ("policy_snapshot_hash", event.policy_snapshot_hash.is_some()),
+            ("jurisdiction_tag", event.jurisdiction_tag.is_some()),
+            ("break_glass", event.break_glass.is_some()),
+            ("governance_tx_hash", event.governance_tx_hash.is_some()),
+        ] {
+            if !present {
+                return Err(SoracloudError::internal(format!(
+                    "authoritative decryption audit event {} is missing `{field}`",
+                    event.sequence
+                )));
+            }
+        }
+    }
+    let total_access_events = u32::try_from(access_events.len()).map_err(|_| {
+        SoracloudError::internal(
+            "authoritative decryption audit count exceeds the V1 u32 response range",
+        )
+    })?;
     let break_glass_events = u32::try_from(
         access_events
             .iter()
-            .filter(|event| event.break_glass.unwrap_or(false))
+            .filter(|event| event.break_glass == Some(true))
             .count(),
     )
-    .unwrap_or(u32::MAX);
-    let non_break_glass_events = total_access_events.saturating_sub(break_glass_events);
+    .map_err(|_| {
+        SoracloudError::internal(
+            "authoritative break-glass audit count exceeds the V1 u32 response range",
+        )
+    })?;
+    let non_break_glass_events = total_access_events
+        .checked_sub(break_glass_events)
+        .ok_or_else(|| {
+            SoracloudError::internal(
+                "authoritative break-glass audit count exceeds total access events",
+            )
+        })?;
     let consent_evidence_present_events = u32::try_from(
         access_events
             .iter()
             .filter(|event| event.consent_evidence_hash.is_some())
             .count(),
     )
-    .unwrap_or(u32::MAX);
+    .map_err(|_| {
+        SoracloudError::internal(
+            "authoritative consent-evidence audit count exceeds the V1 u32 response range",
+        )
+    })?;
     let consent_evidence_coverage_bps = if total_access_events == 0 {
         0
     } else {
-        let numerator = u128::from(consent_evidence_present_events).saturating_mul(10_000);
+        let numerator = u128::from(consent_evidence_present_events) * 10_000;
         let denominator = u128::from(total_access_events);
-        u16::try_from(numerator / denominator).unwrap_or(u16::MAX)
+        u16::try_from(numerator / denominator).map_err(|_| {
+            SoracloudError::internal(
+                "authoritative consent-evidence coverage exceeds the V1 u16 response range",
+            )
+        })?
     };
-
-    let recent_access_events = access_events
-        .iter()
-        .rev()
-        .take(limit)
-        .map(|event| HealthAccessAuditEntry {
+    let mut recent_access_events = Vec::with_capacity(access_events.len().min(limit));
+    for event in access_events.iter().rev().take(limit) {
+        recent_access_events.push(HealthAccessAuditEntry {
             sequence: event.sequence,
             service_name: event.service_name.clone(),
-            binding_name: event.binding_name.clone().unwrap_or_default(),
-            state_key: event.state_key.clone().unwrap_or_default(),
-            policy_name: event.policy_name.clone().unwrap_or_default(),
-            jurisdiction_tag: event.jurisdiction_tag.clone().unwrap_or_default(),
+            binding_name: event.binding_name.clone().ok_or_else(|| {
+                SoracloudError::internal("validated decryption event lost binding_name")
+            })?,
+            state_key: event.state_key.clone().ok_or_else(|| {
+                SoracloudError::internal("validated decryption event lost state_key")
+            })?,
+            policy_name: event.policy_name.clone().ok_or_else(|| {
+                SoracloudError::internal("validated decryption event lost policy_name")
+            })?,
+            jurisdiction_tag: event.jurisdiction_tag.clone().ok_or_else(|| {
+                SoracloudError::internal("validated decryption event lost jurisdiction_tag")
+            })?,
             consent_evidence_hash: event.consent_evidence_hash,
-            break_glass: event.break_glass.unwrap_or(false),
+            break_glass: event.break_glass.ok_or_else(|| {
+                SoracloudError::internal("validated decryption event lost break_glass")
+            })?,
             break_glass_reason: event.break_glass_reason.clone(),
-            governance_tx_hash: event.governance_tx_hash.unwrap_or_else(|| {
-                Hash::new(Encode::encode(&(
-                    "soracloud.health_compliance.synthetic_governance_hash.v1",
-                    event.sequence,
-                    event.service_name.as_str(),
-                )))
-            }),
+            governance_tx_hash: event.governance_tx_hash.ok_or_else(|| {
+                SoracloudError::internal("validated decryption event lost governance_tx_hash")
+            })?,
             signed_by: event.signed_by.clone(),
-        })
-        .collect::<Vec<_>>();
-
+        });
+    }
     let mut jurisdiction_stats_acc: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     for event in &access_events {
-        let tag = event.jurisdiction_tag.clone().unwrap_or_default();
+        let tag = event.jurisdiction_tag.clone().ok_or_else(|| {
+            SoracloudError::internal("validated decryption event lost jurisdiction_tag")
+        })?;
         let entry = jurisdiction_stats_acc.entry(tag).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(1);
-        if event.break_glass.unwrap_or(false) {
-            entry.1 = entry.1.saturating_add(1);
+        entry.0 = entry.0.checked_add(1).ok_or_else(|| {
+            SoracloudError::internal(
+                "authoritative jurisdiction access count exceeds the V1 u32 response range",
+            )
+        })?;
+        if event.break_glass == Some(true) {
+            entry.1 = entry.1.checked_add(1).ok_or_else(|| {
+                SoracloudError::internal(
+                    "authoritative jurisdiction break-glass count exceeds the V1 u32 response range",
+                )
+            })?;
         }
     }
     let jurisdiction_stats = jurisdiction_stats_acc
@@ -9093,17 +5265,18 @@ fn authoritative_health_compliance_report(
             },
         )
         .collect::<Vec<_>>();
-
     let mut policy_history_acc: BTreeMap<(String, String, String), HealthPolicyDiffEntry> =
         BTreeMap::new();
     for event in &access_events {
-        let Some(policy_name) = event.policy_name.clone() else {
-            continue;
-        };
-        let Some(policy_snapshot_hash) = event.policy_snapshot_hash else {
-            continue;
-        };
-        let jurisdiction = event.jurisdiction_tag.clone().unwrap_or_default();
+        let policy_name = event.policy_name.clone().ok_or_else(|| {
+            SoracloudError::internal("validated decryption event lost policy_name")
+        })?;
+        let policy_snapshot_hash = event.policy_snapshot_hash.ok_or_else(|| {
+            SoracloudError::internal("validated decryption event lost policy_snapshot_hash")
+        })?;
+        let jurisdiction = event.jurisdiction_tag.clone().ok_or_else(|| {
+            SoracloudError::internal("validated decryption event lost jurisdiction_tag")
+        })?;
         let key = (
             policy_name.clone(),
             jurisdiction.clone(),
@@ -9121,7 +5294,11 @@ fn authoritative_health_compliance_report(
             });
         entry.first_seen_sequence = entry.first_seen_sequence.min(event.sequence);
         entry.last_seen_sequence = entry.last_seen_sequence.max(event.sequence);
-        entry.event_count = entry.event_count.saturating_add(1);
+        entry.event_count = entry.event_count.checked_add(1).ok_or_else(|| {
+            SoracloudError::internal(
+                "authoritative policy history count exceeds the V1 u32 response range",
+            )
+        })?;
     }
     let mut policy_diff_history = policy_history_acc.into_values().collect::<Vec<_>>();
     policy_diff_history.sort_by(|left, right| {
@@ -9134,7 +5311,6 @@ fn authoritative_health_compliance_report(
     if policy_diff_history.len() > limit {
         policy_diff_history.truncate(limit);
     }
-
     let state_view = app.state.view();
     let world = state_view.world();
     let mut data_flow_services = BTreeSet::new();
@@ -9147,18 +5323,47 @@ fn authoritative_health_compliance_report(
     }
     let mut data_flow_attestations = Vec::new();
     for service_name in data_flow_services {
-        let Ok(service_id) = service_name.parse::<Name>() else {
-            continue;
-        };
-        let Some(deployment) = world.soracloud_service_deployments().get(&service_id) else {
-            continue;
-        };
-        let Some(bundle) = world.soracloud_service_revisions().get(&(
-            service_name.clone(),
-            deployment.current_service_version.clone(),
-        )) else {
-            continue;
-        };
+        let service_id = service_name.parse::<Name>().map_err(|error| {
+            SoracloudError::internal(format!(
+                "authoritative health audit references invalid service `{service_name}`: {error}"
+            ))
+        })?;
+        let deployment = world
+            .soracloud_service_deployments()
+            .get(&service_id)
+            .ok_or_else(|| {
+                SoracloudError::internal(format!(
+                    "authoritative health audit references missing service `{service_name}`"
+                ))
+            })?;
+        let bundle = world
+            .soracloud_service_revisions()
+            .get(&(
+                service_name.clone(),
+                deployment.current_service_version.clone(),
+            ))
+            .ok_or_else(|| {
+                SoracloudError::internal(format!(
+                    "authoritative health audit service `{service_name}` is missing active revision `{}`",
+                    deployment.current_service_version
+                ))
+            })?;
+        if deployment.service_name != service_id
+            || bundle.service.service_name != service_id
+            || bundle.service.service_version != deployment.current_service_version
+            || deployment.current_service_manifest_hash != bundle.service_manifest_hash()
+            || deployment.current_container_manifest_hash != bundle.container_manifest_hash()
+        {
+            return Err(SoracloudError::internal(format!(
+                "authoritative health audit service `{service_name}` does not bind its active revision `{}`",
+                deployment.current_service_version
+            )));
+        }
+        bundle.validate_for_admission().map_err(|error| {
+            SoracloudError::internal(format!(
+                "authoritative health audit service `{service_name}` has an invalid active revision: {error}"
+            ))
+        })?;
         for binding in &bundle.service.state_bindings {
             if binding.encryption == SoraStateEncryptionV1::Plaintext {
                 continue;
@@ -9173,11 +5378,10 @@ fn authoritative_health_compliance_report(
             });
         }
     }
-
     Ok(HealthComplianceReportResponse {
         schema_version: HEALTH_COMPLIANCE_REPORT_VERSION_V1,
         service_name,
-        jurisdiction_tag: jurisdiction_tag.map(ToOwned::to_owned),
+        jurisdiction_tag,
         generated_at_sequence,
         total_access_events,
         break_glass_events,
@@ -9190,29 +5394,84 @@ fn authoritative_health_compliance_report(
         policy_diff_history,
     })
 }
-
 fn deployment_bundle_to_control_plane_revision(
+    world: &impl WorldReadOnly,
     deployment: &SoraServiceDeploymentStateV1,
     bundle: &SoraDeploymentBundleV1,
     latest_audit: Option<&SoraServiceAuditEventV1>,
     public_discovery: Option<&SoracloudPublicServiceDiscoveryV1>,
-) -> ControlPlaneServiceRevision {
-    let host_admission = admit_scr_host_bundle(bundle).ok();
+) -> Result<ControlPlaneServiceRevision, SoracloudError> {
+    if deployment.service_name != bundle.service.service_name
+        || deployment.current_service_version != bundle.service.service_version
+        || deployment.current_service_manifest_hash != bundle.service_manifest_hash()
+        || deployment.current_container_manifest_hash != bundle.container_manifest_hash()
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` deployment state does not bind active revision `{}`",
+            deployment.service_name, deployment.current_service_version
+        )));
+    }
+    bundle.validate_for_admission().map_err(|error| {
+        SoracloudError::internal(format!(
+            "service `{}` active revision `{}` is not an admitted V1 bundle: {error}",
+            deployment.service_name, deployment.current_service_version
+        ))
+    })?;
+    let host_admission = admit_scr_host_bundle(bundle).map_err(|error| {
+        SoracloudError::internal(format!(
+            "service `{}` active revision `{}` fails authoritative SCR admission: {}",
+            deployment.service_name, deployment.current_service_version, error.message
+        ))
+    })?;
+    let latest_audit = latest_audit.ok_or_else(|| {
+        SoracloudError::internal(format!(
+            "service `{}` active revision `{}` has no authoritative lifecycle audit event",
+            deployment.service_name, deployment.current_service_version
+        ))
+    })?;
+    latest_audit.validate().map_err(|error| {
+        SoracloudError::internal(format!(
+            "service `{}` active revision `{}` lifecycle audit event is invalid: {error}",
+            deployment.service_name, deployment.current_service_version
+        ))
+    })?;
+    if latest_audit.action == SoraServiceLifecycleActionV1::Rollout
+        && (latest_audit.governance_tx_hash.is_none() || latest_audit.rollout_state.is_none())
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` active revision `{}` rollout audit event is missing governance or rollout identity",
+            deployment.service_name, deployment.current_service_version
+        )));
+    }
+    if !matches!(
+        latest_audit.action,
+        SoraServiceLifecycleActionV1::Deploy
+            | SoraServiceLifecycleActionV1::Upgrade
+            | SoraServiceLifecycleActionV1::Rollout
+            | SoraServiceLifecycleActionV1::Rollback
+    ) || latest_audit.service_name != deployment.service_name
+        || latest_audit.to_version != deployment.current_service_version
+        || latest_audit.service_manifest_hash != bundle.service_manifest_hash()
+        || latest_audit.container_manifest_hash != bundle.container_manifest_hash()
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{}` active revision `{}` lifecycle audit event does not bind the admitted bundle",
+            deployment.service_name, deployment.current_service_version
+        )));
+    }
+    if let Some(public_discovery) = public_discovery {
+        validate_public_service_discovery_for_bundle(world, deployment, bundle, public_discovery)?;
+    }
     let route = bundle.service.route.as_ref();
-    let network = host_admission
-        .as_ref()
-        .map(|admission| admission.network.clone())
-        .unwrap_or_else(|| bundle.container.capabilities.network.clone());
-    let sandbox_profile_hash = host_admission
-        .as_ref()
-        .map(|admission| admission.sandbox_profile_hash)
-        .unwrap_or_else(|| bundle.container_manifest_hash());
-
-    ControlPlaneServiceRevision {
-        sequence: latest_audit.map_or(deployment.process_started_sequence, |event| event.sequence),
-        action: latest_audit
-            .map(|event| audit_action_to_control_plane_action(event.action))
-            .unwrap_or(SoracloudAction::Deploy),
+    let state_binding_count = u32::try_from(bundle.service.state_bindings.len()).map_err(|_| {
+        SoracloudError::internal(format!(
+            "service `{}` active revision `{}` state-binding count exceeds the V1 u32 response range",
+            deployment.service_name, deployment.current_service_version
+        ))
+    })?;
+    Ok(ControlPlaneServiceRevision {
+        sequence: latest_audit.sequence,
+        action: audit_action_to_control_plane_action(latest_audit.action),
         service_version: bundle.service.service_version.clone(),
         service_manifest_hash: bundle.service_manifest_hash(),
         container_manifest_hash: bundle.container_manifest_hash(),
@@ -9220,42 +5479,42 @@ fn deployment_bundle_to_control_plane_revision(
         execution_plane: bundle.service.execution_plane,
         route_host: route.map(|route| route.host.clone()),
         route_path_prefix: route.map(|route| route.path_prefix.clone()),
+        route_service_port: route.map(|route| route.service_port.get()),
+        route_visibility: route.map(|route| format!("{:?}", route.visibility)),
+        route_tls_mode: route.map(|route| format!("{:?}", route.tls_mode)),
         base_url: bundle_base_url(bundle),
         healthcheck_url: bundle_healthcheck_url(bundle),
         public_discovery_content_cid: public_discovery.map(|entry| entry.content_cid.clone()),
         public_discovery_url: public_discovery.map(|entry| entry.public_discovery_url.clone()),
         public_discovery_cid_host_url: public_discovery
             .map(|entry| entry.public_discovery_cid_host_url.clone()),
-        state_binding_count: u32::try_from(bundle.service.state_bindings.len()).unwrap_or(u32::MAX),
+        state_binding_count,
         state_bindings: bundle.service.state_bindings.clone(),
         lease_volumes: bundle.service.lease_volumes.clone(),
-        allow_model_inference: bundle.container.capabilities.allow_model_inference,
-        allow_model_training: bundle.container.capabilities.allow_model_training,
-        runtime: bundle.container.runtime,
-        allow_wallet_signing: bundle.container.capabilities.allow_wallet_signing,
-        allow_state_writes: bundle.container.capabilities.allow_state_writes,
-        network,
-        cpu_millis: bundle.container.resources.cpu_millis.get(),
-        memory_bytes: bundle.container.resources.memory_bytes.get(),
-        ephemeral_storage_bytes: bundle.container.resources.ephemeral_storage_bytes.get(),
-        max_open_files: bundle.container.resources.max_open_files.get(),
-        max_tasks: bundle.container.resources.max_tasks.get(),
-        start_grace_secs: bundle.container.lifecycle.start_grace_secs.get(),
-        stop_grace_secs: bundle.container.lifecycle.stop_grace_secs.get(),
-        healthcheck_path: bundle.container.lifecycle.healthcheck_path.clone(),
+        allow_model_inference: host_admission.allow_model_inference,
+        allow_model_training: host_admission.allow_model_training,
+        runtime: host_admission.runtime,
+        allow_state_writes: host_admission.allow_state_writes,
+        network: host_admission.network,
+        cpu_millis: host_admission.cpu_millis,
+        memory_bytes: host_admission.memory_bytes,
+        ephemeral_storage_bytes: host_admission.ephemeral_storage_bytes,
+        max_open_files_per_process: host_admission.max_open_files_per_process,
+        max_tasks: host_admission.max_tasks,
+        start_grace_secs: host_admission.start_grace_secs,
+        stop_grace_secs: host_admission.stop_grace_secs,
+        healthcheck_path: host_admission.healthcheck_path,
         required_config_names: bundle.container.required_config_names.clone(),
         required_secret_names: bundle.container.required_secret_names.clone(),
         config_exports: bundle.container.config_exports.clone(),
-        sandbox_profile_hash,
+        sandbox_profile_hash: host_admission.sandbox_profile_hash,
         process_generation: deployment.process_generation,
         process_started_sequence: deployment.process_started_sequence,
-        signed_by: latest_audit
-            .map(|event| event.signer.to_string())
-            .unwrap_or_else(|| "<unknown>".to_string()),
-    }
+        signed_by: latest_audit.signer.to_string(),
+    })
 }
-
-pub(crate) fn resolve_public_local_read_route(
+#[cfg(test)]
+pub fn resolve_public_local_read_route(
     app: &SharedAppState,
     host: &str,
     request_path: &str,
@@ -9268,7 +5527,6 @@ pub(crate) fn resolve_public_local_read_route(
     let state_view = app.state.view();
     let world = state_view.world();
     let mut best_match: Option<(usize, LocalReadRouteMatch)> = None;
-
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
         let service_name = service_id.to_string();
         let Some(bundle) = world.soracloud_service_revisions().get(&(
@@ -9291,7 +5549,6 @@ pub(crate) fn resolve_public_local_read_route(
         if !route.host.eq_ignore_ascii_case(normalized_host) {
             continue;
         }
-
         for handler in &bundle.service.handlers {
             let handler_class = match handler.class {
                 iroha_data_model::soracloud::SoraServiceHandlerClassV1::Asset => {
@@ -9300,8 +5557,7 @@ pub(crate) fn resolve_public_local_read_route(
                 iroha_data_model::soracloud::SoraServiceHandlerClassV1::Query => {
                     SoracloudLocalReadKind::Query
                 }
-                iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update
-                | iroha_data_model::soracloud::SoraServiceHandlerClassV1::PrivateUpdate => {
+                iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update => {
                     continue;
                 }
             };
@@ -9338,30 +5594,25 @@ pub(crate) fn resolve_public_local_read_route(
             }
         }
     }
-
     best_match.map(|(_route_len, route_match)| route_match)
 }
-
 fn public_method_supports_handler(
     request_method: &str,
     handler_class: iroha_data_model::soracloud::SoraServiceHandlerClassV1,
 ) -> bool {
-    if request_method.eq_ignore_ascii_case("GET") || request_method.eq_ignore_ascii_case("HEAD") {
-        matches!(
+    match request_method {
+        "GET" | "HEAD" => matches!(
             handler_class,
             iroha_data_model::soracloud::SoraServiceHandlerClassV1::Asset
                 | iroha_data_model::soracloud::SoraServiceHandlerClassV1::Query
-        )
-    } else {
-        matches!(
-            handler_class,
-            iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update
-                | iroha_data_model::soracloud::SoraServiceHandlerClassV1::PrivateUpdate
-        )
+        ),
+        "POST" | "PUT" | "PATCH" | "DELETE" => {
+            handler_class == iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update
+        }
+        _ => false,
     }
 }
-
-pub(crate) fn resolve_public_route(
+pub fn resolve_public_route(
     app: &SharedAppState,
     host: &str,
     request_method: &str,
@@ -9374,9 +5625,8 @@ pub(crate) fn resolve_public_route(
     let normalized_path = normalize_public_route_path(request_path);
     let state_view = app.state.view();
     let world = state_view.world();
-    let current_sequence = current_soracloud_service_sequence(world);
+    let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let mut best_match: Option<(usize, PublicRouteMatch, (String, String, String))> = None;
-
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
         let service_name = service_id.to_string();
         let Some(bundle) = world.soracloud_service_revisions().get(&(
@@ -9394,13 +5644,21 @@ pub(crate) fn resolve_public_route(
         if !route.host.eq_ignore_ascii_case(normalized_host) {
             continue;
         }
-
         if bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService {
-            if !deployment.hosted_service_lease_active_at(current_sequence)
+            if iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
+                deployment, bundle,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if !deployment
+                .hosted_service_lease_active_at(current_height)
+                .unwrap_or(false)
                 || deployment
                     .lease_volume_states
                     .iter()
-                    .any(|volume| !volume.is_active_at(current_sequence))
+                    .any(|volume| !volume.is_active_at(current_height))
             {
                 continue;
             }
@@ -9435,11 +5693,9 @@ pub(crate) fn resolve_public_route(
             }
             continue;
         }
-
         if !bundle.container.runtime.is_deterministic() {
             continue;
         }
-
         for handler in &bundle.service.handlers {
             if !public_method_supports_handler(request_method, handler.class) {
                 continue;
@@ -9485,8 +5741,7 @@ pub(crate) fn resolve_public_route(
                     });
                     (route_len, route_match)
                 }
-                iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update
-                | iroha_data_model::soracloud::SoraServiceHandlerClassV1::PrivateUpdate => {
+                iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update => {
                     let full_route = join_public_route_paths(
                         route.path_prefix.as_str(),
                         handler.route_path.as_deref().unwrap_or("/"),
@@ -9497,16 +5752,17 @@ pub(crate) fn resolve_public_route(
                         continue;
                     };
                     let route_len = full_route.len();
-                    let route_match = PublicRouteMatch::OrderedMailbox(OrderedMailboxRouteMatch {
-                        service_name: service_name.clone(),
-                        service_version: deployment.current_service_version.clone(),
-                        handler_name: handler.handler_name.to_string(),
-                        handler_class: handler.class,
-                        handler_path,
-                        deployment: deployment.clone(),
-                        bundle: bundle.clone(),
-                        handler: handler.clone(),
-                    });
+                    let route_match =
+                        PublicRouteMatch::OrderedMailbox(Box::new(OrderedMailboxRouteMatch {
+                            service_name: service_name.clone(),
+                            service_version: deployment.current_service_version.clone(),
+                            handler_name: handler.handler_name.to_string(),
+                            handler_class: handler.class,
+                            handler_path,
+                            deployment: deployment.clone(),
+                            bundle: bundle.clone(),
+                            handler: handler.clone(),
+                        }));
                     (route_len, route_match)
                 }
             };
@@ -9526,10 +5782,8 @@ pub(crate) fn resolve_public_route(
             }
         }
     }
-
     best_match.map(|(_route_len, route_match, _)| route_match)
 }
-
 fn normalize_public_route_host(host: &str) -> &str {
     host.trim()
         .trim_end_matches('.')
@@ -9538,11 +5792,9 @@ fn normalize_public_route_host(host: &str) -> &str {
         .unwrap_or_default()
         .trim()
 }
-
 fn normalize_public_route_path(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
-
 fn join_public_route_paths(prefix: &str, handler_path: &str) -> String {
     let prefix = normalize_public_route_path(prefix).trim_end_matches('/');
     let handler_path = normalize_public_route_path(handler_path).trim_start_matches('/');
@@ -9553,7 +5805,6 @@ fn join_public_route_paths(prefix: &str, handler_path: &str) -> String {
         (false, false) => format!("{prefix}/{handler_path}"),
     }
 }
-
 fn split_public_handler_path(request_path: &str, full_route: &str) -> Option<String> {
     if full_route == "/" {
         return Some(request_path.to_owned());
@@ -9571,32 +5822,49 @@ fn split_public_handler_path(request_path: &str, full_route: &str) -> Option<Str
     }
     None
 }
-
-fn current_soracloud_service_sequence(world: &impl WorldReadOnly) -> u64 {
-    world
-        .soracloud_service_audit_events()
-        .iter()
-        .map(|(sequence, _event)| *sequence)
-        .max()
-        .unwrap_or(0)
-}
-
-pub(crate) fn control_plane_snapshot(
+pub fn control_plane_snapshot(
     app: &SharedAppState,
     service_name: Option<&str>,
     audit_limit: usize,
-) -> ControlPlaneSnapshot {
+) -> Result<ControlPlaneSnapshot, SoracloudError> {
+    let limit = parse_exact_query_limit("audit_limit", audit_limit, MAX_AUDIT_LIMIT)?;
+    let validated_audit_log = authoritative_audit_log(app)?;
     let state_view = app.state.view();
     let world = state_view.world();
-    let current_sequence = current_soracloud_service_sequence(world);
-    let mut services = Vec::new();
+    let current_height = u64::try_from(state_view.height()).map_err(|_| {
+        SoracloudError::internal("committed block height exceeds the V1 u64 domain")
+    })?;
+    let latest_block_ms = state_view.query_ledger_time_ms();
+    let wall_clock_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(latest_block_ms);
+    let now_ms = wall_clock_ms.max(latest_block_ms);
+    let active_inrou_hosts = world
+        .soracloud_inrou_host_capabilities()
+        .iter()
+        .filter(|&(validator_account_id, capability)| {
+            capability.validate().is_ok()
+                && capability.validator_account_id == *validator_account_id
+                && capability.can_host_replicas_at(now_ms)
+                && iroha_core::soracloud_runtime::soracloud_validator_has_active_peer_binding(
+                    world,
+                    validator_account_id,
+                    &capability.peer_id,
+                    current_height,
+                    |lane_id| state_view.is_lane_active_for_authority(lane_id),
+                )
+        })
+        .map(|(_, capability)| capability.clone())
+        .collect::<Vec<_>>();
 
+    let mut services = Vec::new();
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
         let service_label = service_id.to_string();
         if service_name.is_some_and(|filter| filter != service_label) {
             continue;
         }
-
         let revision_key = (
             service_label.clone(),
             deployment.current_service_version.clone(),
@@ -9604,13 +5872,36 @@ pub(crate) fn control_plane_snapshot(
         let current_bundle = world
             .soracloud_service_revisions()
             .get(&revision_key)
-            .cloned();
+            .cloned()
+            .ok_or_else(|| {
+                SoracloudError::internal(format!(
+                    "service `{service_label}` active revision `{}` is missing from authoritative state",
+                    deployment.current_service_version
+                ))
+            })?;
+        if &deployment.service_name != service_id
+            || deployment.current_service_manifest_hash != current_bundle.service_manifest_hash()
+            || deployment.current_container_manifest_hash
+                != current_bundle.container_manifest_hash()
+        {
+            return Err(SoracloudError::internal(format!(
+                "service `{service_label}` deployment state does not bind its active revision `{}`",
+                deployment.current_service_version
+            )));
+        }
+        iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
+            deployment,
+            &current_bundle,
+        )
+        .map_err(|message| {
+            SoracloudError::internal(format!(
+                "service `{service_label}` has invalid authoritative lease-volume state: {message}"
+            ))
+        })?;
         let current_public_discovery = authoritative_public_service_discovery_for_version(
             deployment,
             deployment.current_service_version.as_str(),
-        )
-        .ok()
-        .flatten();
+        )?;
         let latest_audit = world
             .soracloud_service_audit_events()
             .iter()
@@ -9625,31 +5916,44 @@ pub(crate) fn control_plane_snapshot(
                     )
             })
             .map(|(_sequence, event)| event)
-            .max_by_key(|event| event.sequence);
+            .max_by_key(|event| event.sequence)
+            .ok_or_else(|| {
+                SoracloudError::internal(format!(
+                    "service `{service_label}` active revision `{}` has no authoritative lifecycle audit event",
+                    deployment.current_service_version
+                ))
+            })?;
+        let accounted_storage_bytes = deployment.accounted_storage_bytes()?;
+        let service_lease = deployment
+            .service_lease
+            .as_ref()
+            .map(|lease| -> Result<_, NumericOperationError> {
+                Ok(ControlPlaneServiceLeaseSnapshot {
+                    authoritative_state: lease.clone(),
+                    effective_status: lease.status_at(current_height, accounted_storage_bytes)?,
+                    remaining_runtime_balance: lease
+                        .remaining_balance(current_height, accounted_storage_bytes)?,
+                })
+            })
+            .transpose()?;
 
         services.push(ControlPlaneServiceSnapshot {
-            service_name: service_label,
+            service_name: service_label.clone(),
             current_version: deployment.current_service_version.clone(),
             revision_count: deployment.revision_count,
             config_generation: deployment.config_generation,
             secret_generation: deployment.secret_generation,
-            config_entry_count: u32::try_from(deployment.service_configs.len()).unwrap_or(u32::MAX),
-            secret_entry_count: u32::try_from(deployment.service_secrets.len()).unwrap_or(u32::MAX),
-            quota_class: deployment
-                .service_lease
-                .as_ref()
-                .map(|lease| lease.quota_class.clone()),
-            service_lease_status: deployment.hosted_service_lease_status_at(current_sequence),
-            lease_expires_sequence: deployment
-                .service_lease
-                .as_ref()
-                .map(|lease| lease.lease_expires_sequence),
-            prepaid_runtime_balance_nanos: deployment
-                .service_lease
-                .as_ref()
-                .map(|lease| lease.prepaid_runtime_balance_nanos),
-            remaining_runtime_balance_nanos: deployment
-                .hosted_service_remaining_balance_nanos(current_sequence),
+            config_entry_count: u32::try_from(deployment.service_configs.len()).map_err(|_| {
+                SoracloudError::internal(format!(
+                    "service `{service_label}` config count exceeds the V1 u32 response range"
+                ))
+            })?,
+            secret_entry_count: u32::try_from(deployment.service_secrets.len()).map_err(|_| {
+                SoracloudError::internal(format!(
+                    "service `{service_label}` secret count exceeds the V1 u32 response range"
+                ))
+            })?,
+            service_lease,
             public_discovery_content_cid: current_public_discovery
                 .as_ref()
                 .map(|entry| entry.content_cid.clone()),
@@ -9659,14 +5963,13 @@ pub(crate) fn control_plane_snapshot(
             public_discovery_cid_host_url: current_public_discovery
                 .as_ref()
                 .map(|entry| entry.public_discovery_cid_host_url.clone()),
-            latest_revision: current_bundle.as_ref().map(|bundle| {
-                deployment_bundle_to_control_plane_revision(
-                    deployment,
-                    bundle,
-                    latest_audit,
-                    current_public_discovery.as_ref(),
-                )
-            }),
+            latest_revision: Some(deployment_bundle_to_control_plane_revision(
+                world,
+                deployment,
+                &current_bundle,
+                Some(latest_audit),
+                current_public_discovery.as_ref(),
+            )?),
             active_rollout: deployment
                 .active_rollout
                 .as_ref()
@@ -9677,30 +5980,84 @@ pub(crate) fn control_plane_snapshot(
                 .map(rollout_state_to_runtime_state),
         });
     }
-
-    let limit = audit_limit.max(1).min(MAX_AUDIT_LIMIT);
-    let mut recent_audit_events = world
-        .soracloud_service_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| {
-            service_name.is_none_or(|filter| filter == event.service_name.as_ref())
-        })
-        .map(|(_sequence, event)| audit_event_to_control_plane_audit_event(event))
+    let validated_audit_event_count = validated_audit_log.len();
+    let mut recent_audit_events = validated_audit_log
+        .into_iter()
+        .filter(|event| service_name.is_none_or(|filter| filter == event.service_name))
         .collect::<Vec<_>>();
     recent_audit_events.sort_by_key(|event| std::cmp::Reverse(event.sequence));
     recent_audit_events.truncate(limit);
-
-    ControlPlaneSnapshot {
+    Ok(ControlPlaneSnapshot {
         schema_version: CONTROL_PLANE_SCHEMA_VERSION,
-        service_count: u32::try_from(services.len()).unwrap_or(u32::MAX),
-        audit_event_count: u32::try_from(world.soracloud_service_audit_events().iter().count())
-            .unwrap_or(u32::MAX),
+        service_count: u32::try_from(services.len()).map_err(|_| {
+            SoracloudError::internal("Soracloud service count exceeds the V1 u32 response range")
+        })?,
+        audit_event_count: u32::try_from(validated_audit_event_count).map_err(|_| {
+            SoracloudError::internal(
+                "Soracloud audit event count exceeds the V1 u32 response range",
+            )
+        })?,
+        active_inrou_hosts,
         services,
         recent_audit_events,
-    }
+    })
 }
-
-pub(crate) async fn handle_deploy(
+fn authoritative_app_infra_status_response(
+    app: &SharedAppState,
+    app_name: Option<&str>,
+    audit_limit: usize,
+) -> Result<AppInfraStatusResponse, SoracloudError> {
+    let limit = parse_exact_query_limit("audit_limit", audit_limit, MAX_AUDIT_LIMIT)?;
+    let app_filter = app_name
+        .map(|literal| parse_exact_name_identifier("app_name", literal))
+        .transpose()?;
+    let state_view = app.state.view();
+    let world = state_view.world();
+    let mut apps = world
+        .soracloud_app_infra_states()
+        .iter()
+        .filter(|(_name, state)| {
+            app_filter
+                .as_ref()
+                .is_none_or(|filter| filter == &state.app_name)
+        })
+        .map(|(_name, state)| state.clone())
+        .collect::<Vec<_>>();
+    apps.sort_by(|left, right| left.app_name.as_ref().cmp(right.app_name.as_ref()));
+    if app_filter.is_some() && apps.is_empty() {
+        return Err(SoracloudError::not_found(format!(
+            "app `{}` not found in authoritative Soracloud app infra state",
+            app_name.unwrap_or_default()
+        )));
+    }
+    let mut recent_audit_events = world
+        .soracloud_app_infra_audit_events()
+        .iter()
+        .filter(|(_sequence, event)| {
+            app_filter
+                .as_ref()
+                .is_none_or(|filter| filter == &event.app_name)
+        })
+        .map(|(_sequence, event)| event.clone())
+        .collect::<Vec<_>>();
+    recent_audit_events.sort_by_key(|event| std::cmp::Reverse(event.sequence));
+    recent_audit_events.truncate(limit);
+    Ok(AppInfraStatusResponse {
+        schema_version: CONTROL_PLANE_SCHEMA_VERSION,
+        app_count: u32::try_from(apps.len()).map_err(|_| {
+            SoracloudError::internal("Soracloud app count exceeds the V1 u32 response range")
+        })?,
+        audit_event_count: u32::try_from(world.soracloud_app_infra_audit_events().iter().count())
+            .map_err(|_| {
+            SoracloudError::internal(
+                "Soracloud app audit event count exceeds the V1 u32 response range",
+            )
+        })?,
+        apps,
+        recent_audit_events,
+    })
+}
+pub async fn handle_deploy(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -9712,50 +6069,30 @@ pub(crate) async fn handle_deploy(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_bundle_signature(&request) {
         return err.into_response();
     }
     if let Err(err) = admit_scr_host_bundle(&request.bundle) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name = request.bundle.service.service_name.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::DeploySoracloudService {
-            bundle: request.bundle,
-            initial_service_configs: request.initial_service_configs,
-            initial_service_secrets: request.initial_service_secrets,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/deploy",
-        move |app, baseline| {
-            authoritative_service_mutation_response(
-                app,
-                baseline,
-                &service_name,
-                SoraServiceLifecycleActionV1::Deploy,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::DeploySoracloudService {
+                bundle: request.bundle,
+                initial_service_configs: request.initial_service_configs,
+                initial_service_secrets: request.initial_service_secrets,
+                precondition: request.precondition,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_upgrade(
+pub async fn handle_upgrade(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -9767,50 +6104,176 @@ pub(crate) async fn handle_upgrade(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_bundle_signature(&request) {
         return err.into_response();
     }
     if let Err(err) = admit_scr_host_bundle(&request.bundle) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name = request.bundle.service.service_name.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::UpgradeSoracloudService {
-            bundle: request.bundle,
-            initial_service_configs: request.initial_service_configs,
-            initial_service_secrets: request.initial_service_secrets,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/upgrade",
-        move |app, baseline| {
-            authoritative_service_mutation_response(
-                app,
-                baseline,
-                &service_name,
-                SoraServiceLifecycleActionV1::Upgrade,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::UpgradeSoracloudService {
+                bundle: request.bundle,
+                initial_service_configs: request.initial_service_configs,
+                initial_service_secrets: request.initial_service_secrets,
+                precondition: request.precondition,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
+}
+pub async fn handle_app_deploy(
+    State(app): State<SharedAppState>,
+    headers: HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    NoritoJson(request): NoritoJson<SignedAppInfraRequest>,
+) -> Response {
+    let remote_ip = remote.ip();
+    if let Err(err) =
+        crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/apps/deploy").await
     {
-        Ok(response) => response,
+        return err.into_response();
+    }
+    if let Err(err) = verify_app_infra_signature(&request) {
+        return err.into_response();
+    }
+    let SignedAppInfraRequest {
+        deploy_services,
+        upgrade_services,
+        manifest,
+        precondition,
+        provenance,
+    } = request;
+    let signer = match require_soracloud_mutation_signer(&headers, &provenance) {
+        Ok(signer) => signer,
+        Err(err) => return err.into_response(),
+    };
+    let app_signer = provenance.signer.clone();
+    let mut instructions = Vec::new();
+    for service_request in deploy_services {
+        match app_service_bundle_instruction(service_request, MutationMode::Deploy, &app_signer) {
+            Ok(instruction) => instructions.push(instruction),
+            Err(err) => return err.into_response(),
+        }
+    }
+    for service_request in upgrade_services {
+        match app_service_bundle_instruction(service_request, MutationMode::Upgrade, &app_signer) {
+            Ok(instruction) => instructions.push(instruction),
+            Err(err) => return err.into_response(),
+        }
+    }
+    instructions.push(InstructionBox::from(
+        isi::soracloud::DeploySoracloudAppInfra {
+            manifest,
+            precondition,
+            provenance,
+        },
+    ));
+    soracloud_draft_response(&signer, instructions)
+}
+pub async fn handle_app_upgrade(
+    State(app): State<SharedAppState>,
+    headers: HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    NoritoJson(request): NoritoJson<SignedAppInfraRequest>,
+) -> Response {
+    let remote_ip = remote.ip();
+    if let Err(err) =
+        crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/apps/upgrade").await
+    {
+        return err.into_response();
+    }
+    if let Err(err) = verify_app_infra_signature(&request) {
+        return err.into_response();
+    }
+    let SignedAppInfraRequest {
+        deploy_services,
+        upgrade_services,
+        manifest,
+        precondition,
+        provenance,
+    } = request;
+    let signer = match require_soracloud_mutation_signer(&headers, &provenance) {
+        Ok(signer) => signer,
+        Err(err) => return err.into_response(),
+    };
+    let app_signer = provenance.signer.clone();
+    let mut instructions = Vec::new();
+    for service_request in deploy_services {
+        match app_service_bundle_instruction(service_request, MutationMode::Deploy, &app_signer) {
+            Ok(instruction) => instructions.push(instruction),
+            Err(err) => return err.into_response(),
+        }
+    }
+    for service_request in upgrade_services {
+        match app_service_bundle_instruction(service_request, MutationMode::Upgrade, &app_signer) {
+            Ok(instruction) => instructions.push(instruction),
+            Err(err) => return err.into_response(),
+        }
+    }
+    instructions.push(InstructionBox::from(
+        isi::soracloud::UpgradeSoracloudAppInfra {
+            manifest,
+            precondition,
+            provenance,
+        },
+    ));
+    soracloud_draft_response(&signer, instructions)
+}
+pub async fn handle_app_status(
+    State(app): State<SharedAppState>,
+    headers: HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    NoritoQuery(query): NoritoQuery<AppInfraStatusQuery>,
+) -> Response {
+    let remote_ip = remote.ip();
+    if let Err(err) =
+        crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/apps/status").await
+    {
+        return err.into_response();
+    }
+    match authoritative_app_infra_status_response(
+        &app,
+        query.app_name.as_deref(),
+        query.audit_limit.unwrap_or(DEFAULT_AUDIT_LIMIT),
+    ) {
+        Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_rollback(
+pub async fn handle_named_app_status(
+    State(app): State<SharedAppState>,
+    headers: HeaderMap,
+    Path(app_name): Path<String>,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    NoritoQuery(query): NoritoQuery<AppInfraStatusQuery>,
+) -> Response {
+    let remote_ip = remote.ip();
+    if let Err(err) = crate::check_access(
+        &app,
+        &headers,
+        Some(remote_ip),
+        "v1/soracloud/apps/{app_name}/status",
+    )
+    .await
+    {
+        return err.into_response();
+    }
+    match authoritative_app_infra_status_response(
+        &app,
+        Some(&app_name),
+        query.audit_limit.unwrap_or(DEFAULT_AUDIT_LIMIT),
+    ) {
+        Ok(response) => JsonBody(response).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+pub async fn handle_rollback(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -9822,54 +6285,29 @@ pub(crate) async fn handle_rollback(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_rollback_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RollbackSoracloudService {
-            service_name,
-            target_version: request.payload.target_version,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/rollback",
-        move |app, baseline| {
-            authoritative_service_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                SoraServiceLifecycleActionV1::Rollback,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RollbackSoracloudService {
+                service_name,
+                target_version: request.payload.target_version,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_rollout(
+pub async fn handle_rollout(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -9881,60 +6319,40 @@ pub(crate) async fn handle_rollout(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_rollout_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let rollout_handle = request.payload.rollout_handle.clone();
-    let governance_tx_hash = request.payload.governance_tx_hash;
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AdvanceSoracloudRollout {
-            service_name,
-            rollout_handle: request.payload.rollout_handle,
-            healthy: request.payload.healthy,
-            promote_to_percent: request.payload.promote_to_percent,
-            governance_tx_hash: request.payload.governance_tx_hash,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/rollout",
-        move |app, baseline| {
-            authoritative_rollout_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &rollout_handle,
-                governance_tx_hash,
-            )
-        },
-    )
-    .await
     {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
+        let state_view = app.state.view();
+        if let Err(err) =
+            ensure_authoritative_rollout_draft_supported(state_view.world(), service_name.as_ref())
+        {
+            return err.into_response();
+        }
     }
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::AdvanceSoracloudRollout {
+                service_name,
+                rollout_handle: request.payload.rollout_handle,
+                healthy: request.payload.healthy,
+                promote_to_percent: request.payload.promote_to_percent,
+                governance_tx_hash: request.payload.governance_tx_hash,
+                provenance: request.provenance,
+            },
+        )],
+    )
 }
-
-pub(crate) async fn handle_state_mutation(
+pub async fn handle_state_mutation(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -9946,70 +6364,46 @@ pub(crate) async fn handle_state_mutation(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_state_mutation_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let binding_name: Name = match request.payload.binding_name.parse() {
-        Ok(binding_name) => binding_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid binding_name: {err}"))
-                .into_response();
-        }
+    let binding_name =
+        match parse_exact_name_identifier("binding_name", &request.payload.binding_name) {
+            Ok(binding_name) => binding_name,
+            Err(err) => return err.into_response(),
+        };
+    let value_payload = match decode_state_mutation_payload(&request.payload) {
+        Ok(payload) => payload,
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let binding_label = binding_name.to_string();
-    let state_key = request.payload.key.clone();
-    let operation = request.payload.operation;
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::MutateSoracloudState {
+    let value_size_bytes = value_payload.as_ref().map(|payload| {
+        u64::try_from(payload.len()).expect("payload length already validated for u64")
+    });
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(isi::soracloud::MutateSoracloudState {
             service_name,
             binding_name,
             state_key: request.payload.key,
             operation: state_mutation_operation_to_model(request.payload.operation),
-            value_size_bytes: request.payload.value_size_bytes,
+            value_size_bytes,
+            value_payload,
             encryption: request.payload.encryption,
             governance_tx_hash: request.payload.governance_tx_hash,
+            fhe_input_admission_proof: request.payload.fhe_input_admission_proof,
             provenance: request.provenance,
-        }),
-        "/v1/soracloud/state/mutate",
-        move |app, baseline| {
-            authoritative_state_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &binding_label,
-                &state_key,
-                operation,
-            )
-        },
+        })],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_service_config_set(
+pub async fn handle_service_config_set(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10026,16 +6420,10 @@ pub(crate) async fn handle_service_config_set(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_service_config_set_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
@@ -10043,36 +6431,20 @@ pub(crate) async fn handle_service_config_set(
         Ok(service_name) => service_name,
         Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
     let config_name = request.payload.config_name.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::SetSoracloudServiceConfig {
-            service_name,
-            config_name: config_name.clone(),
-            value_json: request.payload.value_json,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/service/config/set",
-        move |app, baseline| {
-            authoritative_service_config_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &config_name,
-                ServiceMaterialMutationOperation::Upsert,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::SetSoracloudServiceConfig {
+                service_name,
+                config_name: config_name.clone(),
+                value_json: request.payload.value_json,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_service_config_delete(
+pub async fn handle_service_config_delete(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10089,16 +6461,10 @@ pub(crate) async fn handle_service_config_delete(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_service_config_delete_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
@@ -10106,35 +6472,19 @@ pub(crate) async fn handle_service_config_delete(
         Ok(service_name) => service_name,
         Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
     let config_name = request.payload.config_name.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::DeleteSoracloudServiceConfig {
-            service_name,
-            config_name: config_name.clone(),
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/service/config/delete",
-        move |app, baseline| {
-            authoritative_service_config_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &config_name,
-                ServiceMaterialMutationOperation::Delete,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::DeleteSoracloudServiceConfig {
+                service_name,
+                config_name: config_name.clone(),
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_service_config_status(
+pub async fn handle_service_config_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10151,22 +6501,29 @@ pub(crate) async fn handle_service_config_status(
     {
         return err.into_response();
     }
-
     let service_name = match parse_service_name(&query.service_name) {
         Ok(service_name) => service_name,
+        Err(err) => return err.into_response(),
+    };
+    let config_name = match query
+        .config_name
+        .as_deref()
+        .map(|name| parse_service_material_name("config_name", name))
+        .transpose()
+    {
+        Ok(config_name) => config_name,
         Err(err) => return err.into_response(),
     };
     match authoritative_service_config_status_response(
         &app,
         service_name.as_ref(),
-        query.config_name.as_deref(),
+        config_name.as_deref(),
     ) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_service_public_discovery(
+pub async fn handle_service_public_discovery(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10183,18 +6540,16 @@ pub(crate) async fn handle_service_public_discovery(
     {
         return err.into_response();
     }
-
     let service_name = match parse_service_name(&service_name) {
         Ok(service_name) => service_name,
         Err(err) => return err.into_response(),
     };
     match authoritative_service_public_discovery_response(&app, service_name.as_ref(), None) {
-        Ok(response) => JsonBody(response).into_response(),
+        Ok(response) => bounded_public_response::json(&response),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_service_revision_public_discovery(
+pub async fn handle_service_revision_public_discovery(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10211,26 +6566,24 @@ pub(crate) async fn handle_service_revision_public_discovery(
     {
         return err.into_response();
     }
-
     let service_name = match parse_service_name(&service_name) {
         Ok(service_name) => service_name,
         Err(err) => return err.into_response(),
     };
-    let service_version = service_version.trim();
-    if service_version.is_empty() {
-        return SoracloudError::bad_request("service_version must not be empty").into_response();
-    }
+    let service_version = match parse_exact_nonempty_text("service_version", &service_version) {
+        Ok(service_version) => service_version,
+        Err(err) => return err.into_response(),
+    };
     match authoritative_service_public_discovery_response(
         &app,
         service_name.as_ref(),
-        Some(service_version),
+        Some(service_version.as_str()),
     ) {
-        Ok(response) => JsonBody(response).into_response(),
+        Ok(response) => bounded_public_response::json(&response),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_service_secret_set(
+pub async fn handle_service_secret_set(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10247,16 +6600,10 @@ pub(crate) async fn handle_service_secret_set(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_service_secret_set_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
@@ -10264,36 +6611,20 @@ pub(crate) async fn handle_service_secret_set(
         Ok(service_name) => service_name,
         Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
     let secret_name = request.payload.secret_name.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::SetSoracloudServiceSecret {
-            service_name,
-            secret_name: secret_name.clone(),
-            secret: request.payload.secret,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/service/secret/set",
-        move |app, baseline| {
-            authoritative_service_secret_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &secret_name,
-                ServiceMaterialMutationOperation::Upsert,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::SetSoracloudServiceSecret {
+                service_name,
+                secret_name: secret_name.clone(),
+                secret: request.payload.secret,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_service_secret_delete(
+pub async fn handle_service_secret_delete(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10310,16 +6641,10 @@ pub(crate) async fn handle_service_secret_delete(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_service_secret_delete_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
@@ -10327,35 +6652,19 @@ pub(crate) async fn handle_service_secret_delete(
         Ok(service_name) => service_name,
         Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
     let secret_name = request.payload.secret_name.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::DeleteSoracloudServiceSecret {
-            service_name,
-            secret_name: secret_name.clone(),
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/service/secret/delete",
-        move |app, baseline| {
-            authoritative_service_secret_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &secret_name,
-                ServiceMaterialMutationOperation::Delete,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::DeleteSoracloudServiceSecret {
+                service_name,
+                secret_name: secret_name.clone(),
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_service_secret_status(
+pub async fn handle_service_secret_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10372,22 +6681,29 @@ pub(crate) async fn handle_service_secret_status(
     {
         return err.into_response();
     }
-
     let service_name = match parse_service_name(&query.service_name) {
         Ok(service_name) => service_name,
+        Err(err) => return err.into_response(),
+    };
+    let secret_name = match query
+        .secret_name
+        .as_deref()
+        .map(|name| parse_service_material_name("secret_name", name))
+        .transpose()
+    {
+        Ok(secret_name) => secret_name,
         Err(err) => return err.into_response(),
     };
     match authoritative_service_secret_status_response(
         &app,
         service_name.as_ref(),
-        query.secret_name.as_deref(),
+        secret_name.as_deref(),
     ) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_fhe_job_run(
+pub async fn handle_fhe_job_run(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10399,69 +6715,40 @@ pub(crate) async fn handle_fhe_job_run(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_fhe_job_run_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    if let Err(err) = validate_fhe_job_run_proof_attachments(&request.payload) {
+        return err.into_response();
+    }
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let binding_name: Name = match request.payload.binding_name.parse() {
-        Ok(binding_name) => binding_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid binding_name: {err}"))
-                .into_response();
-        }
-    };
-    let service_label = service_name.to_string();
-    let binding_label = binding_name.to_string();
-    let job = request.payload.job.clone();
-    let governance_tx_hash = request.payload.governance_tx_hash;
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RunSoracloudFheJob {
+    let binding_name =
+        match parse_exact_name_identifier("binding_name", &request.payload.binding_name) {
+            Ok(binding_name) => binding_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(isi::soracloud::RunSoracloudFheJob {
             service_name,
             binding_name,
             job: request.payload.job,
-            policy: request.payload.policy,
-            param_set: request.payload.param_set,
-            governance_tx_hash: request.payload.governance_tx_hash,
+            policy_reference: request.payload.policy_reference,
+            public_key_proof: request.payload.public_key_proof,
+            bootstrap_key_zero_refresh_proof: request.payload.bootstrap_key_zero_refresh_proof,
+            full_bootstrap_execution_proofs: request.payload.full_bootstrap_execution_proofs,
             provenance: request.provenance,
-        }),
-        "/v1/soracloud/fhe/job/run",
-        move |app, baseline| {
-            authoritative_fhe_job_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &binding_label,
-                &job,
-                governance_tx_hash,
-            )
-        },
+        })],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_decryption_request(
+pub async fn handle_decryption_request(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10478,55 +6765,30 @@ pub(crate) async fn handle_decryption_request(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_decryption_request_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let request_id = request.payload.request.request_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RecordSoracloudDecryptionRequest {
-            service_name,
-            policy: request.payload.policy,
-            request: request.payload.request,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/decrypt/request",
-        move |app, baseline| {
-            authoritative_decryption_request_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &request_id,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RecordSoracloudDecryptionRequest {
+                service_name,
+                policy: request.payload.policy,
+                request: request.payload.request,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_health_access_request(
+pub async fn handle_health_access_request(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10543,55 +6805,30 @@ pub(crate) async fn handle_health_access_request(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_decryption_request_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let request_id = request.payload.request.request_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RecordSoracloudDecryptionRequest {
-            service_name,
-            policy: request.payload.policy,
-            request: request.payload.request,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/health/access/request",
-        move |app, baseline| {
-            authoritative_decryption_request_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &request_id,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RecordSoracloudDecryptionRequest {
+                service_name,
+                policy: request.payload.policy,
+                request: request.payload.request,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_ciphertext_query(
+pub async fn handle_ciphertext_query(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10608,14 +6845,12 @@ pub(crate) async fn handle_ciphertext_query(
     {
         return err.into_response();
     }
-
-    match authoritative_ciphertext_query_response(&app, request) {
+    match authoritative_ciphertext_query_response(&app, &(request)) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_training_job_start(
+pub async fn handle_training_job_start(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10632,63 +6867,37 @@ pub(crate) async fn handle_training_job_start(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_training_job_start_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let job_id = request.payload.job_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::StartSoracloudTrainingJob {
-            service_name,
-            model_name: request.payload.model_name,
-            job_id: request.payload.job_id,
-            worker_group_size: request.payload.worker_group_size,
-            target_steps: request.payload.target_steps,
-            checkpoint_interval_steps: request.payload.checkpoint_interval_steps,
-            max_retries: request.payload.max_retries,
-            step_compute_units: request.payload.step_compute_units,
-            compute_budget_units: request.payload.compute_budget_units,
-            storage_budget_bytes: request.payload.storage_budget_bytes,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/training/job/start",
-        move |app, baseline| {
-            authoritative_training_job_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &job_id,
-                SoraTrainingJobActionV1::Start,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::StartSoracloudTrainingJob {
+                service_name,
+                model_name: request.payload.model_name,
+                job_id: request.payload.job_id,
+                worker_group_size: request.payload.worker_group_size,
+                target_steps: request.payload.target_steps,
+                checkpoint_interval_steps: request.payload.checkpoint_interval_steps,
+                max_retries: request.payload.max_retries,
+                step_compute_units: request.payload.step_compute_units,
+                compute_budget_units: request.payload.compute_budget_units,
+                storage_budget_bytes: request.payload.storage_budget_bytes,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_training_job_checkpoint(
+pub async fn handle_training_job_checkpoint(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10705,58 +6914,32 @@ pub(crate) async fn handle_training_job_checkpoint(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_training_job_checkpoint_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let job_id = request.payload.job_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::CheckpointSoracloudTrainingJob {
-            service_name,
-            job_id: request.payload.job_id,
-            completed_step: request.payload.completed_step,
-            checkpoint_size_bytes: request.payload.checkpoint_size_bytes,
-            metrics_hash: request.payload.metrics_hash,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/training/job/checkpoint",
-        move |app, baseline| {
-            authoritative_training_job_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &job_id,
-                SoraTrainingJobActionV1::Checkpoint,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::CheckpointSoracloudTrainingJob {
+                service_name,
+                job_id: request.payload.job_id,
+                completed_step: request.payload.completed_step,
+                checkpoint_size_bytes: request.payload.checkpoint_size_bytes,
+                metrics_hash: request.payload.metrics_hash,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_training_job_retry(
+pub async fn handle_training_job_retry(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10773,56 +6956,30 @@ pub(crate) async fn handle_training_job_retry(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_training_job_retry_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let job_id = request.payload.job_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RetrySoracloudTrainingJob {
-            service_name,
-            job_id: request.payload.job_id,
-            reason: request.payload.reason,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/training/job/retry",
-        move |app, baseline| {
-            authoritative_training_job_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &job_id,
-                SoraTrainingJobActionV1::Retry,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RetrySoracloudTrainingJob {
+                service_name,
+                job_id: request.payload.job_id,
+                reason: request.payload.reason,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_training_job_status(
+pub async fn handle_training_job_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10839,14 +6996,12 @@ pub(crate) async fn handle_training_job_status(
     {
         return err.into_response();
     }
-
     match authoritative_training_job_status_response(&app, &query.service_name, &query.job_id) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_model_weight_register(
+pub async fn handle_model_weight_register(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10863,65 +7018,37 @@ pub(crate) async fn handle_model_weight_register(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_model_weight_register_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let model_name = request.payload.model_name.clone();
-    let target_version = request.payload.weight_version.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RegisterSoracloudModelWeight {
-            service_name,
-            model_name: request.payload.model_name,
-            weight_version: request.payload.weight_version,
-            training_job_id: request.payload.training_job_id,
-            parent_version: request.payload.parent_version,
-            weight_artifact_hash: request.payload.weight_artifact_hash,
-            dataset_ref: request.payload.dataset_ref,
-            training_config_hash: request.payload.training_config_hash,
-            reproducibility_hash: request.payload.reproducibility_hash,
-            provenance_attestation_hash: request.payload.provenance_attestation_hash,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/weight/register",
-        move |app, baseline| {
-            authoritative_model_weight_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &model_name,
-                &target_version,
-                SoraModelWeightActionV1::Register,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RegisterSoracloudModelWeight {
+                service_name,
+                model_name: request.payload.model_name,
+                weight_version: request.payload.weight_version,
+                training_job_id: request.payload.training_job_id,
+                parent_version: request.payload.parent_version,
+                weight_artifact_hash: request.payload.weight_artifact_hash,
+                dataset_ref: request.payload.dataset_ref,
+                training_config_hash: request.payload.training_config_hash,
+                reproducibility_hash: request.payload.reproducibility_hash,
+                provenance_attestation_hash: request.payload.provenance_attestation_hash,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_model_weight_promote(
+pub async fn handle_model_weight_promote(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -10938,60 +7065,32 @@ pub(crate) async fn handle_model_weight_promote(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_model_weight_promote_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let model_name = request.payload.model_name.clone();
-    let target_version = request.payload.weight_version.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::PromoteSoracloudModelWeight {
-            service_name,
-            model_name: request.payload.model_name,
-            weight_version: request.payload.weight_version,
-            gate_approved: request.payload.gate_approved,
-            gate_report_hash: request.payload.gate_report_hash,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/weight/promote",
-        move |app, baseline| {
-            authoritative_model_weight_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &model_name,
-                &target_version,
-                SoraModelWeightActionV1::Promote,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::PromoteSoracloudModelWeight {
+                service_name,
+                model_name: request.payload.model_name,
+                weight_version: request.payload.weight_version,
+                gate_approved: request.payload.gate_approved,
+                gate_report_hash: request.payload.gate_report_hash,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_model_weight_rollback(
+pub async fn handle_model_weight_rollback(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -11008,59 +7107,31 @@ pub(crate) async fn handle_model_weight_rollback(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_model_weight_rollback_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let model_name = request.payload.model_name.clone();
-    let target_version = request.payload.target_version.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RollbackSoracloudModelWeight {
-            service_name,
-            model_name: request.payload.model_name,
-            target_version: request.payload.target_version,
-            reason: request.payload.reason,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/weight/rollback",
-        move |app, baseline| {
-            authoritative_model_weight_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &model_name,
-                &target_version,
-                SoraModelWeightActionV1::Rollback,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RollbackSoracloudModelWeight {
+                service_name,
+                model_name: request.payload.model_name,
+                target_version: request.payload.target_version,
+                reason: request.payload.reason,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_model_weight_status(
+pub async fn handle_model_weight_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -11077,14 +7148,12 @@ pub(crate) async fn handle_model_weight_status(
     {
         return err.into_response();
     }
-
     match authoritative_model_weight_status_response(&app, &query.service_name, &query.model_name) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_model_artifact_register(
+pub async fn handle_model_artifact_register(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -11101,60 +7170,35 @@ pub(crate) async fn handle_model_artifact_register(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_model_artifact_register_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name: Name = match request.payload.service_name.parse() {
+    let service_name = match parse_service_name(&request.payload.service_name) {
         Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let training_job_id = request.payload.training_job_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RegisterSoracloudModelArtifact {
-            service_name,
-            model_name: request.payload.model_name,
-            training_job_id: request.payload.training_job_id,
-            weight_artifact_hash: request.payload.weight_artifact_hash,
-            dataset_ref: request.payload.dataset_ref,
-            training_config_hash: request.payload.training_config_hash,
-            reproducibility_hash: request.payload.reproducibility_hash,
-            provenance_attestation_hash: request.payload.provenance_attestation_hash,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/artifact/register",
-        move |app, baseline| {
-            authoritative_model_artifact_mutation_response(
-                app,
-                baseline,
-                &service_label,
-                &training_job_id,
-            )
-        },
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RegisterSoracloudModelArtifact {
+                service_name,
+                model_name: request.payload.model_name,
+                training_job_id: request.payload.training_job_id,
+                weight_artifact_hash: request.payload.weight_artifact_hash,
+                dataset_ref: request.payload.dataset_ref,
+                training_config_hash: request.payload.training_config_hash,
+                reproducibility_hash: request.payload.reproducibility_hash,
+                provenance_attestation_hash: request.payload.provenance_attestation_hash,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_model_artifact_status(
+pub async fn handle_model_artifact_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -11171,7 +7215,6 @@ pub(crate) async fn handle_model_artifact_status(
     {
         return err.into_response();
     }
-
     match authoritative_model_artifact_status_response(
         &app,
         &query.service_name,
@@ -11184,546 +7227,58 @@ pub(crate) async fn handle_model_artifact_status(
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_uploaded_model_init(
+pub async fn handle_uploaded_model_register(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedUploadedModelBundleInitRequest>,
+    NoritoJson(request): NoritoJson<SignedUploadedModelRegisterRequest>,
 ) -> Response {
     let remote_ip = remote.ip();
     if let Err(err) = crate::check_access(
         &app,
         &headers,
         Some(remote_ip),
-        "v1/soracloud/model/upload/init",
+        "v1/soracloud/model/upload/register",
     )
     .await
     {
         return err.into_response();
     }
-
-    if let Err(err) = verify_uploaded_model_bundle_init_signature(&request) {
+    if let Err(err) = verify_uploaded_model_register_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    if let Err(err) = require_active_sorafs_uploaded_model_pin(&app, &request.payload.bundle) {
+        return err.into_response();
+    }
+    let signer = match require_soracloud_mutation_signer(&headers, &request.bundle_provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let service_name = request.payload.bundle.service_name.to_string();
-    let model_id = request.payload.bundle.model_id.clone();
-    let weight_version = request.payload.bundle.weight_version.clone();
-    let signed_by = request.provenance.signer.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
+    let service_name = request.payload.bundle.service_name.clone();
+    let finalize_payload = request.payload.clone();
+    let instructions = vec![
         InstructionBox::from(isi::soracloud::RegisterSoracloudUploadedModelBundle {
             bundle: request.payload.bundle,
-            provenance: request.provenance,
+            provenance: request.bundle_provenance,
         }),
-        "/v1/soracloud/model/upload/init",
-        move |app, _baseline| {
-            authoritative_uploaded_model_status_response(
-                app,
-                &service_name,
-                &model_id,
-                &weight_version,
-            )
-            .map(|status| UploadedModelMutationResponse {
-                action: UploadedModelAction::Init,
-                status,
-                signed_by,
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_uploaded_model_chunk(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedUploadedModelChunkRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/upload/chunk",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_uploaded_model_chunk_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let service_name = request.payload.chunk.service_name.to_string();
-    let model_id = request.payload.chunk.model_id.clone();
-    let weight_version = request.payload.chunk.weight_version.clone();
-    let signed_by = request.provenance.signer.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AppendSoracloudUploadedModelChunk {
-            chunk: request.payload.chunk,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/upload/chunk",
-        move |app, _baseline| {
-            authoritative_uploaded_model_status_response(
-                app,
-                &service_name,
-                &model_id,
-                &weight_version,
-            )
-            .map(|status| UploadedModelMutationResponse {
-                action: UploadedModelAction::Chunk,
-                status,
-                signed_by,
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_uploaded_model_finalize(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedUploadedModelFinalizeRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/upload/finalize",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_uploaded_model_finalize_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let service_name: Name = match request.payload.service_name.parse() {
-        Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
-    };
-    let service_label = service_name.to_string();
-    let model_id = request.payload.model_id.clone();
-    let weight_version = request.payload.weight_version.clone();
-    let signed_by = request.provenance.signer.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
         InstructionBox::from(isi::soracloud::FinalizeSoracloudUploadedModelBundle {
             service_name,
-            model_name: request.payload.model_name,
-            model_id: request.payload.model_id,
-            artifact_id: request.payload.artifact_id,
-            weight_version: request.payload.weight_version,
-            bundle_root: request.payload.bundle_root,
-            privacy_mode: request.payload.privacy_mode,
-            weight_artifact_hash: request.payload.weight_artifact_hash,
-            dataset_ref: request.payload.dataset_ref,
-            training_config_hash: request.payload.training_config_hash,
-            reproducibility_hash: request.payload.reproducibility_hash,
-            provenance_attestation_hash: request.payload.provenance_attestation_hash,
-            provenance: request.provenance,
+            model_name: finalize_payload.model_name,
+            model_id: finalize_payload.bundle.model_id,
+            artifact_id: finalize_payload.artifact_id,
+            weight_version: finalize_payload.bundle.weight_version,
+            bundle_root: finalize_payload.bundle.bundle_root,
+            weight_artifact_hash: finalize_payload.weight_artifact_hash,
+            dataset_ref: finalize_payload.dataset_ref,
+            training_config_hash: finalize_payload.training_config_hash,
+            reproducibility_hash: finalize_payload.reproducibility_hash,
+            provenance_attestation_hash: finalize_payload.provenance_attestation_hash,
+            provenance: request.finalize_provenance,
         }),
-        "/v1/soracloud/model/upload/finalize",
-        move |app, _baseline| {
-            authoritative_uploaded_model_status_response(
-                app,
-                &service_label,
-                &model_id,
-                &weight_version,
-            )
-            .map(|status| UploadedModelMutationResponse {
-                action: UploadedModelAction::Finalize,
-                status,
-                signed_by,
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
+    ];
+    soracloud_draft_response(&signer, instructions)
 }
-
-pub(crate) async fn handle_private_compile(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedPrivateCompileRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/compile",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_private_compile_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let service_name: Name = match request.payload.service_name.parse() {
-        Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
-    };
-    let service_label = service_name.to_string();
-    let model_id = request.payload.model_id.clone();
-    let weight_version = request.payload.weight_version.clone();
-    let signed_by = request.provenance.signer.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AdmitSoracloudPrivateCompileProfile {
-            service_name,
-            model_id: request.payload.model_id,
-            weight_version: request.payload.weight_version,
-            bundle_root: request.payload.bundle_root,
-            compile_profile: request.payload.compile_profile,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/compile",
-        move |app, _baseline| {
-            authoritative_uploaded_model_status_response(
-                app,
-                &service_label,
-                &model_id,
-                &weight_version,
-            )
-            .map(|status| UploadedModelMutationResponse {
-                action: UploadedModelAction::Compile,
-                status,
-                signed_by,
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_uploaded_model_allow(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedUploadedModelAllowRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) =
-        crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/model/allow").await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_uploaded_model_allow_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let service_name: Name = match request.payload.service_name.parse() {
-        Ok(service_name) => service_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid service_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    let signed_by = request.provenance.signer.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AllowSoracloudUploadedModel {
-            apartment_name,
-            service_name,
-            model_name: request.payload.model_name,
-            model_id: request.payload.model_id,
-            artifact_id: request.payload.artifact_id,
-            weight_version: request.payload.weight_version,
-            bundle_root: request.payload.bundle_root,
-            compile_profile_hash: request.payload.compile_profile_hash,
-            privacy_mode: request.payload.privacy_mode,
-            require_model_inference: request.payload.require_model_inference,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/allow",
-        move |app, _baseline| {
-            let state_view = app.state.view();
-            let world = state_view.world();
-            let record = world
-                .soracloud_agent_apartments()
-                .get(&apartment_label)
-                .cloned()
-                .ok_or_else(|| {
-                    SoracloudError::not_found(format!(
-                        "agent apartment `{apartment_label}` not found in authoritative Soracloud state"
-                    ))
-                })?;
-            let binding = record.uploaded_model_binding.ok_or_else(|| {
-                SoracloudError::conflict(format!(
-                    "agent apartment `{apartment_label}` has no uploaded model binding"
-                ))
-            })?;
-            Ok(UploadedModelBindingMutationResponse {
-                action: UploadedModelBindingAction::Allow,
-                apartment_name: apartment_label,
-                binding,
-                signed_by,
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_private_inference_run(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedPrivateInferenceRunRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/run-private",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_private_inference_run_signature(&request) {
-        return err.into_response();
-    }
-    if app.soracloud_runtime.is_none() {
-        return SoracloudError::conflict("private uploaded-model runtime is not available")
-            .into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    match submit_confirm_and_respond::<(), _>(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::StartSoracloudPrivateInference {
-            session: request.payload.session,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model/run-private",
-        |_app, _baseline| {
-            Err(SoracloudError::internal(
-                "private inference start returns a draft response".to_owned(),
-            ))
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => return err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_private_inference_run_finalize(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<PrivateInferenceFinalizeRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/run-private",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-    if app.soracloud_runtime.is_none() {
-        return SoracloudError::conflict("private uploaded-model runtime is not available")
-            .into_response();
-    }
-    let signer = match require_soracloud_request_signer(&headers) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let session_id = match parse_training_job_id(&request.session_id) {
-        Ok(session_id) => session_id,
-        Err(err) => return err.into_response(),
-    };
-    let runtime_execution = match execute_runtime_private_inference(
-        &app,
-        &session_id,
-        SoracloudPrivateInferenceExecutionAction::Start,
-    ) {
-        Ok(execution) => execution,
-        Err(error_message) => {
-            match failed_private_inference_runtime_result(&app, &session_id, &error_message) {
-                Ok(execution) => execution,
-                Err(err) => return err.into_response(),
-            }
-        }
-    };
-    soracloud_draft_response(
-        &signer,
-        vec![InstructionBox::from(
-            isi::soracloud::RecordSoracloudPrivateInferenceCheckpoint {
-                session_id,
-                status: runtime_execution.status,
-                receipt_root: runtime_execution.receipt_root,
-                xor_cost_nanos: runtime_execution.xor_cost_nanos,
-                checkpoint: runtime_execution.checkpoint,
-            },
-        )],
-    )
-}
-
-pub(crate) async fn handle_private_inference_status(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoQuery(query): NoritoQuery<PrivateInferenceStatusQuery>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/run-status",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    match authoritative_private_inference_status_response(&app, &query.session_id) {
-        Ok(response) => JsonBody(response).into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_uploaded_model_encryption_recipient(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/upload/encryption-recipient",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    let Some(runtime) = app.soracloud_runtime.as_ref() else {
-        return SoracloudError::conflict("Soracloud runtime is not available").into_response();
-    };
-    let Some(recipient) = runtime.uploaded_model_encryption_recipient() else {
-        return SoracloudError::conflict(
-            "uploaded model encryption recipient is not available on this Soracloud node",
-        )
-        .into_response();
-    };
-    JsonBody(UploadedModelEncryptionRecipientResponse {
-        recipient: authoritative_uploaded_model_encryption_recipient(recipient),
-    })
-    .into_response()
-}
-
-pub(crate) async fn handle_uploaded_model_status(
+pub async fn handle_uploaded_model_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -11740,134 +7295,42 @@ pub(crate) async fn handle_uploaded_model_status(
     {
         return err.into_response();
     }
-
-    match authoritative_uploaded_model_status_from_query(&app, &query, false) {
+    match authoritative_uploaded_model_status_from_query(&app, &query) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
 
-pub(crate) async fn handle_private_compile_status(
+pub async fn handle_hf_shared_lease_join(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoQuery(query): NoritoQuery<UploadedModelStatusQuery>,
+    NoritoJson(request): NoritoJson<SignedHfSharedLeaseJoinRequest>,
 ) -> Response {
     let remote_ip = remote.ip();
     if let Err(err) = crate::check_access(
         &app,
         &headers,
         Some(remote_ip),
-        "v1/soracloud/model/compile/status",
+        "v1/soracloud/hf/lease/join",
     )
     .await
     {
         return err.into_response();
     }
-
-    match authoritative_uploaded_model_status_from_query(&app, &query, true) {
-        Ok(response) => JsonBody(response).into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_private_inference_checkpoint(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedPrivateInferenceOutputReleaseRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model/decrypt-output",
-    )
-    .await
-    {
+    if let Err(err) = verify_hf_shared_lease_join_signature(&request) {
         return err.into_response();
     }
-
-    if let Err(err) = verify_private_inference_output_release_signature(&request) {
-        return err.into_response();
-    }
-    if app.soracloud_runtime.is_none() {
-        return SoracloudError::conflict("private uploaded-model runtime is not available")
-            .into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let session_id = request.payload.session_id.clone();
-    let runtime_execution = match execute_runtime_private_inference(
-        &app,
-        &session_id,
-        SoracloudPrivateInferenceExecutionAction::Release {
-            decrypt_request_id: request.payload.decrypt_request_id.clone(),
-        },
-    ) {
-        Ok(execution) => execution,
-        Err(error_message) => {
-            return SoracloudError::conflict(error_message).into_response();
-        }
-    };
-    soracloud_draft_response(
-        &signer,
-        vec![InstructionBox::from(
-            isi::soracloud::RecordSoracloudPrivateInferenceCheckpoint {
-                session_id,
-                status: runtime_execution.status,
-                receipt_root: runtime_execution.receipt_root,
-                xor_cost_nanos: runtime_execution.xor_cost_nanos,
-                checkpoint: runtime_execution.checkpoint,
-            },
-        )],
-    )
-}
-
-pub(crate) async fn handle_hf_deploy(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedHfDeployRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) =
-        crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/hf/deploy").await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_hf_deploy_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let authority = signer.authority.clone();
     let repo_id = match parse_hf_repo_id(&request.payload.repo_id) {
         Ok(repo_id) => repo_id,
         Err(err) => return err.into_response(),
     };
-    let resolved_revision = match parse_hf_resolved_revision(request.payload.revision.as_deref()) {
+    let resolved_revision = match parse_hf_revision(&request.payload.revision) {
         Ok(resolved_revision) => resolved_revision,
-        Err(err) => return err.into_response(),
-    };
-    let model_name = match parse_hf_model_name(&request.payload.model_name) {
-        Ok(model_name) => model_name,
         Err(err) => return err.into_response(),
     };
     let service_name = match parse_service_name(&request.payload.service_name) {
@@ -11878,129 +7341,51 @@ pub(crate) async fn handle_hf_deploy(
         .payload
         .apartment_name
         .as_deref()
-        .map(|value| value.trim().parse::<Name>())
+        .map(|value| parse_agent_apartment_identifier("apartment_name", value))
         .transpose()
     {
         Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let apartment_label = apartment_name.as_ref().map(ToString::to_string);
     let storage_class = request.payload.storage_class;
     let lease_term_ms = request.payload.lease_term_ms;
     let lease_asset_definition_id = request.payload.lease_asset_definition_id.clone();
-    let base_fee_nanos = request.payload.base_fee_nanos;
-    let source_id = match hf_source_id(&repo_id, &resolved_revision) {
-        Ok(source_id) => source_id,
-        Err(err) => return err.into_response(),
-    };
-    let resource_profile =
-        match derive_hf_resource_profile(&app.soracloud_hf_config, &repo_id, &resolved_revision)
-            .await
-        {
-            Ok(resource_profile) => resource_profile,
-            Err(err) => return err.into_response(),
-        };
-    let generated_bundle = build_soracloud_hf_generated_service_bundle(
-        service_name.clone(),
-        &source_id.to_string(),
-        &repo_id,
-        &resolved_revision,
-        &model_name,
-    );
-    let generated_apartment_manifest = apartment_name
-        .clone()
-        .map(|name| build_soracloud_hf_generated_agent_manifest(name, &generated_bundle));
-    let mut instructions = Vec::new();
-    match ensure_hf_generated_service_instruction(
-        &app,
-        &signer,
-        &generated_bundle,
-        &source_id,
-        &repo_id,
-        &resolved_revision,
-        &model_name,
-        request.generated_service_provenance.as_ref(),
-    ) {
-        Ok(Some(instruction)) => instructions.push(instruction),
-        Ok(None) => {}
-        Err(err) => return err.into_response(),
-    }
-    if let Some(manifest) = generated_apartment_manifest.as_ref() {
-        match ensure_hf_generated_agent_instruction(
-            &app,
-            &signer,
-            manifest,
-            request.generated_apartment_provenance.as_ref(),
-        ) {
-            Ok(Some(instruction)) => instructions.push(instruction),
-            Ok(None) => {}
-            Err(err) => return err.into_response(),
-        }
-    }
-    instructions.push(InstructionBox::from(
-        isi::soracloud::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.clone(),
-            resolved_revision: resolved_revision.clone(),
-            model_name,
-            service_name,
-            apartment_name,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id,
-            base_fee_nanos,
-            resource_profile: Some(resource_profile),
-            provenance: request.provenance,
-        },
-    ));
-
-    match submit_confirm_and_respond_instructions(
-        &app,
-        signer,
-        instructions,
-        "/v1/soracloud/hf/deploy",
-        move |app, baseline| {
-            authoritative_hf_shared_lease_mutation_response(
-                app,
-                baseline,
-                &repo_id,
-                &resolved_revision,
-                storage_class,
-                lease_term_ms,
-                &authority,
-                Some(service_label.as_str()),
-                apartment_label.as_deref(),
-            )
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
+    let base_fee = request.payload.base_fee.clone();
+    let instruction = InstructionBox::from(isi::soracloud::JoinSoracloudHfSharedLease {
+        repo_id: repo_id.clone(),
+        resolved_revision: resolved_revision.clone(),
+        service_name,
+        apartment_name,
+        storage_class,
+        lease_term_ms,
+        lease_asset_definition_id,
+        base_fee,
+        provenance: request.provenance,
+    });
+    soracloud_draft_response(&signer, vec![instruction])
 }
-
-pub(crate) async fn handle_hf_status(
+pub async fn handle_hf_shared_lease_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     NoritoQuery(query): NoritoQuery<HfSharedLeaseStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
-    if let Err(err) =
-        crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/hf/status").await
+    if let Err(err) = crate::check_access(
+        &app,
+        &headers,
+        Some(remote_ip),
+        "v1/soracloud/hf/lease/status",
+    )
+    .await
     {
         return err.into_response();
     }
-
     let repo_id = match parse_hf_repo_id(&query.repo_id) {
         Ok(repo_id) => repo_id,
         Err(err) => return err.into_response(),
     };
-    let resolved_revision = match parse_hf_resolved_revision(query.revision.as_deref()) {
+    let resolved_revision = match parse_hf_revision(&query.revision) {
         Ok(resolved_revision) => resolved_revision,
         Err(err) => return err.into_response(),
     };
@@ -12011,13 +7396,12 @@ pub(crate) async fn handle_hf_status(
     let account_id = match parse_optional_account_id(
         app.state.as_ref(),
         &app.telemetry,
-        "/v1/soracloud/hf/status#account_id",
+        "/v1/soracloud/hf/lease/status#account_id",
         query.account_id.as_deref(),
     ) {
         Ok(account_id) => account_id,
         Err(err) => return err.into_response(),
     };
-
     match authoritative_hf_shared_lease_status_response(
         &app,
         &repo_id,
@@ -12030,8 +7414,7 @@ pub(crate) async fn handle_hf_status(
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_hf_lease_leave(
+pub async fn handle_hf_lease_leave(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12048,25 +7431,18 @@ pub(crate) async fn handle_hf_lease_leave(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_hf_lease_leave_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let authority = signer.authority.clone();
     let repo_id = match parse_hf_repo_id(&request.payload.repo_id) {
         Ok(repo_id) => repo_id,
         Err(err) => return err.into_response(),
     };
-    let resolved_revision = match parse_hf_resolved_revision(request.payload.revision.as_deref()) {
+    let resolved_revision = match parse_hf_revision(&request.payload.revision) {
         Ok(resolved_revision) => resolved_revision,
         Err(err) => return err.into_response(),
     };
@@ -12078,55 +7454,30 @@ pub(crate) async fn handle_hf_lease_leave(
         .payload
         .apartment_name
         .as_deref()
-        .map(|value| value.trim().parse::<Name>())
+        .map(|value| parse_agent_apartment_identifier("apartment_name", value))
         .transpose()
     {
         Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.as_ref().map(ToString::to_string);
-    let apartment_label = apartment_name.as_ref().map(ToString::to_string);
     let storage_class = request.payload.storage_class;
     let lease_term_ms = request.payload.lease_term_ms;
-
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::LeaveSoracloudHfSharedLease {
-            repo_id: repo_id.clone(),
-            resolved_revision: resolved_revision.clone(),
-            storage_class,
-            lease_term_ms,
-            service_name,
-            apartment_name,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/hf/lease/leave",
-        move |app, baseline| {
-            authoritative_hf_shared_lease_mutation_response(
-                app,
-                baseline,
-                &repo_id,
-                &resolved_revision,
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::LeaveSoracloudHfSharedLease {
+                repo_id: repo_id.clone(),
+                resolved_revision: resolved_revision.clone(),
                 storage_class,
                 lease_term_ms,
-                &authority,
-                service_label.as_deref(),
-                apartment_label.as_deref(),
-            )
-        },
+                service_name,
+                apartment_name,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_hf_lease_renew(
+pub async fn handle_hf_lease_renew(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12143,30 +7494,19 @@ pub(crate) async fn handle_hf_lease_renew(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_hf_lease_renew_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let authority = signer.authority.clone();
     let repo_id = match parse_hf_repo_id(&request.payload.repo_id) {
         Ok(repo_id) => repo_id,
         Err(err) => return err.into_response(),
     };
-    let resolved_revision = match parse_hf_resolved_revision(request.payload.revision.as_deref()) {
+    let resolved_revision = match parse_hf_revision(&request.payload.revision) {
         Ok(resolved_revision) => resolved_revision,
-        Err(err) => return err.into_response(),
-    };
-    let model_name = match parse_hf_model_name(&request.payload.model_name) {
-        Ok(model_name) => model_name,
         Err(err) => return err.into_response(),
     };
     let service_name = match parse_service_name(&request.payload.service_name) {
@@ -12177,316 +7517,30 @@ pub(crate) async fn handle_hf_lease_renew(
         .payload
         .apartment_name
         .as_deref()
-        .map(|value| value.trim().parse::<Name>())
+        .map(|value| parse_agent_apartment_identifier("apartment_name", value))
         .transpose()
     {
         Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
-    let service_label = service_name.to_string();
-    let apartment_label = apartment_name.as_ref().map(ToString::to_string);
     let storage_class = request.payload.storage_class;
     let lease_term_ms = request.payload.lease_term_ms;
     let lease_asset_definition_id = request.payload.lease_asset_definition_id.clone();
-    let base_fee_nanos = request.payload.base_fee_nanos;
-    let source_id = match hf_source_id(&repo_id, &resolved_revision) {
-        Ok(source_id) => source_id,
-        Err(err) => return err.into_response(),
-    };
-    let resource_profile =
-        match derive_hf_resource_profile(&app.soracloud_hf_config, &repo_id, &resolved_revision)
-            .await
-        {
-            Ok(resource_profile) => resource_profile,
-            Err(err) => return err.into_response(),
-        };
-    let generated_bundle = build_soracloud_hf_generated_service_bundle(
-        service_name.clone(),
-        &source_id.to_string(),
-        &repo_id,
-        &resolved_revision,
-        &model_name,
-    );
-    let generated_apartment_manifest = apartment_name
-        .clone()
-        .map(|name| build_soracloud_hf_generated_agent_manifest(name, &generated_bundle));
-    let mut instructions = Vec::new();
-    match ensure_hf_generated_service_instruction(
-        &app,
-        &signer,
-        &generated_bundle,
-        &source_id,
-        &repo_id,
-        &resolved_revision,
-        &model_name,
-        request.generated_service_provenance.as_ref(),
-    ) {
-        Ok(Some(instruction)) => instructions.push(instruction),
-        Ok(None) => {}
-        Err(err) => return err.into_response(),
-    }
-    if let Some(manifest) = generated_apartment_manifest.as_ref() {
-        match ensure_hf_generated_agent_instruction(
-            &app,
-            &signer,
-            manifest,
-            request.generated_apartment_provenance.as_ref(),
-        ) {
-            Ok(Some(instruction)) => instructions.push(instruction),
-            Ok(None) => {}
-            Err(err) => return err.into_response(),
-        }
-    }
-    instructions.push(InstructionBox::from(
-        isi::soracloud::RenewSoracloudHfSharedLease {
-            repo_id: repo_id.clone(),
-            resolved_revision: resolved_revision.clone(),
-            model_name,
-            service_name,
-            apartment_name,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id,
-            base_fee_nanos,
-            resource_profile: Some(resource_profile),
-            provenance: request.provenance,
-        },
-    ));
-
-    match submit_confirm_and_respond_instructions(
-        &app,
-        signer,
-        instructions,
-        "/v1/soracloud/hf/lease/renew",
-        move |app, baseline| {
-            authoritative_hf_shared_lease_mutation_response(
-                app,
-                baseline,
-                &repo_id,
-                &resolved_revision,
-                storage_class,
-                lease_term_ms,
-                &authority,
-                Some(service_label.as_str()),
-                apartment_label.as_deref(),
-            )
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
+    let base_fee = request.payload.base_fee.clone();
+    let instruction = InstructionBox::from(isi::soracloud::RenewSoracloudHfSharedLease {
+        repo_id: repo_id.clone(),
+        resolved_revision: resolved_revision.clone(),
+        service_name,
+        apartment_name,
+        storage_class,
+        lease_term_ms,
+        lease_asset_definition_id,
+        base_fee,
+        provenance: request.provenance,
+    });
+    soracloud_draft_response(&signer, vec![instruction])
 }
-
-pub(crate) async fn handle_model_host_status(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoQuery(query): NoritoQuery<ModelHostStatusQuery>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model-host/status",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    let validator_account_id = match parse_optional_account_id(
-        app.state.as_ref(),
-        &app.telemetry,
-        "/v1/soracloud/model-host/status#account_id",
-        query.account_id.as_deref(),
-    ) {
-        Ok(account_id) => account_id,
-        Err(err) => return err.into_response(),
-    };
-    JsonBody(authoritative_model_host_status_response(
-        &app,
-        validator_account_id.as_ref(),
-    ))
-    .into_response()
-}
-
-pub(crate) async fn handle_model_host_advertise(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedModelHostAdvertiseRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model-host/advertise",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_model_host_advertise_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let validator_account_id = request.payload.capability.validator_account_id.clone();
-    let signed_by = signer.authority.to_string();
-
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AdvertiseSoracloudModelHost {
-            capability: request.payload.capability,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model-host/advertise",
-        move |app, _baseline| {
-            Ok(ModelHostMutationResponse {
-                action: ModelHostMutationAction::Advertise,
-                status: authoritative_model_host_status_response(app, Some(&validator_account_id)),
-                signed_by: signed_by.clone(),
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_model_host_heartbeat(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedModelHostHeartbeatRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model-host/heartbeat",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_model_host_heartbeat_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let validator_account_id = request.payload.validator_account_id.clone();
-    let heartbeat_expires_at_ms = request.payload.heartbeat_expires_at_ms;
-    let signed_by = signer.authority.to_string();
-
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::HeartbeatSoracloudModelHost {
-            validator_account_id: validator_account_id.clone(),
-            heartbeat_expires_at_ms,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model-host/heartbeat",
-        move |app, _baseline| {
-            Ok(ModelHostMutationResponse {
-                action: ModelHostMutationAction::Heartbeat,
-                status: authoritative_model_host_status_response(app, Some(&validator_account_id)),
-                signed_by: signed_by.clone(),
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_model_host_withdraw(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedModelHostWithdrawRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/model-host/withdraw",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_model_host_withdraw_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let validator_account_id = request.payload.validator_account_id.clone();
-    let signed_by = signer.authority.to_string();
-
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::WithdrawSoracloudModelHost {
-            validator_account_id: validator_account_id.clone(),
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/model-host/withdraw",
-        move |app, _baseline| {
-            Ok(ModelHostMutationResponse {
-                action: ModelHostMutationAction::Withdraw,
-                status: authoritative_model_host_status_response(app, Some(&validator_account_id)),
-                signed_by: signed_by.clone(),
-            })
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_agent_deploy(
+pub async fn handle_agent_deploy(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12498,46 +7552,27 @@ pub(crate) async fn handle_agent_deploy(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_deploy_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let autonomy_budget_units = request
-        .payload
-        .autonomy_budget_units
-        .unwrap_or(AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS);
-    let apartment_name = request.payload.manifest.apartment_name.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::DeploySoracloudAgentApartment {
-            manifest: request.payload.manifest,
-            lease_ticks: request.payload.lease_ticks,
-            autonomy_budget_units,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/deploy",
-        move |app, baseline| {
-            authoritative_agent_deploy_mutation_response(app, baseline, &apartment_name)
-        },
+    let autonomy_budget_units = request.payload.autonomy_budget_units;
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::DeploySoracloudAgentApartment {
+                manifest: request.payload.manifest,
+                lease_blocks: request.payload.lease_blocks,
+                autonomy_budget_units,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_lease_renew(
+pub async fn handle_agent_lease_renew(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12554,48 +7589,30 @@ pub(crate) async fn handle_agent_lease_renew(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_lease_renew_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RenewSoracloudAgentLease {
-            apartment_name,
-            lease_ticks: request.payload.lease_ticks,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/lease/renew",
-        move |app, baseline| {
-            authoritative_agent_lease_renew_mutation_response(app, baseline, &apartment_label)
-        },
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RenewSoracloudAgentLease {
+                apartment_name,
+                lease_blocks: request.payload.lease_blocks,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_restart(
+pub async fn handle_agent_restart(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12612,48 +7629,30 @@ pub(crate) async fn handle_agent_restart(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_restart_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RestartSoracloudAgentApartment {
-            apartment_name,
-            reason: request.payload.reason,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/restart",
-        move |app, baseline| {
-            authoritative_agent_restart_mutation_response(app, baseline, &apartment_label)
-        },
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RestartSoracloudAgentApartment {
+                apartment_name,
+                reason: request.payload.reason,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_status(
+pub async fn handle_agent_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12665,14 +7664,12 @@ pub(crate) async fn handle_agent_status(
     {
         return err.into_response();
     }
-
     match authoritative_agent_status_response(&app, query.apartment_name.as_deref()) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_agent_wallet_spend(
+pub async fn handle_agent_wallet_spend(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12689,57 +7686,41 @@ pub(crate) async fn handle_agent_wallet_spend(
     {
         return err.into_response();
     }
-
+    if let Err(err) = validate_agent_wallet_request_id(&request.payload.request_id) {
+        return err.into_response();
+    }
+    if let Err(err) = validate_agent_wallet_asset_definition(&request.payload.asset_definition) {
+        return err.into_response();
+    }
     if let Err(err) = verify_agent_wallet_spend_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    let asset_definition = request.payload.asset_definition.clone();
-    let amount_nanos = request.payload.amount_nanos;
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RequestSoracloudAgentWalletSpend {
-            apartment_name,
-            asset_definition: request.payload.asset_definition,
-            amount_nanos: request.payload.amount_nanos,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/wallet/spend",
-        move |app, baseline| {
-            authoritative_agent_wallet_request_mutation_response(
-                app,
-                baseline,
-                &apartment_label,
-                &asset_definition,
-                amount_nanos,
-            )
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    if request.payload.amount.is_zero() {
+        return SoracloudError::bad_request("amount must be greater than zero").into_response();
     }
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RequestSoracloudAgentWalletSpend {
+                apartment_name,
+                request_id: request.payload.request_id,
+                asset_definition: request.payload.asset_definition,
+                amount: request.payload.amount,
+                provenance: request.provenance,
+            },
+        )],
+    )
 }
-
-pub(crate) async fn handle_agent_wallet_approve(
+pub async fn handle_agent_wallet_approve(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12756,54 +7737,33 @@ pub(crate) async fn handle_agent_wallet_approve(
     {
         return err.into_response();
     }
-
+    if let Err(err) = validate_agent_wallet_request_id(&request.payload.request_id) {
+        return err.into_response();
+    }
     if let Err(err) = verify_agent_wallet_approve_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    let request_id = request.payload.request_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::ApproveSoracloudAgentWalletSpend {
-            apartment_name,
-            request_id: request.payload.request_id,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/wallet/approve",
-        move |app, baseline| {
-            authoritative_agent_wallet_approve_mutation_response(
-                app,
-                baseline,
-                &apartment_label,
-                &request_id,
-            )
-        },
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::ApproveSoracloudAgentWalletSpend {
+                apartment_name,
+                request_id: request.payload.request_id,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_policy_revoke(
+pub async fn handle_agent_policy_revoke(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12820,55 +7780,31 @@ pub(crate) async fn handle_agent_policy_revoke(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_policy_revoke_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    let capability = request.payload.capability.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RevokeSoracloudAgentPolicy {
-            apartment_name,
-            capability: request.payload.capability,
-            reason: request.payload.reason,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/policy/revoke",
-        move |app, baseline| {
-            authoritative_agent_policy_revoke_mutation_response(
-                app,
-                baseline,
-                &apartment_label,
-                &capability,
-            )
-        },
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::RevokeSoracloudAgentPolicy {
+                apartment_name,
+                capability: request.payload.capability,
+                reason: request.payload.reason,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_message_send(
+pub async fn handle_agent_message_send(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12885,67 +7821,37 @@ pub(crate) async fn handle_agent_message_send(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_message_send_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let from_apartment: Name = match request.payload.from_apartment.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid from_apartment: {err}"))
-                .into_response();
-        }
-    };
-    let to_apartment: Name = match request.payload.to_apartment.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid to_apartment: {err}"))
-                .into_response();
-        }
-    };
-    let from_apartment_label = from_apartment.to_string();
-    let to_apartment_label = to_apartment.to_string();
-    let channel = request.payload.channel.clone();
-    let payload = request.payload.payload.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::EnqueueSoracloudAgentMessage {
-            from_apartment,
-            to_apartment,
-            channel: request.payload.channel,
-            payload: request.payload.payload,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/message/send",
-        move |app, baseline| {
-            authoritative_agent_message_send_mutation_response(
-                app,
-                baseline,
-                &from_apartment_label,
-                &to_apartment_label,
-                &channel,
-                &payload,
-            )
-        },
+    let from_apartment =
+        match parse_agent_apartment_identifier("from_apartment", &request.payload.from_apartment) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    let to_apartment =
+        match parse_agent_apartment_identifier("to_apartment", &request.payload.to_apartment) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::EnqueueSoracloudAgentMessage {
+                from_apartment,
+                to_apartment,
+                channel: request.payload.channel,
+                payload: request.payload.payload,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_message_ack(
+pub async fn handle_agent_message_ack(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -12962,54 +7868,30 @@ pub(crate) async fn handle_agent_message_ack(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_message_ack_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    let message_id = request.payload.message_id.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AcknowledgeSoracloudAgentMessage {
-            apartment_name,
-            message_id: request.payload.message_id,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/message/ack",
-        move |app, baseline| {
-            authoritative_agent_message_ack_mutation_response(
-                app,
-                baseline,
-                &apartment_label,
-                &message_id,
-            )
-        },
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
+            Err(err) => return err.into_response(),
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::AcknowledgeSoracloudAgentMessage {
+                apartment_name,
+                message_id: request.payload.message_id,
+                provenance: request.provenance,
+            },
+        )],
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
 }
-
-pub(crate) async fn handle_agent_mailbox_status(
+pub async fn handle_agent_mailbox_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -13026,14 +7908,12 @@ pub(crate) async fn handle_agent_mailbox_status(
     {
         return err.into_response();
     }
-
     match authoritative_agent_mailbox_status_response(&app, &query.apartment_name) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_agent_autonomy_allow(
+pub async fn handle_agent_autonomy_allow(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -13050,596 +7930,31 @@ pub(crate) async fn handle_agent_autonomy_allow(
     {
         return err.into_response();
     }
-
     if let Err(err) = verify_agent_artifact_allow_signature(&request) {
         return err.into_response();
     }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
+    let signer = match require_soracloud_mutation_signer(&headers, &request.provenance) {
         Ok(signer) => signer,
         Err(err) => return err.into_response(),
     };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let apartment_label = apartment_name.to_string();
-    let artifact_hash = request.payload.artifact_hash.clone();
-    let provenance_hash = request.payload.provenance_hash.clone();
-    match submit_confirm_and_respond(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::AllowSoracloudAgentAutonomyArtifact {
-            apartment_name,
-            artifact_hash: request.payload.artifact_hash,
-            provenance_hash: request.payload.provenance_hash,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/autonomy/allow",
-        move |app, baseline| {
-            authoritative_agent_artifact_allow_mutation_response(
-                app,
-                baseline,
-                &apartment_label,
-                &artifact_hash,
-                provenance_hash.as_deref(),
-            )
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-fn execute_runtime_agent_autonomy_run(
-    app: &SharedAppState,
-    response: &AgentAutonomyMutationResponse,
-) -> Result<Option<AgentRuntimeExecutionSummary>, String> {
-    let Some(runtime) = app.soracloud_runtime.as_ref() else {
-        return Ok(None);
-    };
-    let Some(run_id) = response.run_id.as_deref() else {
-        return Ok(None);
-    };
-
-    let state_view = app.state.view();
-    let record = state_view
-        .world()
-        .soracloud_agent_apartments()
-        .get(response.apartment_name.as_str())
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "apartment `{}` was committed without a readable authoritative record",
-                response.apartment_name
-            )
-        })?;
-    if !record
-        .manifest
-        .tool_capabilities
-        .iter()
-        .any(|capability| capability.tool == "soracloud.hf.infer")
-    {
-        return Ok(None);
-    }
-    let approved_run = record
-        .autonomy_run_history
-        .iter()
-        .find(|run| run.run_id == run_id)
-        .ok_or_else(|| {
-            format!(
-                "apartment `{}` does not contain approved run `{run_id}` after commit",
-                response.apartment_name
-            )
-        })?;
-    let observed_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
-    let observed_block_hash = state_view.latest_block_hash().map(Hash::from);
-    drop(state_view);
-
-    let request = SoracloudApartmentExecutionRequest {
-        observed_height,
-        observed_block_hash,
-        apartment_name: response.apartment_name.clone(),
-        process_generation: record.process_generation,
-        operation: format!("autonomy-run:{run_id}"),
-        request_commitment: approved_run.request_commitment,
-    };
-    runtime.execute_apartment(request).map_err(|error| {
-        format!(
-            "runtime execution for apartment `{}` run `{run_id}` failed: {}",
-            response.apartment_name, error.message
-        )
-    })?;
-    read_agent_runtime_execution_summary(
-        runtime.state_dir().as_path(),
-        &response.apartment_name,
-        run_id,
-    )
-    .map_err(|error| error.message)
-}
-
-fn private_inference_runtime_request_commitment(
-    session_id: &str,
-    action: &SoracloudPrivateInferenceExecutionAction,
-) -> Hash {
-    let (action_label, decrypt_request_id) = match action {
-        SoracloudPrivateInferenceExecutionAction::Start => ("start", None),
-        SoracloudPrivateInferenceExecutionAction::Release { decrypt_request_id } => {
-            ("release", Some(decrypt_request_id.as_str()))
-        }
-    };
-    Hash::new(
-        norito::to_bytes(&(session_id, action_label, decrypt_request_id))
-            .expect("private inference runtime request commitment encoding should be infallible"),
-    )
-}
-
-fn execute_runtime_private_inference(
-    app: &SharedAppState,
-    session_id: &str,
-    action: SoracloudPrivateInferenceExecutionAction,
-) -> Result<SoracloudPrivateInferenceExecutionResult, String> {
-    let runtime = app
-        .soracloud_runtime
-        .as_ref()
-        .ok_or_else(|| "private uploaded-model runtime is not available".to_owned())?;
-    let state_view = app.state.view();
-    let session = state_view
-        .world()
-        .soracloud_private_inference_sessions()
-        .iter()
-        .find_map(|((_apartment_name, stored_session_id), session)| {
-            (stored_session_id == session_id).then(|| session.clone())
-        })
-        .ok_or_else(|| {
-            format!("private session `{session_id}` was committed without a readable authoritative record")
-        })?;
-    let apartment_name = session.apartment.to_string();
-    let apartment_record = state_view
-        .world()
-        .soracloud_agent_apartments()
-        .get(apartment_name.as_str())
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "private session `{session_id}` apartment `{apartment_name}` is missing from authoritative Soracloud state"
-            )
-        })?;
-    let observed_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
-    let observed_block_hash = state_view.latest_block_hash().map(Hash::from);
-    drop(state_view);
-
-    let request = SoracloudPrivateInferenceExecutionRequest {
-        observed_height,
-        observed_block_hash,
-        apartment_name: apartment_name.clone(),
-        process_generation: apartment_record.process_generation,
-        session_id: session_id.to_owned(),
-        request_commitment: private_inference_runtime_request_commitment(session_id, &action),
-        action,
-    };
-    runtime.execute_private_inference(request).map_err(|error| {
-        format!(
-            "runtime execution for private session `{session_id}` apartment `{apartment_name}` failed: {}",
-            error.message
-        )
-    })
-}
-
-fn failed_private_inference_runtime_result(
-    app: &SharedAppState,
-    session_id: &str,
-    error_message: &str,
-) -> Result<SoracloudPrivateInferenceExecutionResult, SoracloudError> {
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let session = world
-        .soracloud_private_inference_sessions()
-        .iter()
-        .find_map(|((_apartment_name, stored_session_id), session)| {
-            (stored_session_id == session_id).then(|| session.clone())
-        })
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "private session `{session_id}` not found in authoritative Soracloud state"
-            ))
-        })?;
-    let bundle_key = (
-        session.service_name.as_ref().to_owned(),
-        session.model_id.clone(),
-        session.weight_version.clone(),
-    );
-    let bundle = world
-        .soracloud_uploaded_model_bundles()
-        .get(&bundle_key)
-        .cloned()
-        .ok_or_else(|| {
-            SoracloudError::not_found(format!(
-                "uploaded model bundle `{}` version `{}` not found for session `{session_id}`",
-                session.model_id, session.weight_version
-            ))
-        })?;
-    let latest_step = world
-        .soracloud_private_inference_checkpoints()
-        .iter()
-        .filter(|((stored_session_id, _step), _checkpoint)| stored_session_id == session_id)
-        .map(|((_stored_session_id, step), _checkpoint)| *step)
-        .max()
-        .unwrap_or(0);
-    let step = latest_step.saturating_add(1);
-    let compute_units = u64::from(session.token_budget).max(1).min(16);
-    let updated_at_ms = state_view
-        .latest_block()
-        .map(|block| u64::try_from(block.header().creation_time().as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(1)
-        .max(1);
-    let ciphertext_state_root = Hash::new(Encode::encode(&(
-        "soracloud.private.failure.ciphertext.v1",
-        session.session_id.as_str(),
-        session.bundle_root,
-        step,
-        error_message,
-    )));
-    let receipt_hash = Hash::new(Encode::encode(&(
-        "soracloud.private.failure.receipt.v1",
-        session.session_id.as_str(),
-        step,
-        error_message,
-        ciphertext_state_root,
-    )));
-    let xor_cost_nanos = session.xor_cost_nanos.saturating_add(
-        bundle
-            .pricing_policy
-            .runtime_step_xor_nanos
-            .saturating_mul(u128::from(compute_units)),
-    );
-    let receipt_root = Hash::new(Encode::encode(&(
-        "soracloud.private.failure.root.v1",
-        session.session_id.as_str(),
-        step,
-        error_message,
-        xor_cost_nanos,
-        receipt_hash,
-    )));
-    let checkpoint = SoraPrivateInferenceCheckpointV1 {
-        schema_version: iroha_data_model::soracloud::SORA_PRIVATE_INFERENCE_CHECKPOINT_VERSION_V1,
-        session_id: session.session_id.clone(),
-        step,
-        ciphertext_state_root,
-        receipt_hash,
-        decrypt_request_id: format!("{session_id}:failed:{step}"),
-        released_token: None,
-        compute_units,
-        updated_at_ms,
-    };
-    Ok(SoracloudPrivateInferenceExecutionResult {
-        status: SoraPrivateInferenceSessionStatusV1::Failed,
-        receipt_root,
-        xor_cost_nanos,
-        result_commitment: Hash::new(Encode::encode(&(
-            "soracloud.private.failure.result.v1",
-            session.session_id.as_str(),
-            error_message,
-            receipt_root,
-            xor_cost_nanos,
-            checkpoint.clone(),
-        ))),
-        checkpoint,
-    })
-}
-
-fn build_authoritative_agent_runtime_receipt_instruction(
-    app: &SharedAppState,
-    runtime_execution: &AgentRuntimeExecutionSummary,
-) -> Result<Option<InstructionBox>, String> {
-    let Some(runtime_receipt) = runtime_execution.runtime_receipt.as_ref() else {
-        return Ok(None);
-    };
-    {
-        let state_view = app.state.view();
-        if state_view
-            .world()
-            .soracloud_runtime_receipts()
-            .get(&runtime_receipt.receipt_id)
-            .is_some()
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(InstructionBox::from(
-        isi::soracloud::RecordSoracloudRuntimeReceipt {
-            receipt: SoraRuntimeReceiptV1 {
-                schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                receipt_id: runtime_receipt.receipt_id,
-                service_name: runtime_receipt
-                    .service_name
-                    .parse()
-                    .map_err(|error| format!("invalid runtime receipt service name: {error}"))?,
-                service_version: runtime_receipt.service_version.clone(),
-                handler_name: runtime_receipt
-                    .handler_name
-                    .parse()
-                    .map_err(|error| format!("invalid runtime receipt handler name: {error}"))?,
-                handler_class: runtime_receipt.handler_class,
-                request_commitment: runtime_receipt.request_commitment,
-                result_commitment: runtime_receipt.result_commitment,
-                certified_by: runtime_receipt.certified_by,
-                emitted_sequence: runtime_receipt.emitted_sequence,
-                placement_id: runtime_receipt.placement_id,
-                selected_validator_account_id: runtime_receipt
-                    .selected_validator_account_id
-                    .clone(),
-                selected_peer_id: runtime_receipt.selected_peer_id.clone(),
-                mailbox_message_id: None,
-                journal_artifact_hash: runtime_receipt.journal_artifact_hash,
-                checkpoint_artifact_hash: runtime_receipt.checkpoint_artifact_hash,
-            },
-        },
-    )))
-}
-
-fn build_authoritative_agent_autonomy_execution_audit_instruction(
-    app: &SharedAppState,
-    apartment_name: &str,
-    process_generation: u64,
-    runtime_execution: &AgentRuntimeExecutionSummary,
-    runtime_receipt_id: Option<Hash>,
-) -> Result<Option<InstructionBox>, String> {
-    {
-        let state_view = app.state.view();
-        if state_view
-            .world()
-            .soracloud_agent_apartment_audit_events()
-            .iter()
-            .filter_map(|(_sequence, event)| {
-                (event.action == SoraAgentApartmentActionV1::AutonomyRunExecuted
-                    && event.apartment_name.as_ref() == apartment_name
-                    && event.run_id.as_deref() == Some(runtime_execution.run_id.as_str()))
-                .then_some(event)
-            })
-            .max_by_key(|event| event.sequence)
-            .filter(|event| event.result_commitment == Some(runtime_execution.result_commitment))
-            .is_some()
-        {
-            return Ok(None);
-        }
-    }
-
-    Ok(Some(InstructionBox::from(
-        isi::soracloud::RecordSoracloudAgentAutonomyExecution {
-            apartment_name: apartment_name.parse().map_err(|error| {
-                format!("invalid apartment execution audit apartment name: {error}")
-            })?,
-            run_id: runtime_execution.run_id.clone(),
-            process_generation,
-            succeeded: runtime_execution.succeeded,
-            result_commitment: runtime_execution.result_commitment,
-            service_name: runtime_execution
-                .service_name
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| {
-                    format!("invalid apartment execution audit service name: {error}")
-                })?,
-            service_version: runtime_execution.service_version.clone(),
-            handler_name: runtime_execution
-                .handler_name
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| {
-                    format!("invalid apartment execution audit handler name: {error}")
-                })?,
-            runtime_receipt_id: runtime_receipt_id.or_else(|| {
-                runtime_execution
-                    .runtime_receipt
-                    .as_ref()
-                    .map(|receipt| receipt.receipt_id)
-            }),
-            journal_artifact_hash: Some(runtime_execution.journal_artifact_hash),
-            checkpoint_artifact_hash: runtime_execution.checkpoint_artifact_hash,
-            error: runtime_execution.error.clone(),
-        },
-    )))
-}
-
-pub(crate) async fn handle_agent_autonomy_run(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<SignedAgentAutonomyRunRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/agent/autonomy/run",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-
-    if let Err(err) = verify_agent_autonomy_run_signature(&request) {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_mutation_signer(
-        &headers,
-        &request.provenance,
-        request.authority,
-        request.private_key,
-    ) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let apartment_name: Name = match request.payload.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    match submit_confirm_and_respond::<(), _>(
-        &app,
-        signer,
-        InstructionBox::from(isi::soracloud::RunSoracloudAgentAutonomy {
-            apartment_name,
-            artifact_hash: request.payload.artifact_hash,
-            provenance_hash: request.payload.provenance_hash,
-            budget_units: request.payload.budget_units,
-            run_label: request.payload.run_label,
-            workflow_input_json: request.payload.workflow_input_json,
-            provenance: request.provenance,
-        }),
-        "/v1/soracloud/agent/autonomy/run",
-        |_app, _baseline| {
-            Err(SoracloudError::internal(
-                "agent autonomy approval returns a draft response".to_owned(),
-            ))
-        },
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(err) => return err.into_response(),
-    }
-}
-
-pub(crate) async fn handle_agent_autonomy_run_finalize(
-    State(app): State<SharedAppState>,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    NoritoJson(request): NoritoJson<AgentAutonomyFinalizeRequest>,
-) -> Response {
-    let remote_ip = remote.ip();
-    if let Err(err) = crate::check_access(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/soracloud/agent/autonomy/run",
-    )
-    .await
-    {
-        return err.into_response();
-    }
-    let signer = match require_soracloud_request_signer(&headers) {
-        Ok(signer) => signer,
-        Err(err) => return err.into_response(),
-    };
-    let apartment_name: Name = match request.apartment_name.parse() {
-        Ok(apartment_name) => apartment_name,
-        Err(err) => {
-            return SoracloudError::bad_request(format!("invalid apartment_name: {err}"))
-                .into_response();
-        }
-    };
-    let run_id = request.run_id.trim();
-    if run_id.is_empty() {
-        return SoracloudError::bad_request("run_id must not be empty").into_response();
-    }
-
-    let response = {
-        let state_view = app.state.view();
-        let world = state_view.world();
-        let record = match world
-            .soracloud_agent_apartments()
-            .get(apartment_name.as_ref())
-            .cloned()
-        {
-            Some(record) => record,
-            None => {
-                return SoracloudError::not_found(format!(
-                    "apartment `{apartment_name}` not found in authoritative Soracloud state"
-                ))
-                .into_response();
-            }
-        };
-        let run = match record
-            .autonomy_run_history
-            .iter()
-            .find(|run| run.run_id == run_id)
-            .cloned()
-        {
-            Some(run) => run,
-            None => {
-                return SoracloudError::not_found(format!(
-                    "approved autonomy run `{run_id}` not found for apartment `{apartment_name}`"
-                ))
-                .into_response();
-            }
-        };
-        let event = match world
-            .soracloud_agent_apartment_audit_events()
-            .get(&run.approved_sequence)
-            .cloned()
-            .filter(|event| {
-                event.action == SoraAgentApartmentActionV1::AutonomyRunApproved
-                    && event.apartment_name == apartment_name
-                    && event.run_id.as_deref() == Some(run_id)
-            }) {
-            Some(event) => event,
-            None => {
-                return SoracloudError::conflict(format!(
-                    "autonomy approval audit event for apartment `{apartment_name}` run `{run_id}` is missing from authoritative state"
-                ))
-                .into_response();
-            }
-        };
-        if event.signer != signer.request_signer {
-            return SoracloudError::unauthorized(
-                "agent autonomy finalize signer must match the original run approval signer",
-            )
-            .into_response();
-        }
-        match authoritative_agent_autonomy_mutation_response(&app, &record, &event) {
-            Ok(response) => response,
+    let apartment_name =
+        match parse_agent_apartment_identifier("apartment_name", &request.payload.apartment_name) {
+            Ok(apartment_name) => apartment_name,
             Err(err) => return err.into_response(),
-        }
-    };
-
-    let runtime_execution = match execute_runtime_agent_autonomy_run(&app, &response) {
-        Ok(runtime_execution) => runtime_execution,
-        Err(error) => return SoracloudError::conflict(error).into_response(),
-    };
-    let Some(runtime_execution) = runtime_execution else {
-        return soracloud_draft_response(&signer, Vec::new());
-    };
-    let runtime_receipt_id = runtime_execution
-        .runtime_receipt
-        .as_ref()
-        .map(|receipt| receipt.receipt_id);
-    let mut instructions = Vec::new();
-    match build_authoritative_agent_runtime_receipt_instruction(&app, &runtime_execution) {
-        Ok(Some(instruction)) => instructions.push(instruction),
-        Ok(None) => {}
-        Err(error) => return SoracloudError::conflict(error).into_response(),
-    }
-    match build_authoritative_agent_autonomy_execution_audit_instruction(
-        &app,
-        response.apartment_name.as_str(),
-        response.process_generation,
-        &runtime_execution,
-        runtime_receipt_id,
-    ) {
-        Ok(Some(instruction)) => instructions.push(instruction),
-        Ok(None) => {}
-        Err(error) => return SoracloudError::conflict(error).into_response(),
-    }
-    soracloud_draft_response(&signer, instructions)
+        };
+    soracloud_draft_response(
+        &signer,
+        vec![InstructionBox::from(
+            isi::soracloud::AllowSoracloudAgentAutonomyArtifact {
+                apartment_name,
+                artifact_hash: request.payload.artifact_hash,
+                provenance_hash: request.payload.provenance_hash,
+                provenance: request.provenance,
+            },
+        )],
+    )
 }
-
-pub(crate) async fn handle_agent_autonomy_status(
+pub async fn handle_agent_autonomy_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -13656,14 +7971,12 @@ pub(crate) async fn handle_agent_autonomy_status(
     {
         return err.into_response();
     }
-
     match authoritative_agent_autonomy_status_response(&app, &query.apartment_name) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
     }
 }
-
-pub(crate) async fn handle_health_compliance_report(
+pub async fn handle_health_compliance_report(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -13680,12 +7993,16 @@ pub(crate) async fn handle_health_compliance_report(
     {
         return err.into_response();
     }
-
-    let limit = query
-        .limit
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(DEFAULT_HEALTH_COMPLIANCE_LIMIT)
-        .max(1);
+    let limit = match query.limit {
+        Some(value) => match usize::try_from(value) {
+            Ok(value) => value,
+            Err(_) => {
+                return SoracloudError::bad_request("limit exceeds the V1 platform query range")
+                    .into_response();
+            }
+        },
+        None => DEFAULT_HEALTH_COMPLIANCE_LIMIT,
+    };
     match authoritative_health_compliance_report(
         &app,
         query.service_name.as_deref(),
@@ -13696,42 +8013,24 @@ pub(crate) async fn handle_health_compliance_report(
         Err(err) => err.into_response(),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::{
-        fs,
-        num::{NonZeroU16, NonZeroU32, NonZeroU64},
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
-
-    use iroha_core::soracloud_runtime::{
-        SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_VERSION_V1,
-        SoracloudApartmentAutonomyExecutionSummaryV1, SoracloudApartmentExecutionRequest,
-        SoracloudApartmentExecutionResult, SoracloudLocalReadRequest, SoracloudLocalReadResponse,
-        SoracloudOrderedMailboxExecutionRequest, SoracloudOrderedMailboxExecutionResult,
-        SoracloudRuntime, SoracloudRuntimeExecutionError, SoracloudRuntimeExecutionErrorKind,
-        SoracloudRuntimeReadHandle, SoracloudRuntimeSnapshot,
-    };
-    use iroha_crypto::{KeyPair, Signature};
+    const TEST_HF_COMMIT_OID: &str = "0123456789abcdef0123456789abcdef01234567";
+    use crate::tests_runtime_handlers::mk_app_state_for_tests_with_world;
+    use iroha_crypto::{Algorithm, KeyPair, Signature};
     use iroha_data_model::{
         Encode,
         account::{Account, AccountId},
         asset::AssetDefinitionId,
-        domain::{Domain, DomainId},
+        domain::Domain,
         isi::Grant,
-        metadata::Metadata,
-        name::Name,
         permission::Permission,
         prelude::Register,
         sns::{NameControllerV1, NameRecordV1},
         soracloud::{
-            AgentApartmentManifestV1, CiphertextQueryMetadataLevelV1, CiphertextQuerySpecV1,
-            DecryptionAuthorityPolicyV1, DecryptionRequestV1, FheExecutionPolicyV1, FheJobSpecV1,
-            FheParamSetV1, SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
+            AgentApartmentManifestV1, CiphertextQuerySpecV1, DecryptionAuthorityPolicyV1,
+            DecryptionRequestV1, FheJobSpecV1, SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
             SORA_DEPLOYMENT_BUNDLE_VERSION_V1, SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
             SORA_HF_SHARED_LEASE_MEMBER_VERSION_V1, SORA_HF_SHARED_LEASE_POOL_VERSION_V1,
             SORA_HF_SOURCE_RECORD_VERSION_V1, SecretEnvelopeEncryptionV1, SecretEnvelopeV1,
@@ -13739,90 +8038,269 @@ mod tests {
             SoraAgentAutonomyRunRecordV1, SoraAgentPersistentStateV1, SoraAgentRuntimeStatusV1,
             SoraContainerManifestV1, SoraHfSharedLeaseActionV1, SoraHfSharedLeaseAuditEventV1,
             SoraHfSharedLeaseMemberStatusV1, SoraHfSharedLeaseMemberV1, SoraHfSharedLeasePoolV1,
-            SoraHfSharedLeaseStatusV1, SoraHfSourceRecordV1, SoraHfSourceStatusV1,
-            SoraModelPrivacyModeV1, SoraModelProvenanceKindV1, SoraModelProvenanceRefV1,
-            SoraPrivateCompileProfileV1, SoraPrivateInferenceCheckpointV1,
-            SoraPrivateInferenceSessionStatusV1, SoraPrivateInferenceSessionV1, SoraRouteTargetV1,
-            SoraRouteVisibilityV1, SoraServiceAuditEventV1, SoraServiceConfigEntryV1,
-            SoraServiceDeploymentStateV1, SoraServiceHandlerV1, SoraServiceLifecycleActionV1,
-            SoraServiceManifestV1, SoraServiceSecretEntryV1, SoraServiceStateEntryV1,
-            SoraStateEncryptionV1, SoraTlsModeV1, SoraUploadedModelBundleV1,
-            SoraUploadedModelChunkV1, SoraUploadedModelPricingPolicyV1,
-            SoraUploadedModelRuntimeFormatV1,
+            SoraHfSharedLeaseStatusV1, SoraHfSourceRecordV1, SoraModelProvenanceKindV1,
+            SoraModelProvenanceRefV1, SoraRouteTargetV1, SoraRouteVisibilityV1,
+            SoraServiceAuditEventV1, SoraServiceConfigEntryV1, SoraServiceDeploymentStateV1,
+            SoraServiceHandlerV1, SoraServiceLifecycleActionV1, SoraServiceManifestV1,
+            SoraServiceSecretEntryV1, SoraServiceStateEntryV1, SoraStateEncryptionV1,
+            SoraTlsModeV1, SoraUploadedModelBundleV1, SoraUploadedModelPackageFormatV1,
+            SoraUploadedModelPricingPolicyV1,
         },
-        sorafs::pin_registry::StorageClass,
+        sorafs::pin_registry::{
+            ChunkerProfileHandle, ManifestDigest, ManifestRootCid, PinManifestRecord, PinPolicy,
+            StorageClass,
+        },
     };
+    use iroha_model_base::domain::DomainId;
+    use iroha_model_base::metadata::Metadata;
+    use iroha_model_base::name::Name;
     use iroha_primitives::json::Json;
-    use iroha_test_samples::{ALICE_ID, SAMPLE_GENESIS_ACCOUNT_ID};
+    use iroha_test_samples::{ALICE_ID, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID};
+    use std::{
+        fs, io,
+        num::{NonZeroU16, NonZeroU32, NonZeroU64},
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
-    use crate::tests_runtime_handlers::mk_app_state_for_tests_with_world;
-
-    struct TestHfRuntimeHandle {
-        snapshot: SoracloudRuntimeSnapshot,
-        state_dir: PathBuf,
-    }
-
-    impl SoracloudRuntimeReadHandle for TestHfRuntimeHandle {
-        fn snapshot(&self) -> SoracloudRuntimeSnapshot {
-            self.snapshot.clone()
-        }
-
-        fn state_dir(&self) -> PathBuf {
-            self.state_dir.clone()
-        }
-    }
-
-    impl SoracloudRuntime for TestHfRuntimeHandle {
-        fn execute_local_read(
-            &self,
-            _request: SoracloudLocalReadRequest,
-        ) -> Result<SoracloudLocalReadResponse, SoracloudRuntimeExecutionError> {
-            Err(SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                "test hf runtime handle exposes only the runtime snapshot",
-            ))
-        }
-
-        fn execute_ordered_mailbox(
-            &self,
-            _request: SoracloudOrderedMailboxExecutionRequest,
-        ) -> Result<SoracloudOrderedMailboxExecutionResult, SoracloudRuntimeExecutionError>
-        {
-            Err(SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                "test hf runtime handle exposes only the runtime snapshot",
-            ))
-        }
-
-        fn execute_apartment(
-            &self,
-            _request: SoracloudApartmentExecutionRequest,
-        ) -> Result<SoracloudApartmentExecutionResult, SoracloudRuntimeExecutionError> {
-            Err(SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                "test hf runtime handle exposes only the runtime snapshot",
-            ))
-        }
-
-        fn execute_private_inference(
-            &self,
-            _request: SoracloudPrivateInferenceExecutionRequest,
-        ) -> Result<SoracloudPrivateInferenceExecutionResult, SoracloudRuntimeExecutionError>
-        {
-            Err(SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                "test hf runtime handle exposes only the runtime snapshot",
-            ))
+    fn agent_runtime_receipt_json_fixture() -> AgentRuntimeReceiptRecord {
+        AgentRuntimeReceiptRecord {
+            receipt_id: Hash::new(b"agent runtime receipt"),
+            service_name: "agent_workflow_service".to_owned(),
+            service_version: "workflow.v1".to_owned(),
+            handler_name: "workflow".to_owned(),
+            handler_class: SoraServiceHandlerClassV1::Query,
+            request_commitment: Hash::new(b"agent runtime request"),
+            result_commitment: Hash::new(b"agent runtime result"),
+            certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
+            emitted_sequence: 9,
+            execution_host: None,
+            mailbox_message_id: None,
+            journal_artifact_hash: None,
+            checkpoint_artifact_hash: None,
         }
     }
-
+    fn agent_autonomy_execution_audit_json_fixture() -> AgentAutonomyExecutionAuditRecord {
+        AgentAutonomyExecutionAuditRecord {
+            sequence: 10,
+            succeeded: true,
+            result_commitment: Hash::new(b"agent autonomy audit result"),
+            service_name: None,
+            service_version: None,
+            handler_name: None,
+            runtime_receipt_id: None,
+            journal_artifact_hash: None,
+            checkpoint_artifact_hash: None,
+            reason: None,
+        }
+    }
+    fn json_object_at_mut<'a>(
+        value: &'a mut norito::json::Value,
+        pointer: &str,
+    ) -> &'a mut norito::json::Map {
+        let target = if pointer.is_empty() {
+            value
+        } else {
+            value.pointer_mut(pointer).expect("JSON pointer exists")
+        };
+        target
+            .as_object_mut()
+            .expect("JSON pointer names an object")
+    }
+    #[test]
+    fn agent_autonomy_status_json_graph_requires_exact_v1_fields() {
+        let canonical = AgentAutonomyStatusResponse {
+            apartment_name: "ops_agent".parse().expect("valid apartment name"),
+            sequence: 10,
+            status: AgentRuntimeStatus::Running,
+            lease_expires_height: 100,
+            lease_remaining_blocks: 90,
+            manifest_hash: Hash::new(b"agent manifest"),
+            revoked_policy_capability_count: 0,
+            budget_ceiling_units: 100,
+            budget_remaining_units: 90,
+            allowlist_count: 1,
+            run_count: 1,
+            process_generation: 3,
+            process_started_sequence: 1,
+            last_active_sequence: 10,
+            last_checkpoint_sequence: None,
+            checkpoint_count: 1,
+            persistent_state_total_bytes: 64,
+            persistent_state_key_count: 1,
+            allowlist: vec![AgentAutonomyAllowlistEntry {
+                artifact_hash: "hash:agent#1".to_owned(),
+                provenance_hash: None,
+                added_sequence: 2,
+            }],
+            recent_runs: vec![AgentAutonomyRunRecord {
+                run_id: "ops_agent:autonomy:9".to_owned(),
+                artifact_hash: "hash:agent#1".to_owned(),
+                provenance_hash: None,
+                budget_units: 10,
+                run_label: "fixture".to_owned(),
+                workflow_input_json: None,
+                approved_sequence: 9,
+                authoritative_runtime_receipt: Some(agent_runtime_receipt_json_fixture()),
+                authoritative_execution_audit: Some(agent_autonomy_execution_audit_json_fixture()),
+            }],
+        };
+        let canonical_value =
+            norito::json::to_value(&canonical).expect("encode canonical agent autonomy status");
+        norito::json::from_value::<AgentAutonomyStatusResponse>(canonical_value.clone())
+            .expect("decode canonical agent autonomy status");
+        for (pointer, required_field) in [
+            ("", "last_checkpoint_sequence"),
+            ("", "allowlist"),
+            ("", "recent_runs"),
+            ("/allowlist/0", "provenance_hash"),
+            ("/recent_runs/0", "provenance_hash"),
+            ("/recent_runs/0", "workflow_input_json"),
+            ("/recent_runs/0", "authoritative_runtime_receipt"),
+            ("/recent_runs/0", "authoritative_execution_audit"),
+        ] {
+            let mut missing = canonical_value.clone();
+            assert!(
+                json_object_at_mut(&mut missing, pointer)
+                    .remove(required_field)
+                    .is_some(),
+                "fixture must contain {pointer}/{required_field}"
+            );
+            assert!(
+                norito::json::from_value::<AgentAutonomyStatusResponse>(missing).is_err(),
+                "agent autonomy status graph must require {pointer}/{required_field}"
+            );
+        }
+        for pointer in ["", "/allowlist/0", "/recent_runs/0"] {
+            let mut unknown = canonical_value.clone();
+            json_object_at_mut(&mut unknown, pointer)
+                .insert("legacy_field".to_owned(), norito::json::Value::Null);
+            assert!(
+                norito::json::from_value::<AgentAutonomyStatusResponse>(unknown).is_err(),
+                "agent autonomy status graph must reject unknown fields at {pointer}"
+            );
+        }
+    }
+    fn checked_test_signature(private_key: &iroha_crypto::PrivateKey, payload: &[u8]) -> Signature {
+        Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
+    }
+    fn checked_test_keypair(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("test fixture key derivation should succeed")
+    }
+    fn test_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }
+    #[test]
+    fn fhe_policy_lifecycle_actions_keep_distinct_control_plane_identity() {
+        for (source, expected, label) in [
+            (
+                SoraServiceLifecycleActionV1::FhePolicyRegister,
+                SoracloudAction::FhePolicyRegister,
+                "fhe_policy_register",
+            ),
+            (
+                SoraServiceLifecycleActionV1::FhePolicyRotate,
+                SoracloudAction::FhePolicyRotate,
+                "fhe_policy_rotate",
+            ),
+            (
+                SoraServiceLifecycleActionV1::FhePolicyRevoke,
+                SoracloudAction::FhePolicyRevoke,
+                "fhe_policy_revoke",
+            ),
+        ] {
+            assert_eq!(audit_action_to_control_plane_action(source), expected);
+            assert_eq!(soracloud_action_label(expected), label);
+        }
+    }
+    fn checked_test_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
+        KeyPair::try_random_with_algorithm(algorithm).unwrap_or_else(|err| {
+            panic!("{algorithm:?} Soracloud fixture key generation should succeed: {err}")
+        })
+    }
+    const SMALL_ORDER_ED25519_SIGNATURE_R: [u8; 32] = [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
+    const NONCANONICAL_ED25519_SIGNATURE_R: [u8; 32] = [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    fn signature_with_malformed_ed25519_r(
+        signature: &Signature,
+        replacement_r: &[u8; 32],
+    ) -> Signature {
+        let mut payload = signature.payload().to_vec();
+        payload[..replacement_r.len()].copy_from_slice(replacement_r);
+        Signature::from_bytes(&payload)
+    }
+    #[test]
+    fn checked_test_keypair_uses_fallible_seed_derivation() {
+        assert_eq!(checked_test_keypair(0x50).algorithm(), Algorithm::Ed25519);
+        assert!(
+            KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
+            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
+        );
+    }
+    #[test]
+    fn soracloud_provenance_helper_rejects_malformed_ed25519_signature_r() {
+        let keypair = checked_test_keypair(0x51);
+        let payload = b"torii-soracloud-provenance";
+        let signature = checked_test_signature(keypair.private_key(), payload);
+        verify_signature_for_signer(&signature, keypair.public_key(), payload)
+            .expect("valid Soracloud provenance signature should verify");
+        for (label, replacement_r) in [
+            ("small-order", SMALL_ORDER_ED25519_SIGNATURE_R),
+            ("noncanonical", NONCANONICAL_ED25519_SIGNATURE_R),
+        ] {
+            let malformed_signature =
+                signature_with_malformed_ed25519_r(&signature, &replacement_r);
+            assert_eq!(
+                verify_signature_for_signer(&malformed_signature, keypair.public_key(), payload)
+                    .expect_err("malformed Soracloud provenance signature R must fail admission"),
+                iroha_crypto::Error::BadSignature,
+                "{label} Soracloud provenance signature R was not rejected"
+            );
+        }
+    }
+    #[test]
+    fn soracloud_provenance_helper_rejects_malformed_mldsa_signature_lengths() {
+        let keypair = checked_test_keypair_with_algorithm(Algorithm::MlDsa);
+        let payload = b"torii-soracloud-provenance-mldsa";
+        let signature = checked_test_signature(keypair.private_key(), payload);
+        verify_signature_for_signer(&signature, keypair.public_key(), payload)
+            .expect("valid Soracloud ML-DSA provenance signature should verify");
+        let valid_signature = signature.payload().to_vec();
+        for (label, replacement_signature) in [
+            (
+                "short",
+                valid_signature[..valid_signature.len() - 1].to_vec(),
+            ),
+            ("overlong", {
+                let mut payload = valid_signature.clone();
+                payload.push(0x63);
+                payload
+            }),
+        ] {
+            let malformed_signature = Signature::from_bytes(&replacement_signature);
+            assert_eq!(
+                verify_signature_for_signer(&malformed_signature, keypair.public_key(), payload)
+                    .expect_err("malformed Soracloud ML-DSA signature length must fail admission"),
+                iroha_crypto::Error::BadSignature,
+                "{label} Soracloud ML-DSA signature length was not rejected"
+            );
+        }
+    }
     fn workspace_fixture(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join(path)
     }
-
     fn load_json<T>(path: &Path) -> T
     where
         T: norito::json::JsonDeserialize,
@@ -13830,7 +8308,6 @@ mod tests {
         let bytes = fs::read(path).expect("read fixture");
         norito::json::from_slice(&bytes).expect("decode fixture")
     }
-
     fn fixture_bundle(version: &str) -> SoraDeploymentBundleV1 {
         let container: SoraContainerManifestV1 = load_json(&workspace_fixture(
             "fixtures/soracloud/sora_container_manifest_v1.json",
@@ -13846,7 +8323,102 @@ mod tests {
             service,
         }
     }
-
+    fn fixture_inrou_placement_targets(
+        count: u16,
+    ) -> BTreeSet<iroha_data_model::soracloud::SoraInrouPlacementTargetV1> {
+        (0..count)
+            .map(|index| {
+                let index = u8::try_from(index).expect("fixture target index fits u8");
+                let validator_key_pair = KeyPair::try_from_seed(
+                    vec![0x60_u8.wrapping_add(index); 32],
+                    Algorithm::Ed25519,
+                )
+                .expect("fixture validator seed derives Ed25519 keypair");
+                let peer_key_pair = KeyPair::try_from_seed(
+                    vec![0x70_u8.wrapping_add(index); 32],
+                    Algorithm::BlsNormal,
+                )
+                .expect("fixture peer seed derives BLS keypair");
+                iroha_data_model::soracloud::SoraInrouPlacementTargetV1 {
+                    validator_account_id: AccountId::new(validator_key_pair.public_key().clone()),
+                    peer_id: iroha_model_base::peer::PeerId::from(
+                        peer_key_pair.public_key().clone(),
+                    )
+                    .to_string(),
+                }
+            })
+            .collect()
+    }
+    fn fixture_hosted_http_inrou_bundle(version: &str) -> SoraDeploymentBundleV1 {
+        let mut bundle = fixture_bundle(version);
+        bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
+        bundle.container.capabilities.network = SoraNetworkPolicyV1::Isolated;
+        bundle.container.entrypoint = "/app/main".to_owned();
+        bundle.container.inrou = Some(iroha_data_model::soracloud::SoraInrouManifestV1 {
+            schema_version: iroha_data_model::soracloud::SORA_INROU_MANIFEST_VERSION_V1,
+            guest_images: BTreeMap::from([
+                (
+                    iroha_data_model::soracloud::SoraInrouGuestIsaV1::X8664,
+                    iroha_data_model::soracloud::SoraInrouGuestImageV1 {
+                        kernel_image_path: "/inrou/x86_64/vmlinux".to_owned(),
+                        rootfs_image_path: "/inrou/x86_64/rootfs.ext4".to_owned(),
+                        initrd_image_path: None,
+                        published_artifact:
+                            iroha_data_model::soracloud::SoraPublishedInrouGuestImageArtifactV1 {
+                                manifest_digest_hex: "31".repeat(32),
+                                content_cid:
+                                    "bafyr6ibrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrge"
+                                        .to_owned(),
+                            },
+                    },
+                ),
+                (
+                    iroha_data_model::soracloud::SoraInrouGuestIsaV1::Aarch64,
+                    iroha_data_model::soracloud::SoraInrouGuestImageV1 {
+                        kernel_image_path: "/inrou/aarch64/vmlinux".to_owned(),
+                        rootfs_image_path: "/inrou/aarch64/rootfs.ext4".to_owned(),
+                        initrd_image_path: None,
+                        published_artifact:
+                            iroha_data_model::soracloud::SoraPublishedInrouGuestImageArtifactV1 {
+                                manifest_digest_hex: "32".repeat(32),
+                                content_cid:
+                                    "bafyr6ibsgizdemrsgizdemrsgizdemrsgizdemrsgizdemrsgizdemrsgi"
+                                        .to_owned(),
+                            },
+                    },
+                ),
+            ]),
+        });
+        bundle.service.execution_plane =
+            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
+        bundle.service.placement_targets =
+            fixture_inrou_placement_targets(bundle.service.replicas.get());
+        bundle.service.state_bindings.clear();
+        bundle.service.handlers.clear();
+        bundle.service.artifacts.clear();
+        bundle.service.lease_volumes = vec![
+            iroha_data_model::soracloud::SoraLeaseVolumeBindingV1 {
+                volume_name: "root_disk".parse().expect("volume name"),
+                kind: iroha_data_model::soracloud::SoraLeaseVolumeKindV1::PersistentRootLeaseVolume,
+                storage_class: StorageClass::Warm,
+                mount_path: "/".to_owned(),
+                max_total_bytes: NonZeroU64::new(8 * 1024 * 1024 * 1024)
+                    .expect("nonzero volume size"),
+            },
+            iroha_data_model::soracloud::SoraLeaseVolumeBindingV1 {
+                volume_name: "service_state".parse().expect("volume name"),
+                kind: iroha_data_model::soracloud::SoraLeaseVolumeKindV1::ServiceLeaseVolume,
+                storage_class: StorageClass::Warm,
+                mount_path: "/var/lib/soracloud/volumes/service_state".to_owned(),
+                max_total_bytes: NonZeroU64::new(1024 * 1024).expect("nonzero volume size"),
+            },
+        ];
+        bundle.service.container.manifest_hash = bundle.container_manifest_hash();
+        bundle
+            .validate_for_admission()
+            .expect("hosted HTTP Inrou fixture must satisfy production validation");
+        bundle
+    }
     fn fixture_bundle_with_training(
         version: &str,
         allow_model_training: bool,
@@ -13856,43 +8428,146 @@ mod tests {
         bundle.service.container.manifest_hash = bundle.container_manifest_hash();
         bundle
     }
-
-    fn fixture_fhe_param_set() -> FheParamSetV1 {
-        load_json(&workspace_fixture(
-            "fixtures/soracloud/fhe_param_set_v1.json",
-        ))
+    fn fixture_service_deployment(bundle: &SoraDeploymentBundleV1) -> SoraServiceDeploymentStateV1 {
+        SoraServiceDeploymentStateV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
+            service_name: bundle.service.service_name.clone(),
+            current_service_version: bundle.service.service_version.clone(),
+            current_service_manifest_hash: bundle.service_manifest_hash(),
+            current_container_manifest_hash: bundle.container_manifest_hash(),
+            revision_count: 1,
+            process_generation: 1,
+            process_started_sequence: 1,
+            active_rollout: None,
+            last_rollout: None,
+            config_generation: 0,
+            secret_generation: 0,
+            service_configs: BTreeMap::new(),
+            service_secrets: BTreeMap::new(),
+            fhe_policy_records: BTreeMap::new(),
+            service_lease: None,
+            lease_volume_states: Vec::new(),
+        }
     }
-
-    fn fixture_fhe_execution_policy() -> FheExecutionPolicyV1 {
-        load_json(&workspace_fixture(
-            "fixtures/soracloud/fhe_execution_policy_v1.json",
-        ))
+    fn fixture_service_lease_volume_states(
+        bundle: &SoraDeploymentBundleV1,
+        lease: Option<&iroha_data_model::soracloud::SoraServiceLeaseStateV1>,
+    ) -> Vec<iroha_data_model::soracloud::SoraServiceLeaseVolumeStateV1> {
+        let Some(lease) = lease else {
+            return Vec::new();
+        };
+        bundle
+            .service
+            .lease_volumes
+            .iter()
+            .map(
+                |binding| iroha_data_model::soracloud::SoraServiceLeaseVolumeStateV1 {
+                    schema_version:
+                        iroha_data_model::soracloud::SORA_SERVICE_LEASE_VOLUME_STATE_VERSION_V1,
+                    economic_clock: lease.economic_clock,
+                    volume_name: binding.volume_name.clone(),
+                    kind: binding.kind,
+                    storage_class: binding.storage_class,
+                    mount_path: binding.mount_path.clone(),
+                    max_total_bytes: binding.max_total_bytes.get(),
+                    lease_started_height: lease.lease_started_height,
+                    lease_expires_height: lease.lease_expires_height,
+                    authoritative_generation: 1,
+                },
+            )
+            .collect()
     }
-
+    fn fixture_service_deploy_audit_event(
+        bundle: &SoraDeploymentBundleV1,
+    ) -> SoraServiceAuditEventV1 {
+        SoraServiceAuditEventV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
+            sequence: 1,
+            block_height: 1,
+            block_timestamp_ms: 1,
+            action: SoraServiceLifecycleActionV1::Deploy,
+            service_name: bundle.service.service_name.clone(),
+            from_version: None,
+            to_version: bundle.service.service_version.clone(),
+            service_manifest_hash: bundle.service_manifest_hash(),
+            container_manifest_hash: bundle.container_manifest_hash(),
+            process_generation: 1,
+            config_generation: 0,
+            secret_generation: 0,
+            config_snapshot_hash:
+                iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(
+                    &BTreeMap::new(),
+                ),
+            secret_snapshot_hash:
+                iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(
+                    &BTreeMap::new(),
+                ),
+            governance_tx_hash: None,
+            binding_name: None,
+            state_key: None,
+            config_mutations: Vec::new(),
+            secret_mutations: Vec::new(),
+            rollout_state: None,
+            policy_name: None,
+            policy_snapshot_hash: None,
+            jurisdiction_tag: None,
+            consent_evidence_hash: None,
+            break_glass: None,
+            break_glass_reason: None,
+            lease_usage: None,
+            service_lease_commitment: None,
+            lease_reporting_epoch_rollover: None,
+            signer: checked_test_keypair(0x5A).public_key().clone(),
+        }
+    }
+    fn insert_revision(
+        world: &mut iroha_core::state::World,
+        bundle: &SoraDeploymentBundleV1,
+        service_name: String,
+    ) {
+        world.soracloud_service_revisions_mut_for_testing().insert(
+            (service_name, bundle.service.service_version.clone()),
+            bundle.clone(),
+        );
+    }
+    fn install_fixture_service(
+        world: &mut iroha_core::state::World,
+        bundle: &SoraDeploymentBundleV1,
+        service_name: &Name,
+    ) {
+        insert_revision(world, bundle, service_name.as_ref().to_owned());
+        world
+            .soracloud_service_deployments_mut_for_testing()
+            .insert(service_name.clone(), fixture_service_deployment(bundle));
+    }
     fn fixture_fhe_job_spec() -> FheJobSpecV1 {
         load_json(&workspace_fixture(
             "fixtures/soracloud/fhe_job_spec_v1.json",
         ))
     }
-
+    fn fixture_fhe_policy_reference() -> SoracloudFhePolicyReferenceV1 {
+        SoracloudFhePolicyReferenceV1 {
+            schema_version: iroha_data_model::soracloud::SORACLOUD_FHE_POLICY_REFERENCE_VERSION_V1,
+            policy_name: "health_policy".parse().expect("policy name"),
+            version: NonZeroU32::new(1).expect("non-zero policy version"),
+            material_digest: Hash::new(b"governed-fhe-material-v1"),
+        }
+    }
     fn fixture_decryption_authority_policy() -> DecryptionAuthorityPolicyV1 {
         load_json(&workspace_fixture(
             "fixtures/soracloud/decryption_authority_policy_v1.json",
         ))
     }
-
     fn fixture_decryption_request() -> DecryptionRequestV1 {
         load_json(&workspace_fixture(
             "fixtures/soracloud/decryption_request_v1.json",
         ))
     }
-
     fn fixture_ciphertext_query_spec() -> CiphertextQuerySpecV1 {
         load_json(&workspace_fixture(
             "fixtures/soracloud/ciphertext_query_spec_v1.json",
         ))
     }
-
     fn hf_shared_lease_asset_definition() -> AssetDefinitionId {
         AssetDefinitionId::from_uuid_bytes([
             0x2f, 0x17, 0xc7, 0x24, 0x66, 0xf8, 0x4a, 0x4b, 0xb8, 0xa8, 0xe2, 0x48, 0x84, 0xfd,
@@ -13900,59 +8575,95 @@ mod tests {
         ])
         .expect("valid asset definition")
     }
-
-    fn signed_bundle_request(
-        bundle: SoraDeploymentBundleV1,
-        key_pair: &KeyPair,
-    ) -> SignedBundleRequest {
-        let initial_service_configs = BTreeMap::new();
-        let initial_service_secrets = BTreeMap::new();
-        let payload = encode_bundle_signature_payload(
-            &bundle,
-            &initial_service_configs,
-            &initial_service_secrets,
+    fn decode_current_signed_request_frame<T>(request: &T, owner: &str) -> T
+    where
+        T: norito::NoritoSerialize
+            + for<'de> norito::NoritoDeserialize<'de>
+            + norito::json::JsonDeserializeOwned
+            + 'static,
+    {
+        let bytes = crate::frame_test_support::assert_current_frame(request, owner);
+        let mut wrong_owner = bytes.clone();
+        wrong_owner[6] ^= 1;
+        for invalid in [wrong_owner, bytes[..bytes.len() - 1].to_vec()] {
+            let error = crate::utils::extractors::decode_body_as_norito_or_json::<T>(
+                &axum::body::Bytes::from(invalid),
+                crate::utils::TypedRequestContentFormat::Norito,
+            )
+            .err()
+            .expect("invalid request frame must fail at the typed HTTP boundary");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        }
+        crate::utils::extractors::decode_body_as_norito_or_json::<T>(
+            &axum::body::Bytes::from(bytes),
+            crate::utils::TypedRequestContentFormat::Norito,
         )
-        .expect("encode bundle payload");
-        let signature = Signature::new(key_pair.private_key(), &payload);
-        SignedBundleRequest {
-            bundle,
-            initial_service_configs,
-            initial_service_secrets,
+        .expect("current signed request survives HTTP decoding")
+    }
+    #[test]
+    fn signed_control_frames_preserve_provenance_and_reject_frame_owner_substitution() {
+        let key_pair = checked_test_keypair(0x84);
+        let rollback = signed_rollback_request("web_portal", "runtime", &key_pair);
+        let mut rollback = decode_current_signed_request_frame(
+            &rollback,
+            "iroha_torii::soracloud::SignedRollbackRequest",
+        );
+        verify_rollback_signature(&rollback).expect("decoded rollback keeps its valid provenance");
+        let payload = ServiceConfigDeleteRequest {
+            service_name: rollback.payload.service_name.clone(),
+            config_name: rollback.payload.target_version.clone(),
+        };
+        let signed_payload = encode_service_config_delete_signature_payload(&payload)
+            .expect("encode current config-delete signature transcript");
+        let delete = SignedServiceConfigDeleteRequest {
+            payload,
             provenance: ManifestProvenance {
                 signer: key_pair.public_key().clone(),
-                signature,
+                signature: checked_test_signature(key_pair.private_key(), &signed_payload),
             },
-            authority: None,
-            private_key: None,
-        }
+        };
+        let delete = decode_current_signed_request_frame(
+            &delete,
+            "iroha_torii::soracloud::SignedServiceConfigDeleteRequest",
+        );
+        verify_service_config_delete_signature(&delete)
+            .expect("decoded config deletion keeps its own valid provenance");
+        assert_ne!(
+            norito::schema::identity::frame_hash::<SignedRollbackRequest>(),
+            norito::schema::identity::frame_hash::<SignedServiceConfigDeleteRequest>(),
+        );
+        // HTTP frame ownership is distinct even though these existing provenance
+        // transcripts have the same two-string tuple layout.
+        let rollback_frame = norito::encode_canonical(&rollback).expect("rollback frame");
+        assert!(matches!(
+            norito::decode_canonical::<SignedServiceConfigDeleteRequest>(&rollback_frame),
+            Err(norito::Error::SchemaMismatch),
+        ));
+        rollback.payload.target_version.push_str("-tampered");
+        assert!(verify_rollback_signature(&rollback).is_err());
     }
-
     fn signed_rollback_request(
         service_name: &str,
-        target_version: Option<&str>,
+        target_version: &str,
         key_pair: &KeyPair,
     ) -> SignedRollbackRequest {
         let payload = RollbackPayload {
             service_name: service_name.to_string(),
-            target_version: target_version.map(ToOwned::to_owned),
+            target_version: target_version.to_owned(),
         };
         let encoded = encode_rollback_signature_payload(&payload).expect("encode rollback payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
+        let signature = checked_test_signature(key_pair.private_key(), &encoded);
         SignedRollbackRequest {
             payload,
             provenance: ManifestProvenance {
                 signer: key_pair.public_key().clone(),
                 signature,
             },
-            authority: None,
-            private_key: None,
         }
     }
-
     fn verified_request_headers(account: &AccountId, signer: &PublicKey) -> axum::http::HeaderMap {
         verified_request_headers_with_signers(account, signer, std::slice::from_ref(signer))
     }
-
     fn verified_request_headers_with_signers(
         account: &AccountId,
         signer: &PublicKey,
@@ -13976,41 +8687,6 @@ mod tests {
                 .expect("valid signer-set header"),
         );
         headers
-    }
-
-    fn test_soracloud_mutation_signer(key_pair: &KeyPair) -> SoracloudMutationSigner {
-        SoracloudMutationSigner {
-            authority: AccountId::new(key_pair.public_key().clone()),
-            request_signer: key_pair.public_key().clone(),
-        }
-    }
-
-    fn signed_generated_service_provenance(
-        bundle: &SoraDeploymentBundleV1,
-        key_pair: &KeyPair,
-    ) -> ManifestProvenance {
-        let payload = encode_bundle_signature_payload(bundle, &BTreeMap::new(), &BTreeMap::new())
-            .expect("bundle payload");
-        ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature: Signature::new(key_pair.private_key(), &payload),
-        }
-    }
-
-    fn signed_generated_apartment_provenance(
-        manifest: &AgentApartmentManifestV1,
-        key_pair: &KeyPair,
-    ) -> ManifestProvenance {
-        let payload = encode_agent_deploy_provenance_payload(
-            manifest.clone(),
-            HF_GENERATED_AGENT_LEASE_TICKS,
-            Some(HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS),
-        )
-        .expect("agent deploy payload");
-        ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature: Signature::new(key_pair.private_key(), &payload),
-        }
     }
 
     fn fixture_agent_run_record(
@@ -14047,45 +8723,6 @@ mod tests {
             approved_sequence,
         }
     }
-
-    fn fixture_agent_apartment_record(
-        manifest: AgentApartmentManifestV1,
-        run: SoraAgentAutonomyRunRecordV1,
-        process_generation: u64,
-    ) -> SoraAgentApartmentRecordV1 {
-        SoraAgentApartmentRecordV1 {
-            schema_version: iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-            manifest_hash: Hash::new(Encode::encode(&manifest)),
-            manifest,
-            status: SoraAgentRuntimeStatusV1::Running,
-            deployed_sequence: 1,
-            lease_started_sequence: 1,
-            lease_expires_sequence: 100,
-            last_renewed_sequence: 1,
-            restart_count: 0,
-            last_restart_sequence: None,
-            last_restart_reason: None,
-            process_generation,
-            process_started_sequence: 1,
-            last_active_sequence: run.approved_sequence,
-            last_checkpoint_sequence: None,
-            checkpoint_count: 0,
-            persistent_state: SoraAgentPersistentStateV1 {
-                total_bytes: 0,
-                key_sizes: BTreeMap::new(),
-            },
-            revoked_policy_capabilities: BTreeSet::new(),
-            pending_wallet_requests: BTreeMap::new(),
-            wallet_daily_spend: BTreeMap::new(),
-            mailbox_queue: Vec::new(),
-            autonomy_budget_ceiling_units: 100,
-            autonomy_budget_remaining_units: 75,
-            uploaded_model_binding: None,
-            artifact_allowlist: BTreeMap::new(),
-            autonomy_run_history: vec![run],
-        }
-    }
-
     fn fixture_autonomy_approval_event(
         apartment_name: &str,
         manifest_hash: Hash,
@@ -14095,16 +8732,18 @@ mod tests {
         SoraAgentApartmentAuditEventV1 {
             schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
             sequence: run.approved_sequence,
+            block_height: run.approved_sequence,
+            block_timestamp_ms: run.approved_sequence,
             action: SoraAgentApartmentActionV1::AutonomyRunApproved,
             apartment_name: apartment_name.parse().expect("valid apartment name"),
             status: SoraAgentRuntimeStatusV1::Running,
-            lease_expires_sequence: 100,
+            lease_expires_height: 100,
             manifest_hash,
             restart_count: 0,
             signer: signer.public_key().clone(),
             request_id: Some(run.run_id.clone()),
             asset_definition: None,
-            amount_nanos: None,
+            amount: None,
             capability: None,
             reason: None,
             from_apartment: None,
@@ -14126,20 +8765,34 @@ mod tests {
             succeeded: None,
         }
     }
+    #[test]
+    fn agent_execution_audit_projection_fails_closed_without_authoritative_outcome_fields() {
+        let signer = checked_test_keypair(0x5B);
+        let run = fixture_agent_run_record("ops_agent", "ops_agent:autonomy:1", 1, 1);
+        let mut event = fixture_autonomy_approval_event(
+            "ops_agent",
+            Hash::new(b"agent manifest"),
+            &signer,
+            &run,
+        );
+        event.action = SoraAgentApartmentActionV1::AutonomyRunExecuted;
+        event.result_commitment = Some(Hash::new(b"execution result"));
+        let error = authoritative_agent_execution_audit_record(&event)
+            .expect_err("missing authoritative succeeded projection must fail closed");
+        assert_eq!(error.kind, SoracloudErrorKind::Internal);
+        assert!(error.message.contains("missing `succeeded`"));
 
-    fn attach_test_runtime(app: &mut SharedAppState, state_dir: PathBuf) {
-        Arc::get_mut(app)
-            .expect("unique app state")
-            .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle {
-            snapshot: SoracloudRuntimeSnapshot::default(),
-            state_dir,
-        }));
+        event.succeeded = Some(false);
+        event.result_commitment = None;
+        let error = authoritative_agent_execution_audit_record(&event)
+            .expect_err("missing authoritative result commitment must fail closed");
+        assert_eq!(error.kind, SoracloudErrorKind::Internal);
+        assert!(error.message.contains("missing `result_commitment`"));
     }
-
     fn seed_domain_name_lease(
         world: &mut iroha_core::state::World,
         owner: &AccountId,
-        domain_id: &iroha_data_model::domain::DomainId,
+        domain_id: &iroha_model_base::domain::DomainId,
     ) {
         let selector = iroha_core::sns::selector_for_domain(domain_id).expect("domain selector");
         let address =
@@ -14160,74 +8813,1235 @@ mod tests {
             Encode::encode(&record),
         );
     }
-
     #[test]
-    fn signed_mutation_request_matcher_targets_only_soracloud_posts() {
-        assert!(requires_signed_mutation_request(
-            &axum::http::Method::POST,
-            "/v1/soracloud/deploy",
-        ));
-        assert!(!requires_signed_mutation_request(
-            &axum::http::Method::GET,
-            "/v1/soracloud/deploy",
-        ));
-        assert!(!requires_signed_mutation_request(
-            &axum::http::Method::POST,
-            "/v1/zk/attachments",
-        ));
+    fn signed_mutation_request_rejects_inline_signing_material() {
+        let key_pair = checked_test_keypair(0x60);
+        let request = signed_rollback_request("inline-secret-test", "1.0.0", &key_pair);
+        let mut payload = norito::json::Map::new();
+        payload.insert(
+            "service_name".to_owned(),
+            norito::json::Value::from(request.payload.service_name),
+        );
+        payload.insert(
+            "target_version".to_owned(),
+            norito::json::Value::from(request.payload.target_version),
+        );
+        let mut fields = norito::json::Map::new();
+        fields.insert("payload".to_owned(), norito::json::Value::Object(payload));
+        fields.insert(
+            "provenance".to_owned(),
+            norito::json::to_value(&request.provenance)
+                .expect("serialize valid request provenance"),
+        );
+        fields.insert(
+            "authority".to_owned(),
+            norito::json::Value::from("inline-authority-is-forbidden"),
+        );
+        let error =
+            norito::json::from_value::<SignedRollbackRequest>(norito::json::Value::Object(fields))
+                .expect_err("inline signing material must be rejected during decoding");
+        assert!(
+            error.to_string().contains("unknown field `authority`"),
+            "unexpected inline-authority rejection: {error}"
+        );
     }
-
     #[test]
-    fn require_soracloud_mutation_signer_rejects_inline_signing_material() {
-        let key_pair = KeyPair::random();
+    fn rollback_payload_requires_explicit_target_version() {
+        for payload in [
+            r#"{"service_name":"web_portal"}"#,
+            r#"{"service_name":"web_portal","target_version":null}"#,
+        ] {
+            norito::json::from_str::<RollbackPayload>(payload)
+                .expect_err("missing or null target_version must be rejected");
+        }
+    }
+    #[test]
+    fn rollback_payload_rejects_retired_history_fields() {
+        let error = norito::json::from_str::<RollbackPayload>(
+            r#"{"service_name":"web_portal","target_version":"1.0.0","previous_service_version":"0.9.0"}"#,
+        )
+        .expect_err("retired rollback history inference field must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `previous_service_version`"),
+            "unexpected retired rollback field rejection: {error}"
+        );
+    }
+    #[test]
+    fn signed_bundle_request_requires_explicit_material_maps_and_precondition() {
+        let request = SignedBundleRequest {
+            bundle: fixture_bundle("1.0.0"),
+            initial_service_configs: BTreeMap::new(),
+            initial_service_secrets: BTreeMap::new(),
+            precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+            provenance: signed_rollback_request(
+                "web_portal",
+                "1.0.0",
+                &iroha_test_samples::ALICE_KEYPAIR,
+            )
+            .provenance,
+        };
+        let mut fields = norito::json::Map::new();
+        fields.insert(
+            "bundle".to_owned(),
+            norito::json::to_value(&request.bundle).expect("serialize bundle"),
+        );
+        fields.insert(
+            "initial_service_configs".to_owned(),
+            norito::json::to_value(&request.initial_service_configs)
+                .expect("serialize initial configs"),
+        );
+        fields.insert(
+            "initial_service_secrets".to_owned(),
+            norito::json::to_value(&request.initial_service_secrets)
+                .expect("serialize initial secrets"),
+        );
+        fields.insert(
+            "precondition".to_owned(),
+            norito::json::to_value(&request.precondition).expect("serialize precondition"),
+        );
+        fields.insert(
+            "provenance".to_owned(),
+            norito::json::to_value(&request.provenance).expect("serialize provenance"),
+        );
+        let canonical = norito::json::Value::Object(fields);
+        norito::json::from_value::<SignedBundleRequest>(canonical.clone())
+            .expect("canonical signed bundle request must decode");
+
+        for field in [
+            "initial_service_configs",
+            "initial_service_secrets",
+            "precondition",
+        ] {
+            let mut missing = canonical.clone();
+            assert!(
+                missing
+                    .as_object_mut()
+                    .expect("signed bundle request JSON object")
+                    .remove(field)
+                    .is_some()
+            );
+            norito::json::from_value::<SignedBundleRequest>(missing)
+                .expect_err("omitted signed bundle field must be rejected");
+
+            let mut null = canonical.clone();
+            null.as_object_mut()
+                .expect("signed bundle request JSON object")
+                .insert(field.to_owned(), norito::json::Value::Null);
+            norito::json::from_value::<SignedBundleRequest>(null)
+                .expect_err("null signed bundle field must be rejected");
+        }
+    }
+    #[test]
+    fn signed_app_infra_request_requires_explicit_service_vectors_and_closed_fields() {
+        let manifest = SoraAppInfraManifestV1 {
+            schema_version: iroha_data_model::soracloud::SORA_APP_INFRA_MANIFEST_VERSION_V1,
+            app_name: "web_portal".parse().expect("valid app name"),
+            app_version: "1.0.0".to_owned(),
+            public_url: "https://web-portal.example".to_owned(),
+            static_site: None,
+            services: Vec::new(),
+        };
+        let provenance =
+            signed_rollback_request("web_portal", "1.0.0", &iroha_test_samples::ALICE_KEYPAIR)
+                .provenance;
+        let mut fields = norito::json::Map::new();
+        fields.insert("deploy_services".to_owned(), norito::json!([]));
+        fields.insert("upgrade_services".to_owned(), norito::json!([]));
+        fields.insert(
+            "manifest".to_owned(),
+            norito::json::to_value(&manifest).expect("serialize app manifest"),
+        );
+        fields.insert(
+            "precondition".to_owned(),
+            norito::json::to_value(&SoraAppInfraMutationPreconditionV1::AppAbsent)
+                .expect("serialize app precondition"),
+        );
+        fields.insert(
+            "provenance".to_owned(),
+            norito::json::to_value(&provenance).expect("serialize app provenance"),
+        );
+        let canonical = norito::json::Value::Object(fields);
+        norito::json::from_value::<SignedAppInfraRequest>(canonical.clone())
+            .expect("canonical signed app request must decode");
+
+        for field in ["deploy_services", "upgrade_services", "precondition"] {
+            let mut missing = canonical.clone();
+            assert!(
+                missing
+                    .as_object_mut()
+                    .expect("signed app request JSON object")
+                    .remove(field)
+                    .is_some()
+            );
+            norito::json::from_value::<SignedAppInfraRequest>(missing)
+                .expect_err("signed app request must reject an omitted required field");
+
+            let mut null = canonical.clone();
+            null.as_object_mut()
+                .expect("signed app request JSON object")
+                .insert(field.to_owned(), norito::json::Value::Null);
+            norito::json::from_value::<SignedAppInfraRequest>(null)
+                .expect_err("signed app request must reject a null required field");
+        }
+
+        let mut unknown = canonical;
+        unknown
+            .as_object_mut()
+            .expect("signed app request JSON object")
+            .insert("retired_v0".to_owned(), norito::json::Value::from(true));
+        norito::json::from_value::<SignedAppInfraRequest>(unknown)
+            .expect_err("signed app request must reject unknown fields");
+    }
+    #[test]
+    fn service_control_payloads_are_closed_and_state_nulls_are_explicit() {
+        macro_rules! assert_closed_value {
+            ($value:expr, $ty:ty, $label:literal) => {{
+                let value = $value;
+                norito::json::from_value::<$ty>(value.clone()).expect(concat!(
+                    "canonical ",
+                    $label,
+                    " must decode"
+                ));
+                let mut unknown = value;
+                unknown
+                    .as_object_mut()
+                    .expect(concat!($label, " JSON object"))
+                    .insert("retired_v0".to_owned(), norito::json::Value::from(true));
+                norito::json::from_value::<$ty>(unknown)
+                    .expect_err(concat!($label, " must reject unknown fields"));
+            }};
+        }
+
+        let operation =
+            norito::json::to_value(&StateMutationOperation::Delete).expect("serialize operation");
+        assert_closed_value!(
+            operation.clone(),
+            StateMutationOperation,
+            "state mutation operation"
+        );
+        let encryption = norito::json::to_value(&SoraStateEncryptionV1::ClientCiphertext)
+            .expect("serialize state encryption");
+        let governance_tx_hash = Hash::new(b"governance");
+        let mut state_fields = norito::json::Map::new();
+        state_fields.insert(
+            "service_name".to_owned(),
+            norito::json::Value::from("web_portal"),
+        );
+        state_fields.insert(
+            "binding_name".to_owned(),
+            norito::json::Value::from("private_state"),
+        );
+        state_fields.insert("key".to_owned(), norito::json::Value::from("/state/1"));
+        state_fields.insert("operation".to_owned(), operation);
+        state_fields.insert("value_size_bytes".to_owned(), norito::json::Value::Null);
+        state_fields.insert("value_payload_hex".to_owned(), norito::json::Value::Null);
+        state_fields.insert("encryption".to_owned(), encryption);
+        state_fields.insert(
+            "governance_tx_hash".to_owned(),
+            norito::json::to_value(&governance_tx_hash).expect("serialize governance hash"),
+        );
+        state_fields.insert(
+            "fhe_input_admission_proof".to_owned(),
+            norito::json::Value::Null,
+        );
+        let state = norito::json::Value::Object(state_fields);
+        assert_closed_value!(
+            state.clone(),
+            StateMutationRequest,
+            "state mutation payload"
+        );
+        for field in [
+            "value_size_bytes",
+            "value_payload_hex",
+            "fhe_input_admission_proof",
+        ] {
+            let mut missing = state.clone();
+            assert!(
+                missing
+                    .as_object_mut()
+                    .expect("state mutation JSON object")
+                    .remove(field)
+                    .is_some()
+            );
+            norito::json::from_value::<StateMutationRequest>(missing)
+                .expect_err("state mutation payload must reject an omitted nullable key");
+
+            let mut explicit_null = state.clone();
+            explicit_null
+                .as_object_mut()
+                .expect("state mutation JSON object")
+                .insert(field.to_owned(), norito::json::Value::Null);
+            norito::json::from_value::<StateMutationRequest>(explicit_null)
+                .expect("state mutation payload must accept an explicit null key");
+        }
+
+        assert_closed_value!(
+            norito::json!({
+                "service_name": "web_portal",
+                "config_name": "runtime",
+                "value_json": {"workers": 2_u64}
+            }),
+            ServiceConfigSetRequest,
+            "service config set payload"
+        );
+        assert_closed_value!(
+            norito::json!({
+                "service_name": "web_portal",
+                "config_name": "runtime"
+            }),
+            ServiceConfigDeleteRequest,
+            "service config delete payload"
+        );
+        let secret = SecretEnvelopeV1 {
+            schema_version: iroha_data_model::soracloud::SECRET_ENVELOPE_VERSION_V1,
+            encryption: SecretEnvelopeEncryptionV1::ClientCiphertext,
+            key_id: "kms/test".to_owned(),
+            key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"),
+            nonce: vec![1],
+            ciphertext: vec![2],
+            commitment: Hash::new(b"secret"),
+            aad_digest: None,
+        };
+        let mut secret_set = norito::json::Map::new();
+        secret_set.insert(
+            "service_name".to_owned(),
+            norito::json::Value::from("web_portal"),
+        );
+        secret_set.insert(
+            "secret_name".to_owned(),
+            norito::json::Value::from("api_token"),
+        );
+        secret_set.insert(
+            "secret".to_owned(),
+            norito::json::to_value(&secret).expect("serialize secret envelope"),
+        );
+        assert_closed_value!(
+            norito::json::Value::Object(secret_set),
+            ServiceSecretSetRequest,
+            "service secret set payload"
+        );
+        assert_closed_value!(
+            norito::json!({
+                "service_name": "web_portal",
+                "secret_name": "api_token"
+            }),
+            ServiceSecretDeleteRequest,
+            "service secret delete payload"
+        );
+    }
+    #[test]
+    fn signed_soracloud_mutation_graph_rejects_unknown_fields() {
+        macro_rules! assert_unknown_rejected {
+            ($($ty:ty),+ $(,)?) => {
+                $(
+                    let error = norito::json::from_str::<$ty>(r#"{"retired_v0":true}"#)
+                        .expect_err(concat!(stringify!($ty), " must reject unknown fields"));
+                    assert!(
+                        matches!(
+                            error,
+                            norito::json::Error::UnknownField { ref field }
+                                if field == "retired_v0"
+                        ),
+                        "{} reported the wrong error: {error}",
+                        stringify!($ty)
+                    );
+                )+
+            };
+        }
+        assert_unknown_rejected!(
+            SignedBundleRequest,
+            SignedAppInfraRequest,
+            RollbackPayload,
+            SignedRollbackRequest,
+            StateMutationOperation,
+            StateMutationRequest,
+            SignedStateMutationRequest,
+            ServiceConfigSetRequest,
+            SignedServiceConfigSetRequest,
+            ServiceConfigDeleteRequest,
+            SignedServiceConfigDeleteRequest,
+            ServiceSecretSetRequest,
+            SignedServiceSecretSetRequest,
+            ServiceSecretDeleteRequest,
+            SignedServiceSecretDeleteRequest,
+            RolloutAdvancePayload,
+            SignedRolloutAdvanceRequest,
+            AgentDeployPayload,
+            SignedAgentDeployRequest,
+            AgentLeaseRenewPayload,
+            SignedAgentLeaseRenewRequest,
+            HfSharedLeaseJoinPayload,
+            SignedHfSharedLeaseJoinRequest,
+            HfLeaseLeavePayload,
+            SignedHfLeaseLeaveRequest,
+            HfLeaseRenewPayload,
+            SignedHfLeaseRenewRequest,
+            AgentRestartPayload,
+            SignedAgentRestartRequest,
+            AgentPolicyRevokePayload,
+            SignedAgentPolicyRevokeRequest,
+            AgentWalletSpendPayload,
+            SignedAgentWalletSpendRequest,
+            AgentWalletApprovePayload,
+            SignedAgentWalletApproveRequest,
+            AgentMessageSendPayload,
+            SignedAgentMessageSendRequest,
+            AgentMessageAckPayload,
+            SignedAgentMessageAckRequest,
+            AgentArtifactAllowPayload,
+            SignedAgentArtifactAllowRequest,
+            FheJobRunPayload,
+            SignedFheJobRunRequest,
+            TrainingJobStartPayload,
+            SignedTrainingJobStartRequest,
+            TrainingJobCheckpointPayload,
+            SignedTrainingJobCheckpointRequest,
+            TrainingJobRetryPayload,
+            SignedTrainingJobRetryRequest,
+            ModelWeightRegisterPayload,
+            SignedModelWeightRegisterRequest,
+            ModelWeightPromotePayload,
+            SignedModelWeightPromoteRequest,
+            ModelWeightRollbackPayload,
+            SignedModelWeightRollbackRequest,
+            ModelArtifactRegisterPayload,
+            SignedModelArtifactRegisterRequest,
+            UploadedModelRegisterPayload,
+            SignedUploadedModelRegisterRequest,
+            DecryptionRequestPayload,
+            SignedDecryptionRequest,
+            SignedCiphertextQueryRequest,
+        );
+    }
+    #[test]
+    fn signed_soracloud_mutation_graph_requires_explicit_optional_keys() {
+        macro_rules! assert_required_nullable {
+            ($value:expr, $ty:ty, [$($field:literal),+ $(,)?], $label:literal) => {{
+                let canonical = norito::json::to_value(&$value)
+                    .expect(concat!("serialize canonical ", $label));
+                norito::json::from_value::<$ty>(canonical.clone())
+                    .expect(concat!("canonical ", $label, " must decode"));
+                for field in [$($field),+] {
+                    assert!(
+                        canonical.get(field).is_some_and(norito::json::Value::is_null),
+                        "{} must serialize `{field}` as explicit null",
+                        $label
+                    );
+                    let mut missing = canonical.clone();
+                    missing
+                        .as_object_mut()
+                        .expect(concat!($label, " JSON object"))
+                        .remove(field);
+                    norito::json::from_value::<$ty>(missing)
+                        .expect_err(concat!($label, " must reject an omitted nullable key"));
+
+                    let mut explicit_null = canonical.clone();
+                    explicit_null
+                        .as_object_mut()
+                        .expect(concat!($label, " JSON object"))
+                        .insert(field.to_owned(), norito::json::Value::Null);
+                    norito::json::from_value::<$ty>(explicit_null)
+                        .expect(concat!($label, " must accept explicit null"));
+                }
+            }};
+        }
+
+        let agent_deploy = AgentDeployPayload {
+            manifest: fixture_agent_manifest(),
+            lease_blocks: 120,
+            autonomy_budget_units: 500,
+        };
+        let mut missing_budget =
+            norito::json::to_value(&agent_deploy).expect("serialize agent deploy payload");
+        missing_budget
+            .as_object_mut()
+            .expect("agent deploy payload object")
+            .remove("autonomy_budget_units");
+        norito::json::from_value::<AgentDeployPayload>(missing_budget)
+            .expect_err("agent deployment must not infer an autonomy budget");
+
+        let hf_shared_lease_join = HfSharedLeaseJoinPayload {
+            repo_id: "openai/gpt-oss".to_owned(),
+            revision: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            service_name: "vision_portal".to_owned(),
+            apartment_name: None,
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 604_800_000,
+            lease_asset_definition_id: hf_shared_lease_asset_definition(),
+            base_fee: "0.0000000001".parse().expect("canonical quantity"),
+        };
+        assert_required_nullable!(
+            hf_shared_lease_join.clone(),
+            HfSharedLeaseJoinPayload,
+            ["apartment_name"],
+            "HF shared-lease join payload"
+        );
+        assert_required_nullable!(
+            HfLeaseLeavePayload {
+                repo_id: hf_shared_lease_join.repo_id.clone(),
+                revision: hf_shared_lease_join.revision.clone(),
+                storage_class: StorageClass::Warm,
+                lease_term_ms: hf_shared_lease_join.lease_term_ms,
+                service_name: None,
+                apartment_name: None,
+            },
+            HfLeaseLeavePayload,
+            ["service_name", "apartment_name"],
+            "HF lease-leave payload"
+        );
+        let hf_renew = HfLeaseRenewPayload {
+            repo_id: hf_shared_lease_join.repo_id.clone(),
+            revision: hf_shared_lease_join.revision.clone(),
+            service_name: hf_shared_lease_join.service_name.clone(),
+            apartment_name: None,
+            storage_class: hf_shared_lease_join.storage_class,
+            lease_term_ms: hf_shared_lease_join.lease_term_ms,
+            lease_asset_definition_id: hf_shared_lease_join.lease_asset_definition_id.clone(),
+            base_fee: hf_shared_lease_join.base_fee.clone(),
+        };
+        assert_required_nullable!(
+            hf_renew.clone(),
+            HfLeaseRenewPayload,
+            ["apartment_name"],
+            "HF lease-renew payload"
+        );
+
+        let key_pair = checked_test_keypair(0xE1);
+        let provenance = ManifestProvenance {
+            signer: key_pair.public_key().clone(),
+            signature: checked_test_signature(key_pair.private_key(), b"hf request schema"),
+        };
+        for (request, label) in [
+            (
+                norito::json::to_value(&SignedHfSharedLeaseJoinRequest {
+                    payload: hf_shared_lease_join,
+                    provenance: provenance.clone(),
+                })
+                .expect("serialize signed HF shared-lease join request"),
+                "signed HF shared-lease join request",
+            ),
+            (
+                norito::json::to_value(&SignedHfLeaseRenewRequest {
+                    payload: hf_renew,
+                    provenance,
+                })
+                .expect("serialize signed HF lease-renew request"),
+                "signed HF lease-renew request",
+            ),
+        ] {
+            let object = request.as_object().expect("signed HF request object");
+            assert_eq!(object.len(), 2, "{label} must contain exactly two keys");
+            assert!(object.contains_key("payload"));
+            assert!(object.contains_key("provenance"));
+        }
+        assert_required_nullable!(
+            AgentPolicyRevokePayload {
+                apartment_name: "ops_agent".to_owned(),
+                capability: "agent.autonomy.run".to_owned(),
+                reason: None,
+            },
+            AgentPolicyRevokePayload,
+            ["reason"],
+            "agent policy-revoke payload"
+        );
+        assert_required_nullable!(
+            AgentArtifactAllowPayload {
+                apartment_name: "ops_agent".to_owned(),
+                artifact_hash: "hash:ABCD0123#01".to_owned(),
+                provenance_hash: None,
+            },
+            AgentArtifactAllowPayload,
+            ["provenance_hash"],
+            "agent artifact-allow payload"
+        );
+        assert_required_nullable!(
+            ModelWeightRegisterPayload {
+                service_name: "web_portal".to_owned(),
+                model_name: "model-1".to_owned(),
+                weight_version: "1.0.0".to_owned(),
+                training_job_id: "job-1".to_owned(),
+                parent_version: None,
+                weight_artifact_hash: Hash::new(b"weight-artifact"),
+                dataset_ref: "dataset://synthetic/v2".to_owned(),
+                training_config_hash: Hash::new(b"train-config"),
+                reproducibility_hash: Hash::new(b"repro"),
+                provenance_attestation_hash: Hash::new(b"attestation"),
+            },
+            ModelWeightRegisterPayload,
+            ["parent_version"],
+            "model-weight register payload"
+        );
+    }
+    #[test]
+    fn rollout_response_mirrors_are_closed_and_require_explicit_baseline() {
+        macro_rules! assert_closed {
+            ($value:expr, $ty:ty, $label:literal) => {{
+                let mut value =
+                    norito::json::to_value(&$value).expect(concat!("serialize canonical ", $label));
+                norito::json::from_value::<$ty>(value.clone()).expect(concat!(
+                    "canonical ",
+                    $label,
+                    " must decode"
+                ));
+                value
+                    .as_object_mut()
+                    .expect(concat!($label, " JSON object"))
+                    .insert("retired_v0".to_owned(), norito::json::Value::from(true));
+                norito::json::from_value::<$ty>(value)
+                    .expect_err(concat!($label, " must reject unknown fields"));
+            }};
+        }
+        assert_closed!(SoracloudAction::Deploy, SoracloudAction, "Soracloud action");
+        assert_closed!(RolloutStage::Canary, RolloutStage, "rollout stage");
+
+        let state = RolloutRuntimeState {
+            rollout_handle: "web_portal:rollout:2".to_owned(),
+            baseline_version: "1.0.0".to_owned(),
+            candidate_version: "2.0.0".to_owned(),
+            canary_percent: 10,
+            traffic_percent: 10,
+            stage: RolloutStage::Canary,
+            health_failures: 0,
+            max_health_failures: 3,
+            health_window_secs: 30,
+            created_sequence: 1,
+            updated_sequence: 1,
+        };
+        assert_closed!(state.clone(), RolloutRuntimeState, "rollout runtime state");
+        let canonical = norito::json::to_value(&state).expect("serialize rollout runtime state");
+        assert_eq!(
+            canonical
+                .get("baseline_version")
+                .and_then(norito::json::Value::as_str),
+            Some("1.0.0")
+        );
+        let mut missing = canonical.clone();
+        assert!(
+            missing
+                .as_object_mut()
+                .expect("rollout runtime state JSON object")
+                .remove("baseline_version")
+                .is_some()
+        );
+        norito::json::from_value::<RolloutRuntimeState>(missing)
+            .expect_err("rollout runtime state must reject omitted baseline_version");
+        let mut explicit_null = canonical;
+        explicit_null
+            .as_object_mut()
+            .expect("rollout runtime state JSON object")
+            .insert("baseline_version".to_owned(), norito::json::Value::Null);
+        norito::json::from_value::<RolloutRuntimeState>(explicit_null)
+            .expect_err("rollout runtime state must reject null baseline_version");
+    }
+    #[test]
+    fn service_control_response_types_reject_unknown_fields() {
+        macro_rules! assert_unknown_rejected {
+            ($($ty:ty),+ $(,)?) => {
+                $(
+                    let error = norito::json::from_str::<$ty>(r#"{"retired_v0":true}"#)
+                        .expect_err(concat!(stringify!($ty), " must reject unknown fields"));
+                    assert!(
+                        matches!(
+                            error,
+                            norito::json::Error::UnknownField { ref field }
+                                if field == "retired_v0"
+                        ),
+                        "{} reported the wrong error: {error}",
+                        stringify!($ty)
+                    );
+                )+
+            };
+        }
+        assert_unknown_rejected!(
+            ServiceConfigStatusQuery,
+            ServiceConfigStatusEntry,
+            ServiceConfigStatusResponse,
+            ServiceSecretStatusQuery,
+            ServiceSecretStatusEntry,
+            ServiceSecretStatusResponse,
+            CiphertextQueryResponse,
+            ControlPlaneSnapshot,
+            ControlPlaneServiceLeaseSnapshot,
+            ControlPlaneServiceSnapshot,
+            ControlPlaneServiceRevision,
+            ControlPlaneAuditEvent,
+        );
+    }
+    #[test]
+    fn soracloud_torii_json_graph_rejects_unknown_fields() {
+        macro_rules! assert_unknown_rejected {
+            ($($ty:ty),+ $(,)?) => {
+                $(
+                    let error = norito::json::from_str::<$ty>(r#"{"retired_v0":true}"#)
+                        .expect_err(concat!(stringify!($ty), " must reject unknown fields"));
+                    assert!(
+                        matches!(
+                            error,
+                            norito::json::Error::UnknownField { ref field }
+                                if field == "retired_v0"
+                        ),
+                        "{} reported the wrong error: {error}",
+                        stringify!($ty)
+                    );
+                )+
+            };
+        }
+
+        assert_unknown_rejected!(
+            AgentRuntimeStatus,
+            TrainingJobStatus,
+            AppInfraStatusQuery,
+            TrainingJobStatusResponse,
+            TrainingJobStatusEntry,
+            ModelWeightStatusResponse,
+            ModelWeightStatusEntry,
+            ModelWeightVersionEntry,
+            ModelArtifactStatusResponse,
+            ModelArtifactStatusEntry,
+            UploadedModelStatusResponse,
+            HfSharedLeaseStatusResponse,
+            HealthComplianceReportQuery,
+            TrainingJobStatusQuery,
+            ModelWeightStatusQuery,
+            ModelArtifactStatusQuery,
+            UploadedModelStatusQuery,
+            HfSharedLeaseStatusQuery,
+            AgentAutonomyStatusQuery,
+            AgentStatusQuery,
+            AgentMailboxStatusQuery,
+            HealthComplianceReportResponse,
+            HealthAccessAuditEntry,
+            HealthJurisdictionStat,
+            HealthDataFlowAttestation,
+            HealthPolicyDiffEntry,
+            SoracloudPublicServiceDiscoveryV1,
+            SoracloudPublicServiceDiscoveryRegistryV1,
+            ServicePublicDiscoveryResponse,
+            CiphertextRuntimeRecord,
+            AgentStatusResponse,
+            AgentApartmentStatusEntry,
+            AgentMailboxStatusResponse,
+            AgentMailboxMessageEntry,
+            SoracloudMutationDraftResponse,
+            SoracloudTxInstruction,
+        );
+    }
+    #[test]
+    fn soracloud_torii_body_keys_are_explicit_and_query_absence_is_semantic() {
+        macro_rules! assert_explicit_body_keys {
+            ($value:expr, $ty:ty, nulls = [$($nullable:literal),* $(,)?], collections = [$($collection:literal),* $(,)?], $label:literal) => {{
+                let canonical = norito::json::to_value(&$value)
+                    .expect(concat!("serialize canonical ", $label));
+                norito::json::from_value::<$ty>(canonical.clone())
+                    .expect(concat!("canonical ", $label, " must decode"));
+                $(
+                    assert!(
+                        canonical
+                            .get($nullable)
+                            .is_some_and(norito::json::Value::is_null),
+                        "{} must serialize `{}` as explicit null",
+                        $label,
+                        $nullable
+                    );
+                    let mut missing = canonical.clone();
+                    missing
+                        .as_object_mut()
+                        .expect(concat!($label, " JSON object"))
+                        .remove($nullable);
+                    norito::json::from_value::<$ty>(missing)
+                        .expect_err(concat!($label, " must reject an omitted nullable key"));
+                )*
+                $(
+                    assert!(
+                        canonical
+                            .get($collection)
+                            .and_then(norito::json::Value::as_array)
+                            .is_some_and(Vec::is_empty),
+                        "{} must serialize `{}` as an explicit empty list",
+                        $label,
+                        $collection
+                    );
+                    let mut missing = canonical.clone();
+                    missing
+                        .as_object_mut()
+                        .expect(concat!($label, " JSON object"))
+                        .remove($collection);
+                    norito::json::from_value::<$ty>(missing)
+                        .expect_err(concat!($label, " must reject an omitted collection key"));
+                )*
+            }};
+        }
+
+        assert_explicit_body_keys!(
+            ModelWeightStatusEntry {
+                service_name: "model_registry".to_owned(),
+                model_name: "model-1".to_owned(),
+                current_version: None,
+                version_count: 0,
+                versions: Vec::new(),
+            },
+            ModelWeightStatusEntry,
+            nulls = ["current_version"],
+            collections = ["versions"],
+            "model-weight status entry"
+        );
+        assert_explicit_body_keys!(
+            HealthComplianceReportResponse {
+                schema_version: CONTROL_PLANE_SCHEMA_VERSION,
+                service_name: None,
+                jurisdiction_tag: None,
+                generated_at_sequence: 0,
+                total_access_events: 0,
+                break_glass_events: 0,
+                non_break_glass_events: 0,
+                consent_evidence_present_events: 0,
+                consent_evidence_coverage_bps: 0,
+                recent_access_events: Vec::new(),
+                jurisdiction_stats: Vec::new(),
+                data_flow_attestations: Vec::new(),
+                policy_diff_history: Vec::new(),
+            },
+            HealthComplianceReportResponse,
+            nulls = ["service_name", "jurisdiction_tag"],
+            collections = [
+                "recent_access_events",
+                "jurisdiction_stats",
+                "data_flow_attestations",
+                "policy_diff_history",
+            ],
+            "health compliance report"
+        );
+    }
+    #[test]
+    fn service_control_response_keys_are_explicit() {
+        macro_rules! assert_required_nullable {
+            ($value:expr, $ty:ty, [$($field:literal),+ $(,)?], $label:literal) => {{
+                let canonical = norito::json::to_value(&$value)
+                    .expect(concat!("serialize canonical ", $label));
+                norito::json::from_value::<$ty>(canonical.clone())
+                    .expect(concat!("canonical ", $label, " must decode"));
+                for field in [$($field),+] {
+                    let mut missing = canonical.clone();
+                    assert!(
+                        missing
+                            .as_object_mut()
+                            .expect(concat!($label, " JSON object"))
+                            .remove(field)
+                            .is_some()
+                    );
+                    norito::json::from_value::<$ty>(missing)
+                        .expect_err(concat!($label, " must reject an omitted nullable key"));
+
+                    let mut explicit_null = canonical.clone();
+                    explicit_null
+                        .as_object_mut()
+                        .expect(concat!($label, " JSON object"))
+                        .insert(field.to_owned(), norito::json::Value::Null);
+                    norito::json::from_value::<$ty>(explicit_null)
+                        .expect(concat!($label, " must accept an explicit null key"));
+                }
+            }};
+        }
+        macro_rules! assert_required_collection {
+            ($value:expr, $ty:ty, [$($field:literal),+ $(,)?], $label:literal) => {{
+                let canonical = norito::json::to_value(&$value)
+                    .expect(concat!("serialize canonical ", $label));
+                norito::json::from_value::<$ty>(canonical.clone())
+                    .expect(concat!("canonical ", $label, " must decode"));
+                for field in [$($field),+] {
+                    let mut missing = canonical.clone();
+                    assert!(
+                        missing
+                            .as_object_mut()
+                            .expect(concat!($label, " JSON object"))
+                            .remove(field)
+                            .is_some()
+                    );
+                    norito::json::from_value::<$ty>(missing)
+                        .expect_err(concat!($label, " must reject an omitted collection key"));
+
+                    let mut null = canonical.clone();
+                    null.as_object_mut()
+                        .expect(concat!($label, " JSON object"))
+                        .insert(field.to_owned(), norito::json::Value::Null);
+                    norito::json::from_value::<$ty>(null)
+                        .expect_err(concat!($label, " must reject a null collection key"));
+                }
+            }};
+        }
+
+        let bundle = fixture_bundle("1.0.0");
+        let deployment = fixture_service_deployment(&bundle);
+        let audit = fixture_service_deploy_audit_event(&bundle);
+        let world = iroha_core::state::World::new();
+        let revision = deployment_bundle_to_control_plane_revision(
+            &world.view(),
+            &deployment,
+            &bundle,
+            Some(&audit),
+            None,
+        )
+        .expect("valid fixture revision should project");
+        assert_required_nullable!(
+            revision.clone(),
+            ControlPlaneServiceRevision,
+            [
+                "route_host",
+                "route_path_prefix",
+                "base_url",
+                "healthcheck_url",
+                "public_discovery_content_cid",
+                "public_discovery_url",
+                "public_discovery_cid_host_url",
+                "healthcheck_path",
+            ],
+            "control-plane service revision"
+        );
+        assert_required_collection!(
+            revision,
+            ControlPlaneServiceRevision,
+            [
+                "state_bindings",
+                "lease_volumes",
+                "required_config_names",
+                "required_secret_names",
+                "config_exports",
+            ],
+            "control-plane service revision"
+        );
+
+        let service = ControlPlaneServiceSnapshot {
+            service_name: "web_portal".to_owned(),
+            current_version: "1.0.0".to_owned(),
+            revision_count: 1,
+            config_generation: 0,
+            secret_generation: 0,
+            config_entry_count: 0,
+            secret_entry_count: 0,
+            service_lease: None,
+            public_discovery_content_cid: None,
+            public_discovery_url: None,
+            public_discovery_cid_host_url: None,
+            latest_revision: None,
+            active_rollout: None,
+            last_rollout: None,
+        };
+        assert_required_nullable!(
+            service.clone(),
+            ControlPlaneServiceSnapshot,
+            [
+                "service_lease",
+                "public_discovery_content_cid",
+                "public_discovery_url",
+                "public_discovery_cid_host_url",
+                "latest_revision",
+                "active_rollout",
+                "last_rollout",
+            ],
+            "control-plane service snapshot"
+        );
+        let audit = ControlPlaneAuditEvent {
+            sequence: 1,
+            action: SoracloudAction::Deploy,
+            service_name: "web_portal".to_owned(),
+            from_version: None,
+            to_version: "1.0.0".to_owned(),
+            service_manifest_hash: Hash::new(b"service"),
+            container_manifest_hash: Hash::new(b"container"),
+            process_generation: 1,
+            config_generation: 0,
+            secret_generation: 0,
+            config_snapshot_hash:
+                iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(
+                    &BTreeMap::new(),
+                ),
+            secret_snapshot_hash:
+                iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(
+                    &BTreeMap::new(),
+                ),
+            binding_name: None,
+            state_key: None,
+            config_mutations: Vec::new(),
+            secret_mutations: Vec::new(),
+            governance_tx_hash: None,
+            rollout_state: None,
+            policy_name: None,
+            policy_snapshot_hash: None,
+            jurisdiction_tag: None,
+            consent_evidence_hash: None,
+            break_glass: None,
+            break_glass_reason: None,
+            lease_usage: None,
+            service_lease_commitment: None,
+            lease_reporting_epoch_rollover: None,
+            signed_by: "signer".to_owned(),
+        };
+        assert_required_nullable!(
+            audit.clone(),
+            ControlPlaneAuditEvent,
+            [
+                "from_version",
+                "binding_name",
+                "state_key",
+                "governance_tx_hash",
+                "rollout_state",
+                "policy_name",
+                "policy_snapshot_hash",
+                "jurisdiction_tag",
+                "consent_evidence_hash",
+                "break_glass",
+                "break_glass_reason",
+                "lease_usage",
+                "service_lease_commitment",
+                "lease_reporting_epoch_rollover",
+            ],
+            "control-plane audit event"
+        );
+        let snapshot = ControlPlaneSnapshot {
+            schema_version: CONTROL_PLANE_SCHEMA_VERSION,
+            service_count: 1,
+            audit_event_count: 1,
+            active_inrou_hosts: Vec::new(),
+            services: vec![service],
+            recent_audit_events: vec![audit],
+        };
+        assert_required_collection!(
+            snapshot,
+            ControlPlaneSnapshot,
+            ["active_inrou_hosts", "services", "recent_audit_events"],
+            "control-plane snapshot"
+        );
+
+        assert_required_collection!(
+            ServiceConfigStatusResponse {
+                schema_version: CONTROL_PLANE_SCHEMA_VERSION,
+                service_name: "web_portal".to_owned(),
+                current_version: "1.0.0".to_owned(),
+                config_generation: 0,
+                config_entry_count: 0,
+                configs: Vec::new(),
+            },
+            ServiceConfigStatusResponse,
+            ["configs"],
+            "service config status response"
+        );
+        assert_required_collection!(
+            ServiceSecretStatusResponse {
+                schema_version: CONTROL_PLANE_SCHEMA_VERSION,
+                service_name: "web_portal".to_owned(),
+                current_version: "1.0.0".to_owned(),
+                secret_generation: 0,
+                secret_entry_count: 0,
+                secrets: Vec::new(),
+            },
+            ServiceSecretStatusResponse,
+            ["secrets"],
+            "service secret status response"
+        );
+    }
+    #[test]
+    fn rollout_advance_payload_rejects_unknown_fields() {
+        let governance_tx_hash = Hash::new(b"governance");
+        let mut fields = norito::json::Map::new();
+        fields.insert(
+            "service_name".to_owned(),
+            norito::json::Value::from("web_portal"),
+        );
+        fields.insert(
+            "rollout_handle".to_owned(),
+            norito::json::Value::from("web_portal:rollout:2"),
+        );
+        fields.insert("healthy".to_owned(), norito::json::Value::from(true));
+        fields.insert(
+            "promote_to_percent".to_owned(),
+            norito::json::Value::from(100_u64),
+        );
+        fields.insert(
+            "governance_tx_hash".to_owned(),
+            norito::json::to_value(&governance_tx_hash).expect("serialize governance hash"),
+        );
+        let canonical = norito::json::Value::Object(fields);
+        norito::json::from_value::<RolloutAdvancePayload>(canonical.clone())
+            .expect("canonical rollout advance payload must decode");
+
+        let mut missing = canonical.clone();
+        assert!(
+            missing
+                .as_object_mut()
+                .expect("rollout advance payload JSON object")
+                .remove("promote_to_percent")
+                .is_some()
+        );
+        norito::json::from_value::<RolloutAdvancePayload>(missing)
+            .expect_err("omitted rollout promotion target must be rejected");
+
+        let mut null = canonical.clone();
+        null.as_object_mut()
+            .expect("rollout advance payload JSON object")
+            .insert("promote_to_percent".to_owned(), norito::json::Value::Null);
+        assert!(
+            norito::json::from_value::<RolloutAdvancePayload>(null)
+                .expect("explicit null rollout promotion target must decode")
+                .promote_to_percent
+                .is_none()
+        );
+
+        let mut unknown = canonical;
+        unknown
+            .as_object_mut()
+            .expect("rollout advance payload JSON object")
+            .insert("retired_v0".to_owned(), norito::json::Value::from(true));
+        let error = norito::json::from_value::<RolloutAdvancePayload>(unknown)
+            .expect_err("rollout advance payload must reject unknown fields");
+        assert!(
+            matches!(
+                error,
+                norito::json::Error::UnknownField { ref field } if field == "retired_v0"
+            ),
+            "unexpected rollout unknown-field rejection: {error}"
+        );
+    }
+    #[test]
+    fn soracloud_post_requests_reject_inline_signing_fields_during_decode() {
+        macro_rules! assert_rejects_inline_signing_fields {
+            ($($request:ty),+ $(,)?) => {
+                $(
+                    for field in ["authority", "private_key"] {
+                        let json = format!(r#"{{"{field}":"must-not-cross-torii"}}"#);
+                        let error = norito::json::from_str::<$request>(&json)
+                            .expect_err("retired inline signing field must fail JSON admission");
+                        let message = error.to_string();
+                        assert!(
+                            message.contains("unknown field") && message.contains(field),
+                            "{} admitted retired field `{field}`: {message}",
+                            stringify!($request),
+                        );
+                    }
+                )+
+            };
+        }
+        assert_rejects_inline_signing_fields!(
+            SignedBundleRequest,
+            SignedAppInfraRequest,
+            SignedRollbackRequest,
+            SignedStateMutationRequest,
+            SignedServiceConfigSetRequest,
+            SignedServiceConfigDeleteRequest,
+            SignedServiceSecretSetRequest,
+            SignedServiceSecretDeleteRequest,
+            SignedRolloutAdvanceRequest,
+            SignedAgentDeployRequest,
+            SignedAgentLeaseRenewRequest,
+            SignedHfSharedLeaseJoinRequest,
+            SignedHfLeaseLeaveRequest,
+            SignedHfLeaseRenewRequest,
+            SignedAgentRestartRequest,
+            SignedAgentPolicyRevokeRequest,
+            SignedAgentWalletSpendRequest,
+            SignedAgentWalletApproveRequest,
+            SignedAgentMessageSendRequest,
+            SignedAgentMessageAckRequest,
+            SignedAgentArtifactAllowRequest,
+            SignedFheJobRunRequest,
+            SignedTrainingJobStartRequest,
+            SignedTrainingJobCheckpointRequest,
+            SignedTrainingJobRetryRequest,
+            SignedModelWeightRegisterRequest,
+            SignedModelWeightPromoteRequest,
+            SignedModelWeightRollbackRequest,
+            SignedModelArtifactRegisterRequest,
+            SignedUploadedModelRegisterRequest,
+            SignedDecryptionRequest,
+            SignedCiphertextQueryRequest,
+        );
+    }
+    #[test]
+    fn require_soracloud_mutation_signer_derives_authority_from_verified_headers() {
+        let key_pair = checked_test_keypair(0x60);
         let account = AccountId::new(key_pair.public_key().clone());
         let headers = verified_request_headers(&account, key_pair.public_key());
         let provenance = ManifestProvenance {
             signer: key_pair.public_key().clone(),
-            signature: Signature::new(key_pair.private_key(), b"mutation"),
+            signature: checked_test_signature(key_pair.private_key(), b"mutation"),
         };
-
-        let error = match require_soracloud_mutation_signer(
-            &headers,
-            &provenance,
-            Some(account),
-            Some(ExposedPrivateKey(key_pair.private_key().clone())),
-        ) {
-            Ok(_) => panic!("inline signing material must be rejected"),
-            Err(error) => error,
-        };
-
-        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            error
-                .message
-                .contains("authority/private_key fields are no longer accepted")
-        );
+        let signer = require_soracloud_mutation_signer(&headers, &provenance)
+            .expect("verified headers and matching provenance must identify the mutation signer");
+        assert_eq!(signer.authority, account);
+        assert_eq!(signer.request_signer, provenance.signer);
     }
+    #[test]
+    fn verified_soracloud_identity_requires_all_exact_internal_headers() {
+        let key_pair = checked_test_keypair(0x65);
+        let account = AccountId::new(key_pair.public_key().clone());
+        let headers = verified_request_headers(&account, key_pair.public_key());
+        let (decoded_account, decoded_signer, decoded_signers) =
+            verified_soracloud_request_identity(&headers).expect("canonical internal headers");
+        assert_eq!(decoded_account, account);
+        assert_eq!(&decoded_signer, key_pair.public_key());
+        assert_eq!(decoded_signers, vec![key_pair.public_key().clone()]);
 
+        let mut missing_signer_set = headers.clone();
+        missing_signer_set.remove(VERIFIED_SIGNERS_HEADER);
+        let error = verified_soracloud_request_identity(&missing_signer_set)
+            .expect_err("the exact V1 internal identity contract requires a signer set");
+        assert_eq!(error.kind, SoracloudErrorKind::Unauthorized);
+
+        for header_name in [
+            VERIFIED_ACCOUNT_HEADER,
+            VERIFIED_SIGNER_HEADER,
+            VERIFIED_SIGNERS_HEADER,
+        ] {
+            let mut padded = headers.clone();
+            let canonical = padded.get(header_name).expect("fixture header").as_bytes();
+            let mut padded_value = Vec::with_capacity(canonical.len() + 2);
+            padded_value.push(b' ');
+            padded_value.extend_from_slice(canonical);
+            padded_value.push(b' ');
+            padded.insert(
+                header_name,
+                axum::http::HeaderValue::from_bytes(&padded_value)
+                    .expect("HTTP header permits visible padding"),
+            );
+            let error = verified_soracloud_request_identity(&padded)
+                .expect_err("internal identity headers must not be trimmed or coerced");
+            assert_eq!(error.kind, SoracloudErrorKind::Internal);
+        }
+    }
+    #[test]
+    fn app_infra_request_rejects_inline_signing_fields_in_nested_service_bundles() {
+        for field in ["authority", "private_key"] {
+            let json = format!(r#"{{"deploy_services":[{{"{field}":"must-not-cross-torii"}}]}}"#);
+            let error = norito::json::from_str::<SignedAppInfraRequest>(&json)
+                .expect_err("nested service bundle signing material must fail JSON admission");
+            let message = error.to_string();
+            assert!(
+                message.contains("unknown field") && message.contains(field),
+                "nested retired field `{field}` was not rejected: {message}"
+            );
+        }
+    }
     #[test]
     fn require_soracloud_mutation_signer_binds_provenance_to_request_signer() {
-        let request_keypair = KeyPair::random();
-        let provenance_keypair = KeyPair::random();
+        let request_keypair = checked_test_keypair(0x61);
+        let provenance_keypair = checked_test_keypair(0x62);
         let account = AccountId::new(request_keypair.public_key().clone());
         let headers = verified_request_headers(&account, request_keypair.public_key());
         let provenance = ManifestProvenance {
             signer: provenance_keypair.public_key().clone(),
-            signature: Signature::new(provenance_keypair.private_key(), b"mutation"),
+            signature: checked_test_signature(provenance_keypair.private_key(), b"mutation"),
         };
-
-        let error = match require_soracloud_mutation_signer(&headers, &provenance, None, None) {
+        let error = match require_soracloud_mutation_signer(&headers, &provenance) {
             Ok(_) => panic!("provenance signer mismatch must be rejected"),
             Err(error) => error,
         };
-
         assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
     }
-
     #[test]
     fn require_soracloud_mutation_signer_accepts_multisig_member_provenance() {
-        let primary_request_keypair = KeyPair::random();
-        let provenance_keypair = KeyPair::random();
+        let primary_request_keypair = checked_test_keypair(0x63);
+        let provenance_keypair = checked_test_keypair(0x64);
         let account = AccountId::new(primary_request_keypair.public_key().clone());
         let headers = verified_request_headers_with_signers(
             &account,
@@ -14239,25 +10053,20 @@ mod tests {
         );
         let provenance = ManifestProvenance {
             signer: provenance_keypair.public_key().clone(),
-            signature: Signature::new(provenance_keypair.private_key(), b"mutation"),
+            signature: checked_test_signature(provenance_keypair.private_key(), b"mutation"),
         };
-
-        let signer = require_soracloud_mutation_signer(&headers, &provenance, None, None)
+        let signer = require_soracloud_mutation_signer(&headers, &provenance)
             .expect("multisig member provenance must be accepted");
         assert_eq!(signer.authority, account);
         assert_eq!(signer.request_signer, provenance.signer);
     }
-
     #[test]
     fn control_plane_snapshot_uses_authoritative_soracloud_state() -> Result<(), eyre::Report> {
         use iroha_core::{smartcontracts::Execute, state::World};
         use iroha_data_model::block::BlockHeader;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
-            let wonderland: iroha_data_model::domain::DomainId =
+            let wonderland: iroha_model_base::domain::DomainId =
                 DomainId::try_new("wonderland", "universal")?;
             let mut world = World::default();
             seed_domain_name_lease(&mut world, &SAMPLE_GENESIS_ACCOUNT_ID, &wonderland);
@@ -14266,12 +10075,11 @@ mod tests {
                 height: NonZeroU64::new(1).expect("non-zero block height"),
                 prev_block_hash: None,
                 merkle_root: None,
-                result_merkle_root: None,
                 da_proof_policies_hash: None,
                 da_commitments_hash: None,
                 da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                sccp_commitment_root: None,
+                npos_effects_hash: None,
+                global_beacon_pulse_hash: None,
                 execution_context_hash: None,
                 creation_time_ms: 0,
                 view_change_index: 0,
@@ -14288,8 +10096,14 @@ mod tests {
                 ALICE_ID.clone(),
             )
             .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-
             let mut bundle = fixture_bundle("1.0.0");
+            // Snapshot projection needs an admissible deployment; FHE bindings
+            // remain unavailable until a replacement profile is qualified.
+            bundle
+                .service
+                .state_bindings
+                .retain(|binding| binding.encryption != SoraStateEncryptionV1::FheCiphertext);
+
             bundle.container.required_config_names = vec!["ui/theme".to_string()];
             bundle.container.config_exports = vec![
                 SoraConfigExportV1 {
@@ -14318,11 +10132,12 @@ mod tests {
                     &bundle,
                     &initial_service_configs,
                     &BTreeMap::new(),
+                    &SoraServiceMutationPreconditionV1::ServiceAbsent,
                 )
                 .expect("encode bundle payload");
                 ManifestProvenance {
-                    signer: ALICE_ID.signatory().clone(),
-                    signature: Signature::new(
+                    signer: iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
+                    signature: checked_test_signature(
                         iroha_test_samples::ALICE_KEYPAIR.private_key(),
                         &payload,
                     ),
@@ -14332,13 +10147,13 @@ mod tests {
                 bundle,
                 initial_service_configs,
                 initial_service_secrets: BTreeMap::new(),
+                precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
                 provenance,
             }
             .execute(&ALICE_ID, &mut stx)?;
             stx.apply();
-            state_block.commit()?;
-
-            let snapshot = control_plane_snapshot(&app, Some("web_portal"), 10);
+            state_block.commit_world_overlay_for_testing()?;
+            let snapshot = control_plane_snapshot(&app, Some("web_portal"), 10)?;
             assert_eq!(snapshot.service_count, 1);
             assert_eq!(snapshot.audit_event_count, 1);
             assert_eq!(snapshot.services[0].current_version, "1.0.0");
@@ -14348,7 +10163,7 @@ mod tests {
                     .as_ref()
                     .expect("latest revision")
                     .signed_by,
-                ALICE_ID.signatory().to_string()
+                iroha_test_samples::ALICE_KEYPAIR.public_key().to_string()
             );
             assert_eq!(
                 snapshot.services[0]
@@ -14363,7 +10178,6 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
     fn error_chain_message_includes_nested_validation_details() {
         let error = iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
@@ -14381,7 +10195,42 @@ mod tests {
         assert!(message.contains("Invalid instruction parameter"));
         assert!(message.contains("resources.cpu_millis exceeds SCR cap"));
     }
-
+    #[test]
+    fn audit_leaf_hash_binds_reporting_epoch_rollover_payload() {
+        let bundle = fixture_bundle("1.0.0");
+        let model_event = fixture_service_deploy_audit_event(&bundle);
+        let mut event = audit_event_to_control_plane_audit_event(&model_event);
+        let without_rollover = audit_event_leaf_hash(&event);
+        event.action = SoracloudAction::LeaseReportingEpochRollover;
+        event.from_version = Some(event.to_version.clone());
+        event.lease_reporting_epoch_rollover = Some(SoraServiceLeaseReportingEpochRolloverV1 {
+            schema_version:
+                iroha_data_model::soracloud::SORA_SERVICE_LEASE_REPORTING_EPOCH_ROLLOVER_VERSION_V1,
+            economic_clock:
+                iroha_data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+            lease_started_height: 7,
+            previous_reporting_epoch: 1,
+            new_reporting_epoch: 2,
+            reporter_account_id: ALICE_ID.clone(),
+            active_service_version: event.to_version.clone(),
+            replica_slot: 1,
+            placement_incarnation: Hash::new(b"placement-1"),
+            finalized_checkpoint_count: u32::try_from(
+                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
+            )
+            .expect("reporter checkpoint protocol limit fits u32"),
+            settled_egress_bytes_delta: 41,
+            settled_egress_bytes: 100,
+        });
+        let first_rollover = audit_event_leaf_hash(&event);
+        assert_ne!(first_rollover, without_rollover);
+        event
+            .lease_reporting_epoch_rollover
+            .as_mut()
+            .expect("rollover payload")
+            .settled_egress_bytes += 1;
+        assert_ne!(audit_event_leaf_hash(&event), first_rollover);
+    }
     #[test]
     fn admit_scr_host_bundle_rejects_over_cap_cpu() {
         let mut bundle = fixture_bundle("1.0.0");
@@ -14394,47 +10243,95 @@ mod tests {
                 .contains("container.resources.cpu_millis exceeds SCR cap")
         );
     }
+    #[test]
+    fn admit_scr_host_bundle_rejects_padded_allowlist_hosts() {
+        let mut bundle = fixture_bundle("1.0.0");
+        bundle.container.capabilities.network = SoraNetworkPolicyV1::Allowlist(vec![
+            iroha_data_model::soracloud::SoraNetworkAllowlistEntryV1::new(
+                " api.example.test",
+                [443],
+            ),
+        ]);
+        bundle.service.container.manifest_hash = bundle.container_manifest_hash();
+        let error = admit_scr_host_bundle(&bundle)
+            .expect_err("padded allowlist host must fail rather than become inert");
+        assert!(error.message.contains("invalid host characters"));
+    }
+    #[test]
+    fn control_plane_revision_fails_closed_without_lifecycle_or_scr_admission_evidence() {
+        let bundle = fixture_bundle("1.0.0");
+        let deployment = fixture_service_deployment(&bundle);
+        let world = iroha_core::state::World::new();
+        let error = deployment_bundle_to_control_plane_revision(
+            &world.view(),
+            &deployment,
+            &bundle,
+            None,
+            None,
+        )
+        .expect_err("a revision without lifecycle audit evidence must fail closed");
+        assert_eq!(error.kind, SoracloudErrorKind::Internal);
+        assert!(
+            error
+                .message
+                .contains("no authoritative lifecycle audit event")
+        );
+
+        let mut over_cap_bundle = fixture_bundle("1.0.0");
+        over_cap_bundle.container.resources.cpu_millis =
+            NonZeroU32::new(SCR_HOST_MAX_CPU_MILLIS + 1).expect("non-zero cpu");
+        over_cap_bundle.service.container.manifest_hash = over_cap_bundle.container_manifest_hash();
+        let over_cap_deployment = fixture_service_deployment(&over_cap_bundle);
+        let audit = fixture_service_deploy_audit_event(&over_cap_bundle);
+        let error = deployment_bundle_to_control_plane_revision(
+            &world.view(),
+            &over_cap_deployment,
+            &over_cap_bundle,
+            Some(&audit),
+            None,
+        )
+        .expect_err("an active revision that fails SCR admission must fail closed");
+        assert_eq!(error.kind, SoracloudErrorKind::Internal);
+        assert!(error.message.contains("fails authoritative SCR admission"));
+    }
+
+    #[test]
+    fn rollout_draft_rejects_inrou_and_preserves_deterministic_ivm() {
+        use iroha_core::state::World;
+
+        let inrou_bundle = fixture_hosted_http_inrou_bundle("2026.03.0");
+        let inrou_service_name = inrou_bundle.service.service_name.clone();
+        let mut inrou_world = World::new();
+        install_fixture_service(&mut inrou_world, &inrou_bundle, &inrou_service_name);
+        let error = ensure_authoritative_rollout_draft_supported(
+            &inrou_world.view(),
+            inrou_service_name.as_ref(),
+        )
+        .expect_err("first-release Inrou must not expose staged rollout drafts");
+        assert_eq!(error.kind, SoracloudErrorKind::BadRequest);
+        assert!(error.message.contains("HttpService+Inrou"));
+        assert!(error.message.contains("atomic upgrade"));
+        assert!(error.message.contains("sole current revision"));
+
+        let ivm_bundle = fixture_bundle("2026.03.0");
+        let ivm_service_name = ivm_bundle.service.service_name.clone();
+        let mut ivm_world = World::new();
+        install_fixture_service(&mut ivm_world, &ivm_bundle, &ivm_service_name);
+        ensure_authoritative_rollout_draft_supported(&ivm_world.view(), ivm_service_name.as_ref())
+            .expect("deterministic IVM services must retain generic staged rollouts");
+    }
 
     #[tokio::test]
     async fn resolve_public_local_read_route_uses_authoritative_service_route_state() {
         use iroha_core::state::World;
-
         let mut world = World::new();
         let bundle = fixture_bundle("2026.02.0");
         let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
+        insert_revision(&mut world, &bundle, bundle.service.service_name.to_string());
         world
             .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
+            .insert(service_name.clone(), fixture_service_deployment(&bundle));
         let app = mk_app_state_for_tests_with_world(world);
-
         let assets = resolve_public_local_read_route(&app, "portal.sora:443", "/app/assets")
             .expect("asset route");
         assert_eq!(assets.service_name, "web_portal");
@@ -14442,15 +10339,14 @@ mod tests {
         assert_eq!(assets.handler_name, "assets");
         assert_eq!(assets.handler_class, SoracloudLocalReadKind::Asset);
         assert_eq!(assets.handler_path, "/");
-
         let query = resolve_public_local_read_route(&app, "portal.sora", "/app/query/stats")
             .expect("query route");
         assert_eq!(query.handler_name, "query");
         assert_eq!(query.handler_class, SoracloudLocalReadKind::Query);
         assert_eq!(query.handler_path, "/stats");
-
         assert!(
-            resolve_public_local_read_route(&app, "portal.sora", "/app/private/update").is_none(),
+            resolve_public_local_read_route(&app, "portal.sora", "/app/ciphertext/update")
+                .is_none(),
             "replicated write handlers must not resolve through the local read fast path"
         );
         assert!(
@@ -14458,67 +10354,72 @@ mod tests {
             "host matching must stay authoritative"
         );
     }
-
     #[tokio::test]
     async fn resolve_public_route_projects_http_service_inrous() {
         use iroha_core::state::World;
-
         let mut world = World::new();
-        let mut bundle = fixture_bundle("2026.04.0");
-        bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
-        bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        bundle.service.state_bindings.clear();
-        bundle.service.handlers.clear();
+        let bundle = fixture_hosted_http_inrou_bundle("2026.04.0");
         let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
+        let lease = iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+            economic_clock:
+                iroha_data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+            status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
+            quota_class: "taira-open".to_string(),
+            replica_count: bundle.service.replicas,
+            deployment_deposit: "1".parse().expect("deployment deposit quantity"),
+            prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"),
+            runtime_price_per_block: "0.00025".parse().expect("runtime price quantity"),
+            storage_price_per_gib_block: "0.000025".parse().expect("storage price quantity"),
+            egress_price_per_mib: "0.000005".parse().expect("egress price quantity"),
+            lease_started_height: 1,
+            lease_expires_height: 100,
+            reporting_epoch: 1,
+            settled_egress_bytes: 0,
+            egress_reporter_checkpoints: Vec::new(),
+            accounted_egress_bytes: 0,
+            last_status_reason: None,
+        };
+        let lease_volume_states = fixture_service_lease_volume_states(&bundle, Some(&lease));
+        let deployment = SoraServiceDeploymentStateV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
+            service_name: service_name.clone(),
+            current_service_version: bundle.service.service_version.clone(),
+            current_service_manifest_hash: bundle.service_manifest_hash(),
+            current_container_manifest_hash: bundle.container_manifest_hash(),
+            revision_count: 1,
+            process_generation: 1,
+            process_started_sequence: 1,
+            active_rollout: None,
+            last_rollout: None,
+            config_generation: 0,
+            secret_generation: 0,
+            service_configs: BTreeMap::new(),
+            service_secrets: BTreeMap::new(),
+            fhe_policy_records: BTreeMap::new(),
+            service_lease: Some(lease),
+            lease_volume_states,
+        };
+        insert_revision(&mut world, &bundle, bundle.service.service_name.to_string());
         world
             .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name,
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    service_lease: Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
-                        status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
-                        quota_class: "taira-open".to_string(),
-                        deployment_deposit_nanos: 1_000_000_000,
-                        prepaid_runtime_balance_nanos: 50_000_000_000,
-                        runtime_nanos_per_sequence: 250_000,
-                        storage_nanos_per_gib_sequence: 25_000,
-                        egress_nanos_per_mib: 5_000,
-                        lease_started_sequence: 0,
-                        lease_expires_sequence: 100,
-                        last_billed_sequence: 0,
-                        accounted_egress_bytes: 0,
-                        last_status_reason: None,
-                    }),
-                    lease_volume_states: Vec::new(),
-                },
-            );
-        let app = mk_app_state_for_tests_with_world(world);
+            .insert(service_name.clone(), deployment.clone());
+        let mut invalid_deployment = deployment;
+        invalid_deployment
+            .lease_volume_states
+            .pop()
+            .expect("hosted deployment has a lease-volume row");
+        let mut invalid_volume_world = World::new();
+        insert_revision(
+            &mut invalid_volume_world,
+            &bundle,
+            bundle.service.service_name.to_string(),
+        );
+        invalid_volume_world
+            .soracloud_service_deployments_mut_for_testing()
+            .insert(service_name.clone(), invalid_deployment);
 
+        let app = mk_app_state_for_tests_with_world(world);
         let route_match = resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health")
             .expect("http service route");
         match route_match {
@@ -14529,25 +10430,24 @@ mod tests {
             }
             other => panic!("expected hosted-http route, got {other:?}"),
         }
-
         assert!(
             resolve_public_route(&app, "wrong.sora", "GET", "/app/v1/health").is_none(),
             "host matching must stay authoritative for hosted http services"
         );
+        let invalid_volume_app = mk_app_state_for_tests_with_world(invalid_volume_world);
+        assert!(
+            resolve_public_route(&invalid_volume_app, "portal.sora", "GET", "/app/v1/health")
+                .is_none(),
+            "public routing must fail closed when authoritative storage rows do not exactly match the admitted bundle"
+        );
     }
-
     #[tokio::test]
     async fn resolve_public_route_splits_hosted_live_search_from_vault_handlers() {
         use iroha_core::state::World;
         use iroha_data_model::soracloud::SoraMailboxContractV1;
-
         let mut world = World::new();
-
-        let mut live_bundle = fixture_bundle("2026.04.0");
+        let mut live_bundle = fixture_hosted_http_inrou_bundle("2026.04.0");
         live_bundle.service.service_name = "travel_ops_live".parse().expect("service name");
-        live_bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
-        live_bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
         live_bundle.service.route = Some(SoraRouteTargetV1 {
             host: "travel.sora".to_owned(),
             path_prefix: "/api/v1".to_owned(),
@@ -14555,9 +10455,6 @@ mod tests {
             visibility: SoraRouteVisibilityV1::Public,
             tls_mode: SoraTlsModeV1::Required,
         });
-        live_bundle.service.state_bindings.clear();
-        live_bundle.service.handlers.clear();
-
         let mut vault_bundle = fixture_bundle("2026.04.0");
         vault_bundle.service.service_name = "travel_ops_vault".parse().expect("service name");
         vault_bundle.service.route = Some(SoraRouteTargetV1 {
@@ -14586,28 +10483,52 @@ mod tests {
             },
             SoraServiceHandlerV1 {
                 handler_name: "saved_searches_put".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::PrivateUpdate,
+                class: SoraServiceHandlerClassV1::Update,
                 entrypoint: "store_saved_search".to_owned(),
                 route_path: Some("/v1/user/saved-searches".to_owned()),
                 certified_response: SoraCertifiedResponsePolicyV1::None,
                 mailbox: Some(SoraMailboxContractV1 {
-                    queue_name: "private_updates".parse().expect("queue"),
+                    queue_name: "user_updates".parse().expect("queue"),
                     max_pending_messages: NonZeroU32::new(128).expect("pending"),
                     max_message_bytes: NonZeroU64::new(131_072).expect("bytes"),
                     retention_blocks: NonZeroU32::new(64).expect("retention"),
                 }),
             },
         ];
-
         for bundle in [live_bundle.clone(), vault_bundle.clone()] {
             let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    bundle.service.service_name.to_string(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
+            insert_revision(&mut world, &bundle, bundle.service.service_name.to_string());
+            let service_lease = if bundle.service.execution_plane
+                == iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
+            {
+                Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
+                    schema_version:
+                        iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+                    economic_clock:
+                        iroha_data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+                    status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
+                    quota_class: "taira-open".to_string(),
+                    replica_count: bundle.service.replicas,
+                    deployment_deposit: "1".parse().expect("deployment deposit quantity"),
+                    prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"),
+                    runtime_price_per_block: "0.00025".parse().expect("runtime price quantity"),
+                    storage_price_per_gib_block: "0.000025"
+                        .parse()
+                        .expect("storage price quantity"),
+                    egress_price_per_mib: "0.000005".parse().expect("egress price quantity"),
+                    lease_started_height: 1,
+                    lease_expires_height: 100,
+                    reporting_epoch: 1,
+                    settled_egress_bytes: 0,
+                    egress_reporter_checkpoints: Vec::new(),
+                    accounted_egress_bytes: 0,
+                    last_status_reason: None,
+                })
+            } else {
+                None
+            };
+            let lease_volume_states =
+                fixture_service_lease_volume_states(&bundle, service_lease.as_ref());
             world
                 .soracloud_service_deployments_mut_for_testing()
                 .insert(
@@ -14628,36 +10549,13 @@ mod tests {
                         secret_generation: 0,
                         service_configs: BTreeMap::new(),
                         service_secrets: BTreeMap::new(),
-                        service_lease: if bundle.service.execution_plane
-                            == iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
-                        {
-                            Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
-                                schema_version:
-                                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
-                                status:
-                                    iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
-                                quota_class: "taira-open".to_string(),
-                                deployment_deposit_nanos: 1_000_000_000,
-                                prepaid_runtime_balance_nanos: 50_000_000_000,
-                                runtime_nanos_per_sequence: 250_000,
-                                storage_nanos_per_gib_sequence: 25_000,
-                                egress_nanos_per_mib: 5_000,
-                                lease_started_sequence: 0,
-                                lease_expires_sequence: 100,
-                                last_billed_sequence: 0,
-                                accounted_egress_bytes: 0,
-                                last_status_reason: None,
-                            })
-                        } else {
-                            None
-                        },
-                        lease_volume_states: Vec::new(),
+                        fhe_policy_records: BTreeMap::new(),
+                        service_lease,
+                        lease_volume_states,
                     },
                 );
         }
-
         let app = mk_app_state_for_tests_with_world(world);
-
         let live_route = resolve_public_route(&app, "travel.sora", "POST", "/api/v1/search")
             .expect("hosted live route");
         match live_route {
@@ -14667,7 +10565,6 @@ mod tests {
             }
             other => panic!("expected hosted-http live route, got {other:?}"),
         }
-
         let auth_route =
             resolve_public_route(&app, "travel.sora", "GET", "/api/auth/me").expect("auth route");
         match auth_route {
@@ -14676,7 +10573,6 @@ mod tests {
             }
             other => panic!("expected local-read auth route, got {other:?}"),
         }
-
         let saved_search_route =
             resolve_public_route(&app, "travel.sora", "GET", "/api/v1/user/saved-searches")
                 .expect("saved searches route");
@@ -14687,26 +10583,34 @@ mod tests {
             other => panic!("expected local-read saved searches route, got {other:?}"),
         }
     }
-
     #[tokio::test]
     async fn resolve_public_route_rejects_http_service_with_expired_lease() {
         use iroha_core::state::World;
-
         let mut world = World::new();
-        let mut bundle = fixture_bundle("2026.04.1");
-        bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
-        bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        bundle.service.state_bindings.clear();
-        bundle.service.handlers.clear();
+        let bundle = fixture_hosted_http_inrou_bundle("2026.04.1");
         let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
+        let lease = iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+            economic_clock:
+                iroha_data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+            status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Expired,
+            quota_class: "taira-open".to_string(),
+            replica_count: bundle.service.replicas,
+            deployment_deposit: "1".parse().expect("deployment deposit quantity"),
+            prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"),
+            runtime_price_per_block: "0.00025".parse().expect("runtime price quantity"),
+            storage_price_per_gib_block: "0.000025".parse().expect("storage price quantity"),
+            egress_price_per_mib: "0.000005".parse().expect("egress price quantity"),
+            lease_started_height: 1,
+            lease_expires_height: 100,
+            reporting_epoch: 1,
+            settled_egress_bytes: 0,
+            egress_reporter_checkpoints: Vec::new(),
+            accounted_egress_bytes: 0,
+            last_status_reason: None,
+        };
+        let lease_volume_states = fixture_service_lease_volume_states(&bundle, Some(&lease));
+        insert_revision(&mut world, &bundle, bundle.service.service_name.to_string());
         world
             .soracloud_service_deployments_mut_for_testing()
             .insert(
@@ -14727,73 +10631,29 @@ mod tests {
                     secret_generation: 0,
                     service_configs: BTreeMap::new(),
                     service_secrets: BTreeMap::new(),
-                    service_lease: Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
-                        status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
-                        quota_class: "taira-open".to_string(),
-                        deployment_deposit_nanos: 1_000_000_000,
-                        prepaid_runtime_balance_nanos: 50_000_000_000,
-                        runtime_nanos_per_sequence: 250_000,
-                        storage_nanos_per_gib_sequence: 25_000,
-                        egress_nanos_per_mib: 5_000,
-                        lease_started_sequence: 0,
-                        lease_expires_sequence: 0,
-                        last_billed_sequence: 0,
-                        accounted_egress_bytes: 0,
-                        last_status_reason: None,
-                    }),
-                    lease_volume_states: Vec::new(),
+                    fhe_policy_records: BTreeMap::new(),
+                    service_lease: Some(lease),
+                    lease_volume_states,
                 },
             );
-        let app = mk_app_state_for_tests_with_world(world);
 
+        let app = mk_app_state_for_tests_with_world(world);
         assert!(
             resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health").is_none(),
-            "expired hosted leases must fail closed before proxy routing"
+            "an expired hosted lease must fail closed before proxy routing"
         );
     }
-
     #[tokio::test]
-    async fn resolve_public_route_projects_ordered_mailbox_handlers() {
+    async fn resolve_public_route_rejects_ledger_only_mailbox_handlers() {
         use iroha_core::state::World;
-
         let mut world = World::new();
         let bundle = fixture_bundle("2026.02.0");
         let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
+        insert_revision(&mut world, &bundle, bundle.service.service_name.to_string());
         world
             .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name,
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: bundle.service.service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
+            .insert(service_name, fixture_service_deployment(&bundle));
         let app = mk_app_state_for_tests_with_world(world);
-
         let route_match = resolve_public_route(&app, "portal.sora", "POST", "/app/update/search")
             .expect("ordered mailbox route");
         match route_match {
@@ -14806,28 +10666,22 @@ mod tests {
             }
             other => panic!("expected ordered-mailbox route, got {other:?}"),
         }
-
-        let private_route =
-            resolve_public_route(&app, "portal.sora", "POST", "/app/private/update/vault")
-                .expect("private ordered mailbox route");
-        match private_route {
+        let ciphertext_route =
+            resolve_public_route(&app, "portal.sora", "POST", "/app/ciphertext/update/vault")
+                .expect("ciphertext ordered mailbox route");
+        match ciphertext_route {
             PublicRouteMatch::OrderedMailbox(route_match) => {
-                assert_eq!(route_match.handler_name, "private_update");
-                assert_eq!(
-                    route_match.handler_class,
-                    SoraServiceHandlerClassV1::PrivateUpdate
-                );
+                assert_eq!(route_match.handler_name, "ciphertext_update");
+                assert_eq!(route_match.handler_class, SoraServiceHandlerClassV1::Update);
                 assert_eq!(route_match.handler_path, "/vault");
             }
-            other => panic!("expected private ordered-mailbox route, got {other:?}"),
+            other => panic!("expected ciphertext ordered-mailbox route, got {other:?}"),
         }
     }
-
     #[tokio::test]
     async fn resolve_public_route_prefers_handler_class_for_http_method() {
         use iroha_core::state::World;
         use iroha_data_model::soracloud::SoraMailboxContractV1;
-
         let mut world = World::new();
         let mut bundle = fixture_bundle("2026.03.0");
         bundle.service.handlers = vec![
@@ -14841,12 +10695,12 @@ mod tests {
             },
             SoraServiceHandlerV1 {
                 handler_name: "preferences_put".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::PrivateUpdate,
+                class: SoraServiceHandlerClassV1::Update,
                 entrypoint: "store_user_preferences".to_owned(),
                 route_path: Some("/v1/user/preferences".to_owned()),
                 certified_response: SoraCertifiedResponsePolicyV1::None,
                 mailbox: Some(SoraMailboxContractV1 {
-                    queue_name: "private_updates".parse().expect("queue"),
+                    queue_name: "user_updates".parse().expect("queue"),
                     max_pending_messages: std::num::NonZeroU32::new(128).expect("pending"),
                     max_message_bytes: std::num::NonZeroU64::new(131_072).expect("bytes"),
                     retention_blocks: std::num::NonZeroU32::new(64).expect("retention"),
@@ -14854,39 +10708,11 @@ mod tests {
             },
         ];
         let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
+        insert_revision(&mut world, &bundle, bundle.service.service_name.to_string());
         world
             .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name,
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: bundle.service.service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
+            .insert(service_name, fixture_service_deployment(&bundle));
         let app = mk_app_state_for_tests_with_world(world);
-
         let get_route =
             resolve_public_route(&app, "portal.sora", "GET", "/app/v1/user/preferences")
                 .expect("query route");
@@ -14897,30 +10723,50 @@ mod tests {
             }
             other => panic!("expected query route, got {other:?}"),
         }
-
         let put_route =
             resolve_public_route(&app, "portal.sora", "PUT", "/app/v1/user/preferences")
-                .expect("private update route");
+                .expect("replicated update route");
         match put_route {
             PublicRouteMatch::OrderedMailbox(route_match) => {
                 assert_eq!(route_match.handler_name, "preferences_put");
-                assert_eq!(
-                    route_match.handler_class,
-                    SoraServiceHandlerClassV1::PrivateUpdate
-                );
+                assert_eq!(route_match.handler_class, SoraServiceHandlerClassV1::Update);
             }
-            other => panic!("expected private update route, got {other:?}"),
+            other => panic!("expected replicated update route, got {other:?}"),
         }
     }
-
+    #[test]
+    fn public_handler_methods_require_exact_uppercase_spelling() {
+        assert!(public_method_supports_handler(
+            "GET",
+            SoraServiceHandlerClassV1::Query
+        ));
+        assert!(public_method_supports_handler(
+            "HEAD",
+            SoraServiceHandlerClassV1::Asset
+        ));
+        assert!(public_method_supports_handler(
+            "POST",
+            SoraServiceHandlerClassV1::Update
+        ));
+        for alias in ["get", "Get", "head", "Head", "post", "Post"] {
+            assert!(
+                !public_method_supports_handler(alias, SoraServiceHandlerClassV1::Query),
+                "mixed/lowercase method alias `{alias}` must not select a query handler"
+            );
+            assert!(
+                !public_method_supports_handler(alias, SoraServiceHandlerClassV1::Update),
+                "mixed/lowercase method alias `{alias}` must not select an update handler"
+            );
+        }
+        assert!(!public_method_supports_handler(
+            "FETCH",
+            SoraServiceHandlerClassV1::Update
+        ));
+    }
     #[test]
     fn authoritative_ciphertext_query_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle("1.0.0");
@@ -14928,37 +10774,7 @@ mod tests {
             let binding_name: Name = "patient_records".parse()?;
             let state_key = "/state/health/patient-1".to_string();
             let governance_tx_hash = Hash::new(b"gov-state");
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
+            install_fixture_service(&mut world, &bundle, &service_name);
             world
                 .soracloud_service_audit_events_mut_for_testing()
                 .insert(
@@ -14967,25 +10783,35 @@ mod tests {
                         schema_version:
                             iroha_data_model::soracloud::SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
                         sequence: 1,
+                        block_height: 1,
+                        block_timestamp_ms: 1,
                         action: SoraServiceLifecycleActionV1::StateMutation,
                         service_name: service_name.clone(),
                         from_version: None,
                         to_version: bundle.service.service_version.clone(),
                         service_manifest_hash: bundle.service_manifest_hash(),
                         container_manifest_hash: bundle.container_manifest_hash(),
+                        process_generation: 1,
+                        config_generation: 0,
+                        secret_generation: 0,
+                        config_snapshot_hash: iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(&BTreeMap::new()),
+                        secret_snapshot_hash: iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(&BTreeMap::new()),
                         governance_tx_hash: Some(governance_tx_hash),
                         binding_name: Some(binding_name.clone()),
                         state_key: Some(state_key.clone()),
-                        config_name: None,
-                        secret_name: None,
-                        rollout_handle: None,
+                        config_mutations: Vec::new(),
+                        secret_mutations: Vec::new(),
+                        rollout_state: None,
                         policy_name: None,
                         policy_snapshot_hash: None,
                         jurisdiction_tag: None,
                         consent_evidence_hash: None,
                         break_glass: None,
                         break_glass_reason: None,
-                        signer: KeyPair::random().public_key().clone(),
+                        lease_usage: None,
+                        service_lease_commitment: None,
+                        lease_reporting_epoch_rollover: None,
+                        signer: checked_test_keypair(0x70).public_key().clone(),
                     },
                 );
             world
@@ -15004,21 +10830,22 @@ mod tests {
                         binding_name: binding_name.clone(),
                         state_key: state_key.clone(),
                         encryption: SoraStateEncryptionV1::FheCiphertext,
-                        payload_bytes: NonZeroU64::new(2_048).expect("nonzero"),
+                        payload: b"ciphertext".to_vec(),
+                        payload_bytes: NonZeroU64::new(10).expect("nonzero"),
                         payload_commitment: Hash::new(b"ciphertext"),
+                        fhe_public_key_digest: None,
+                        fhe_residual_multiple_bound: None,
+                        fhe_bound_mode: None,
                         last_update_sequence: 1,
                         governance_tx_hash,
                         source_action: SoraServiceLifecycleActionV1::StateMutation,
                     },
                 );
-
+            let query_signer = checked_test_keypair(0x71);
             let app = mk_app_state_for_tests_with_world(world);
             let response = authoritative_ciphertext_query_response(
                 &app,
-                signed_ciphertext_query_request(
-                    fixture_ciphertext_query_spec(),
-                    &KeyPair::random(),
-                ),
+                &(signed_ciphertext_query_request(fixture_ciphertext_query_spec(), &query_signer)),
             )
             .map_err(|err| eyre::eyre!("authoritative ciphertext query failed: {err:?}"))?;
             assert_eq!(response.action, SoracloudAction::CiphertextQuery);
@@ -15038,52 +10865,17 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
     fn authoritative_health_compliance_report_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle("1.0.0");
             let service_name = bundle.service.service_name.clone();
             let policy = fixture_decryption_authority_policy();
             let policy_snapshot_hash = Hash::new(Encode::encode(&policy));
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
+            install_fixture_service(&mut world, &bundle, &service_name);
             for (sequence, state_key, break_glass, consent_evidence_hash) in [
                 (
                     2,
@@ -15101,21 +10893,28 @@ mod tests {
                             schema_version:
                                 iroha_data_model::soracloud::SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
                             sequence,
+                            block_height: sequence,
+                            block_timestamp_ms: sequence,
                             action: SoraServiceLifecycleActionV1::DecryptionRequest,
                             service_name: service_name.clone(),
                             from_version: None,
                             to_version: bundle.service.service_version.clone(),
                             service_manifest_hash: bundle.service_manifest_hash(),
                             container_manifest_hash: bundle.container_manifest_hash(),
+                            process_generation: 1,
+                            config_generation: 0,
+                            secret_generation: 0,
+                            config_snapshot_hash: iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(&BTreeMap::new()),
+                            secret_snapshot_hash: iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(&BTreeMap::new()),
                             governance_tx_hash: Some(Hash::new(Encode::encode(&(
                                 "gov-health",
                                 sequence,
                             )))),
                             binding_name: Some("patient_records".parse()?),
                             state_key: Some(state_key.to_string()),
-                            config_name: None,
-                            secret_name: None,
-                            rollout_handle: None,
+                            config_mutations: Vec::new(),
+                            secret_mutations: Vec::new(),
+                            rollout_state: None,
                             policy_name: Some(policy.policy_name.clone()),
                             policy_snapshot_hash: Some(policy_snapshot_hash),
                             jurisdiction_tag: Some(policy.jurisdiction_tag.clone()),
@@ -15123,11 +10922,15 @@ mod tests {
                             break_glass: Some(break_glass),
                             break_glass_reason: break_glass
                                 .then(|| "emergency override".to_string()),
-                            signer: KeyPair::random().public_key().clone(),
+                            lease_usage: None,
+                            service_lease_commitment: None,
+                            lease_reporting_epoch_rollover: None,
+                            signer: checked_test_keypair(0x70u8.wrapping_add(u8::try_from(sequence).expect("fixture sequence fits u8")))
+                                .public_key()
+                                .clone(),
                         },
                     );
             }
-
             let app = mk_app_state_for_tests_with_world(world);
             let report = authoritative_health_compliance_report(
                 &app,
@@ -15157,15 +10960,100 @@ mod tests {
             Ok(())
         })
     }
+    #[test]
+    fn soracloud_query_limits_and_filters_are_exact_v1_values() {
+        let app = mk_app_state_for_tests_with_world(iroha_core::state::World::default());
+        for invalid in [0, MAX_AUDIT_LIMIT + 1] {
+            let error = authoritative_app_infra_status_response(&app, None, invalid)
+                .expect_err("app audit_limit must not be clamped");
+            assert_eq!(error.kind, SoracloudErrorKind::BadRequest);
 
+            let error = control_plane_snapshot(&app, None, invalid)
+                .expect_err("control-plane audit_limit must not be clamped");
+            assert_eq!(error.kind, SoracloudErrorKind::BadRequest);
+        }
+        for invalid in [0, MAX_HEALTH_COMPLIANCE_LIMIT + 1] {
+            let error = authoritative_health_compliance_report(&app, None, None, invalid)
+                .expect_err("health report limit must not be clamped");
+            assert_eq!(error.kind, SoracloudErrorKind::BadRequest);
+        }
+        let error = authoritative_health_compliance_report(
+            &app,
+            None,
+            Some(" us_hipaa"),
+            DEFAULT_HEALTH_COMPLIANCE_LIMIT,
+        )
+        .expect_err("jurisdiction_tag must not be trimmed");
+        assert_eq!(error.kind, SoracloudErrorKind::BadRequest);
+    }
+    #[test]
+    fn health_compliance_projection_fails_closed_without_authoritative_governance() {
+        use iroha_core::state::World;
+
+        let mut world = World::default();
+        let bundle = fixture_bundle("1.0.0");
+        world
+            .soracloud_service_audit_events_mut_for_testing()
+            .insert(
+            1,
+            SoraServiceAuditEventV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
+                sequence: 1,
+                block_height: 1,
+                block_timestamp_ms: 1,
+                action: SoraServiceLifecycleActionV1::DecryptionRequest,
+                service_name: bundle.service.service_name.clone(),
+                from_version: None,
+                to_version: bundle.service.service_version.clone(),
+                service_manifest_hash: bundle.service_manifest_hash(),
+                container_manifest_hash: bundle.container_manifest_hash(),
+                process_generation: 1,
+                config_generation: 0,
+                secret_generation: 0,
+                config_snapshot_hash:
+                    iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(
+                        &BTreeMap::new(),
+                    ),
+                secret_snapshot_hash:
+                    iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(
+                        &BTreeMap::new(),
+                    ),
+                governance_tx_hash: None,
+                binding_name: Some("patient_records".parse().expect("binding name")),
+                state_key: Some("/state/health/patient-1".to_owned()),
+                config_mutations: Vec::new(),
+                secret_mutations: Vec::new(),
+                rollout_state: None,
+                policy_name: Some("health_policy".parse().expect("policy name")),
+                policy_snapshot_hash: Some(Hash::new(b"health policy")),
+                jurisdiction_tag: Some("us_hipaa".to_owned()),
+                consent_evidence_hash: None,
+                break_glass: Some(false),
+                break_glass_reason: None,
+                lease_usage: None,
+                service_lease_commitment: None,
+                lease_reporting_epoch_rollover: None,
+                signer: checked_test_keypair(0x74).public_key().clone(),
+            },
+        );
+        let app = mk_app_state_for_tests_with_world(world);
+        let error = authoritative_health_compliance_report(&app, None, None, 20)
+            .expect_err("missing authoritative governance linkage must fail closed");
+        assert_eq!(error.kind, SoracloudErrorKind::Internal);
+        assert!(error.message.contains("governance_tx_hash"));
+        assert!(
+            error
+                .message
+                .contains("must be present for this lifecycle action")
+        );
+    }
     #[tokio::test]
     async fn health_compliance_report_rate_limit_keys_transport_remote_when_internal_header_missing()
      {
-        let mut app = mk_app_state_for_tests_with_world(Default::default());
+        let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         Arc::get_mut(&mut app)
             .expect("unique app state")
             .rate_limiter = crate::limits::RateLimiter::new(Some(1), Some(1));
-
         let first = handle_health_compliance_report(
             State(app.clone()),
             HeaderMap::new(),
@@ -15174,7 +11062,6 @@ mod tests {
         )
         .await;
         assert_eq!(first.status(), StatusCode::OK);
-
         let second = handle_health_compliance_report(
             State(app),
             HeaderMap::new(),
@@ -15184,50 +11071,15 @@ mod tests {
         .await;
         assert_eq!(second.status(), StatusCode::OK);
     }
-
     #[test]
     fn authoritative_training_job_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle_with_training("1.0.0", true);
             let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
+            install_fixture_service(&mut world, &bundle, &service_name);
             world.soracloud_training_jobs_mut_for_testing().insert(
                 (service_name.as_ref().to_owned(), "job-1".to_string()),
                 iroha_data_model::soracloud::SoraTrainingJobRecordV1 {
@@ -15257,7 +11109,6 @@ mod tests {
                     updated_sequence: 5,
                 },
             );
-
             let app = mk_app_state_for_tests_with_world(world);
             let response = authoritative_training_job_status_response(&app, "web_portal", "job-1")
                 .map_err(|err| {
@@ -15269,15 +11120,10 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
     fn authoritative_service_config_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle("1.0.0");
@@ -15286,13 +11132,7 @@ mod tests {
                 "theme": "dark",
                 "max_connections": 32
             });
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
+            insert_revision(&mut world, &bundle, service_name.as_ref().to_owned());
             world
                 .soracloud_service_deployments_mut_for_testing()
                 .insert(
@@ -15326,11 +11166,11 @@ mod tests {
                         },
                     )]),
                     service_secrets: BTreeMap::new(),
+                    fhe_policy_records: BTreeMap::new(),
                     service_lease: None,
                     lease_volume_states: Vec::new(),
                 },
             );
-
             let app = mk_app_state_for_tests_with_world(world);
             let response =
                 authoritative_service_config_status_response(&app, "web_portal", Some("ui/theme"))
@@ -15347,32 +11187,38 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
-    fn authoritative_service_public_discovery_reads_world_state() -> Result<(), eyre::Report> {
+    fn authoritative_service_public_discovery_reads_world_state_and_fails_closed_on_substitution()
+    -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
+            use http_body_util::BodyExt as _;
+
             let mut world = World::default();
-            let bundle = fixture_bundle("1.0.0");
+            let bundle = fixture_hosted_http_inrou_bundle("1.0.0");
             let service_name = bundle.service.service_name.clone();
-            let discovery = SoracloudPublicServiceDiscoveryV1 {
+            let content_cid = crate::sorafs::site::encode_content_cid(
+                &sorafs_manifest::canonical_manifest_root_cid([0xD0; 32]),
+            );
+            let base_url = bundle_base_url(&bundle).expect("fixture base URL");
+            let route_host = bundle
+                .service
+                .route
+                .as_ref()
+                .expect("fixture route")
+                .host
+                .clone();
+            let (public_discovery_url, public_discovery_cid_host_url) =
+                canonical_public_service_discovery_urls(&base_url, &route_host, &content_cid)
+                    .map_err(|error| eyre::eyre!(error.message))?;
+            let mut discovery = SoracloudPublicServiceDiscoveryV1 {
                 schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1,
                 service_name: service_name.to_string(),
                 service_version: bundle.service.service_version.clone(),
                 execution_plane: format!("{:?}", bundle.service.execution_plane),
                 runtime: format!("{:?}", bundle.container.runtime),
-                route_host: bundle
-                    .service
-                    .route
-                    .as_ref()
-                    .expect("fixture route")
-                    .host
-                    .clone(),
+                route_host,
                 path_prefix: bundle
                     .service
                     .route
@@ -15380,117 +11226,537 @@ mod tests {
                     .expect("fixture route")
                     .path_prefix
                     .clone(),
-                base_url: "https://web_portal.taira.sora.org/api/v1/".to_owned(),
+                base_url,
                 healthcheck_path: bundle.container.lifecycle.healthcheck_path.clone(),
-                healthcheck_url: Some("https://web_portal.taira.sora.org/api/v1/health".to_owned()),
+                healthcheck_url: bundle_healthcheck_url(&bundle),
                 service_manifest_hash: bundle.service_manifest_hash(),
                 container_manifest_hash: bundle.container_manifest_hash(),
                 deployment_bundle_hash: Hash::new(Encode::encode(&bundle)),
-                content_cid: "bafytestpublicdiscovery".to_owned(),
-                public_discovery_url:
-                    "https://taira.sora.org/sorafs/cid/bafytestpublicdiscovery/index.json"
-                        .to_owned(),
-                public_discovery_cid_host_url:
-                    "https://bafytestpublicdiscovery.sorafs.taira.sora.org/index.json".to_owned(),
-                manifest_digest_hex: "deadbeef".to_owned(),
-                manifest_id_hex: Some("feedface".to_owned()),
+                document_hash: Hash::new([]),
+                content_cid,
+                public_discovery_url,
+                public_discovery_cid_host_url,
+                manifest_digest_hex: "de".repeat(32),
             };
+            discovery.document_hash = public_service_discovery_document_hash(&discovery)
+                .map_err(|error| eyre::eyre!(error.message))?;
+            let discovery_document_bytes = public_service_discovery_document_bytes(&discovery)
+                .map_err(|error| eyre::eyre!(error.message))?;
+            let discovery_root_cid =
+                public_service_discovery_artifact_root_cid(discovery_document_bytes.clone())
+                    .map_err(|error| eyre::eyre!(error.message))?;
+            discovery.content_cid =
+                crate::sorafs::site::encode_content_cid(discovery_root_cid.as_bytes());
+            (
+                discovery.public_discovery_url,
+                discovery.public_discovery_cid_host_url,
+            ) = canonical_public_service_discovery_urls(
+                &discovery.base_url,
+                &discovery.route_host,
+                &discovery.content_cid,
+            )
+            .map_err(|error| eyre::eyre!(error.message))?;
+            let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
+            let (discovery_plan, discovery_payload) = CarBuildPlan::from_files_with_profile(
+                vec![FileEntry {
+                    path: vec![PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT.to_owned()],
+                    data: discovery_document_bytes.clone(),
+                }],
+                descriptor.profile,
+            )
+            .expect("plan canonical public discovery artifact");
+            let mut car_sink = io::sink();
+            let discovery_car_stats = CarWriter::new(&discovery_plan, &discovery_payload)
+                .expect("construct canonical public discovery CAR writer")
+                .write_to(&mut car_sink)
+                .expect("derive canonical public discovery CAR metadata");
+            assert_eq!(
+                discovery_car_stats.root_cids.as_slice(),
+                &[discovery_root_cid.as_bytes().to_vec()]
+            );
+            let discovery_manifest = sorafs_manifest::ManifestBuilder::new()
+                .root_cid(discovery_root_cid.as_bytes().to_vec())
+                .dag_codec(sorafs_manifest::DagCodecId(discovery_car_stats.dag_codec))
+                .chunking_profile(sorafs_manifest::ChunkingProfileV1::from_descriptor(
+                    descriptor,
+                ))
+                .chunk_digest_sha3_256(sorafs_car::compute_chunk_plan_digest_sha3(
+                    &discovery_plan.chunks,
+                ))
+                .por_root(
+                    sorafs_car::compute_por_root(&discovery_payload, &discovery_plan)
+                        .expect("derive canonical public discovery PoR root"),
+                )
+                .content_length(discovery_plan.content_length)
+                .car_digest(*discovery_car_stats.car_archive_digest.as_bytes())
+                .car_size(discovery_car_stats.car_size)
+                .pin_policy(sorafs_manifest::PinPolicy::default())
+                .build()
+                .expect("build canonical public discovery manifest");
+            let discovery_manifest_digest = ManifestDigest::from_manifest(&discovery_manifest)
+                .expect("derive canonical public discovery manifest digest");
+            discovery.manifest_digest_hex = hex::encode(discovery_manifest_digest.as_bytes());
+            world.pin_manifests_mut_for_testing().insert(
+                discovery_manifest_digest,
+                sample_public_discovery_pin_record(
+                    discovery_manifest_digest,
+                    discovery_root_cid,
+                    u64::try_from(discovery_document_bytes.len())
+                        .expect("discovery document length"),
+                    PinStatus::Approved(1),
+                ),
+            );
+            let mut substituted_discovery = discovery.clone();
+            substituted_discovery.deployment_bundle_hash = Hash::new(b"substituted bundle");
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &substituted_discovery,
+            )
+            .expect_err("substituted public discovery bundle binding must fail closed");
+            assert_eq!(error.kind, SoracloudErrorKind::Internal);
+            assert!(error.message.contains("does not bind admitted revision"));
+            let mut substituted_document_hash = discovery.clone();
+            substituted_document_hash.document_hash = Hash::new(b"substituted index document");
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &substituted_document_hash,
+            )
+            .expect_err("substituted public discovery document hash must fail closed");
+            assert!(error.message.contains("document hash does not bind"));
+            let mut noncanonical_cid = discovery.clone();
+            noncanonical_cid.content_cid.make_ascii_uppercase();
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &noncanonical_cid,
+            )
+            .expect_err("noncanonical public discovery CID must fail closed");
+            assert!(error.message.contains("content CID is not a canonical"));
+            let mut substituted_canonical_cid = discovery.clone();
+            substituted_canonical_cid.content_cid = crate::sorafs::site::encode_content_cid(
+                &sorafs_manifest::canonical_manifest_root_cid([0xD2; 32]),
+            );
+            (
+                substituted_canonical_cid.public_discovery_url,
+                substituted_canonical_cid.public_discovery_cid_host_url,
+            ) = canonical_public_service_discovery_urls(
+                &substituted_canonical_cid.base_url,
+                &substituted_canonical_cid.route_host,
+                &substituted_canonical_cid.content_cid,
+            )
+            .map_err(|error| eyre::eyre!(error.message))?;
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &substituted_canonical_cid,
+            )
+            .expect_err("substituted canonical public discovery CID must fail closed");
+            assert!(error.message.contains("does not bind its canonical index"));
+            let mut noncanonical_digest = discovery.clone();
+            noncanonical_digest
+                .manifest_digest_hex
+                .make_ascii_uppercase();
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &noncanonical_digest,
+            )
+            .expect_err("noncanonical public discovery manifest digest must fail closed");
+            assert!(error.message.contains("manifest digest is not canonical"));
+            let mut substituted_url = discovery.clone();
+            substituted_url
+                .public_discovery_url
+                .push_str("?substituted=1");
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &substituted_url,
+            )
+            .expect_err("substituted public discovery URL must fail closed");
+            assert!(error.message.contains("URLs do not bind"));
+            world.pin_manifests_mut_for_testing().insert(
+                discovery_manifest_digest,
+                sample_public_discovery_pin_record(
+                    discovery_manifest_digest,
+                    discovery_root_cid,
+                    u64::try_from(discovery_document_bytes.len())
+                        .expect("discovery document length"),
+                    PinStatus::Pending,
+                ),
+            );
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &discovery,
+            )
+            .expect_err("pending public discovery pin must fail closed");
+            assert!(error.message.contains("pending governance approval"));
+            world.pin_manifests_mut_for_testing().insert(
+                discovery_manifest_digest,
+                sample_public_discovery_pin_record(
+                    discovery_manifest_digest,
+                    discovery_root_cid,
+                    u64::try_from(discovery_document_bytes.len())
+                        .expect("discovery document length"),
+                    PinStatus::Retired(3),
+                ),
+            );
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &discovery,
+            )
+            .expect_err("retired public discovery pin must fail closed");
+            assert!(error.message.contains("retired at epoch 3"));
+            let mut inconsistent_approval = sample_public_discovery_pin_record(
+                discovery_manifest_digest,
+                discovery_root_cid,
+                u64::try_from(discovery_document_bytes.len()).expect("discovery document length"),
+                PinStatus::Approved(4),
+            );
+            inconsistent_approval.approved_epoch = Some(5);
+            world
+                .pin_manifests_mut_for_testing()
+                .insert(discovery_manifest_digest, inconsistent_approval);
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &discovery,
+            )
+            .expect_err("inconsistent public discovery approval history must fail closed");
+            assert!(
+                error
+                    .message
+                    .contains("does not match its immutable approval history")
+            );
+            world.pin_manifests_mut_for_testing().insert(
+                discovery_manifest_digest,
+                sample_public_discovery_pin_record(
+                    discovery_manifest_digest,
+                    discovery_root_cid,
+                    u64::try_from(discovery_document_bytes.len())
+                        .expect("discovery document length"),
+                    PinStatus::Approved(1),
+                ),
+            );
+            let mismatched_pin_digest = ManifestDigest::new([0xE1; 32]);
+            let mismatched_pin_root = ManifestRootCid::try_from_slice(
+                &sorafs_manifest::canonical_manifest_root_cid([0xD3; 32]),
+            )
+            .expect("canonical mismatched pin root");
+            world.pin_manifests_mut_for_testing().insert(
+                mismatched_pin_digest,
+                sample_public_discovery_pin_record(
+                    mismatched_pin_digest,
+                    mismatched_pin_root,
+                    u64::try_from(discovery_document_bytes.len())
+                        .expect("discovery document length"),
+                    PinStatus::Approved(1),
+                ),
+            );
+            let mut mismatched_pin = discovery.clone();
+            mismatched_pin.manifest_digest_hex = hex::encode(mismatched_pin_digest.as_bytes());
+            let error = validate_public_service_discovery_for_bundle(
+                &world.view(),
+                &fixture_service_deployment(&bundle),
+                &bundle,
+                &mismatched_pin,
+            )
+            .expect_err("public discovery pin root mismatch must fail closed");
+            assert!(error.message.contains("pin record does not bind"));
+            let historical_bundle = fixture_hosted_http_inrou_bundle("0.9.0");
+            let mut historical_discovery = discovery.clone();
+            historical_discovery.service_version =
+                historical_bundle.service.service_version.clone();
+            historical_discovery.service_manifest_hash = historical_bundle.service_manifest_hash();
+            historical_discovery.container_manifest_hash =
+                historical_bundle.container_manifest_hash();
+            historical_discovery.deployment_bundle_hash =
+                Hash::new(Encode::encode(&historical_bundle));
+            historical_discovery.content_cid = crate::sorafs::site::encode_content_cid(
+                &sorafs_manifest::canonical_manifest_root_cid([0xD1; 32]),
+            );
+            historical_discovery.manifest_digest_hex = "df".repeat(32);
+            (
+                historical_discovery.public_discovery_url,
+                historical_discovery.public_discovery_cid_host_url,
+            ) = canonical_public_service_discovery_urls(
+                &historical_discovery.base_url,
+                &historical_discovery.route_host,
+                &historical_discovery.content_cid,
+            )
+            .map_err(|error| eyre::eyre!(error.message))?;
+            historical_discovery.document_hash =
+                public_service_discovery_document_hash(&historical_discovery)
+                    .map_err(|error| eyre::eyre!(error.message))?;
+            let historical_document_bytes =
+                public_service_discovery_document_bytes(&historical_discovery)
+                    .map_err(|error| eyre::eyre!(error.message))?;
+            let historical_root_cid =
+                public_service_discovery_artifact_root_cid(historical_document_bytes.clone())
+                    .map_err(|error| eyre::eyre!(error.message))?;
+            historical_discovery.content_cid =
+                crate::sorafs::site::encode_content_cid(historical_root_cid.as_bytes());
+            (
+                historical_discovery.public_discovery_url,
+                historical_discovery.public_discovery_cid_host_url,
+            ) = canonical_public_service_discovery_urls(
+                &historical_discovery.base_url,
+                &historical_discovery.route_host,
+                &historical_discovery.content_cid,
+            )
+            .map_err(|error| eyre::eyre!(error.message))?;
+            let historical_manifest_digest = ManifestDigest::new(
+                hex::decode(&historical_discovery.manifest_digest_hex)
+                    .expect("decode historical discovery digest")
+                    .try_into()
+                    .expect("32-byte historical discovery digest"),
+            );
+            world.pin_manifests_mut_for_testing().insert(
+                historical_manifest_digest,
+                sample_public_discovery_pin_record(
+                    historical_manifest_digest,
+                    historical_root_cid,
+                    u64::try_from(historical_document_bytes.len())
+                        .expect("historical discovery document length"),
+                    PinStatus::Approved(2),
+                ),
+            );
+            let historical_content_cid = historical_discovery.content_cid.clone();
             let registry = SoracloudPublicServiceDiscoveryRegistryV1 {
                 schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1,
                 service_name: service_name.to_string(),
                 current_version: bundle.service.service_version.clone(),
-                revisions: BTreeMap::from([(
-                    bundle.service.service_version.clone(),
-                    discovery.clone(),
-                )]),
+                revisions: BTreeMap::from([
+                    (
+                        historical_bundle.service.service_version.clone(),
+                        historical_discovery,
+                    ),
+                    (bundle.service.service_version.clone(), discovery.clone()),
+                ]),
             };
-
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
+            let registry_json = Json::new(registry);
+            let registry_entry = SoraServiceConfigEntryV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1,
+                config_name: PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(),
+                value_hash: Hash::new(
+                    norito::json::to_vec(&registry_json).expect("registry json should encode"),
                 ),
-                bundle.clone(),
+                value_json: registry_json,
+                last_update_sequence: 21,
+            };
+            let mut substituted_registry_entry = registry_entry.clone();
+            substituted_registry_entry.value_hash = Hash::new(b"substituted registry");
+            let error = decode_public_service_discovery_registry(&substituted_registry_entry)
+                .expect_err("substituted public discovery registry hash must fail closed");
+            assert_eq!(error.kind, SoracloudErrorKind::Internal);
+            assert!(error.message.contains("hash does not bind its JSON value"));
+            let service_lease = iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+                economic_clock:
+                    iroha_data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+                status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
+                quota_class: "taira-open".to_string(),
+                replica_count: bundle.service.replicas,
+                deployment_deposit: "1".parse().expect("deployment deposit quantity"),
+                prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"),
+                runtime_price_per_block: "0.00025".parse().expect("runtime price quantity"),
+                storage_price_per_gib_block: "0.000025".parse().expect("storage price quantity"),
+                egress_price_per_mib: "0.000005".parse().expect("egress price quantity"),
+                lease_started_height: 1,
+                lease_expires_height: 100,
+                reporting_epoch: 1,
+                settled_egress_bytes: 0,
+                egress_reporter_checkpoints: Vec::new(),
+                accounted_egress_bytes: 0,
+                last_status_reason: None,
+            };
+            let lease_volume_states =
+                fixture_service_lease_volume_states(&bundle, Some(&service_lease));
+            insert_revision(&mut world, &bundle, service_name.as_ref().to_owned());
+            insert_revision(
+                &mut world,
+                &historical_bundle,
+                service_name.as_ref().to_owned(),
             );
             world
                 .soracloud_service_deployments_mut_for_testing()
                 .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 1,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::from([(
-                        PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(),
-                        SoraServiceConfigEntryV1 {
-                            schema_version:
-                                iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1,
-                            config_name: PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(),
-                            value_hash: Hash::new(
-                                norito::json::to_vec(&registry)
-                                    .expect("registry json should encode"),
-                            ),
-                            value_json: Json::from(
-                                norito::json::to_json(&registry)
-                                    .expect("registry json should encode")
-                                    .as_str(),
-                            ),
-                            last_update_sequence: 21,
-                        },
-                    )]),
-                    service_secrets: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
+                    service_name.clone(),
+                    SoraServiceDeploymentStateV1 {
+                        schema_version:
+                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
+                        service_name: service_name.clone(),
+                        current_service_version: bundle.service.service_version.clone(),
+                        current_service_manifest_hash: bundle.service_manifest_hash(),
+                        current_container_manifest_hash: bundle.container_manifest_hash(),
+                        revision_count: 2,
+                        process_generation: 1,
+                        process_started_sequence: 1,
+                        active_rollout: None,
+                        last_rollout: None,
+                        config_generation: 1,
+                        secret_generation: 0,
+                        service_configs: BTreeMap::from([(
+                            PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(),
+                            registry_entry,
+                        )]),
+                        service_secrets: BTreeMap::new(),
+                        fhe_policy_records: BTreeMap::new(),
+                        service_lease: Some(service_lease),
+                        lease_volume_states,
+                    },
+                );
+            world
+                .soracloud_service_audit_events_mut_for_testing()
+                .insert(1, fixture_service_deploy_audit_event(&bundle));
+            let mut app = mk_app_state_for_tests_with_world(world);
+            let mut app_inner = Arc::try_unwrap(app).unwrap_or_else(|_| {
+                panic!("public discovery test requires a unique Torii app state")
+            });
+            app_inner.sorafs_gateway_config.untrusted_hosting.enabled = true;
+            app_inner
+                .sorafs_gateway_config
+                .untrusted_hosting
+                .cid_host_suffixes
+                .taira = "sorafs.taira.sora.org".to_owned();
+            app = Arc::new(app_inner);
+            assert!(
+                !app.sorafs_node.is_enabled(),
+                "authoritative discovery readback must work on a storage-disabled validator"
             );
-
-            let app = mk_app_state_for_tests_with_world(world);
             let response =
                 authoritative_service_public_discovery_response(&app, service_name.as_ref(), None)
                     .map_err(|err| {
                         eyre::eyre!("authoritative service public discovery query failed: {err:?}")
                     })?;
-            assert_eq!(response.discovery.content_cid, "bafytestpublicdiscovery");
+            assert_eq!(response.discovery.content_cid, discovery.content_cid);
             assert_eq!(
                 response.discovery.public_discovery_cid_host_url,
-                "https://bafytestpublicdiscovery.sorafs.taira.sora.org/index.json"
+                discovery.public_discovery_cid_host_url
             );
-
-            let snapshot = control_plane_snapshot(&app, Some(service_name.as_ref()), 10);
+            let historical_response = authoritative_service_public_discovery_response(
+                &app,
+                service_name.as_ref(),
+                Some("0.9.0"),
+            )
+            .map_err(|err| eyre::eyre!("historical public discovery query failed: {err:?}"))?;
+            assert_eq!(
+                historical_response.discovery.content_cid,
+                historical_content_cid
+            );
+            let snapshot = control_plane_snapshot(&app, Some(service_name.as_ref()), 10)?;
             assert_eq!(snapshot.services.len(), 1);
             assert_eq!(
                 snapshot.services[0].public_discovery_content_cid.as_deref(),
-                Some("bafytestpublicdiscovery")
+                Some(discovery.content_cid.as_str())
             );
             assert_eq!(
                 snapshot.services[0]
                     .latest_revision
                     .as_ref()
                     .and_then(|revision| revision.public_discovery_url.as_deref()),
-                Some("https://taira.sora.org/sorafs/cid/bafytestpublicdiscovery/index.json")
+                Some(discovery.public_discovery_url.as_str())
             );
+            let path_response = crate::sorafs::api::handle_get_sorafs_cid_path(
+                State(Arc::clone(&app)),
+                HeaderMap::new(),
+                format!(
+                    "/sorafs/cid/{}/{PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT}",
+                    discovery.content_cid
+                )
+                .parse()
+                .expect("valid public discovery path-gateway URI"),
+                Path((
+                    discovery.content_cid.clone(),
+                    PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT.to_owned(),
+                )),
+            )
+            .await;
+            assert_eq!(path_response.status(), StatusCode::NOT_FOUND);
+
+            let path_body = path_response
+                .into_body()
+                .collect()
+                .await
+                .expect("collect storage-disabled path response")
+                .to_bytes();
+            assert!(
+                std::str::from_utf8(path_body.as_ref())
+                    .expect("storage-disabled response is UTF-8 JSON")
+                    .contains("sorafs storage API is not enabled on this node")
+            );
+            let mut cid_host_headers = HeaderMap::new();
+            cid_host_headers.insert(
+                axum::http::header::HOST,
+                axum::http::HeaderValue::from_str(&format!(
+                    "{}.sorafs.taira.sora.org",
+                    discovery.content_cid
+                ))
+                .expect("canonical public discovery CID host"),
+            );
+            let cid_host_response = crate::sorafs::api::handle_get_sorafs_site_path(
+                State(Arc::clone(&app)),
+                cid_host_headers,
+                Path(PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT.to_owned()),
+            )
+            .await;
+            // The authoritative document is served directly for its bound CID
+            // host, even when the general storage API is disabled.
+            assert_eq!(cid_host_response.status(), StatusCode::OK);
+            let cid_host_body = cid_host_response
+                .into_body()
+                .collect()
+                .await
+                .expect("collect authoritative CID-host response")
+                .to_bytes();
+            assert_eq!(cid_host_body.as_ref(), discovery_document_bytes.as_slice());
+            let blocked_other_path = crate::sorafs::api::handle_get_sorafs_cid_path(
+                State(Arc::clone(&app)),
+                HeaderMap::new(),
+                format!("/sorafs/cid/{}/manifest.to", discovery.content_cid)
+                    .parse()
+                    .expect("valid blocked preseed path URI"),
+                Path((discovery.content_cid.clone(), "manifest.to".to_owned())),
+            )
+            .await;
+            assert_eq!(blocked_other_path.status(), StatusCode::NOT_FOUND);
+            let unbound_content_cid = crate::sorafs::site::encode_content_cid(
+                &sorafs_manifest::canonical_manifest_root_cid([0xA7; 32]),
+            );
+            let blocked_unbound_index = crate::sorafs::api::handle_get_sorafs_cid_path(
+                State(Arc::clone(&app)),
+                HeaderMap::new(),
+                format!(
+                    "/sorafs/cid/{unbound_content_cid}/{PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT}"
+                )
+                .parse()
+                .expect("valid unbound discovery path URI"),
+                Path((
+                    unbound_content_cid,
+                    PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT.to_owned(),
+                )),
+            )
+            .await;
+            assert_eq!(blocked_unbound_index.status(), StatusCode::NOT_FOUND);
             Ok(())
         })
     }
-
     #[test]
     fn authoritative_service_secret_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle("1.0.0");
@@ -15505,13 +11771,7 @@ mod tests {
                 commitment: Hash::new(b"service-secret"),
                 aad_digest: None,
             };
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
+            insert_revision(&mut world, &bundle, service_name.as_ref().to_owned());
             world
                 .soracloud_service_deployments_mut_for_testing()
                 .insert(
@@ -15541,11 +11801,11 @@ mod tests {
                             last_update_sequence: 9,
                         },
                     )]),
+                    fhe_policy_records: BTreeMap::new(),
                     service_lease: None,
                     lease_volume_states: Vec::new(),
                 },
             );
-
             let app = mk_app_state_for_tests_with_world(world);
             let response = authoritative_service_secret_status_response(
                 &app,
@@ -15575,50 +11835,15 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
     fn authoritative_model_weight_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle_with_training("1.0.0", true);
             let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
+            install_fixture_service(&mut world, &bundle, &service_name);
             world.soracloud_model_registries_mut_for_testing().insert(
                 (service_name.as_ref().to_owned(), "vision_model".to_string()),
                 iroha_data_model::soracloud::SoraModelRegistryV1 {
@@ -15662,10 +11887,9 @@ mod tests {
                     registered_sequence: 7,
                     promoted_sequence: Some(9),
                     gate_report_hash: Some(Hash::new(b"gate")),
-                    promoted_by: Some(KeyPair::random().public_key().clone()),
+                    promoted_by: Some(checked_test_keypair(0x74).public_key().clone()),
                 },
             );
-
             let app = mk_app_state_for_tests_with_world(world);
             let response =
                 authoritative_model_weight_status_response(&app, "web_portal", "vision_model")
@@ -15678,50 +11902,15 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
     fn authoritative_model_artifact_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let bundle = fixture_bundle_with_training("1.0.0", true);
             let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
+            install_fixture_service(&mut world, &bundle, &service_name);
             world.soracloud_model_artifacts_mut_for_testing().insert(
                 (service_name.as_ref().to_owned(), "job-1".to_string()),
                 iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
@@ -15747,13 +11936,9 @@ mod tests {
                     provenance_attestation_hash: Hash::new(b"prov"),
                     registered_sequence: 8,
                     consumed_by_version: Some("v2".to_string()),
-                    private_bundle_root: None,
-                    compile_profile_hash: None,
                     chunk_manifest_root: None,
-                    privacy_mode: None,
                 },
             );
-
             let app = mk_app_state_for_tests_with_world(world);
             let response = authoritative_model_artifact_status_response(
                 &app,
@@ -15772,34 +11957,15 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
     fn authoritative_uploaded_model_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let mut world = World::default();
             let service_name: Name = "web_portal".parse().expect("service name");
-            let compile_profile = SoraPrivateCompileProfileV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_PRIVATE_COMPILE_PROFILE_VERSION_V1,
-                family: "decoder-only".to_string(),
-                quantization: "int8-int16-int32".to_string(),
-                opset_version: "private-ir.v1".to_string(),
-                max_context: 4096,
-                max_images: 1,
-                vision_patch_policy: "text-image".to_string(),
-                fhe_param_set: "bfv-small".to_string(),
-                execution_policy: "deterministic".to_string(),
-            };
-            let compile_profile_hash: Hash = HashOf::new(&compile_profile).into();
             let bundle_root = Hash::new(b"bundle-root");
             let chunk_manifest_root = Hash::new(b"chunk-manifest-root");
-
             world
                 .soracloud_uploaded_model_bundles_mut_for_testing()
                 .insert(
@@ -15817,76 +11983,20 @@ mod tests {
                         family: "decoder-only".to_string(),
                         modalities: vec!["text".to_string(), "image".to_string()],
                         plaintext_root: Hash::new(b"plaintext-root"),
-                        runtime_format: SoraUploadedModelRuntimeFormatV1::SoracloudPrivateIr,
+                        package_format:
+                            SoraUploadedModelPackageFormatV1::NormalizedHuggingFaceSafetensorsV1,
                         bundle_root,
+                        sorafs_manifest_digest:
+                            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xA5; 32]),
                         chunk_count: 1,
                         plaintext_bytes: 16,
                         ciphertext_bytes: 24,
-                        compile_profile_hash,
                         chunk_manifest_root,
-                        upload_recipient:
-                            iroha_data_model::soracloud::SoraUploadedModelEncryptionRecipientV1 {
-                                schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_ENCRYPTION_RECIPIENT_VERSION_V1,
-                                key_id: "soracloud-upload".to_string(),
-                                key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"),
-                                kem: iroha_data_model::soracloud::SoraUploadedModelKeyEncapsulationV1::X25519HkdfSha256,
-                                aead: iroha_data_model::soracloud::SoraUploadedModelKeyWrapAeadV1::Aes256Gcm,
-                                public_key_bytes: vec![7u8; 32],
-                                public_key_fingerprint: Hash::new([7u8; 32]),
-                            },
-                        wrapped_bundle_key:
-                            iroha_data_model::soracloud::SoraUploadedModelWrappedKeyV1 {
-                                schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_WRAPPED_KEY_VERSION_V1,
-                                recipient_key_id: "soracloud-upload".to_string(),
-                                recipient_key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"),
-                                kem: iroha_data_model::soracloud::SoraUploadedModelKeyEncapsulationV1::X25519HkdfSha256,
-                                aead: iroha_data_model::soracloud::SoraUploadedModelKeyWrapAeadV1::Aes256Gcm,
-                                ephemeral_public_key: vec![8u8; 32],
-                                nonce: vec![9u8; 12],
-                                wrapped_key_ciphertext: vec![10u8; 48],
-                                ciphertext_hash: Hash::new([10u8; 48]),
-                                aad_digest: Hash::new(b"wrapped-aad"),
-                            },
                         pricing_policy: SoraUploadedModelPricingPolicyV1 {
-                            storage_xor_nanos: 1,
-                            compile_xor_nanos: 2,
-                            runtime_step_xor_nanos: 3,
-                            decrypt_release_xor_nanos: 4,
-                        },
-                        decryption_policy_ref: "policy-1".to_string(),
-                    },
-                );
-            world
-                .soracloud_uploaded_model_chunks_mut_for_testing()
-                .insert(
-                    "web_portal::upload-1::v1::0".to_string(),
-                    SoraUploadedModelChunkV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_UPLOADED_MODEL_CHUNK_VERSION_V1,
-                        service_name: service_name.clone(),
-                        model_id: "upload-1".to_string(),
-                        weight_version: "v1".to_string(),
-                        bundle_root,
-                        ordinal: 0,
-                        offset_bytes: 0,
-                        plaintext_len: 16,
-                        ciphertext_len: 24,
-                        ciphertext_hash: Hash::new(b"ciphertext"),
-                        encrypted_payload: SecretEnvelopeV1 {
-                            schema_version: iroha_data_model::soracloud::SECRET_ENVELOPE_VERSION_V1,
-                            encryption: SecretEnvelopeEncryptionV1::ClientCiphertext,
-                            key_id: "kms://test".to_string(),
-                            key_version: NonZeroU32::new(1).expect("non-zero key version"),
-                            nonce: vec![1, 2, 3, 4],
-                            ciphertext: vec![0; 24],
-                            commitment: Hash::new(b"commitment"),
-                            aad_digest: None,
+                            storage_price: "0.000000001".parse().expect("canonical storage price"),
                         },
                     },
                 );
-            world
-                .soracloud_private_compile_profiles_mut_for_testing()
-                .insert(compile_profile_hash, compile_profile.clone());
             world.soracloud_model_artifacts_mut_for_testing().insert(
                 (service_name.as_ref().to_owned(), "artifact-1".to_string()),
                 iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
@@ -15909,20 +12019,17 @@ mod tests {
                     provenance_attestation_hash: Hash::new(b"prov"),
                     registered_sequence: 11,
                     consumed_by_version: Some("v1".to_string()),
-                    private_bundle_root: Some(bundle_root),
-                    compile_profile_hash: Some(compile_profile_hash),
                     chunk_manifest_root: Some(chunk_manifest_root),
-                    privacy_mode: Some(SoraModelPrivacyModeV1::PrivateExecution),
                 },
             );
-
             let app = mk_app_state_for_tests_with_world(world);
             let response =
                 authoritative_uploaded_model_status_response(&app, "web_portal", "upload-1", "v1")
                     .map_err(|err| eyre::eyre!("uploaded model status query failed: {err:?}"))?;
-            assert_eq!(response.uploaded_chunk_count, 1);
-            assert_eq!(response.chunk_ordinals, vec![0]);
-            assert!(response.compile_profile.is_some());
+            assert_eq!(
+                response.bundle.sorafs_manifest_digest.as_bytes(),
+                &[0xA5; 32]
+            );
             assert_eq!(
                 response
                     .artifact
@@ -15930,257 +12037,512 @@ mod tests {
                     .map(|artifact| artifact.artifact_id.as_str()),
                 Some("artifact-1")
             );
+            let err = authoritative_uploaded_model_status_from_query(
+                &app,
+                &UploadedModelStatusQuery {
+                    service_name: "web_portal".to_string(),
+                    weight_version: "v1".to_string(),
+                    model_id: Some("upload-1".to_string()),
+                    model_name: None,
+                    bundle_root: Some(Hash::new(b"wrong-bundle-root")),
+                },
+            )
+            .expect_err("bundle_root mismatch must be rejected");
+            assert_eq!(err.status(), StatusCode::CONFLICT);
+            assert!(err.message.contains("bundle_root does not match"));
+            let err = authoritative_uploaded_model_status_from_query(
+                &app,
+                &UploadedModelStatusQuery {
+                    service_name: "web_portal".to_string(),
+                    weight_version: "v1".to_string(),
+                    model_id: None,
+                    model_name: Some("vision_model".to_string()),
+                    bundle_root: Some(Hash::new(b"wrong-bundle-root")),
+                },
+            )
+            .expect_err("model-name status with mismatched bundle_root must be rejected");
+            assert_eq!(err.status(), StatusCode::NOT_FOUND);
+            assert!(err.message.contains("uploaded model status not found"));
             Ok(())
         })
     }
-
     #[test]
-    fn authoritative_private_inference_status_reads_world_state() -> Result<(), eyre::Report> {
+    fn authoritative_uploaded_model_status_rejects_orphan_user_upload_artifact() {
         use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let apartment: Name = "arena_suite".parse().expect("apartment");
-            let service_name: Name = "web_portal".parse().expect("service");
-            world
-                .soracloud_private_inference_sessions_mut_for_testing()
-                .insert(
-                    (apartment.as_ref().to_owned(), "session-1".to_string()),
-                    SoraPrivateInferenceSessionV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_PRIVATE_INFERENCE_SESSION_VERSION_V1,
-                        session_id: "session-1".to_string(),
-                        apartment: apartment.clone(),
-                        service_name,
-                        model_id: "upload-1".to_string(),
-                        weight_version: "v1".to_string(),
-                        bundle_root: Hash::new(b"bundle-root"),
-                        input_commitments: vec![Hash::new(b"input-1")],
-                        token_budget: 256,
-                        image_budget: 1,
-                        status: SoraPrivateInferenceSessionStatusV1::AwaitingDecryption,
-                        receipt_root: Hash::new(b"receipt-root"),
-                        xor_cost_nanos: 512,
-                    },
-                );
-            world
-                .soracloud_private_inference_checkpoints_mut_for_testing()
-                .insert(
-                    ("session-1".to_string(), 1),
-                    SoraPrivateInferenceCheckpointV1 {
-                        schema_version: iroha_data_model::soracloud::SORA_PRIVATE_INFERENCE_CHECKPOINT_VERSION_V1,
-                        session_id: "session-1".to_string(),
-                        step: 1,
-                        ciphertext_state_root: Hash::new(b"ciphertext-root"),
-                        receipt_hash: Hash::new(b"receipt-hash"),
-                        decrypt_request_id: "decrypt-1".to_string(),
-                        released_token: Some("42".to_string()),
-                        compute_units: 64,
-                        updated_at_ms: 1,
-                    },
-                );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_private_inference_status_response(&app, "session-1")
-                .map_err(|err| eyre::eyre!("private inference status query failed: {err:?}"))?;
-            assert_eq!(response.session.model_id, "upload-1");
-            assert_eq!(response.checkpoint_count, 1);
-            assert_eq!(response.checkpoints[0].decrypt_request_id, "decrypt-1");
-            Ok(())
-        })
-    }
-
-    fn signed_state_mutation_request(
-        payload: StateMutationRequest,
-        key_pair: &KeyPair,
-    ) -> SignedStateMutationRequest {
-        let encoded = encode_state_mutation_signature_payload(&payload)
-            .expect("encode state mutation payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedStateMutationRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
+        let mut world = World::default();
+        let service_name: Name = "web_portal".parse().expect("service name");
+        world.soracloud_model_artifacts_mut_for_testing().insert(
+            (service_name.as_ref().to_owned(), "artifact-1".to_string()),
+            iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
+                schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1,
+                service_name,
+                service_version: "1.0.0".to_string(),
+                model_name: "vision_model".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                training_job_id: "artifact-1".to_string(),
+                weight_version: Some("v1".to_string()),
+                source_provenance: Some(SoraModelProvenanceRefV1 {
+                    kind: SoraModelProvenanceKindV1::UserUpload,
+                    id: "orphan-upload".to_string(),
+                }),
+                weight_artifact_hash: Hash::new(b"weights"),
+                dataset_ref: "hf://repo".to_string(),
+                training_config_hash: Hash::new(b"cfg"),
+                reproducibility_hash: Hash::new(b"repro"),
+                provenance_attestation_hash: Hash::new(b"prov"),
+                registered_sequence: 11,
+                consumed_by_version: Some("v1".to_string()),
+                chunk_manifest_root: Some(Hash::new(b"chunk-manifest-root")),
             },
-            authority: None,
-            private_key: None,
-        }
+        );
+        let app = mk_app_state_for_tests_with_world(world);
+        let err = authoritative_uploaded_model_status_from_query(
+            &app,
+            &UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: None,
+                model_name: Some("vision_model".to_string()),
+                bundle_root: None,
+            },
+        )
+        .expect_err("artifact-only user upload status must not be authoritative");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert!(err.message.contains("orphan-upload"));
     }
-
+    #[test]
+    fn authoritative_uploaded_model_status_ignores_non_upload_artifacts() {
+        use iroha_core::state::World;
+        let payload = sample_uploaded_model_register_payload();
+        let service_name = payload.bundle.service_name.clone();
+        let mut world = World::default();
+        world
+            .soracloud_uploaded_model_bundles_mut_for_testing()
+            .insert(
+                (
+                    service_name.as_ref().to_owned(),
+                    payload.bundle.model_id.clone(),
+                    payload.bundle.weight_version.clone(),
+                ),
+                payload.bundle.clone(),
+            );
+        world.soracloud_model_artifacts_mut_for_testing().insert(
+            (
+                service_name.as_ref().to_owned(),
+                "training-artifact".to_string(),
+            ),
+            iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
+                schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1,
+                service_name: service_name.clone(),
+                service_version: "1.0.0".to_string(),
+                model_name: payload.model_name.clone(),
+                artifact_id: "training-artifact".to_string(),
+                training_job_id: payload.bundle.model_id.clone(),
+                weight_version: Some(payload.bundle.weight_version.clone()),
+                source_provenance: Some(SoraModelProvenanceRefV1 {
+                    kind: SoraModelProvenanceKindV1::TrainingJob,
+                    id: payload.bundle.model_id.clone(),
+                }),
+                weight_artifact_hash: Hash::new(b"weights"),
+                dataset_ref: "dataset://train".to_string(),
+                training_config_hash: Hash::new(b"cfg"),
+                reproducibility_hash: Hash::new(b"repro"),
+                provenance_attestation_hash: Hash::new(b"prov"),
+                registered_sequence: 11,
+                consumed_by_version: Some(payload.bundle.weight_version.clone()),
+                chunk_manifest_root: None,
+            },
+        );
+        let app = mk_app_state_for_tests_with_world(world);
+        let response = authoritative_uploaded_model_status_response(
+            &app,
+            service_name.as_ref(),
+            &payload.bundle.model_id,
+            &payload.bundle.weight_version,
+        )
+        .expect("uploaded bundle status should still resolve");
+        assert!(
+            response.artifact.is_none(),
+            "training-job artifacts must not be projected as uploaded-model artifacts"
+        );
+    }
+    #[test]
+    fn authoritative_uploaded_model_status_rejects_malformed_queries() {
+        use iroha_core::state::World;
+        let app = mk_app_state_for_tests_with_world(World::default());
+        let assert_bad_request = |query: UploadedModelStatusQuery, expected: &str| {
+            let err = authoritative_uploaded_model_status_from_query(&app, &query)
+                .expect_err("malformed uploaded-model status query must fail");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                err.message.contains(expected),
+                "expected `{expected}` in `{}`",
+                err.message
+            );
+        };
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: Some("upload-1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "invalid service_name",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: " web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: Some("upload-1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "invalid service_name: White space not allowed in `Name` constructs",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "cafe\u{301}".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: Some("upload-1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "invalid service_name: Name must already use the exact NFC spelling",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1 shadow".to_string(),
+                model_id: Some("upload-1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "weight_version must not contain whitespace",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1 ".to_string(),
+                model_id: Some("upload-1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "weight_version must not contain whitespace",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: Some("upload 1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "job_id must not contain whitespace",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: Some(" upload-1".to_string()),
+                model_name: None,
+                bundle_root: None,
+            },
+            "job_id must not contain whitespace",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: None,
+                model_name: Some("vision model".to_string()),
+                bundle_root: None,
+            },
+            "invalid model_name",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: None,
+                model_name: Some("cafe\u{301}".to_string()),
+                bundle_root: None,
+            },
+            "invalid model_name: Name must already use the exact NFC spelling",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: None,
+                model_name: None,
+                bundle_root: None,
+            },
+            "model_id or model_name must be provided",
+        );
+        assert_bad_request(
+            UploadedModelStatusQuery {
+                service_name: "web_portal".to_string(),
+                weight_version: "v1".to_string(),
+                model_id: Some("upload-1".to_string()),
+                model_name: Some("vision_model".to_string()),
+                bundle_root: None,
+            },
+            "exactly one of model_id or model_name",
+        );
+    }
     fn signed_fhe_job_run_request(
         payload: FheJobRunPayload,
         key_pair: &KeyPair,
     ) -> SignedFheJobRunRequest {
         let encoded =
             encode_fhe_job_run_signature_payload(&payload).expect("encode fhe job run payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
+        let signature = checked_test_signature(key_pair.private_key(), &encoded);
         SignedFheJobRunRequest {
             payload,
             provenance: ManifestProvenance {
                 signer: key_pair.public_key().clone(),
                 signature,
             },
-            authority: None,
-            private_key: None,
         }
     }
-
-    fn signed_training_job_start_request(
-        payload: TrainingJobStartPayload,
-        key_pair: &KeyPair,
-    ) -> SignedTrainingJobStartRequest {
-        let encoded = encode_training_job_start_signature_payload(&payload)
-            .expect("encode training start payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedTrainingJobStartRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
+    fn sample_uploaded_model_register_payload() -> UploadedModelRegisterPayload {
+        UploadedModelRegisterPayload {
+            bundle: SoraUploadedModelBundleV1 {
+                schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_BUNDLE_VERSION_V1,
+                service_name: "web_portal".parse().expect("service name"),
+                model_id: "upload-1".to_string(),
+                weight_version: "v1".to_string(),
+                family: "decoder-only".to_string(),
+                modalities: vec!["text".to_string()],
+                plaintext_root: Hash::new(b"plaintext-root"),
+                package_format:
+                    SoraUploadedModelPackageFormatV1::NormalizedHuggingFaceSafetensorsV1,
+                bundle_root: Hash::new(b"bundle-root"),
+                sorafs_manifest_digest: iroha_data_model::sorafs::pin_registry::ManifestDigest::new(
+                    [0xA5; 32],
+                ),
+                chunk_count: 1,
+                plaintext_bytes: 16,
+                ciphertext_bytes: 24,
+                chunk_manifest_root: Hash::new(b"chunk-manifest-root"),
+                pricing_policy: SoraUploadedModelPricingPolicyV1 {
+                    storage_price: "0.000000001".parse().expect("canonical storage price"),
+                },
             },
-            authority: None,
-            private_key: None,
+            model_name: "vision_model".to_string(),
+            artifact_id: "artifact-1".to_string(),
+            weight_artifact_hash: Hash::new(b"weights"),
+            dataset_ref: "dataset://upload".to_string(),
+            training_config_hash: Hash::new(b"cfg"),
+            reproducibility_hash: Hash::new(b"repro"),
+            provenance_attestation_hash: Hash::new(b"prov"),
         }
     }
-
-    fn signed_training_job_checkpoint_request(
-        payload: TrainingJobCheckpointPayload,
-        key_pair: &KeyPair,
-    ) -> SignedTrainingJobCheckpointRequest {
-        let encoded = encode_training_job_checkpoint_signature_payload(&payload)
-            .expect("encode training checkpoint payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedTrainingJobCheckpointRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
+    fn sample_uploaded_model_pin_record(
+        digest: ManifestDigest,
+        content_length: u64,
+        status: PinStatus,
+    ) -> PinManifestRecord {
+        let manifest: sorafs_manifest::ManifestV1 = norito::decode_from_bytes(include_bytes!(
+            "../../../fixtures/sorafs_gateway/1.0.0/manifest_v1.to"
+        ))
+        .expect("decode canonical SoraFS fixture manifest");
+        let root_cid = ManifestRootCid::try_from_slice(&manifest.root_cid)
+            .expect("fixture manifest root CID must be canonical");
+        let policy = PinPolicy {
+            min_replicas: 1,
+            storage_class: StorageClass::Warm,
+            retention_epoch: u64::MAX,
+        };
+        let mut record = PinManifestRecord::new(
+            digest,
+            root_cid,
+            ChunkerProfileHandle {
+                profile_id: 1,
+                namespace: "sorafs".to_string(),
+                name: "sf1".to_string(),
+                semver: "1.0.0".to_string(),
+                multihash_code: 0x1e,
             },
-            authority: None,
-            private_key: None,
+            manifest.chunk_digest_sha3_256,
+            manifest.por_root,
+            content_length,
+            policy,
+            ALICE_ID.clone(),
+            1,
+            None,
+            None,
+            Metadata::default(),
+        );
+        match status {
+            PinStatus::Pending => {}
+            PinStatus::Approved(epoch) => record.approve(epoch, None),
+            PinStatus::Retired(epoch) => record.retire(epoch, None),
         }
+        record
     }
-
-    fn signed_training_job_retry_request(
-        payload: TrainingJobRetryPayload,
+    fn sample_public_discovery_pin_record(
+        digest: ManifestDigest,
+        root_cid: ManifestRootCid,
+        content_length: u64,
+        status: PinStatus,
+    ) -> PinManifestRecord {
+        let mut record = sample_uploaded_model_pin_record(digest, content_length, status);
+        record.root_cid = root_cid;
+        record
+    }
+    fn signed_uploaded_model_register_request(
+        payload: UploadedModelRegisterPayload,
         key_pair: &KeyPair,
-    ) -> SignedTrainingJobRetryRequest {
-        let encoded = encode_training_job_retry_signature_payload(&payload)
-            .expect("encode training retry payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedTrainingJobRetryRequest {
+    ) -> SignedUploadedModelRegisterRequest {
+        let bundle_encoded = encode_uploaded_model_register_bundle_signature_payload(&payload)
+            .expect("encode uploaded model bundle payload");
+        let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload)
+            .expect("encode uploaded model finalize payload");
+        SignedUploadedModelRegisterRequest {
             payload,
-            provenance: ManifestProvenance {
+            bundle_provenance: ManifestProvenance {
                 signer: key_pair.public_key().clone(),
-                signature,
+                signature: checked_test_signature(key_pair.private_key(), &bundle_encoded),
             },
-            authority: None,
-            private_key: None,
+            finalize_provenance: ManifestProvenance {
+                signer: key_pair.public_key().clone(),
+                signature: checked_test_signature(key_pair.private_key(), &finalize_encoded),
+            },
         }
     }
-
-    fn signed_model_weight_register_request(
-        payload: ModelWeightRegisterPayload,
-        key_pair: &KeyPair,
-    ) -> SignedModelWeightRegisterRequest {
-        let encoded = encode_model_weight_register_signature_payload(&payload)
-            .expect("encode model weight register payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedModelWeightRegisterRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
+    #[test]
+    fn uploaded_model_register_pin_gate_rejects_missing_inactive_or_mismatched_pin() {
+        use iroha_core::state::World;
+        let payload = sample_uploaded_model_register_payload();
+        let digest = payload.bundle.sorafs_manifest_digest;
+        let missing_app = mk_app_state_for_tests_with_world(World::default());
+        let missing_err = require_active_sorafs_uploaded_model_pin(&missing_app, &payload.bundle)
+            .expect_err("missing pin must fail before upload registration");
+        assert_eq!(missing_err.status(), StatusCode::CONFLICT);
+        assert!(missing_err.message.contains("is not registered"));
+        for (status, expected_message) in [
+            (PinStatus::Pending, "is not approved"),
+            (PinStatus::Retired(3), "retired at epoch"),
+        ] {
+            let record =
+                sample_uploaded_model_pin_record(digest, payload.bundle.ciphertext_bytes, status);
+            let err = require_active_sorafs_uploaded_model_pin_record(&record, &payload.bundle)
+                .expect_err("inactive pin must fail before upload registration");
+            assert_eq!(err.status(), StatusCode::CONFLICT);
+            assert!(err.message.contains(expected_message));
         }
+        let digest_mismatch_record = sample_uploaded_model_pin_record(
+            ManifestDigest::new([0xB6; 32]),
+            payload.bundle.ciphertext_bytes,
+            PinStatus::Approved(1),
+        );
+        let digest_mismatch_err = require_active_sorafs_uploaded_model_pin_record(
+            &digest_mismatch_record,
+            &payload.bundle,
+        )
+        .expect_err("pin digest mismatch must fail before upload registration");
+        assert_eq!(digest_mismatch_err.status(), StatusCode::CONFLICT);
+        assert!(digest_mismatch_err.message.contains("record digest"));
+        let length_mismatch_record = sample_uploaded_model_pin_record(
+            digest,
+            payload.bundle.ciphertext_bytes + 1,
+            PinStatus::Approved(1),
+        );
+        let length_mismatch_err = require_active_sorafs_uploaded_model_pin_record(
+            &length_mismatch_record,
+            &payload.bundle,
+        )
+        .expect_err("pin length mismatch must fail before upload registration");
+        assert_eq!(length_mismatch_err.status(), StatusCode::CONFLICT);
+        assert!(length_mismatch_err.message.contains("content_length"));
     }
-
-    fn signed_model_weight_promote_request(
-        payload: ModelWeightPromotePayload,
-        key_pair: &KeyPair,
-    ) -> SignedModelWeightPromoteRequest {
-        let encoded = encode_model_weight_promote_signature_payload(&payload)
-            .expect("encode model weight promote payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedModelWeightPromoteRequest {
+    #[test]
+    fn uploaded_model_register_signature_rejects_signer_mismatch() {
+        let key_pair = checked_test_keypair(0x81);
+        let other_key_pair = checked_test_keypair(0x82);
+        let payload = sample_uploaded_model_register_payload();
+        let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload)
+            .expect("encode uploaded model finalize payload");
+        let request = signed_uploaded_model_register_request(payload, &key_pair);
+        let mut request = decode_current_signed_request_frame(
+            &request,
+            "iroha_torii::soracloud::SignedUploadedModelRegisterRequest",
+        );
+        verify_uploaded_model_register_signature(&request)
+            .expect("both original signed domains survive the current request frame");
+        request.finalize_provenance = ManifestProvenance {
+            signer: other_key_pair.public_key().clone(),
+            signature: checked_test_signature(other_key_pair.private_key(), &finalize_encoded),
+        };
+        let err = verify_uploaded_model_register_signature(&request)
+            .expect_err("mismatched upload register signers must fail");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert!(err.message.contains("signers must match"));
+    }
+    #[test]
+    fn uploaded_model_register_signature_rejects_swapped_same_signer_provenances() {
+        let key_pair = checked_test_keypair(0x83);
+        let payload = sample_uploaded_model_register_payload();
+        let bundle_encoded = encode_uploaded_model_register_bundle_signature_payload(&payload)
+            .expect("encode uploaded model bundle payload");
+        let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload)
+            .expect("encode uploaded model finalize payload");
+        let request = SignedUploadedModelRegisterRequest {
             payload,
-            provenance: ManifestProvenance {
+            bundle_provenance: ManifestProvenance {
                 signer: key_pair.public_key().clone(),
-                signature,
+                signature: checked_test_signature(key_pair.private_key(), &finalize_encoded),
             },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_model_weight_rollback_request(
-        payload: ModelWeightRollbackPayload,
-        key_pair: &KeyPair,
-    ) -> SignedModelWeightRollbackRequest {
-        let encoded = encode_model_weight_rollback_signature_payload(&payload)
-            .expect("encode model weight rollback payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedModelWeightRollbackRequest {
-            payload,
-            provenance: ManifestProvenance {
+            finalize_provenance: ManifestProvenance {
                 signer: key_pair.public_key().clone(),
-                signature,
+                signature: checked_test_signature(key_pair.private_key(), &bundle_encoded),
             },
-            authority: None,
-            private_key: None,
-        }
+        };
+        let err = verify_uploaded_model_register_signature(&request)
+            .expect_err("swapped upload register provenances must fail");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message
+                .contains("bundle provenance signature verification failed")
+        );
     }
-
-    fn signed_model_artifact_register_request(
-        payload: ModelArtifactRegisterPayload,
-        key_pair: &KeyPair,
-    ) -> SignedModelArtifactRegisterRequest {
-        let encoded = encode_model_artifact_register_signature_payload(&payload)
-            .expect("encode model artifact register payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedModelArtifactRegisterRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
+    #[test]
+    fn uploaded_model_register_signature_rejects_tampered_bundle_payload() {
+        let key_pair = checked_test_keypair(0x84);
+        let payload = sample_uploaded_model_register_payload();
+        let mut request = signed_uploaded_model_register_request(payload, &key_pair);
+        request.payload.bundle.model_id = "upload-replayed".to_string();
+        let err = verify_uploaded_model_register_signature(&request)
+            .expect_err("tampered upload bundle payload must fail");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message
+                .contains("bundle provenance signature verification failed")
+        );
     }
-
-    fn signed_decryption_request(
-        payload: DecryptionRequestPayload,
-        key_pair: &KeyPair,
-    ) -> SignedDecryptionRequest {
-        let encoded = encode_decryption_request_signature_payload(&payload)
-            .expect("encode decryption request payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedDecryptionRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
+    #[test]
+    fn uploaded_model_register_signature_rejects_tampered_finalize_payload() {
+        let key_pair = checked_test_keypair(0x85);
+        let payload = sample_uploaded_model_register_payload();
+        let mut request = signed_uploaded_model_register_request(payload, &key_pair);
+        request.payload.dataset_ref = "dataset://replayed".to_string();
+        let err = verify_uploaded_model_register_signature(&request)
+            .expect_err("tampered upload finalize payload must fail");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message
+                .contains("finalize provenance signature verification failed")
+        );
     }
-
     fn signed_ciphertext_query_request(
         query: CiphertextQuerySpecV1,
         key_pair: &KeyPair,
     ) -> SignedCiphertextQueryRequest {
         let encoded = encode_ciphertext_query_signature_payload(&query)
             .expect("encode ciphertext query payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
+        let signature = checked_test_signature(key_pair.private_key(), &encoded);
         SignedCiphertextQueryRequest {
             query,
             provenance: ManifestProvenance {
@@ -16189,35 +12551,6 @@ mod tests {
             },
         }
     }
-
-    fn signed_rollout_request(
-        service_name: &str,
-        rollout_handle: &str,
-        healthy: bool,
-        promote_to_percent: Option<u8>,
-        governance_seed: &[u8],
-        key_pair: &KeyPair,
-    ) -> SignedRolloutAdvanceRequest {
-        let payload = RolloutAdvancePayload {
-            service_name: service_name.to_string(),
-            rollout_handle: rollout_handle.to_string(),
-            healthy,
-            promote_to_percent,
-            governance_tx_hash: Hash::new(governance_seed),
-        };
-        let encoded = encode_rollout_signature_payload(&payload).expect("encode rollout payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedRolloutAdvanceRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
     fn fixture_agent_manifest() -> AgentApartmentManifestV1 {
         let mut manifest: AgentApartmentManifestV1 = load_json(&workspace_fixture(
             "fixtures/soracloud/agent_apartment_manifest_v1.json",
@@ -16235,228 +12568,53 @@ mod tests {
         manifest.validate().expect("agent manifest should validate");
         manifest
     }
-
-    fn fixture_agent_manifest_with_capabilities(
-        apartment_name: &str,
-        extra_capabilities: &[&str],
-    ) -> AgentApartmentManifestV1 {
-        let mut manifest = fixture_agent_manifest();
-        manifest.apartment_name = apartment_name.parse().expect("valid apartment name");
-        for capability in extra_capabilities {
-            let parsed = capability.parse::<Name>().expect("valid capability");
-            if !manifest.policy_capabilities.contains(&parsed) {
-                manifest.policy_capabilities.push(parsed);
-            }
-        }
-        manifest.validate().expect("agent manifest should validate");
-        manifest
-    }
-
-    fn signed_agent_deploy_request(
-        payload: AgentDeployPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentDeployRequest {
-        let encoded =
-            encode_agent_deploy_signature_payload(&payload).expect("encode agent deploy payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentDeployRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_lease_renew_request(
-        payload: AgentLeaseRenewPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentLeaseRenewRequest {
-        let encoded = encode_agent_lease_renew_signature_payload(&payload)
-            .expect("encode agent lease renew payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentLeaseRenewRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_restart_request(
-        payload: AgentRestartPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentRestartRequest {
-        let encoded =
-            encode_agent_restart_signature_payload(&payload).expect("encode agent restart payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentRestartRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_policy_revoke_request(
-        payload: AgentPolicyRevokePayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentPolicyRevokeRequest {
-        let encoded = encode_agent_policy_revoke_signature_payload(&payload)
-            .expect("encode agent policy revoke payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentPolicyRevokeRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_wallet_spend_request(
-        payload: AgentWalletSpendPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentWalletSpendRequest {
-        let encoded = encode_agent_wallet_spend_signature_payload(&payload)
-            .expect("encode agent wallet spend payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentWalletSpendRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_wallet_approve_request(
-        payload: AgentWalletApprovePayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentWalletApproveRequest {
-        let encoded = encode_agent_wallet_approve_signature_payload(&payload)
-            .expect("encode agent wallet approve payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentWalletApproveRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_message_send_request(
-        payload: AgentMessageSendPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentMessageSendRequest {
-        let encoded = encode_agent_message_send_signature_payload(&payload)
-            .expect("encode agent message send payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentMessageSendRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_message_ack_request(
-        payload: AgentMessageAckPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentMessageAckRequest {
-        let encoded = encode_agent_message_ack_signature_payload(&payload)
-            .expect("encode agent message ack payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentMessageAckRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_artifact_allow_request(
-        payload: AgentArtifactAllowPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentArtifactAllowRequest {
-        let encoded = encode_agent_artifact_allow_signature_payload(&payload)
-            .expect("encode agent artifact allow payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentArtifactAllowRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn signed_agent_autonomy_run_request(
-        payload: AgentAutonomyRunPayload,
-        key_pair: &KeyPair,
-    ) -> SignedAgentAutonomyRunRequest {
-        let encoded = encode_agent_autonomy_run_signature_payload(&payload)
-            .expect("encode agent autonomy run payload");
-        let signature = Signature::new(key_pair.private_key(), &encoded);
-        SignedAgentAutonomyRunRequest {
-            payload,
-            provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature,
-            },
-            authority: None,
-            private_key: None,
-        }
-    }
-
-    fn legacy_struct_layout_signature<T: Encode>(payload: &T, key_pair: &KeyPair) -> Signature {
-        let encoded = norito::to_bytes(payload).expect("encode legacy struct-layout payload");
-        Signature::new(key_pair.private_key(), &encoded)
-    }
-
     #[test]
     fn bundle_signature_payload_layout_is_canonical_layout() {
         let bundle = fixture_bundle("1.0.0");
-        let encoded = encode_bundle_signature_payload(&bundle, &BTreeMap::new(), &BTreeMap::new())
-            .expect("encode signature payload");
+        let precondition = SoraServiceMutationPreconditionV1::ServiceAbsent;
+        let encoded = encode_bundle_signature_payload(
+            &bundle,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &precondition,
+        )
+        .expect("encode signature payload");
         let expected =
             iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload(
                 &bundle,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &precondition,
             )
             .expect("encode canonical layout");
         assert_eq!(encoded, expected);
         assert_ne!(
             encoded,
             norito::to_bytes(&bundle).expect("encode legacy layout"),
-            "bundle signatures must commit to the bundle-plus-materials payload, not the legacy raw bundle layout",
+            "bundle signatures must commit to bundle, inline materials, and the exact mutation precondition",
+        );
+        let different_precondition = SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+            SoraServiceExactCurrentRevisionPreconditionV1 {
+                service_version: "0.9.0".to_owned(),
+                service_manifest_hash: bundle.service_manifest_hash(),
+                container_manifest_hash: bundle.container_manifest_hash(),
+                process_generation: 1,
+                config_generation: 0,
+                secret_generation: 0,
+            },
+        );
+        assert_ne!(
+            encoded,
+            encode_bundle_signature_payload(
+                &bundle,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &different_precondition,
+            )
+            .expect("encode changed precondition"),
+            "changing only the mutation precondition must change the signed payload",
         );
     }
-
     #[test]
     fn state_mutation_signature_payload_layout_is_canonical_layout() {
         let governance_tx_hash = Hash::new(b"governance");
@@ -16465,10 +12623,13 @@ mod tests {
             binding_name: "private_state".to_owned(),
             key: "/state/private/records/1".to_owned(),
             operation: StateMutationOperation::Upsert,
-            value_size_bytes: Some(512),
+            value_size_bytes: Some(3),
+            value_payload_hex: Some("010203".to_string()),
             encryption: SoraStateEncryptionV1::ClientCiphertext,
             governance_tx_hash,
+            fhe_input_admission_proof: None,
         };
+        let payload_commitment = Hash::new([1_u8, 2, 3]);
         let encoded =
             encode_state_mutation_signature_payload(&payload).expect("encode signature payload");
         let expected = norito::to_bytes(&(
@@ -16477,13 +12638,14 @@ mod tests {
             payload.key.as_str(),
             "upsert",
             payload.value_size_bytes,
+            Some(payload_commitment),
             payload.encryption,
             governance_tx_hash,
+            None::<SoracloudFheInputAdmissionProofV1>,
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn state_mutation_signature_payload_uses_delete_operation_label() {
         let governance_tx_hash = Hash::new(b"delete-governance");
@@ -16493,8 +12655,10 @@ mod tests {
             key: "/state/private/records/1".to_owned(),
             operation: StateMutationOperation::Delete,
             value_size_bytes: None,
+            value_payload_hex: None,
             encryption: SoraStateEncryptionV1::ClientCiphertext,
             governance_tx_hash,
+            fhe_input_admission_proof: None,
         };
         let encoded =
             encode_state_mutation_signature_payload(&payload).expect("encode signature payload");
@@ -16504,41 +12668,142 @@ mod tests {
             payload.key.as_str(),
             "delete",
             None::<u64>,
+            None::<Hash>,
             payload.encryption,
             governance_tx_hash,
+            None::<SoracloudFheInputAdmissionProofV1>,
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
-    fn fhe_job_run_signature_payload_layout_is_canonical_tuple() {
+    fn fhe_job_run_signature_payload_binds_exact_governed_reference() {
         let job = fixture_fhe_job_spec();
-        let policy = fixture_fhe_execution_policy();
-        let param_set = fixture_fhe_param_set();
-        let governance_tx_hash = Hash::new(b"governance");
+        let policy_reference = fixture_fhe_policy_reference();
         let payload = FheJobRunPayload {
             service_name: "health_portal".to_owned(),
             binding_name: "private_state".to_owned(),
             job: job.clone(),
-            policy: policy.clone(),
-            param_set: param_set.clone(),
-            governance_tx_hash: governance_tx_hash.clone(),
+            policy_reference: policy_reference.clone(),
+            public_key_proof: None,
+            bootstrap_key_zero_refresh_proof: None,
+            full_bootstrap_execution_proofs: Vec::new(),
         };
         let encoded =
             encode_fhe_job_run_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
+        let expected = encode_fhe_job_run_provenance_payload(
             payload.service_name.as_str(),
             payload.binding_name.as_str(),
             job,
-            policy,
-            param_set,
-            governance_tx_hash,
-        ))
-        .expect("encode canonical tuple");
+            policy_reference,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("encode canonical payload");
         assert_eq!(encoded, expected);
     }
+    #[test]
+    fn fhe_job_and_decryption_payloads_are_closed_and_require_explicit_proof_keys() {
+        let job = fixture_fhe_job_spec();
+        let policy_reference = fixture_fhe_policy_reference();
+        let canonical = norito::json!({
+            "service_name": "health_portal",
+            "binding_name": "private_state",
+            "job": (norito::json::to_value(&job).expect("serialize FHE job spec")),
+            "policy_reference": (norito::json::to_value(&policy_reference)
+                .expect("serialize FHE policy reference")),
+            "public_key_proof": null,
+            "bootstrap_key_zero_refresh_proof": null,
+            "full_bootstrap_execution_proofs": [],
+        });
+        norito::json::from_value::<FheJobRunPayload>(canonical.clone())
+            .expect("canonical FHE job payload must decode");
+        for field in [
+            "public_key_proof",
+            "bootstrap_key_zero_refresh_proof",
+            "full_bootstrap_execution_proofs",
+        ] {
+            let mut missing = canonical.clone();
+            missing
+                .as_object_mut()
+                .expect("FHE job payload object")
+                .remove(field);
+            norito::json::from_value::<FheJobRunPayload>(missing)
+                .expect_err("an omitted FHE proof key must fail");
+        }
+        let mut null_proof_list = canonical.clone();
+        null_proof_list
+            .as_object_mut()
+            .expect("FHE job payload object")
+            .insert(
+                "full_bootstrap_execution_proofs".to_owned(),
+                norito::json::Value::Null,
+            );
+        norito::json::from_value::<FheJobRunPayload>(null_proof_list)
+            .expect_err("a null FHE execution-proof list must fail");
+        let mut unknown_job = canonical;
+        unknown_job
+            .as_object_mut()
+            .expect("FHE job payload object")
+            .insert("legacy_proof".to_owned(), norito::json::Value::Null);
+        norito::json::from_value::<FheJobRunPayload>(unknown_job)
+            .expect_err("an unknown FHE job payload key must fail");
 
+        let mut unknown_decryption = norito::json!({
+            "service_name": "health_portal",
+            "policy": (norito::json::to_value(&fixture_decryption_authority_policy())
+                .expect("serialize decryption policy")),
+            "request": (norito::json::to_value(&fixture_decryption_request())
+                .expect("serialize decryption request")),
+        });
+        norito::json::from_value::<DecryptionRequestPayload>(unknown_decryption.clone())
+            .expect("canonical decryption payload must decode");
+        unknown_decryption
+            .as_object_mut()
+            .expect("decryption payload object")
+            .insert("legacy_request".to_owned(), norito::json::Value::Null);
+        norito::json::from_value::<DecryptionRequestPayload>(unknown_decryption)
+            .expect_err("an unknown decryption payload key must fail");
+    }
+    #[test]
+    fn fhe_job_run_signature_rejects_policy_reference_substitution() {
+        let payload = FheJobRunPayload {
+            service_name: "health_portal".to_owned(),
+            binding_name: "private_state".to_owned(),
+            job: fixture_fhe_job_spec(),
+            policy_reference: fixture_fhe_policy_reference(),
+            public_key_proof: None,
+            bootstrap_key_zero_refresh_proof: None,
+            full_bootstrap_execution_proofs: Vec::new(),
+        };
+        let key_pair = checked_test_keypair(0x90);
+        let mut request = signed_fhe_job_run_request(payload, &key_pair);
+        request.payload.policy_reference.material_digest =
+            Hash::new(b"different-governed-fhe-material");
+        let err = verify_fhe_job_run_signature(&request)
+            .expect_err("signed jobs must bind the exact governed material digest");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+    #[test]
+    fn fhe_job_run_preflight_validates_reference_and_attachment_syntax_only() {
+        let mut payload = FheJobRunPayload {
+            service_name: "health_portal".to_owned(),
+            binding_name: "private_state".to_owned(),
+            job: fixture_fhe_job_spec(),
+            policy_reference: fixture_fhe_policy_reference(),
+            public_key_proof: None,
+            bootstrap_key_zero_refresh_proof: None,
+            full_bootstrap_execution_proofs: Vec::new(),
+        };
+        validate_fhe_job_run_proof_attachments(&payload)
+            .expect("state-bound execution material is resolved by the instruction executor");
+        payload.policy_reference.schema_version = 0;
+        let err = validate_fhe_job_run_proof_attachments(&payload)
+            .expect_err("unsupported governed reference versions must fail at Torii");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("invalid policy_reference"));
+    }
     #[test]
     fn decryption_request_signature_payload_layout_is_canonical_tuple() {
         let policy = fixture_decryption_authority_policy();
@@ -16554,7 +12819,6 @@ mod tests {
             .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn ciphertext_query_signature_payload_layout_is_canonical_layout() {
         let query = fixture_ciphertext_query_spec();
@@ -16563,23 +12827,21 @@ mod tests {
         let expected = norito::to_bytes(&query).expect("encode canonical layout");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn rollback_signature_payload_layout_is_canonical_tuple() {
         let payload = RollbackPayload {
             service_name: "web_portal".to_owned(),
-            target_version: Some("1.0.0".to_owned()),
+            target_version: "1.0.0".to_owned(),
         };
         let encoded =
             encode_rollback_signature_payload(&payload).expect("encode signature payload");
         let expected = norito::to_bytes(&(
             payload.service_name.as_str(),
-            payload.target_version.as_deref(),
+            payload.target_version.as_str(),
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn rollout_signature_payload_layout_is_canonical_tuple() {
         let governance_tx_hash = Hash::new(b"governance");
@@ -16588,7 +12850,7 @@ mod tests {
             rollout_handle: "web_portal:rollout:2".to_owned(),
             healthy: true,
             promote_to_percent: Some(100),
-            governance_tx_hash: governance_tx_hash.clone(),
+            governance_tx_hash,
         };
         let encoded = encode_rollout_signature_payload(&payload).expect("encode signature payload");
         let expected = norito::to_bytes(&(
@@ -16601,35 +12863,32 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_deploy_signature_payload_layout_is_canonical_tuple() {
         let manifest = fixture_agent_manifest();
         let payload = AgentDeployPayload {
             manifest: manifest.clone(),
-            lease_ticks: 120,
-            autonomy_budget_units: Some(500),
+            lease_blocks: 120,
+            autonomy_budget_units: 500,
         };
         let encoded =
             encode_agent_deploy_signature_payload(&payload).expect("encode signature payload");
         let expected =
-            norito::to_bytes(&(manifest, 120u64, Some(500u64))).expect("encode canonical tuple");
+            norito::to_bytes(&(manifest, 120u64, 500u64)).expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_lease_renew_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentLeaseRenewPayload {
             apartment_name: "ops_agent".to_owned(),
-            lease_ticks: 120,
+            lease_blocks: 120,
         };
         let encoded =
             encode_agent_lease_renew_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.lease_ticks))
+        let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.lease_blocks))
             .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_restart_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentRestartPayload {
@@ -16643,7 +12902,6 @@ mod tests {
                 .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_policy_revoke_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentPolicyRevokePayload {
@@ -16661,23 +12919,132 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_wallet_spend_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentWalletSpendPayload {
             apartment_name: "ops_agent".to_owned(),
+            request_id: "ops-wallet-request-1".to_owned(),
             asset_definition: "61CtjvNd9T3THAR65GsMVHr82Bjc".to_owned(),
-            amount_nanos: 1_000_000,
+            amount: "0.001".parse().expect("canonical quantity"),
         };
         let encoded = encode_agent_wallet_spend_signature_payload(&payload)
             .expect("encode signature payload");
         let expected = norito::to_bytes(&(
             payload.apartment_name.as_str(),
+            payload.request_id.as_str(),
             payload.asset_definition.as_str(),
-            payload.amount_nanos,
+            payload.amount.clone(),
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
+    }
+    #[test]
+    fn agent_wallet_request_id_validation_is_exact_v1() {
+        for valid in ["wallet-request-1", "wallet request 1"] {
+            validate_agent_wallet_request_id(valid).expect("canonical request ID");
+        }
+        for invalid in [
+            "",
+            " wallet-request-1",
+            "wallet-request-1 ",
+            "wallet\nrequest",
+        ] {
+            validate_agent_wallet_request_id(invalid)
+                .expect_err("noncanonical request ID must fail closed");
+        }
+        validate_agent_wallet_request_id(
+            &"x".repeat(SORA_AGENT_WALLET_REQUEST_ID_MAX_BYTES_V1 + 1),
+        )
+        .expect_err("oversized request ID must fail closed");
+    }
+    #[test]
+    fn agent_wallet_asset_definition_validation_is_exact_v1() {
+        validate_agent_wallet_asset_definition("61CtjvNd9T3THAR65GsMVHr82Bjc")
+            .expect("canonical asset definition text");
+        for invalid in ["", " 61CtjvNd9T3THAR65GsMVHr82Bjc", "asset ", "\tasset"] {
+            validate_agent_wallet_asset_definition(invalid)
+                .expect_err("noncanonical asset definition text must fail closed");
+        }
+    }
+    // Exact-quantity boundary coverage is kept in an included child so this
+    // production route module remains within the repository source budget.
+    include!("soracloud/wallet_quantity_tests.rs");
+    include!("soracloud/control_plane_lease_tests.rs");
+    #[test]
+    fn control_plane_snapshot_exposes_canonical_quantities_without_nano_aliases() {
+        let mut authoritative_state = fixture_control_plane_service_lease("1.0.0", 0x72);
+        authoritative_state.prepaid_runtime_balance =
+            "340282366920938463463374607431768211456.0000000001"
+                .parse()
+                .expect("wide exact prepaid quantity");
+        let snapshot = ControlPlaneServiceSnapshot {
+            service_name: "web_portal".to_owned(),
+            current_version: "1.0.0".to_owned(),
+            revision_count: 1,
+            config_generation: 0,
+            secret_generation: 0,
+            config_entry_count: 0,
+            secret_entry_count: 0,
+            service_lease: Some(ControlPlaneServiceLeaseSnapshot {
+                authoritative_state,
+                effective_status: SoraServiceLeaseStatusV1::Active,
+                remaining_runtime_balance: "0.0000000000000000000000000001"
+                    .parse()
+                    .expect("scale-28 remaining quantity"),
+            }),
+            public_discovery_content_cid: None,
+            public_discovery_url: None,
+            public_discovery_cid_host_url: None,
+            latest_revision: None,
+            active_rollout: None,
+            last_rollout: None,
+        };
+        let value = norito::json::to_value(&snapshot).expect("serialize control-plane snapshot");
+        let object = value.as_object().expect("control-plane snapshot object");
+        assert!(
+            object
+                .get("active_rollout")
+                .is_some_and(norito::json::Value::is_null),
+            "inactive rollout state must serialize as explicit null"
+        );
+        assert!(
+            object
+                .get("last_rollout")
+                .is_some_and(norito::json::Value::is_null),
+            "missing rollout history must serialize as explicit null"
+        );
+        let lease = object
+            .get("service_lease")
+            .and_then(norito::json::Value::as_object)
+            .expect("typed service lease snapshot");
+        assert_eq!(
+            lease
+                .get("authoritative_state")
+                .and_then(norito::json::Value::as_object)
+                .and_then(|state| state.get("prepaid_runtime_balance"))
+                .and_then(norito::json::Value::as_str),
+            Some("340282366920938463463374607431768211456.0000000001")
+        );
+        assert_eq!(
+            lease
+                .get("remaining_runtime_balance")
+                .and_then(norito::json::Value::as_str),
+            Some("0.0000000000000000000000000001")
+        );
+        for retired in [
+            "quota_class",
+            "service_lease_status",
+            "lease_expires_height",
+            "prepaid_runtime_balance",
+            "remaining_runtime_balance",
+            "prepaid_runtime_balance_nanos",
+            "remaining_runtime_balance_nanos",
+        ] {
+            assert!(
+                !object.contains_key(retired),
+                "retired fixed-nano field {retired} must not be exposed"
+            );
+        }
     }
 
     #[test]
@@ -16693,7 +13060,6 @@ mod tests {
                 .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_message_send_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentMessageSendPayload {
@@ -16713,7 +13079,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_message_ack_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentMessageAckPayload {
@@ -16727,7 +13092,6 @@ mod tests {
                 .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn agent_artifact_allow_signature_payload_layout_is_canonical_tuple() {
         let payload = AgentArtifactAllowPayload {
@@ -16745,31 +13109,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
-    #[test]
-    fn agent_autonomy_run_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentAutonomyRunPayload {
-            apartment_name: "ops_agent".to_owned(),
-            artifact_hash: "hash:ABCD0123#01".to_owned(),
-            provenance_hash: Some("hash:PROV0001#01".to_owned()),
-            budget_units: 120,
-            run_label: "nightly-train-step-1".to_owned(),
-            workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()),
-        };
-        let encoded = encode_agent_autonomy_run_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.apartment_name.as_str(),
-            payload.artifact_hash.as_str(),
-            payload.provenance_hash.as_deref(),
-            payload.budget_units,
-            payload.run_label.as_str(),
-            payload.workflow_input_json.as_deref(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
     #[test]
     fn training_job_start_signature_payload_layout_is_canonical_tuple() {
         let payload = TrainingJobStartPayload {
@@ -16801,7 +13140,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn training_job_checkpoint_signature_payload_layout_is_canonical_tuple() {
         let metrics_hash = Hash::new(b"metrics");
@@ -16810,7 +13148,7 @@ mod tests {
             job_id: "job-1".to_owned(),
             completed_step: 20,
             checkpoint_size_bytes: 1_024,
-            metrics_hash: metrics_hash.clone(),
+            metrics_hash,
         };
         let encoded = encode_training_job_checkpoint_signature_payload(&payload)
             .expect("encode signature payload");
@@ -16824,7 +13162,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn training_job_retry_signature_payload_layout_is_canonical_tuple() {
         let payload = TrainingJobRetryPayload {
@@ -16842,7 +13179,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn model_artifact_register_signature_payload_layout_is_canonical_tuple() {
         let weight_artifact_hash = Hash::new(b"weight-artifact");
@@ -16853,11 +13189,11 @@ mod tests {
             service_name: "web_portal".to_owned(),
             model_name: "model-1".to_owned(),
             training_job_id: "job-1".to_owned(),
-            weight_artifact_hash: weight_artifact_hash.clone(),
+            weight_artifact_hash,
             dataset_ref: "dataset://synthetic/v2".to_owned(),
-            training_config_hash: training_config_hash.clone(),
-            reproducibility_hash: reproducibility_hash.clone(),
-            provenance_attestation_hash: provenance_attestation_hash.clone(),
+            training_config_hash,
+            reproducibility_hash,
+            provenance_attestation_hash,
         };
         let encoded = encode_model_artifact_register_signature_payload(&payload)
             .expect("encode signature payload");
@@ -16874,7 +13210,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn model_weight_register_signature_payload_layout_is_canonical_tuple() {
         let weight_artifact_hash = Hash::new(b"weight-artifact");
@@ -16887,11 +13222,11 @@ mod tests {
             weight_version: "1.0.0".to_owned(),
             training_job_id: "job-1".to_owned(),
             parent_version: Some("0.9.0".to_owned()),
-            weight_artifact_hash: weight_artifact_hash.clone(),
+            weight_artifact_hash,
             dataset_ref: "dataset://synthetic/v2".to_owned(),
-            training_config_hash: training_config_hash.clone(),
-            reproducibility_hash: reproducibility_hash.clone(),
-            provenance_attestation_hash: provenance_attestation_hash.clone(),
+            training_config_hash,
+            reproducibility_hash,
+            provenance_attestation_hash,
         };
         let encoded = encode_model_weight_register_signature_payload(&payload)
             .expect("encode signature payload");
@@ -16910,7 +13245,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn model_weight_promote_signature_payload_layout_is_canonical_tuple() {
         let gate_report_hash = Hash::new(b"gate-report");
@@ -16919,7 +13253,7 @@ mod tests {
             model_name: "model-1".to_owned(),
             weight_version: "1.0.0".to_owned(),
             gate_approved: true,
-            gate_report_hash: gate_report_hash.clone(),
+            gate_report_hash,
         };
         let encoded = encode_model_weight_promote_signature_payload(&payload)
             .expect("encode signature payload");
@@ -16933,7 +13267,6 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn model_weight_rollback_signature_payload_layout_is_canonical_tuple() {
         let payload = ModelWeightRollbackPayload {
@@ -16953,42 +13286,122 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
-    fn hf_deploy_signature_payload_layout_is_canonical_tuple() {
-        let payload = HfDeployPayload {
+    fn hf_shared_lease_join_signature_payload_layout_is_canonical_tuple() {
+        let payload = HfSharedLeaseJoinPayload {
             repo_id: "openai/gpt-oss".to_owned(),
-            revision: None,
-            model_name: "gpt_oss_20b".to_owned(),
+            revision: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             service_name: "vision_portal".to_owned(),
             apartment_name: Some("ops_agent".to_owned()),
             storage_class: StorageClass::Warm,
             lease_term_ms: 604_800_000,
             lease_asset_definition_id: hf_shared_lease_asset_definition(),
-            base_fee_nanos: 10_000,
+            base_fee: "0.0000000001".parse().expect("sub-nano quantity"),
         };
-        let encoded =
-            encode_hf_deploy_signature_payload(&payload).expect("encode signature payload");
+        let encoded = encode_hf_shared_lease_join_signature_payload(&payload)
+            .expect("encode signature payload");
         let expected = norito::to_bytes(&(
             "openai/gpt-oss",
-            "main",
-            "gpt_oss_20b",
+            "0123456789abcdef0123456789abcdef01234567",
             "vision_portal",
             Some("ops_agent"),
             StorageClass::Warm,
             604_800_000_u64,
             hf_shared_lease_asset_definition(),
-            10_000_u128,
+            payload.base_fee.clone(),
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
+        let canonical_json = String::from_utf8(
+            norito::json::to_vec(&payload).expect("serialize exact HF shared-lease join payload"),
+        )
+        .expect("HF shared-lease join JSON is UTF-8");
+        assert!(canonical_json.contains(r#""base_fee":"0.0000000001""#));
+        assert!(
+            canonical_json.contains(r#""revision":"0123456789abcdef0123456789abcdef01234567""#)
+        );
+        let missing_revision = canonical_json.replace(
+            r#""revision":"0123456789abcdef0123456789abcdef01234567","#,
+            "",
+        );
+        assert!(
+            norito::json::from_str::<HfSharedLeaseJoinPayload>(&missing_revision).is_err(),
+            "HF shared-lease join revision must be explicit"
+        );
+        assert!(!canonical_json.contains("base_fee_nanos"));
+        for hostile in [
+            canonical_json.replace(r#""base_fee":"0.0000000001""#, r#""base_fee":1"#),
+            canonical_json.replace(r#""base_fee":"0.0000000001""#, r#""base_fee_nanos":1"#),
+        ] {
+            assert!(
+                norito::json::from_str::<HfSharedLeaseJoinPayload>(&hostile).is_err(),
+                "accepted noncanonical or retired HF base-fee payload `{hostile}`"
+            );
+        }
     }
+    #[test]
+    fn hf_revision_parser_requires_immutable_canonical_commit_oid() {
+        assert!(parse_hf_revision("0123456789abcdef0123456789abcdef01234567").is_ok());
+        for revision in [
+            "main",
+            "refs/pr/7",
+            "0123456789abcdef",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+            " 0123456789abcdef0123456789abcdef01234567",
+        ] {
+            parse_hf_revision(revision)
+                .expect_err("mutable or noncanonical revision must be rejected");
+        }
+    }
+    #[test]
+    fn soracloud_identity_parsers_require_exact_canonical_v1_spelling() {
+        assert_eq!(
+            parse_service_name("café").expect("canonical NFC service name"),
+            "café".parse::<Name>().expect("canonical service name")
+        );
+        assert_eq!(
+            parse_agent_apartment_name("ops_agent").expect("canonical apartment name"),
+            "ops_agent"
+        );
+        assert_eq!(
+            parse_training_model_name("model_one").expect("canonical training model name"),
+            "model_one"
+        );
 
+        for noncanonical in [" café", "cafe\u{301}"] {
+            parse_service_name(noncanonical)
+                .expect_err("noncanonical service spelling must be rejected");
+        }
+        for noncanonical in [" ops_agent", "ops_agent ", "ops\tagent"] {
+            parse_agent_apartment_name(noncanonical)
+                .expect_err("noncanonical apartment spelling must be rejected");
+        }
+        for noncanonical in [" model_one", "model_one ", "mode\nl_one"] {
+            parse_training_model_name(noncanonical)
+                .expect_err("noncanonical training model spelling must be rejected");
+        }
+        for noncanonical in [" job-1", "job-1 ", "job 1", "jób-1"] {
+            parse_training_job_id(noncanonical)
+                .expect_err("noncanonical training job id must be rejected");
+        }
+        for noncanonical in [" v1", "v1 ", "version 1", "vé1"] {
+            parse_model_weight_version(noncanonical)
+                .expect_err("noncanonical model weight version must be rejected");
+        }
+        for noncanonical in [" config", "config ", "/config", "a/../config"] {
+            parse_service_material_name("config_name", noncanonical)
+                .expect_err("noncanonical material name must be rejected");
+        }
+        for noncanonical in ["", " run-1", "run-1 ", "run\n1"] {
+            parse_exact_nonempty_text("run_id", noncanonical)
+                .expect_err("noncanonical exact text must be rejected");
+        }
+    }
     #[test]
     fn hf_lease_leave_signature_payload_layout_is_canonical_tuple() {
         let payload = HfLeaseLeavePayload {
             repo_id: "openai/gpt-oss".to_owned(),
-            revision: Some("refs/pr/7".to_owned()),
+            revision: "1123456789abcdef0123456789abcdef01234567".to_owned(),
             storage_class: StorageClass::Warm,
             lease_term_ms: 604_800_000,
             service_name: Some("vision_portal".to_owned()),
@@ -16998,7 +13411,7 @@ mod tests {
             encode_hf_lease_leave_signature_payload(&payload).expect("encode signature payload");
         let expected = norito::to_bytes(&(
             "openai/gpt-oss",
-            "refs/pr/7",
+            "1123456789abcdef0123456789abcdef01234567",
             StorageClass::Warm,
             604_800_000_u64,
             Some("vision_portal"),
@@ -17007,490 +13420,34 @@ mod tests {
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn hf_lease_renew_signature_payload_layout_is_canonical_tuple() {
         let payload = HfLeaseRenewPayload {
             repo_id: "openai/gpt-oss".to_owned(),
-            revision: Some("0123456789abcdef".to_owned()),
-            model_name: "gpt_oss_20b".to_owned(),
+            revision: "2123456789abcdef0123456789abcdef01234567".to_owned(),
             service_name: "vision_portal".to_owned(),
             apartment_name: Some("ops_agent".to_owned()),
             storage_class: StorageClass::Warm,
             lease_term_ms: 604_800_000,
             lease_asset_definition_id: hf_shared_lease_asset_definition(),
-            base_fee_nanos: 20_000,
+            base_fee: "340282366920938463463374607431768211456.0000000001"
+                .parse()
+                .expect("wide exact quantity"),
         };
         let encoded =
             encode_hf_lease_renew_signature_payload(&payload).expect("encode signature payload");
         let expected = norito::to_bytes(&(
             "openai/gpt-oss",
-            "0123456789abcdef",
-            "gpt_oss_20b",
+            "2123456789abcdef0123456789abcdef01234567",
             "vision_portal",
             Some("ops_agent"),
             StorageClass::Warm,
             604_800_000_u64,
             hf_shared_lease_asset_definition(),
-            20_000_u128,
+            payload.base_fee.clone(),
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_reuses_matching_existing_service()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main")
-                .map_err(|err| eyre::eyre!("hf source id failed: {}", err.message))?;
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let mut world = World::default();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    bundle.service.service_name.to_string(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    bundle.service.service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: bundle.service.service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-            let app = mk_app_state_for_tests_with_world(world);
-            let signer = SoracloudMutationSigner {
-                authority: ALICE_ID.clone(),
-                request_signer: ALICE_ID.signatory().clone(),
-            };
-
-            let instruction = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                None,
-            )
-            .map_err(|err| eyre::eyre!("ensure service instruction failed: {}", err.message))?;
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_requires_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let app = mk_app_state_for_tests_with_world(World::default());
-            let signer = test_soracloud_mutation_signer(&KeyPair::random());
-
-            let error = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                None,
-            )
-            .expect_err("new HF-generated service must require auxiliary provenance");
-
-            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                error
-                    .message
-                    .contains("generated_service_provenance is required")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_accepts_valid_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let key_pair = KeyPair::random();
-            let signer = test_soracloud_mutation_signer(&key_pair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let provenance = signed_generated_service_provenance(&bundle, &key_pair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let instruction = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                Some(&provenance),
-            )
-            .expect("valid generated provenance should be accepted");
-
-            assert!(instruction.is_some());
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_rejects_signer_mismatch() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let signer_keypair = KeyPair::random();
-            let provenance_keypair = KeyPair::random();
-            let signer = test_soracloud_mutation_signer(&signer_keypair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let provenance = signed_generated_service_provenance(&bundle, &provenance_keypair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let error = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                Some(&provenance),
-            )
-            .expect_err("mismatched generated service signer must be rejected");
-
-            assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
-            assert!(
-                error
-                    .message
-                    .contains("generated service provenance signer must match")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_rejects_unrelated_existing_service() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let expected_bundle = build_soracloud_hf_generated_service_bundle(
-                "web_portal".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let mut existing_bundle = fixture_bundle("1.0.0");
-            existing_bundle.service.service_name =
-                "web_portal".parse().expect("valid service name");
-            existing_bundle.service.container.manifest_hash =
-                existing_bundle.container_manifest_hash();
-
-            let mut world = World::default();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    existing_bundle.service.service_name.to_string(),
-                    existing_bundle.service.service_version.clone(),
-                ),
-                existing_bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    existing_bundle.service.service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: existing_bundle.service.service_name.clone(),
-                        current_service_version: existing_bundle.service.service_version.clone(),
-                        current_service_manifest_hash: existing_bundle.service_manifest_hash(),
-                        current_container_manifest_hash: existing_bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-            let app = mk_app_state_for_tests_with_world(world);
-            let signer = SoracloudMutationSigner {
-                authority: ALICE_ID.clone(),
-                request_signer: ALICE_ID.signatory().clone(),
-            };
-
-            let error = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &expected_bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                None,
-            )
-            .expect_err("unrelated existing service should be rejected");
-            assert!(
-                error
-                    .message
-                    .contains("not an auto-generated HF inference service")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_reuses_matching_existing_apartment()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main")
-                .map_err(|err| eyre::eyre!("hf source id failed: {}", err.message))?;
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let mut world = World::default();
-            world.soracloud_agent_apartments_mut_for_testing().insert(
-                manifest.apartment_name.to_string(),
-                SoraAgentApartmentRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-                    manifest_hash: Hash::new(Encode::encode(&manifest)),
-                    manifest: manifest.clone(),
-                    status: SoraAgentRuntimeStatusV1::Running,
-                    deployed_sequence: 1,
-                    lease_started_sequence: 1,
-                    lease_expires_sequence: 100,
-                    last_renewed_sequence: 1,
-                    restart_count: 0,
-                    last_restart_sequence: None,
-                    last_restart_reason: None,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    last_active_sequence: 1,
-                    last_checkpoint_sequence: None,
-                    checkpoint_count: 0,
-                    persistent_state: iroha_data_model::soracloud::SoraAgentPersistentStateV1 {
-                        total_bytes: 0,
-                        key_sizes: BTreeMap::new(),
-                    },
-                    revoked_policy_capabilities: BTreeSet::new(),
-                    pending_wallet_requests: BTreeMap::new(),
-                    wallet_daily_spend: BTreeMap::new(),
-                    mailbox_queue: Vec::new(),
-                    autonomy_budget_ceiling_units: AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS,
-                    autonomy_budget_remaining_units: AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS,
-                    artifact_allowlist: BTreeMap::new(),
-                    autonomy_run_history: Vec::new(),
-                    uploaded_model_binding: None,
-                },
-            );
-            let app = mk_app_state_for_tests_with_world(world);
-            let signer = SoracloudMutationSigner {
-                authority: ALICE_ID.clone(),
-                request_signer: ALICE_ID.signatory().clone(),
-            };
-
-            let instruction = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, None)
-                .map_err(|err| {
-                    eyre::eyre!("ensure apartment instruction failed: {}", err.message)
-                })?;
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_requires_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let app = mk_app_state_for_tests_with_world(World::default());
-            let signer = test_soracloud_mutation_signer(&KeyPair::random());
-
-            let error = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, None)
-                .expect_err("new HF-generated apartment must require auxiliary provenance");
-
-            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                error
-                    .message
-                    .contains("generated_apartment_provenance is required")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_accepts_valid_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let key_pair = KeyPair::random();
-            let signer = test_soracloud_mutation_signer(&key_pair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let provenance = signed_generated_apartment_provenance(&manifest, &key_pair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let instruction =
-                ensure_hf_generated_agent_instruction(&app, &signer, &manifest, Some(&provenance))
-                    .expect("valid generated provenance should be accepted");
-
-            assert!(instruction.is_some());
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_rejects_signer_mismatch() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let signer_keypair = KeyPair::random();
-            let provenance_keypair = KeyPair::random();
-            let signer = test_soracloud_mutation_signer(&signer_keypair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let provenance = signed_generated_apartment_provenance(&manifest, &provenance_keypair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let error =
-                ensure_hf_generated_agent_instruction(&app, &signer, &manifest, Some(&provenance))
-                    .expect_err("mismatched generated apartment signer must be rejected");
-
-            assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
-            assert!(
-                error
-                    .message
-                    .contains("generated apartment provenance signer must match")
-            );
-        });
     }
 
     #[test]
@@ -17498,57 +13455,53 @@ mod tests {
         let mut bundle = fixture_bundle("2026.04.0");
         bundle.container.capabilities.allow_model_inference = true;
         bundle.service.container.manifest_hash = bundle.container_manifest_hash();
-
         let admission = admit_scr_host_bundle(&bundle).expect("SCR admission should succeed");
         assert!(admission.allow_model_inference);
-
-        let deployment = SoraServiceDeploymentStateV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-            service_name: bundle.service.service_name.clone(),
-            current_service_version: bundle.service.service_version.clone(),
-            current_service_manifest_hash: bundle.service_manifest_hash(),
-            current_container_manifest_hash: bundle.container_manifest_hash(),
-            revision_count: 1,
-            process_generation: 1,
-            process_started_sequence: 1,
-            active_rollout: None,
-            last_rollout: None,
-            config_generation: 0,
-            secret_generation: 0,
-            service_configs: BTreeMap::new(),
-            service_secrets: BTreeMap::new(),
-            service_lease: None,
-            lease_volume_states: Vec::new(),
-        };
-        let revision =
-            deployment_bundle_to_control_plane_revision(&deployment, &bundle, None, None);
+        let deployment = fixture_service_deployment(&bundle);
+        let audit = fixture_service_deploy_audit_event(&bundle);
+        let world = iroha_core::state::World::new();
+        let revision = deployment_bundle_to_control_plane_revision(
+            &world.view(),
+            &deployment,
+            &bundle,
+            Some(&audit),
+            None,
+        )
+        .expect("admitted fixture revision should project");
         assert!(revision.allow_model_inference);
     }
-
     #[test]
-    fn parse_storage_class_query_accepts_case_insensitive_labels() {
+    fn parse_storage_class_query_requires_exact_lowercase_labels() {
         assert_eq!(
             parse_storage_class_query("warm").expect("warm should parse"),
             StorageClass::Warm
         );
-        assert_eq!(
-            parse_storage_class_query("Hot").expect("Hot should parse"),
-            StorageClass::Hot
-        );
-        assert!(parse_storage_class_query("archive").is_err());
+        for noncanonical in ["Hot", "WARM", " cold", "cold ", "archive"] {
+            parse_storage_class_query(noncanonical)
+                .expect_err("noncanonical storage-class query must fail");
+        }
     }
-
     #[test]
-    fn authoritative_hf_shared_lease_status_reads_world_state() -> Result<(), eyre::Report> {
+    fn torii_hf_repo_parser_and_source_id_use_the_shared_canonical_identity() {
+        let repo_id =
+            parse_hf_repo_id("OpenAI/GPT-OSS").expect("case-sensitive canonical repository ID");
+        assert_eq!(repo_id, "OpenAI/GPT-OSS");
+        for alias in ["GPT-OSS", "OpenAI//GPT-OSS", "OpenAI/./GPT-OSS"] {
+            assert!(parse_hf_repo_id(alias).is_err());
+            assert!(hf_source_id(alias, TEST_HF_COMMIT_OID).is_err());
+        }
+        assert_ne!(
+            hf_source_id("OpenAI/GPT-OSS", TEST_HF_COMMIT_OID).expect("uppercase source identity"),
+            hf_source_id("openai/GPT-OSS", TEST_HF_COMMIT_OID).expect("lowercase source identity")
+        );
+    }
+    #[test]
+    fn authoritative_hf_shared_lease_status_reads_member_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let repo_id = "openai/gpt-oss";
-            let resolved_revision = "0123456789abcdef";
-            let model_name = "gpt_oss_20b";
+            let resolved_revision = TEST_HF_COMMIT_OID;
             let storage_class = StorageClass::Warm;
             let lease_term_ms = 604_800_000_u64;
             let source_id = hf_source_id(repo_id, resolved_revision)
@@ -17557,7 +13510,6 @@ mod tests {
                 .map_err(|err| eyre::eyre!("failed to derive hf pool id: {err:?}"))?;
             let asset_definition = hf_shared_lease_asset_definition();
             let mut world = World::default();
-
             world.soracloud_hf_sources_mut_for_testing().insert(
                 source_id,
                 SoraHfSourceRecordV1 {
@@ -17565,14 +13517,8 @@ mod tests {
                     source_id,
                     repo_id: repo_id.to_owned(),
                     resolved_revision: resolved_revision.to_owned(),
-                    model_name: model_name.to_owned(),
-                    adapter_id: "hf.shared.v1".to_owned(),
-                    normalized_runtime_hash: Hash::new(b"hf-runtime"),
-                    resource_profile: None,
-                    status: SoraHfSourceStatusV1::PendingImport,
                     created_at_ms: 10,
                     updated_at_ms: 20,
-                    last_error: None,
                 },
             );
             world
@@ -17585,7 +13531,7 @@ mod tests {
                         source_id,
                         storage_class,
                         lease_asset_definition_id: asset_definition.clone(),
-                        base_fee_nanos: 10_000,
+                        base_fee: "0.00001".parse().expect("base fee"),
                         lease_term_ms,
                         window_started_at_ms: 10,
                         window_expires_at_ms: lease_term_ms + 10,
@@ -17594,38 +13540,8 @@ mod tests {
                         queued_next_window: Some(
                             iroha_data_model::soracloud::SoraHfSharedLeaseQueuedWindowV1 {
                                 sponsor_account_id: ALICE_ID.clone(),
-                                model_name: "gpt_oss_20b_v2".to_owned(),
                                 lease_asset_definition_id: asset_definition.clone(),
-                                base_fee_nanos: 20_000,
-                                compute_reservation_fee_nanos: 8_000,
-                                planned_placement:
-                                    iroha_data_model::soracloud::SoraHfPlacementRecordV1 {
-                                        schema_version:
-                                            iroha_data_model::soracloud::SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                                        placement_id: Hash::new(b"queued-placement"),
-                                        source_id,
-                                        pool_id,
-                                        status:
-                                            iroha_data_model::soracloud::SoraHfPlacementStatusV1::Selecting,
-                                        selection_seed_hash: Hash::new(b"queued-seed"),
-                                        resource_profile:
-                                            iroha_data_model::soracloud::SoraHfResourceProfileV1 {
-                                                required_model_bytes: 4_096,
-                                                backend_family:
-                                                    iroha_data_model::soracloud::SoraHfBackendFamilyV1::Transformers,
-                                                model_format:
-                                                    iroha_data_model::soracloud::SoraHfModelFormatV1::Safetensors,
-                                                disk_cache_bytes_floor: 8_192,
-                                                ram_bytes_floor: 8_192,
-                                                vram_bytes_floor: 0,
-                                            },
-                                        eligible_validator_count: 0,
-                                        adaptive_target_host_count: 1,
-                                        assigned_hosts: Vec::new(),
-                                        total_reservation_fee_nanos: 8_000,
-                                        last_rebalance_at_ms: 15,
-                                        last_error: None,
-                                    },
+                                base_fee: "0.00002".parse().expect("base fee"),
                                 sponsored_at_ms: 15,
                                 window_started_at_ms: lease_term_ms + 10,
                                 window_expires_at_ms: (lease_term_ms * 2) + 10,
@@ -17647,12 +13563,9 @@ mod tests {
                         status: SoraHfSharedLeaseMemberStatusV1::Active,
                         joined_at_ms: 10,
                         updated_at_ms: 20,
-                        total_paid_nanos: 10_000,
-                        total_refunded_nanos: 0,
-                        last_charge_nanos: 10_000,
-                        total_compute_paid_nanos: 0,
-                        total_compute_refunded_nanos: 0,
-                        last_compute_charge_nanos: 0,
+                        total_paid: "0.00001".parse().expect("total paid"),
+                        total_refunded: Quantity::zero(),
+                        last_charge: "0.00001".parse().expect("last charge"),
                         service_bindings: std::collections::BTreeSet::from([
                             "vision_portal".to_owned()
                         ]),
@@ -17668,20 +13581,41 @@ mod tests {
                     SoraHfSharedLeaseAuditEventV1 {
                         schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
                         sequence: 7,
-                        action: SoraHfSharedLeaseActionV1::CreateWindow,
+                        action: SoraHfSharedLeaseActionV1::Renew,
                         pool_id,
                         source_id,
                         account_id: ALICE_ID.clone(),
                         occurred_at_ms: 10,
                         active_member_count: 1,
-                        charged_nanos: 10_000,
-                        refunded_nanos: 0,
-                        lease_expires_at_ms: lease_term_ms + 10,
-                        service_name: Some("vision_portal".to_owned()),
-                        apartment_name: Some("ops_agent".to_owned()),
+                        charged: "0.00002".parse().expect("charged amount"),
+                        refunded: Quantity::zero(),
+                        lease_expires_at_ms: (lease_term_ms * 2) + 10,
+                        failure_reason: None,
+                        service_name: Some("vision_portal_v2".to_owned()),
+                        apartment_name: Some("ops_agent_v2".to_owned()),
                     },
                 );
-
+            world
+                .soracloud_hf_shared_lease_audit_events_mut_for_testing()
+                .insert(
+                    8,
+                    SoraHfSharedLeaseAuditEventV1 {
+                        schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
+                        sequence: 8,
+                        action: SoraHfSharedLeaseActionV1::Join,
+                        pool_id,
+                        source_id,
+                        account_id: BOB_ID.clone(),
+                        occurred_at_ms: 11,
+                        active_member_count: 2,
+                        charged: "0.000005".parse().expect("charged amount"),
+                        refunded: Quantity::zero(),
+                        lease_expires_at_ms: lease_term_ms + 10,
+                        failure_reason: None,
+                        service_name: Some("concurrent_portal".to_owned()),
+                        apartment_name: None,
+                    },
+                );
             let app = mk_app_state_for_tests_with_world(world);
             let response = authoritative_hf_shared_lease_status_response(
                 &app,
@@ -17692,7 +13626,6 @@ mod tests {
                 Some(&ALICE_ID),
             )
             .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?;
-
             assert_eq!(
                 response.schema_version,
                 HF_SHARED_LEASE_STATUS_SCHEMA_VERSION_V1
@@ -17703,16 +13636,47 @@ mod tests {
                 response.member.as_ref().expect("member").account_id,
                 ALICE_ID.clone()
             );
-            assert_eq!(response.audit_event_count, 1);
-            assert!(response.importer_pending);
-            assert!(response.runtime_projection.is_none());
+            assert_eq!(response.audit_event_count, 2);
             assert_eq!(
                 response
                     .latest_audit_event
                     .as_ref()
                     .expect("audit event")
-                    .action,
-                SoraHfSharedLeaseActionV1::CreateWindow
+                    .account_id,
+                ALICE_ID.clone()
+            );
+            assert_eq!(
+                response
+                    .latest_audit_event
+                    .as_ref()
+                    .expect("audit event")
+                    .sequence,
+                7
+            );
+            let unscoped_response = authoritative_hf_shared_lease_status_response(
+                &app,
+                repo_id,
+                resolved_revision,
+                storage_class,
+                lease_term_ms,
+                None,
+            )
+            .map_err(|err| eyre::eyre!("unscoped authoritative hf status failed: {err:?}"))?;
+            assert_eq!(
+                unscoped_response
+                    .latest_audit_event
+                    .as_ref()
+                    .expect("unscoped latest audit event")
+                    .account_id,
+                BOB_ID.clone()
+            );
+            assert_eq!(
+                unscoped_response
+                    .latest_audit_event
+                    .as_ref()
+                    .expect("unscoped latest audit event")
+                    .sequence,
+                8
             );
             assert_eq!(
                 response
@@ -17729,18 +13693,13 @@ mod tests {
             Ok(())
         })
     }
-
     #[test]
-    fn authoritative_hf_shared_lease_mutation_reads_world_state() -> Result<(), eyre::Report> {
+    fn authoritative_hf_shared_lease_status_reads_world_state() -> Result<(), eyre::Report> {
         use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
+        let runtime = test_runtime()?;
         runtime.block_on(async move {
             let repo_id = "openai/gpt-oss";
-            let resolved_revision = "0123456789abcdef";
-            let model_name = "gpt_oss_20b";
+            let resolved_revision = TEST_HF_COMMIT_OID;
             let storage_class = StorageClass::Warm;
             let lease_term_ms = 604_800_000_u64;
             let source_id = hf_source_id(repo_id, resolved_revision)
@@ -17749,7 +13708,6 @@ mod tests {
                 .map_err(|err| eyre::eyre!("failed to derive hf pool id: {err:?}"))?;
             let asset_definition = hf_shared_lease_asset_definition();
             let mut world = World::default();
-
             world.soracloud_hf_sources_mut_for_testing().insert(
                 source_id,
                 SoraHfSourceRecordV1 {
@@ -17757,14 +13715,8 @@ mod tests {
                     source_id,
                     repo_id: repo_id.to_owned(),
                     resolved_revision: resolved_revision.to_owned(),
-                    model_name: model_name.to_owned(),
-                    adapter_id: "hf.shared.v1".to_owned(),
-                    normalized_runtime_hash: Hash::new(b"hf-runtime"),
-                    resource_profile: None,
-                    status: SoraHfSourceStatusV1::Ready,
                     created_at_ms: 10,
                     updated_at_ms: 30,
-                    last_error: None,
                 },
             );
             world
@@ -17777,7 +13729,7 @@ mod tests {
                         source_id,
                         storage_class,
                         lease_asset_definition_id: asset_definition.clone(),
-                        base_fee_nanos: 10_000,
+                        base_fee: "0.00001".parse().expect("base fee"),
                         lease_term_ms,
                         window_started_at_ms: 10,
                         window_expires_at_ms: lease_term_ms + 10,
@@ -17798,12 +13750,9 @@ mod tests {
                         status: SoraHfSharedLeaseMemberStatusV1::Active,
                         joined_at_ms: 30,
                         updated_at_ms: 30,
-                        total_paid_nanos: 13_333,
-                        total_refunded_nanos: 0,
-                        last_charge_nanos: 3_333,
-                        total_compute_paid_nanos: 0,
-                        total_compute_refunded_nanos: 0,
-                        last_compute_charge_nanos: 0,
+                        total_paid: "0.000013333".parse().expect("total paid"),
+                        total_refunded: Quantity::zero(),
+                        last_charge: "0.000003333".parse().expect("last charge"),
                         service_bindings: std::collections::BTreeSet::from([
                             "vision_portal".to_owned()
                         ]),
@@ -17825,35 +13774,29 @@ mod tests {
                         account_id: ALICE_ID.clone(),
                         occurred_at_ms: 30,
                         active_member_count: 2,
-                        charged_nanos: 3_333,
-                        refunded_nanos: 0,
+                        charged: "0.000003333".parse().expect("charged amount"),
+                        refunded: Quantity::zero(),
                         lease_expires_at_ms: lease_term_ms + 10,
+                        failure_reason: None,
                         service_name: Some("vision_portal".to_owned()),
                         apartment_name: Some("ops_agent".to_owned()),
                     },
                 );
-
             let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_hf_shared_lease_mutation_response(
+            let response = authoritative_hf_shared_lease_status_response(
                 &app,
-                &SoracloudAuditBaseline {
-                    hf_shared_lease_max: 4,
-                    ..SoracloudAuditBaseline::default()
-                },
                 repo_id,
                 resolved_revision,
                 storage_class,
                 lease_term_ms,
-                &ALICE_ID,
-                Some("vision_portal"),
-                Some("ops_agent"),
+                Some(&ALICE_ID),
             )
-            .map_err(|err| eyre::eyre!("authoritative hf mutation failed: {err:?}"))?;
-
-            assert_eq!(response.action, SoraHfSharedLeaseActionV1::Join);
-            assert_eq!(response.source.status, SoraHfSourceStatusV1::Ready);
-            assert_eq!(response.pool.pool_id, pool_id);
-            assert_eq!(response.member.account_id, ALICE_ID.clone());
+            .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?;
+            assert_eq!(response.pool.as_ref().expect("pool").pool_id, pool_id);
+            assert_eq!(
+                response.member.as_ref().expect("member").account_id,
+                ALICE_ID.clone()
+            );
             assert_eq!(
                 response
                     .latest_audit_event
@@ -17862,132 +13805,21 @@ mod tests {
                     .sequence,
                 5
             );
-            assert!(!response.importer_pending);
-            assert!(response.runtime_projection.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_hf_shared_lease_status_uses_runtime_projection_when_available()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let repo_id = "openai/gpt-oss";
-            let resolved_revision = "0123456789abcdef";
-            let source_id = hf_source_id(repo_id, resolved_revision)
-                .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?;
-            let mut world = World::default();
-            world.soracloud_hf_sources_mut_for_testing().insert(
-                source_id,
-                SoraHfSourceRecordV1 {
-                    schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1,
-                    source_id,
-                    repo_id: repo_id.to_owned(),
-                    resolved_revision: resolved_revision.to_owned(),
-                    model_name: "gpt_oss_20b".to_owned(),
-                    adapter_id: "hf.shared.v1".to_owned(),
-                    normalized_runtime_hash: Hash::new(b"hf-runtime"),
-                    resource_profile: None,
-                    status: SoraHfSourceStatusV1::PendingImport,
-                    created_at_ms: 10,
-                    updated_at_ms: 20,
-                    last_error: None,
-                },
-            );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            let runtime_snapshot = SoracloudRuntimeSnapshot {
-                hf_sources: std::collections::BTreeMap::from([(
-                    source_id.to_string(),
-                    SoracloudRuntimeHfSourcePlan {
-                        source_id: source_id.to_string(),
-                        repo_id: repo_id.to_owned(),
-                        resolved_revision: resolved_revision.to_owned(),
-                        model_name: "gpt_oss_20b".to_owned(),
-                        adapter_id: "hf.shared.v1".to_owned(),
-                        authoritative_status: SoraHfSourceStatusV1::PendingImport,
-                        runtime_status: SoracloudRuntimeHfSourceStatus::Ready,
-                        pool_count: 1,
-                        active_pool_count: 1,
-                        active_member_count: 1,
-                        queued_window_count: 0,
-                        bound_service_count: 1,
-                        bound_service_names: vec!["vision_portal".to_owned()],
-                        materialized_service_count: 1,
-                        materialized_service_names: vec!["vision_portal".to_owned()],
-                        hydrating_service_count: 0,
-                        bound_apartment_count: 0,
-                        bound_apartment_names: Vec::new(),
-                        materialized_apartment_count: 0,
-                        materialized_apartment_names: Vec::new(),
-                        bundle_cache_miss_count: 0,
-                        artifact_cache_miss_count: 0,
-                        last_error: None,
-                    },
-                )]),
-                ..SoracloudRuntimeSnapshot::default()
-            };
-            Arc::get_mut(&mut app)
-                .expect("unique app state")
-                .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle {
-                snapshot: runtime_snapshot,
-                state_dir: PathBuf::from("/tmp/soracloud/hf-runtime"),
-            }));
-
-            let response = authoritative_hf_shared_lease_status_response(
-                &app,
-                repo_id,
-                resolved_revision,
-                StorageClass::Warm,
-                60_000,
-                None,
-            )
-            .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?;
-
-            assert_eq!(response.source.status, SoraHfSourceStatusV1::PendingImport);
-            assert!(!response.importer_pending);
             assert_eq!(
                 response
-                    .runtime_projection
+                    .latest_audit_event
                     .as_ref()
-                    .expect("runtime projection")
-                    .runtime_status,
-                SoracloudRuntimeHfSourceStatus::Ready
+                    .expect("audit event")
+                    .action,
+                SoraHfSharedLeaseActionV1::Join
             );
             Ok(())
         })
-    }
-
-    #[test]
-    fn hf_importer_pending_false_for_failed_sources_without_runtime() {
-        let source = SoraHfSourceRecordV1 {
-            schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1,
-            source_id: Hash::new(b"hf-source"),
-            repo_id: "openai/gpt-oss".to_owned(),
-            resolved_revision: "main".to_owned(),
-            model_name: "gpt_oss_20b".to_owned(),
-            adapter_id: "hf.shared.v1".to_owned(),
-            normalized_runtime_hash: Hash::new(b"hf-runtime"),
-            resource_profile: None,
-            status: SoraHfSourceStatusV1::Failed,
-            created_at_ms: 10,
-            updated_at_ms: 20,
-            last_error: Some("download failed".to_owned()),
-        };
-
-        assert!(!hf_importer_pending(&source, None));
     }
 
     #[test]
     fn authoritative_agent_runtime_receipt_for_run_prefers_latest_receipt() {
         use iroha_core::state::World;
-
         let request_commitment = Hash::new(b"ops-agent-request");
         let run = SoraAgentAutonomyRunRecordV1 {
             run_id: "ops_agent:autonomy:9".to_owned(),
@@ -18000,8 +13832,10 @@ mod tests {
             request_commitment,
             approved_sequence: 9,
         };
-        let service_name: Name = "hf_agent_service".parse().expect("valid service name");
-        let handler_name: Name = "infer".parse().expect("valid handler name");
+        let service_name: Name = "agent_workflow_service"
+            .parse()
+            .expect("valid service name");
+        let handler_name: Name = "workflow".parse().expect("valid handler name");
         let mut world = World::default();
         world.soracloud_runtime_receipts_mut_for_testing().insert(
             Hash::new(b"ops-agent-receipt-older"),
@@ -18009,7 +13843,7 @@ mod tests {
                 schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
                 receipt_id: Hash::new(b"ops-agent-receipt-older"),
                 service_name: service_name.clone(),
-                service_version: "hf.generated.v1".to_owned(),
+                service_version: "workflow.v1".to_owned(),
                 handler_name: handler_name.clone(),
                 handler_class: SoraServiceHandlerClassV1::Query,
                 request_commitment,
@@ -18019,9 +13853,7 @@ mod tests {
                 mailbox_message_id: None,
                 journal_artifact_hash: None,
                 checkpoint_artifact_hash: None,
-                placement_id: None,
-                selected_validator_account_id: None,
-                selected_peer_id: None,
+                execution_host: None,
             },
         );
         world.soracloud_runtime_receipts_mut_for_testing().insert(
@@ -18030,7 +13862,7 @@ mod tests {
                 schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
                 receipt_id: Hash::new(b"ops-agent-receipt-newer"),
                 service_name,
-                service_version: "hf.generated.v1".to_owned(),
+                service_version: "workflow.v1".to_owned(),
                 handler_name,
                 handler_class: SoraServiceHandlerClassV1::Query,
                 request_commitment,
@@ -18040,12 +13872,9 @@ mod tests {
                 mailbox_message_id: None,
                 journal_artifact_hash: None,
                 checkpoint_artifact_hash: None,
-                placement_id: None,
-                selected_validator_account_id: None,
-                selected_peer_id: None,
+                execution_host: None,
             },
         );
-
         let world_view = world.view();
         let receipt = authoritative_agent_runtime_receipt_for_run(&world_view, &run)
             .expect("matching receipt should be resolved");
@@ -18056,537 +13885,17 @@ mod tests {
             Hash::new(b"ops-agent-result-newer")
         );
     }
-
     #[test]
-    fn handle_agent_autonomy_run_finalize_rejects_signer_mismatch() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let apartment_name = "ops_agent";
-            let run = fixture_agent_run_record(apartment_name, "ops_agent:autonomy:1", 7, 1);
-            let manifest = fixture_agent_manifest();
-            let record = fixture_agent_apartment_record(manifest.clone(), run.clone(), 1);
-            let approval_signer = KeyPair::random();
-            let finalize_signer = KeyPair::random();
-
-            let mut world = World::default();
-            world
-                .soracloud_agent_apartments_mut_for_testing()
-                .insert(apartment_name.to_owned(), record.clone());
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    run.approved_sequence,
-                    fixture_autonomy_approval_event(
-                        apartment_name,
-                        record.manifest_hash,
-                        &approval_signer,
-                        &run,
-                    ),
-                );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            let temp_dir = tempfile::tempdir()?;
-            attach_test_runtime(&mut app, temp_dir.path().to_path_buf());
-
-            let account = AccountId::new(finalize_signer.public_key().clone());
-            let headers = verified_request_headers(&account, finalize_signer.public_key());
-            let response = handle_agent_autonomy_run_finalize(
-                State(app),
-                headers,
-                crate::loopback_connect_info(),
-                NoritoJson(AgentAutonomyFinalizeRequest {
-                    apartment_name: apartment_name.to_owned(),
-                    run_id: run.run_id.clone(),
-                }),
-            )
-            .await;
-
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            Ok(())
-        })
+    fn mutation_draft_builder_rejects_empty_success() {
+        let signer_key = checked_test_keypair(0xB4);
+        let signer = SoracloudMutationSigner {
+            authority: AccountId::new(signer_key.public_key().clone()),
+            request_signer: signer_key.public_key().clone(),
+        };
+        let error = build_soracloud_mutation_draft(&signer, Vec::new())
+            .expect_err("empty successful draft must fail closed");
+        assert_eq!(error.kind, SoracloudErrorKind::Conflict);
+        assert!(error.message.contains("no transaction instructions"));
     }
-
-    #[test]
-    fn execute_runtime_agent_autonomy_run_returns_none_for_non_hf_apartment()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let apartment_name = "ops_agent";
-            let run = fixture_agent_run_record(apartment_name, "ops_agent:autonomy:2", 9, 1);
-            let mut manifest = fixture_agent_manifest();
-            manifest.tool_capabilities.clear();
-            let record = fixture_agent_apartment_record(manifest, run.clone(), 1);
-            let signer = KeyPair::random();
-
-            let mut world = World::default();
-            world
-                .soracloud_agent_apartments_mut_for_testing()
-                .insert(apartment_name.to_owned(), record.clone());
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    run.approved_sequence,
-                    fixture_autonomy_approval_event(
-                        apartment_name,
-                        record.manifest_hash,
-                        &signer,
-                        &run,
-                    ),
-                );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            let temp_dir = tempfile::tempdir()?;
-            attach_test_runtime(&mut app, temp_dir.path().to_path_buf());
-
-            let response = authoritative_agent_autonomy_mutation_response(
-                &app,
-                &record,
-                &fixture_autonomy_approval_event(
-                    apartment_name,
-                    record.manifest_hash,
-                    &signer,
-                    &run,
-                ),
-            )
-            .map_err(|err| eyre::eyre!("autonomy mutation response failed: {err:?}"))?;
-            let runtime_execution = execute_runtime_agent_autonomy_run(&app, &response)
-                .map_err(|error| eyre::eyre!("runtime execution check failed: {error}"))?;
-            assert!(runtime_execution.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn build_authoritative_agent_runtime_receipt_instruction_is_idempotent()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let receipt_id = Hash::new(b"ops-agent-runtime-receipt");
-            let request_commitment = Hash::new(b"ops-agent-runtime-request");
-            let result_commitment = Hash::new(b"ops-agent-runtime-result");
-            let journal_artifact_hash = Hash::new(b"ops-agent-runtime-journal");
-            let checkpoint_artifact_hash = Hash::new(b"ops-agent-runtime-checkpoint");
-            let mut world = World::default();
-            world.soracloud_runtime_receipts_mut_for_testing().insert(
-                receipt_id,
-                SoraRuntimeReceiptV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                    receipt_id,
-                    service_name: "hf_agent_service".parse().expect("valid service name"),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".parse().expect("valid handler name"),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment,
-                    result_commitment,
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    mailbox_message_id: None,
-                    journal_artifact_hash: Some(journal_artifact_hash),
-                    checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let summary = AgentRuntimeExecutionSummary {
-                apartment_name: "ops_agent".to_owned(),
-                run_id: "ops_agent:autonomy:runtime".to_owned(),
-                service_name: Some("hf_agent_service".to_owned()),
-                service_version: Some("hf.generated.v1".to_owned()),
-                handler_name: Some("infer".to_owned()),
-                succeeded: true,
-                result_commitment,
-                journal_artifact_hash,
-                checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                runtime_receipt: Some(AgentRuntimeReceiptRecord {
-                    receipt_id,
-                    service_name: "hf_agent_service".to_owned(),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".to_owned(),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment,
-                    result_commitment,
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                    journal_artifact_hash: Some(journal_artifact_hash),
-                    checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                }),
-                workflow_steps: Vec::new(),
-                content_type: None,
-                response_json: None,
-                response_text: None,
-                error: None,
-            };
-
-            let instruction = build_authoritative_agent_runtime_receipt_instruction(&app, &summary)
-                .expect("idempotent receipt helper should succeed");
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn build_authoritative_agent_autonomy_execution_audit_instruction_is_idempotent()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let result_commitment = Hash::new(b"ops-agent-executed-result");
-            let runtime_receipt_id = Hash::new(b"ops-agent-executed-receipt");
-            let journal_artifact_hash = Hash::new(b"ops-agent-executed-journal");
-            let checkpoint_artifact_hash = Hash::new(b"ops-agent-executed-checkpoint");
-            let mut world = World::default();
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    88,
-                    SoraAgentApartmentAuditEventV1 {
-                        schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
-                        sequence: 88,
-                        action: SoraAgentApartmentActionV1::AutonomyRunExecuted,
-                        apartment_name: "ops_agent".parse().expect("valid apartment name"),
-                        status: SoraAgentRuntimeStatusV1::Running,
-                        lease_expires_sequence: 100,
-                        manifest_hash: Hash::new(b"agent-manifest"),
-                        restart_count: 0,
-                        signer: KeyPair::random().public_key().clone(),
-                        request_id: Some("ops_agent:autonomy:executed".to_owned()),
-                        asset_definition: None,
-                        amount_nanos: None,
-                        capability: None,
-                        reason: None,
-                        from_apartment: None,
-                        to_apartment: None,
-                        channel: None,
-                        payload_hash: None,
-                        artifact_hash: Some("hash:artifact#1".to_owned()),
-                        provenance_hash: Some("hash:prov#1".to_owned()),
-                        run_id: Some("ops_agent:autonomy:executed".to_owned()),
-                        run_label: Some("nightly".to_owned()),
-                        budget_units: Some(25),
-                        service_name: Some("hf_agent_service".to_owned()),
-                        service_version: Some("hf.generated.v1".to_owned()),
-                        handler_name: Some("infer".to_owned()),
-                        result_commitment: Some(result_commitment),
-                        runtime_receipt_id: Some(runtime_receipt_id),
-                        journal_artifact_hash: Some(journal_artifact_hash),
-                        checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                        succeeded: Some(true),
-                    },
-                );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let summary = AgentRuntimeExecutionSummary {
-                apartment_name: "ops_agent".to_owned(),
-                run_id: "ops_agent:autonomy:executed".to_owned(),
-                service_name: Some("hf_agent_service".to_owned()),
-                service_version: Some("hf.generated.v1".to_owned()),
-                handler_name: Some("infer".to_owned()),
-                succeeded: true,
-                result_commitment,
-                journal_artifact_hash,
-                checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                runtime_receipt: Some(AgentRuntimeReceiptRecord {
-                    receipt_id: runtime_receipt_id,
-                    service_name: "hf_agent_service".to_owned(),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".to_owned(),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment: Hash::new(b"ops-agent-executed-request"),
-                    result_commitment,
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 88,
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                    journal_artifact_hash: Some(journal_artifact_hash),
-                    checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                }),
-                workflow_steps: Vec::new(),
-                content_type: None,
-                response_json: None,
-                response_text: None,
-                error: None,
-            };
-
-            let instruction = build_authoritative_agent_autonomy_execution_audit_instruction(
-                &app,
-                "ops_agent",
-                1,
-                &summary,
-                Some(runtime_receipt_id),
-            )
-            .expect("idempotent audit helper should succeed");
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_agent_autonomy_status_includes_runtime_recent_runs() -> Result<(), eyre::Report>
-    {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let temp_dir = tempfile::tempdir()?;
-            let mut world = World::default();
-            let manifest = fixture_agent_manifest();
-            let request_commitment =
-                iroha_data_model::soracloud::derive_agent_autonomy_request_commitment(
-                    "ops_agent",
-                    "hash:artifact#1",
-                    Some("hash:prov#1"),
-                    25,
-                    "ops_agent:autonomy:7",
-                    "nightly",
-                    Some("{\"inputs\":\"nightly\"}"),
-                    1,
-                );
-            let run = SoraAgentAutonomyRunRecordV1 {
-                run_id: "ops_agent:autonomy:7".to_owned(),
-                artifact_hash: "hash:artifact#1".to_owned(),
-                provenance_hash: Some("hash:prov#1".to_owned()),
-                budget_units: 25,
-                run_label: "nightly".to_owned(),
-                workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()),
-                approved_process_generation: 1,
-                request_commitment,
-                approved_sequence: 7,
-            };
-            world.soracloud_agent_apartments_mut_for_testing().insert(
-                manifest.apartment_name.to_string(),
-                SoraAgentApartmentRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-                    manifest_hash: Hash::new(b"agent-manifest"),
-                    status: SoraAgentRuntimeStatusV1::Running,
-                    deployed_sequence: 1,
-                    lease_started_sequence: 1,
-                    lease_expires_sequence: 100,
-                    last_renewed_sequence: 1,
-                    restart_count: 0,
-                    last_restart_sequence: None,
-                    last_restart_reason: None,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    last_active_sequence: 7,
-                    last_checkpoint_sequence: Some(7),
-                    checkpoint_count: 1,
-                    persistent_state: SoraAgentPersistentStateV1 {
-                        total_bytes: 64,
-                        key_sizes: BTreeMap::from([("/agent/checkpoint/7".to_owned(), 64)]),
-                    },
-                    revoked_policy_capabilities: BTreeSet::new(),
-                    pending_wallet_requests: BTreeMap::new(),
-                    wallet_daily_spend: BTreeMap::new(),
-                    mailbox_queue: Vec::new(),
-                    autonomy_budget_ceiling_units: 100,
-                    autonomy_budget_remaining_units: 75,
-                    uploaded_model_binding: None,
-                    artifact_allowlist: BTreeMap::new(),
-                    autonomy_run_history: vec![run.clone()],
-                    manifest,
-                },
-            );
-            world.soracloud_runtime_receipts_mut_for_testing().insert(
-                Hash::new(b"ops-agent-authoritative-receipt"),
-                SoraRuntimeReceiptV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                    receipt_id: Hash::new(b"ops-agent-authoritative-receipt"),
-                    service_name: "hf_agent_service".parse().expect("valid service name"),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".parse().expect("valid handler name"),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment: run.request_commitment,
-                    result_commitment: Hash::new(b"authoritative-runtime-result"),
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    mailbox_message_id: None,
-                    journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")),
-                    checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                },
-            );
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    78,
-                    SoraAgentApartmentAuditEventV1 {
-                        schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
-                        sequence: 78,
-                        action: SoraAgentApartmentActionV1::AutonomyRunExecuted,
-                        apartment_name: "ops_agent".parse().expect("valid apartment name"),
-                        status: SoraAgentRuntimeStatusV1::Running,
-                        lease_expires_sequence: 100,
-                        manifest_hash: Hash::new(b"agent-manifest"),
-                        restart_count: 0,
-                        signer: KeyPair::random().public_key().clone(),
-                        request_id: Some(run.run_id.clone()),
-                        asset_definition: None,
-                        amount_nanos: None,
-                        capability: None,
-                        reason: None,
-                        from_apartment: None,
-                        to_apartment: None,
-                        channel: None,
-                        payload_hash: None,
-                        artifact_hash: Some(run.artifact_hash.clone()),
-                        provenance_hash: run.provenance_hash.clone(),
-                        run_id: Some(run.run_id.clone()),
-                        run_label: Some(run.run_label.clone()),
-                        budget_units: Some(run.budget_units),
-                        service_name: Some("hf_agent_service".to_owned()),
-                        service_version: Some("hf.generated.v1".to_owned()),
-                        handler_name: Some("infer".to_owned()),
-                        result_commitment: Some(Hash::new(b"authoritative-runtime-result")),
-                        runtime_receipt_id: Some(Hash::new(b"ops-agent-authoritative-receipt")),
-                        journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")),
-                        checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                        succeeded: Some(true),
-                    },
-                );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            Arc::get_mut(&mut app)
-                .expect("unique app state")
-                .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle {
-                snapshot: SoracloudRuntimeSnapshot::default(),
-                state_dir: temp_dir.path().to_path_buf(),
-            }));
-
-            let summary_dir = temp_dir
-                .path()
-                .join("apartments")
-                .join(sanitize_runtime_path_component("ops_agent"))
-                .join("runs")
-                .join(sanitize_runtime_path_component(&run.run_id));
-            fs::create_dir_all(&summary_dir)?;
-            let summary = SoracloudApartmentAutonomyExecutionSummaryV1 {
-                schema_version: SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_VERSION_V1,
-                apartment_name: "ops_agent".to_owned(),
-                run_id: run.run_id.clone(),
-                service_name: Some("hf_agent_service".to_owned()),
-                service_version: Some("hf.generated.v1".to_owned()),
-                handler_name: Some("infer".to_owned()),
-                succeeded: true,
-                result_commitment: Hash::new(b"runtime-result"),
-                checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                runtime_receipt: Some(SoraRuntimeReceiptV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                    receipt_id: Hash::new(b"ops-agent-authoritative-receipt"),
-                    service_name: "hf_agent_service".parse().expect("valid service name"),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".parse().expect("valid handler name"),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment: run.request_commitment,
-                    result_commitment: Hash::new(b"authoritative-runtime-result"),
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    mailbox_message_id: None,
-                    journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")),
-                    checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                }),
-                workflow_steps: Vec::new(),
-                content_type: Some("application/json".to_owned()),
-                response_json: Some(norito::json!({"text":"ok","backend":"local_fixture"})),
-                response_text: Some(r#"{"text":"ok","backend":"local_fixture"}"#.to_owned()),
-                error: None,
-            };
-            let summary_bytes = norito::json::to_vec_pretty(&summary)?;
-            fs::write(summary_dir.join("execution_summary.json"), &summary_bytes)?;
-
-            let status = authoritative_agent_autonomy_status_response(&app, "ops_agent")
-                .map_err(|err| eyre::eyre!("agent autonomy status failed: {err:?}"))?;
-            assert_eq!(
-                status.recent_runs[0].workflow_input_json.as_deref(),
-                Some("{\"inputs\":\"nightly\"}")
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_runtime_receipt
-                    .as_ref()
-                    .map(|receipt| receipt.receipt_id),
-                Some(Hash::new(b"ops-agent-authoritative-receipt"))
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_execution_audit
-                    .as_ref()
-                    .map(|audit| audit.sequence),
-                Some(78)
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_execution_audit
-                    .as_ref()
-                    .and_then(|audit| audit.runtime_receipt_id),
-                Some(Hash::new(b"ops-agent-authoritative-receipt"))
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_execution_audit
-                    .as_ref()
-                    .map(|audit| audit.succeeded),
-                Some(true)
-            );
-            assert_eq!(status.runtime_recent_runs.len(), 1);
-            assert_eq!(
-                status.runtime_recent_runs[0].service_name.as_deref(),
-                Some("hf_agent_service")
-            );
-            assert_eq!(
-                status.runtime_recent_runs[0]
-                    .runtime_receipt
-                    .as_ref()
-                    .map(|receipt| receipt.request_commitment),
-                Some(run.request_commitment)
-            );
-            assert_eq!(
-                status.runtime_recent_runs[0]
-                    .response_json
-                    .as_ref()
-                    .and_then(|value| value.get("backend"))
-                    .and_then(norito::json::Value::as_str),
-                Some("local_fixture")
-            );
-            assert_eq!(
-                status.runtime_recent_runs[0].journal_artifact_hash,
-                Hash::new(&summary_bytes)
-            );
-            Ok(())
-        })
-    }
+    include!("soracloud/tests/agent_runtime_status.rs");
 }

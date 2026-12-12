@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ToriiClient } from "../src/toriiClient.js";
+import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
+import { NetworkId } from "../src/networkId.js";
 import { NoritoRpcClient } from "../src/noritoRpcClient.js";
-import { generateKeyPair } from "../src/index.js";
-import { AccountAddress } from "../src/address.js";
+
+const LOCAL_SIGNING_CONTEXT = new LocalSigningContext(
+  NetworkId.parse(
+    "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+  ), 753,
+);
 
 test("ToriiClient rejects cross-host absolute URLs when credentials are attached", async () => {
   const client = new ToriiClient("https://torii.primary.example", {
@@ -58,15 +63,14 @@ test("ToriiClient rejects cross-host absolute URLs when body contains private_ke
 
 test("ToriiClient rejects insecure transport when canonicalAuth is present", async () => {
   const client = new ToriiClient("http://torii.primary.example", {
+    localSigningContext: LOCAL_SIGNING_CONTEXT,
     fetchImpl: async () => ({ status: 200 }),
   });
-  const { publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 0x21) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105();
   await assert.rejects(
     () =>
       client._request("GET", "/v1/accounts", {
         canonicalAuth: {
-          accountId,
+          accountId: "operator-1@bank.paynet",
           privateKey: Buffer.alloc(32, 0x11),
         },
       }),
@@ -83,16 +87,16 @@ test("ToriiClient requires allowAbsoluteUrl for cross-host requests without cred
     },
   });
   await assert.rejects(
-    () => client._request("GET", "https://other.example/v1/status"),
+    () => client._request("GET", "https://other.example/status"),
     /absolute URLs are blocked/i,
   );
   assert.equal(calls.length, 0);
 
-  await client._request("GET", "https://other.example/v1/status", {
+  await client._request("GET", "https://other.example/status", {
     allowAbsoluteUrl: true,
   });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "https://other.example/v1/status");
+  assert.equal(calls[0].url, "https://other.example/status");
 });
 
 test("ToriiClient emits telemetry when allowInsecure is used with credentials", async () => {
@@ -132,6 +136,83 @@ test("ToriiClient emits telemetry when allowInsecure is used with private_key re
   assert.equal(event.hasCredentials, false);
   assert.equal(event.hasSensitiveBody, true);
   assert.equal(event.hasCanonicalAuth, false);
+});
+
+test("ToriiClient never retries a nonce-bearing canonical request status", async () => {
+  let attempts = 0;
+  const client = new ToriiClient("https://torii.primary.example", {
+    localSigningContext: LOCAL_SIGNING_CONTEXT,
+    maxRetries: 9,
+    backoffInitialMs: 0,
+    retryMethods: ["POST"],
+    retryStatuses: [503],
+    fetchImpl: async (_url, init) => {
+      attempts += 1;
+      assert.equal(init.redirect, "error");
+      return { status: 503 };
+    },
+  });
+
+  const response = await client._request("POST", "/query", {
+    body: new Uint8Array([0x01]),
+    canonicalAuth: {
+      accountId: "alice-1@wonderland",
+      privateKey: Buffer.alloc(32, 0x15),
+    },
+  });
+  assert.equal(response.status, 503);
+  assert.equal(attempts, 1);
+});
+
+test("ToriiClient never retries a nonce-bearing canonical request network failure", async () => {
+  let attempts = 0;
+  const networkError = new TypeError("socket closed after dispatch");
+  const client = new ToriiClient("https://torii.primary.example", {
+    localSigningContext: LOCAL_SIGNING_CONTEXT,
+    maxRetries: 9,
+    backoffInitialMs: 0,
+    retryMethods: ["POST"],
+    fetchImpl: async (_url, init) => {
+      attempts += 1;
+      assert.equal(init.redirect, "error");
+      throw networkError;
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      client._request("POST", "/query", {
+        body: new Uint8Array([0x02]),
+        canonicalAuth: {
+          accountId: "alice-1@wonderland",
+          privateKey: Buffer.alloc(32, 0x16),
+        },
+      }),
+    (error) => error === networkError,
+  );
+  assert.equal(attempts, 1);
+});
+
+test("ToriiClient treats a caller-supplied nonce header as one-shot", async () => {
+  let attempts = 0;
+  const client = new ToriiClient("https://torii.primary.example", {
+    maxRetries: 9,
+    backoffInitialMs: 0,
+    retryMethods: ["POST"],
+    retryStatuses: [503],
+    fetchImpl: async (_url, init) => {
+      attempts += 1;
+      assert.equal(init.redirect, "error");
+      return { status: 503 };
+    },
+  });
+
+  const response = await client._request("POST", "/query", {
+    body: new Uint8Array([0x03]),
+    headers: { "X-Iroha-Nonce": "caller-generated-nonce" },
+  });
+  assert.equal(response.status, 503);
+  assert.equal(attempts, 1);
 });
 
 test("NoritoRpcClient rejects insecure base URLs when credentials are configured", () => {

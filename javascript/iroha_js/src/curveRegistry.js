@@ -1,12 +1,7 @@
 "use strict";
 
-export const CurveFeature = Object.freeze({
-  NONE: null,
-  ML_DSA: "ml-dsa",
-  GOST: "gost",
-  SM2: "sm",
-  BLS: "bls",
-});
+import { JS_TYPE_STRING } from "./commonLiterals.js";
+import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
 
 export const CurveId = Object.freeze({
   ED25519: 1,
@@ -20,117 +15,89 @@ export const CurveId = Object.freeze({
   GOST_512_A: 13,
   GOST_512_B: 14,
   SM2: 15,
+  MLDSA87: 16,
+  AIGIS_SIG2_SM3: 17,
 });
 
 export const CURVE_REGISTRY = Object.freeze([
-  {
+  Object.freeze({
     id: CurveId.ED25519,
-    feature: CurveFeature.NONE,
-    algorithm: "ed25519",
-    aliases: ["ed25519", "ed"],
+    algorithm: CRYPTO_ALGORITHMS.ED25519,
     publicKeyLength: 32,
     publicKeyMulticodec: 0xed,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.MLDSA,
-    feature: CurveFeature.ML_DSA,
-    algorithm: "ml-dsa",
-    aliases: ["ml-dsa", "mldsa", "ml_dsa"],
+    algorithm: CRYPTO_ALGORITHMS.ML_DSA,
     publicKeyLength: 1952,
     publicKeyMulticodec: 0xee,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.BLS_NORMAL,
-    feature: CurveFeature.BLS,
-    algorithm: "bls_normal",
-    aliases: ["bls_normal", "bls-normal", "blsnormal"],
+    algorithm: CRYPTO_ALGORITHMS.BLS_NORMAL,
     publicKeyLength: 48,
     publicKeyMulticodec: 0xea,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.SECP256K1,
-    feature: CurveFeature.NONE,
-    algorithm: "secp256k1",
-    aliases: ["secp256k1", "secp-256k1", "secp"],
+    algorithm: CRYPTO_ALGORITHMS.SECP256K1,
     publicKeyLength: 33,
     publicKeyMulticodec: 0xe7,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.BLS_SMALL,
-    feature: CurveFeature.BLS,
-    algorithm: "bls_small",
-    aliases: ["bls_small", "bls-small", "blssmall"],
+    algorithm: CRYPTO_ALGORITHMS.BLS_SMALL,
     publicKeyLength: 96,
     publicKeyMulticodec: 0xeb,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.GOST_256_A,
-    feature: CurveFeature.GOST,
-    algorithm: "gost256a",
-    aliases: [
-      "gost256a",
-      "gost-256-a",
-      "gost3410-2012-256-paramset-a",
-    ],
+    algorithm: CRYPTO_ALGORITHMS.GOST_2012_256_A,
     publicKeyLength: 64,
     publicKeyMulticodec: 0x1200,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.GOST_256_B,
-    feature: CurveFeature.GOST,
-    algorithm: "gost256b",
-    aliases: [
-      "gost256b",
-      "gost-256-b",
-      "gost3410-2012-256-paramset-b",
-    ],
+    algorithm: CRYPTO_ALGORITHMS.GOST_2012_256_B,
     publicKeyLength: 64,
     publicKeyMulticodec: 0x1201,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.GOST_256_C,
-    feature: CurveFeature.GOST,
-    algorithm: "gost256c",
-    aliases: [
-      "gost256c",
-      "gost-256-c",
-      "gost3410-2012-256-paramset-c",
-    ],
+    algorithm: CRYPTO_ALGORITHMS.GOST_2012_256_C,
     publicKeyLength: 64,
     publicKeyMulticodec: 0x1202,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.GOST_512_A,
-    feature: CurveFeature.GOST,
-    algorithm: "gost512a",
-    aliases: [
-      "gost512a",
-      "gost-512-a",
-      "gost3410-2012-512-paramset-a",
-    ],
+    algorithm: CRYPTO_ALGORITHMS.GOST_2012_512_A,
     publicKeyLength: 128,
     publicKeyMulticodec: 0x1203,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.GOST_512_B,
-    feature: CurveFeature.GOST,
-    algorithm: "gost512b",
-    aliases: [
-      "gost512b",
-      "gost-512-b",
-      "gost3410-2012-512-paramset-b",
-    ],
+    algorithm: CRYPTO_ALGORITHMS.GOST_2012_512_B,
     publicKeyLength: 128,
     publicKeyMulticodec: 0x1204,
-  },
-  {
+  }),
+  Object.freeze({
     id: CurveId.SM2,
-    feature: CurveFeature.SM2,
-    algorithm: "sm2",
-    aliases: ["sm2", "sm-2"],
+    algorithm: CRYPTO_ALGORITHMS.SM2,
     publicKeyLength: 65,
     publicKeyMulticodec: 0x1306,
-  },
+  }),
+  Object.freeze({
+    id: CurveId.MLDSA87,
+    algorithm: CRYPTO_ALGORITHMS.ML_DSA_87,
+    publicKeyLength: 2592,
+    publicKeyMulticodec: 0x1212,
+  }),
+  Object.freeze({
+    id: CurveId.AIGIS_SIG2_SM3,
+    algorithm: CRYPTO_ALGORITHMS.AIGIS_SIG2_SM3,
+    publicKeyLength: 1312,
+    publicKeyMulticodec: 0x300011,
+  }),
 ]);
 
 const CURVE_NAME_TO_ENTRY = new Map();
@@ -141,24 +108,17 @@ for (const entry of CURVE_REGISTRY) {
   CURVE_ID_TO_ENTRY.set(entry.id, entry);
   CURVE_MULTICODEC_TO_ENTRY.set(entry.publicKeyMulticodec, entry);
   CURVE_NAME_TO_ENTRY.set(entry.algorithm, entry);
-  for (const alias of entry.aliases) {
-    CURVE_NAME_TO_ENTRY.set(alias, entry);
-  }
 }
-
-export const CURVE_PUBLIC_KEY_LENGTH = new Map(
-  CURVE_REGISTRY.map((entry) => [entry.id, entry.publicKeyLength]),
-);
 
 export function getCurveEntryById(curveId) {
   return CURVE_ID_TO_ENTRY.get(Number(curveId)) ?? null;
 }
 
 export function getCurveEntryByAlgorithm(algorithm) {
-  if (algorithm === undefined || algorithm === null) {
+  if (typeof algorithm !== JS_TYPE_STRING) {
     return null;
   }
-  return CURVE_NAME_TO_ENTRY.get(String(algorithm).trim().toLowerCase()) ?? null;
+  return CURVE_NAME_TO_ENTRY.get(algorithm) ?? null;
 }
 
 export function getCurveEntryByPublicKeyMulticodec(multicodec) {

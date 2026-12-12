@@ -1,25 +1,23 @@
 {
   "artifacts": [
     {
-      "artifact_sha256": "381a2d6f8bc7a6334c577ee4185f924369ed2f8d0643bc0c5fdbe607a6fc4429",
-      "file": "artifact_v1_1_mode00_vlen0_cycles0_abi1.to",
+      "artifact_sha256": "c63d96e8e219c1806b8526a2aff8066d6d0585df22e4ed863ddc9f2ad0ed89ab",
+      "file": "artifact_v1_1_mode00_cycles0_abi1.to",
       "meta": {
         "abi_version": 1,
         "max_cycles": 0,
         "mode": 0,
-        "vector_length": 0,
         "version_major": 1,
         "version_minor": 1
       }
     },
     {
-      "artifact_sha256": "1f745ad7fd05d7aca8712d1cc40b8dfbf7fcbd5294077a1726997dd4dc29b841",
-      "file": "artifact_v1_1_mode03_vlen8_cycles1000_abi1.to",
+      "artifact_sha256": "c0803669295a1564fa5535f7479fca9dea18ca3a4dcc37c561fd1c092d498fe1",
+      "file": "artifact_v1_1_mode01_cycles1000_abi1.to",
       "meta": {
         "abi_version": 1,
         "max_cycles": 1000,
-        "mode": 3,
-        "vector_length": 8,
+        "mode": 1,
         "version_major": 1,
         "version_minor": 1
       }

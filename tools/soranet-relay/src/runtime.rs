@@ -1,98 +1,86 @@
 //! Runtime orchestration for the relay daemon.
-
 #![allow(unexpected_cfgs)]
-
-use std::{
-    fmt::Write as _,
-    net::{IpAddr, SocketAddr},
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-
-use blake3::Hasher;
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt};
 use iroha_crypto::{
-    Algorithm, KeyPair, PrivateKey,
+    Algorithm, KeyPair, PrivateKey, PublicKey,
     soranet::{
-        certificate::RelayCertificateBundleV2,
-        handshake::{
-            HandshakeSuite, HarnessError as NoiseHandshakeError,
-            RuntimeParams as NoiseRuntimeParams, SessionSecrets, process_client_hello,
-            relay_finalize_handshake, update_suite_list,
+        certificate::{
+            RelayCertificateBundleV2, leaf_certificate_spki_sha256, select_vpn_endpoint,
         },
-        pow::{self, Parameters as PowParameters, Ticket as PowTicket},
+        constant_rate::{
+            CONSTANT_RATE_CELL_BYTES, CONSTANT_RATE_MAX_PAYLOAD_BYTES,
+            CellClass as AuthenticatedCellClass, ConstantRateError, ConstantRateOpener,
+            ConstantRateReceivePacer, ConstantRateSealer,
+            FixedRateScheduler as AuthenticatedFixedRateScheduler, MuxChannel, MuxFlags, MuxFrame,
+            QueueDepths as AuthenticatedQueueDepths, codec as constant_rate_codec,
+        },
+        handshake::{
+            ClientHelloMetadata, DEFAULT_TLS_SERVER_NAME, HandshakeSuite,
+            HarnessError as NoiseHandshakeError, MAX_HANDSHAKE_FRAME_LEN,
+            RelayAuthenticationSignerV1, RuntimeParams as NoiseRuntimeParams, SORANET_QUIC_ALPN,
+            SessionSecrets, inspect_client_hello, process_client_hello, update_suite_list,
+        },
+        pow::{
+            self, SignedTicket, Ticket as PowTicket, TicketRevocationInsertStatus,
+            TicketRevocationStore, TicketRevocationStoreLimits,
+        },
         puzzle::{self, ChallengeBinding as PuzzleBinding},
+        record::{RecordEndpoint, RecordLayer, RecordStreamContext, RecordStreamKind},
+        replay::{PersistentReplayLedger, ReplayInsertStatus, ReplayLedgerLimits},
         token::{self, AdmissionToken, DecodeError as TokenDecodeError},
     },
 };
-use iroha_data_model::{
-    metadata::Metadata,
-    prelude::Name,
-    soranet::{
-        RelayId,
-        incentives::{RelayBandwidthProofV1, RelayComplianceStatusV1, RelayEpochMetricsV1},
-        privacy_metrics::{
-            SoranetPowFailureReasonV1, SoranetPrivacyHandshakeFailureV1, SoranetPrivacyModeV1,
-            SoranetPrivacyThrottleScopeV1,
-        },
-        vpn::{
-            VPN_DEFAULT_TUNNEL_MTU_BYTES, VpnCellClassV1, VpnFlowLabelV1, VpnHelperTicketError,
-            VpnHelperTicketV1, derive_vpn_session_address_plan_v1,
-        },
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::{self, Write as _},
+    fs,
+    io::{self, Write as _},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    str::FromStr,
+    sync::{
+        Arc, LazyLock, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use iroha_primitives::json::Json;
-use norito::{
-    NoritoDeserialize, NoritoSerialize, codec::Decode, streaming::SoranetAccessKind, to_bytes,
-};
-use quinn::{ClosedStream, Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
-use rand::{SeedableRng, rngs::StdRng};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{Mutex, Notify},
-    task::JoinHandle,
-    time::{Instant as TokioInstant, MissedTickBehavior, interval, interval_at, sleep, timeout},
-};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, protocol::Message},
-};
-use tracing::{debug, info, warn};
-
+iroha_crypto::define_soranet_record_io_adapters!(soranet_record_io);
+#[cfg(test)]
+use crate::metrics::normalize_downgrade_reason;
 use crate::{
     capability::{
-        self, CapabilityError, CapabilityWarning, GreaseEntry, NegotiatedCapabilities,
-        ServerCapabilities, SignatureId, encode_relay_advertisement, negotiate_capabilities,
-        parse_client_advertisement,
+        self, CapabilityError, CapabilityWarning, ConstantRateMode, GreaseEntry,
+        NegotiatedCapabilities, ServerCapabilities, SignatureId, encode_relay_advertisement,
+        negotiate_capabilities, parse_client_advertisement,
     },
     circuit::{
         CircuitAdmissionError, CircuitRegistry, PaddingBudget, abort_padding_task,
         spawn_padding_task,
     },
     compliance::{ComplianceLogger, ThrottleAudit},
-    config::{self, ConfigError, RelayConfig, RelayMode},
+    config::{
+        self, ConfigError, RelayConfig, RelayMode, clear_sensitive_bytes,
+        read_bounded_direct_regular_file, read_bounded_private_regular_file,
+    },
     congestion::{CongestionController, CongestionError, CongestionLease},
     constant_rate::ConstantRateProfileSpec,
     dos::{DoSControls, ThrottleReason, TokenPolicyError},
     error::RelayError,
     exit::{
         ExitRouting, ExitRoutingState, ExitStreamTag, KaigiStreamState, NoritoStreamState,
-        RouteCatalogError, RouteOpenFrame, RouteOpenFrameError, derive_kaigi_room_id,
+        RouteOpenFrame, RouteOpenFrameError, SensitiveBytes,
     },
-    guard::{self, GuardDirectoryError},
-    handshake::{ClientHello, MAX_CLIENT_HELLO_LEN},
+    guard,
     incentive_log::IncentiveLogger,
-    incentives::{EpochSummary, RelayPerformanceAccumulator},
-    metrics::{Metrics, VpnRuntimeState, normalize_downgrade_reason},
+    incentives::{
+        BandwidthProofIngest, EpochSummary, INCENTIVE_MAX_ACTIVE_EPOCHS_V1, IncentiveCapacityError,
+        RelayPerformanceAccumulator,
+    },
+    metrics::{Metrics, VpnRuntimeState},
     privacy::{
         PrivacyAggregator, PrivacyEventBuffer, ProxyPolicyEventBuffer, RejectReason, ThrottleScope,
     },
@@ -100,10 +88,51 @@ use crate::{
         CELL_SIZE_BYTES, Cell, CellClass, CellScheduler, OverflowPolicy, QueueDepths,
         SchedulerConfig,
     },
-    vpn::{VpnFrameIoError, VpnOverlay, VpnSessionHandle},
+    vpn::{VpnBillingError, VpnFrameIoError, VpnOverlay, VpnSessionHandle, VpnSettlementArtifact},
     vpn_adapter::{VpnAdapter, VpnBridge},
 };
-
+use iroha_data_model::soranet::{
+    RelayId,
+    incentives::{RelayBandwidthProofV1, RelayComplianceStatusV1, RelayEpochMetricsV1},
+    privacy_metrics::{
+        SoranetPowFailureReasonV1, SoranetPrivacyHandshakeFailureV1, SoranetPrivacyModeV1,
+        SoranetPrivacyThrottleScopeV1,
+    },
+    vpn::{
+        VPN_CELL_LEN, VPN_DEFAULT_TUNNEL_MTU_BYTES, VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1,
+        VPN_USAGE_VOUCHER_CONTROL_MAGIC, VpnCellClassV1, VpnCellV1, VpnFlowLabelV1,
+        VpnHelperTicketError, VpnHelperTicketV1, VpnPaddedCellV1, VpnSignedSessionReceiptV1,
+        VpnTariffV1, VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1,
+        derive_vpn_session_address_plan_v1, vpn_tariff_meter_hash_v1,
+    },
+};
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+use iroha_primitives::{json::Json, numeric::Quantity};
+use norito::{
+    DecodeLimits,
+    codec::{Decode, Encode},
+};
+use quinn::{
+    ClosedStream, Connection, Dir, Endpoint, Incoming, RecvStream, SendStream, Side, StreamId,
+    TransportConfig, VarInt, crypto::rustls::QuicServerConfig as QuinnRustlsServerConfig,
+};
+use rand::{SeedableRng, rngs::StdRng};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use sha2::{Digest as _, Sha256};
+use soranet_record_io::{RecordReader, RecordWriter};
+use thiserror::Error;
+use tokio::{
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,
+        ReadHalf as TokioReadHalf, WriteHalf as TokioWriteHalf,
+    },
+    net::{TcpListener, UnixStream},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
+    task::{JoinHandle, JoinSet},
+    time::{Instant as TokioInstant, MissedTickBehavior, interval, sleep, timeout},
+};
+use tracing::{debug, info, warn};
 struct AdminRenderContext<'a> {
     metrics: &'a Metrics,
     privacy: &'a PrivacyAggregator,
@@ -111,42 +140,250 @@ struct AdminRenderContext<'a> {
     proxy_policy_events: &'a ProxyPolicyEventBuffer,
     performance: &'a Mutex<RelayPerformanceAccumulator>,
 }
+struct ParsedAdminRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    bearer_token: Option<&'a str>,
+}
+struct VpnBackendBridgeContext<'a> {
+    bridge: VpnBridge,
+    adapter: &'a VpnAdapter,
+    vpn_session: &'a VpnSessionHandle,
+    voucher_authorization: Arc<Mutex<VpnVoucherAuthorization>>,
+    settlement_store: Arc<VpnSettlementStore>,
+    expected_circuit_id: [u8; 16],
+    expected_flow_label: VpnFlowLabelV1,
+    mtu: usize,
+}
 
+enum VpnTunnelWriter {
+    Quic(RecordWriter<SendStream>),
+    Strict(tokio::io::WriteHalf<DuplexStream>),
+}
+
+impl VpnTunnelWriter {
+    fn quic_send(&self) -> Option<&SendStream> {
+        match self {
+            Self::Quic(writer) => Some(writer.get_ref()),
+            Self::Strict(_) => None,
+        }
+    }
+}
+
+impl AsyncWrite for VpnTunnelWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Quic(writer) => Pin::new(writer).poll_write(context, buffer),
+            Self::Strict(writer) => Pin::new(writer).poll_write(context, buffer),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Quic(writer) => Pin::new(writer).poll_flush(context),
+            Self::Strict(writer) => Pin::new(writer).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Quic(writer) => Pin::new(writer).poll_shutdown(context),
+            Self::Strict(writer) => Pin::new(writer).poll_shutdown(context),
+        }
+    }
+}
+
+enum VpnTunnelReader {
+    Quic(RecordReader<RecvStream>),
+    Strict(tokio::io::ReadHalf<DuplexStream>),
+}
+
+impl AsyncRead for VpnTunnelReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Quic(reader) => Pin::new(reader).poll_read(context, buffer),
+            Self::Strict(reader) => Pin::new(reader).poll_read(context, buffer),
+        }
+    }
+}
 #[derive(Clone)]
-struct MetricsResources {
+struct AdminResources {
     metrics: Arc<Metrics>,
     privacy: Arc<PrivacyAggregator>,
     privacy_events: Arc<PrivacyEventBuffer>,
     proxy_policy_events: Arc<ProxyPolicyEventBuffer>,
     performance: Arc<Mutex<RelayPerformanceAccumulator>>,
 }
-
+struct AdminAuthorization {
+    token_hash: blake3::Hash,
+}
+impl fmt::Debug for AdminAuthorization {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AdminAuthorization")
+            .field("token_hash", &"<redacted>")
+            .finish()
+    }
+}
+impl Drop for AdminAuthorization {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token_hash);
+    }
+}
+impl AdminAuthorization {
+    fn load(path: &Path) -> Result<Self, ConfigError> {
+        let mut bytes = read_bounded_private_regular_file(
+            path,
+            258,
+            "SoraNet relay admin authentication token",
+        )
+        .map_err(|error| {
+            ConfigError::Admin(format!(
+                "failed to read admin_auth_token_path ({}): {error}",
+                path.display()
+            ))
+        })?;
+        let token_hash = Self::hash_token(&bytes);
+        bytes.clear();
+        Ok(Self {
+            token_hash: token_hash?,
+        })
+    }
+    fn hash_token(bytes: &[u8]) -> Result<blake3::Hash, ConfigError> {
+        let token = std::str::from_utf8(bytes).map_err(|_| {
+            ConfigError::Admin("admin authentication token must be valid UTF-8".to_string())
+        })?;
+        let token = token.trim_end_matches(['\r', '\n']);
+        if !(32..=256).contains(&token.len()) {
+            return Err(ConfigError::Admin(
+                "admin authentication token must contain 32 to 256 bytes".to_string(),
+            ));
+        }
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(ConfigError::Admin(
+                "admin authentication token must contain only printable non-whitespace ASCII"
+                    .to_string(),
+            ));
+        }
+        Ok(Self::hash_sensitive_token(token.as_bytes()))
+    }
+    fn matches(&self, candidate: &str) -> bool {
+        // `blake3::Hash` equality is constant-time, so the secret is never
+        // compared byte-by-byte with an attacker-controlled prefix.
+        let mut candidate_hash = Self::hash_sensitive_token(candidate.as_bytes());
+        let matches = self.token_hash == candidate_hash;
+        zeroize::Zeroize::zeroize(&mut candidate_hash);
+        matches
+    }
+    fn hash_sensitive_token(token: &[u8]) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(token);
+        let digest = hasher.finalize();
+        zeroize::Zeroize::zeroize(&mut hasher);
+        digest
+    }
+}
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
+const PLAIN_TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const SORANET_HANDSHAKE_LOG_TARGET: &str = "soranet.handshake";
 const HANDSHAKE_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HANDSHAKE_FRAME_LEN: usize = MAX_CLIENT_HELLO_LEN;
-/// Temporary seed used when the relay configuration does not provide an identity key.
-const FALLBACK_IDENTITY_SEED: [u8; 32] = [0x42; 32];
+const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMIN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMIN_MAX_HEADER_BYTES_V1: usize = 16 * 1024;
+const ADMIN_MAX_CONCURRENT_CONNECTIONS_V1: usize = 64;
+// A permit is held from validated `Incoming` admission through both the TLS
+// and signed SoraNet application handshakes. This bounds unauthenticated work
+// even when peers stop advancing after address validation.
+const QUIC_MAX_PENDING_HANDSHAKES_V1: usize = 64;
+// Argon2 and ML-DSA admission verification must never execute on Tokio's
+// reactor threads. Keep this process-wide corridor deliberately smaller than
+// the pending-handshake limit: two maximum-memory puzzles are already
+// substantial resident work, while excess handshakes fail closed immediately.
+const MAX_BLOCKING_ADMISSION_JOBS_V1: usize = 2;
+static BLOCKING_ADMISSION_GATE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_BLOCKING_ADMISSION_JOBS_V1)));
+const QUIC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIC_APPLICATION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const QUIC_MAX_INCOMING_V1: usize = QUIC_MAX_PENDING_HANDSHAKES_V1;
+const QUIC_INCOMING_BUFFER_BYTES_V1: u64 = 64 * 1024;
+const QUIC_TOTAL_INCOMING_BUFFER_BYTES_V1: u64 =
+    QUIC_INCOMING_BUFFER_BYTES_V1 * QUIC_MAX_INCOMING_V1 as u64;
+const QUIC_MAX_BIDI_STREAMS_V1: u32 = 32;
+const QUIC_MAX_UNI_STREAMS_V1: u32 = 8;
+const QUIC_STREAM_RECEIVE_WINDOW_BYTES_V1: u32 = 256 * 1024;
+const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES_V1: u32 = 4 * 1024 * 1024;
+const QUIC_SEND_WINDOW_BYTES_V1: u64 = 4 * 1024 * 1024;
+const QUIC_CRYPTO_BUFFER_BYTES_V1: usize = 64 * 1024;
+const QUIC_DATAGRAM_BUFFER_BYTES_V1: usize = 64 * 1024;
+const QUIC_MAX_IDLE_TIMEOUT_MILLIS_V1: u32 = 30_000;
+// First-release bounds for the TLS identity artifacts read during relay
+// startup. Sixteen certificates leave ample room for a complete issuer chain,
+// while the byte ceilings cover ordinary PEM expansion without allowing a
+// corrupt local path to define startup allocation.
+const TLS_CERTIFICATE_CHAIN_MAX_BYTES_V1: usize = 1024 * 1024;
+const TLS_CERTIFICATE_CHAIN_MAX_ENTRIES_V1: usize = 16;
+const TLS_PRIVATE_KEY_MAX_BYTES_V1: usize = 64 * 1024;
+/// Maximum on-disk JSON size of one first-release VPN settlement spool record.
+pub const VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1: usize = 64 * 1024;
+/// Maximum number of directory entries in one first-release VPN settlement spool.
+pub const VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1: usize = 8_192;
+const VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1: usize = VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 + 1;
+const VPN_SETTLEMENT_WAL_PREFIX_V1: &str = ".vpn-settlement-live-";
+const VPN_SETTLEMENT_WAL_SUFFIX_V1: &str = ".wal";
+const VPN_SETTLEMENT_TEMP_PREFIX_V1: &str = ".vpn-settlement-tmp-";
+const VPN_SETTLEMENT_OWNER_LOCK_V1: &str = ".vpn-settlement-owner.lock";
+static VPN_SETTLEMENT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const VPN_HELPER_TICKET_REPLAY_NAMESPACE: &[u8] =
+    b"iroha.soranet.vpn.helper-ticket.consumptions.v1";
+const VPN_HELPER_TICKET_REPLAY_ID_DOMAIN: &[u8] = b"iroha.soranet.vpn.helper-ticket.replay-id.v1";
 /// Provisional epoch window for incentive aggregation (1 hour).
 const INCENTIVE_EPOCH_WINDOW_SECS: u64 = 60 * 60;
 /// Maximum Norito-encoded bandwidth proof payload accepted over the QUIC measurement stream.
 const MAX_BANDWIDTH_PROOF_FRAME_LEN: usize = 4 * 1024;
+const BANDWIDTH_PROOF_DECODE_LIMITS_V1: DecodeLimits =
+    DecodeLimits::new(128, MAX_BANDWIDTH_PROOF_FRAME_LEN, 512, 64 * 1024, 16);
 /// GAR category recorded when a norito-stream request arrives without a configured route.
 const FALLBACK_NORITO_UNSUPPORTED_CATEGORY: &str = "stream.norito.unsupported";
 /// GAR category recorded when a kaigi-stream request arrives without a configured route.
 const FALLBACK_KAIGI_UNSUPPORTED_CATEGORY: &str = "stream.kaigi.unsupported";
 /// Minimum acceptable dummy ratio before alerting operators that cover traffic has fallen.
 const LOW_DUMMY_RATIO_THRESHOLD: f64 = 0.20;
-/// Default ordering of supported handshake suites.
-const DEFAULT_HANDSHAKE_SUITES: [HandshakeSuite; 2] = [
-    HandshakeSuite::Nk2Hybrid,
-    HandshakeSuite::Nk3PqForwardSecure,
-];
 const VPN_BACKEND_BOOTSTRAP_MAGIC: &[u8; 8] = b"SVPNBE1\0";
 const VPN_BACKEND_STATUS_READY: u8 = 1;
-
+fn record_stream_context(stream_id: StreamId) -> RecordStreamContext {
+    let initiator = match stream_id.initiator() {
+        Side::Client => RecordEndpoint::Client,
+        Side::Server => RecordEndpoint::Relay,
+    };
+    let kind = match stream_id.dir() {
+        Dir::Bi => RecordStreamKind::Bidirectional,
+        Dir::Uni => RecordStreamKind::Unidirectional,
+    };
+    RecordStreamContext::new(initiator, kind, stream_id.index())
+}
+#[derive(Debug, Error)]
+enum QuicSendFinishError {
+    #[error("peer stopped the finished stream with code {0}")]
+    PeerStopped(VarInt),
+    #[error("failed while waiting for the peer to acknowledge the finished stream: {0}")]
+    Transport(#[from] quinn::StoppedError),
+}
+async fn wait_for_finished_quic_send_stream(send: &SendStream) -> Result<(), QuicSendFinishError> {
+    match send.stopped().await? {
+        None => Ok(()),
+        Some(code) => Err(QuicSendFinishError::PeerStopped(code)),
+    }
+}
 /// Shared context required by `monitor_circuit`.
 #[derive(Clone)]
 struct MonitorCircuitResources {
@@ -162,8 +399,8 @@ struct MonitorCircuitResources {
     metrics: Arc<Metrics>,
     lane_manager: Arc<ConstantRateLaneManager>,
     vpn: Option<Arc<VpnOverlay>>,
+    vpn_settlement_store: Option<Arc<VpnSettlementStore>>,
 }
-
 #[derive(Debug)]
 struct ConstantRateLaneManager {
     spec: ConstantRateProfileSpec,
@@ -171,7 +408,6 @@ struct ConstantRateLaneManager {
     current_cap: AtomicU16,
     degraded: AtomicBool,
 }
-
 impl ConstantRateLaneManager {
     fn new(spec: ConstantRateProfileSpec, registry: Arc<CircuitRegistry>) -> Self {
         Self {
@@ -181,15 +417,12 @@ impl ConstantRateLaneManager {
             degraded: AtomicBool::new(false),
         }
     }
-
     fn current_cap(&self) -> u16 {
         self.current_cap.load(Ordering::Relaxed)
     }
-
     fn profile_spec(&self) -> ConstantRateProfileSpec {
         self.spec
     }
-
     fn apply_active_sample(&self, active: u64, metrics: &Metrics) {
         metrics.set_constant_rate_active_neighbors(active);
         metrics.set_constant_rate_queue_depth(active);
@@ -207,7 +440,6 @@ impl ConstantRateLaneManager {
             }
         }
     }
-
     fn compute_saturation_percent(&self, active: u64) -> f64 {
         if self.spec.neighbor_cap == 0 {
             0.0
@@ -215,7 +447,6 @@ impl ConstantRateLaneManager {
             (active as f64 / f64::from(self.spec.neighbor_cap)) * 100.0
         }
     }
-
     fn maybe_toggle_cap(&self, active_neighbors: u64, saturation_percent: f64) -> Option<bool> {
         let currently_degraded = self.degraded.load(Ordering::Relaxed);
         if !currently_degraded && saturation_percent >= self.spec.auto_disable_threshold_percent {
@@ -228,7 +459,6 @@ impl ConstantRateLaneManager {
                 saturation = %format!("{saturation_percent:.2}"),
                 active_neighbors,
                 neighbor_count = neighbors.len(),
-                neighbors = ?neighbors,
                 new_cap = reduced,
                 "constant-rate neighbor cap reduced due to saturation"
             );
@@ -245,7 +475,6 @@ impl ConstantRateLaneManager {
                 saturation = %format!("{saturation_percent:.2}"),
                 active_neighbors,
                 neighbor_count = neighbors.len(),
-                neighbors = ?neighbors,
                 new_cap = self.spec.neighbor_cap,
                 "constant-rate neighbor cap restored"
             );
@@ -255,7 +484,6 @@ impl ConstantRateLaneManager {
         }
     }
 }
-
 #[derive(Debug)]
 struct ConstantRateEngine {
     scheduler: CellScheduler,
@@ -263,20 +491,17 @@ struct ConstantRateEngine {
     total_sent: u64,
     tick_duration: Duration,
 }
-
 #[derive(Debug)]
 struct ConstantRateTick {
     cell: Cell,
     queues: QueueDepths,
     dummy_ratio: f64,
 }
-
 #[derive(Debug, Clone, Copy)]
 struct CongestionAction {
     buffer_space_bytes: usize,
     dropped_class: Option<CellClass>,
 }
-
 impl ConstantRateEngine {
     fn new(spec: ConstantRateProfileSpec) -> Self {
         let tick_duration = milliseconds_to_duration(spec.tick_millis);
@@ -293,16 +518,13 @@ impl ConstantRateEngine {
             tick_duration,
         }
     }
-
     fn tick_duration(&self) -> Duration {
         self.tick_duration
     }
-
     #[cfg(test)]
     fn enqueue(&mut self, cell: Cell) -> bool {
         self.scheduler.enqueue(cell)
     }
-
     fn next_cell(&mut self) -> ConstantRateTick {
         let queues = self.scheduler.queue_depths();
         let cell = self.scheduler.force_tick();
@@ -321,7 +543,6 @@ impl ConstantRateEngine {
             dummy_ratio,
         }
     }
-
     fn apply_congestion_hint(&mut self, buffer_space_bytes: usize) -> Option<CongestionAction> {
         if buffer_space_bytes >= CELL_SIZE_BYTES {
             return None;
@@ -333,7 +554,6 @@ impl ConstantRateEngine {
         })
     }
 }
-
 fn spawn_constant_rate_task(
     connection: Connection,
     spec: ConstantRateProfileSpec,
@@ -344,7 +564,6 @@ fn spawn_constant_rate_task(
         let mut ticker = interval(engine.tick_duration());
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut low_dummy_active = false;
-
         loop {
             ticker.tick().await;
             if let Some(congestion) =
@@ -382,7 +601,6 @@ fn spawn_constant_rate_task(
             } else {
                 low_dummy_active = false;
             }
-
             let payload = Bytes::from(tick.cell.to_bytes());
             if let Err(error) = connection.send_datagram(payload) {
                 warn!(
@@ -394,19 +612,294 @@ fn spawn_constant_rate_task(
         }
     })
 }
-
 fn abort_constant_rate_task(task: Option<JoinHandle<()>>) {
     if let Some(handle) = task {
         handle.abort();
     }
 }
 
+const STRICT_CONSTANT_RATE_CLOSE_CODE: u32 = 0x53_4e_01;
+const STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS: u32 = 8;
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "SoraNet relay QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+
+fn validate_shipping_quinn_dependency() -> Result<(), RelayError> {
+    Err(RelayError::Quic(QUIC_DEPENDENCY_BLOCK_REASON.to_owned()))
+}
+
+struct StrictMuxTransport {
+    outbound: mpsc::Sender<MuxFrame>,
+    inbound: mpsc::Receiver<MuxFrame>,
+    maximum_lanes: usize,
+}
+
+type StrictLaneKey = (MuxChannel, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictMuxConsumer {
+    Measurement,
+    Exit,
+    Vpn,
+}
+
+fn strict_mux_consumer(channel: MuxChannel) -> Option<(AuthenticatedCellClass, StrictMuxConsumer)> {
+    match channel {
+        MuxChannel::Cover => None,
+        MuxChannel::Measurement => Some((
+            AuthenticatedCellClass::Control,
+            StrictMuxConsumer::Measurement,
+        )),
+        MuxChannel::Vpn => Some((AuthenticatedCellClass::Interactive, StrictMuxConsumer::Vpn)),
+        MuxChannel::Application | MuxChannel::Exit => {
+            Some((AuthenticatedCellClass::Bulk, StrictMuxConsumer::Exit))
+        }
+    }
+}
+
+fn strict_lane_task_budget(maximum_lanes: usize) -> usize {
+    maximum_lanes.saturating_mul(2)
+}
+
+#[derive(Debug, Error)]
+enum StrictLaneTaskError {
+    #[error("strict constant-rate lane worker failed: {0}")]
+    Join(#[from] tokio::task::JoinError),
+    #[error("strict constant-rate lane worker lost ownership for {channel:?} lane {lane_id}")]
+    Ownership { channel: MuxChannel, lane_id: u64 },
+}
+
+fn reap_completed_strict_lane_tasks(
+    tasks: &mut JoinSet<StrictLaneKey>,
+    task_owners: &mut HashMap<StrictLaneKey, usize>,
+) -> Result<(), StrictLaneTaskError> {
+    while let Some(result) = tasks.try_join_next() {
+        let key = result?;
+        let remove = {
+            let Some(remaining) = task_owners.get_mut(&key) else {
+                return Err(StrictLaneTaskError::Ownership {
+                    channel: key.0,
+                    lane_id: key.1,
+                });
+            };
+            let Some(next) = remaining.checked_sub(1) else {
+                return Err(StrictLaneTaskError::Ownership {
+                    channel: key.0,
+                    lane_id: key.1,
+                });
+            };
+            *remaining = next;
+            next == 0
+        };
+        if remove {
+            task_owners.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Error)]
+enum StrictConstantRateRuntimeError {
+    #[error("QUIC DATAGRAM support is unavailable or smaller than the 1024-byte strict cell")]
+    DatagramUnavailable,
+    #[error("strict constant-rate codec or scheduler rejected a frame: {0}")]
+    Protocol(#[from] ConstantRateError),
+    #[error("strict constant-rate outgoing producer queue closed")]
+    OutgoingQueueClosed,
+    #[error("strict constant-rate incoming consumer queue is full or closed")]
+    IncomingQueueUnavailable,
+    #[error("strict constant-rate DATAGRAM send failed: {0}")]
+    Send(#[from] quinn::SendDatagramError),
+    #[error("strict constant-rate DATAGRAM receive failed: {0}")]
+    Receive(#[from] quinn::ConnectionError),
+    #[error("strict constant-rate receiver observed no cell within {deadline:?}")]
+    ReceiveTickMissing { deadline: Duration },
+    #[error(
+        "strict constant-rate receiver observed a cell ahead of the negotiated pacing envelope"
+    )]
+    ReceiveRateExceeded,
+    #[error("strict constant-rate sender missed a fixed-rate tick by {lateness:?}")]
+    TickMissed { lateness: Duration },
+}
+
+fn ensure_strict_datagram_available(
+    connection: &Connection,
+) -> Result<(), StrictConstantRateRuntimeError> {
+    if connection
+        .max_datagram_size()
+        .is_none_or(|maximum| maximum < CONSTANT_RATE_CELL_BYTES)
+    {
+        return Err(StrictConstantRateRuntimeError::DatagramUnavailable);
+    }
+    Ok(())
+}
+
+fn spawn_strict_constant_rate_transport(
+    connection: Connection,
+    spec: ConstantRateProfileSpec,
+    metrics: Arc<Metrics>,
+    record_layer: &RecordLayer,
+) -> Result<(JoinHandle<()>, StrictMuxTransport), StrictConstantRateRuntimeError> {
+    ensure_strict_datagram_available(&connection)?;
+    let (sealer, opener) = constant_rate_codec(record_layer)?;
+    let maximum_lanes = usize::from(spec.lane_cap.max(1));
+    let tick_duration = milliseconds_to_duration(spec.tick_millis);
+    let receive_deadline = strict_constant_rate_receive_deadline(tick_duration);
+    let queue_capacity = maximum_lanes.saturating_mul(4);
+    let (outbound, outbound_rx) = mpsc::channel(queue_capacity);
+    let (inbound_tx, inbound) = mpsc::channel(queue_capacity);
+    let supervisor_connection = connection.clone();
+    let task = tokio::spawn(async move {
+        let send = run_strict_constant_rate_sender(
+            connection.clone(),
+            spec,
+            Arc::clone(&metrics),
+            sealer,
+            outbound_rx,
+        );
+        let receive = run_strict_constant_rate_receiver(
+            connection.clone(),
+            opener,
+            inbound_tx,
+            maximum_lanes,
+            tick_duration,
+            receive_deadline,
+        );
+        tokio::pin!(send);
+        tokio::pin!(receive);
+        let error = tokio::select! {
+            result = &mut send => result.err(),
+            result = &mut receive => result.err(),
+        };
+        if let Some(error) = error {
+            warn!(%error, "strict constant-rate transport failed closed");
+        }
+        supervisor_connection.close(
+            VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+            b"strict constant-rate transport failure",
+        );
+    });
+    Ok((
+        task,
+        StrictMuxTransport {
+            outbound,
+            inbound,
+            maximum_lanes,
+        },
+    ))
+}
+
+async fn run_strict_constant_rate_sender(
+    connection: Connection,
+    spec: ConstantRateProfileSpec,
+    metrics: Arc<Metrics>,
+    mut sealer: ConstantRateSealer,
+    mut outbound: mpsc::Receiver<MuxFrame>,
+) -> Result<(), StrictConstantRateRuntimeError> {
+    let tick_duration = milliseconds_to_duration(spec.tick_millis);
+    let queue_capacity = usize::from(spec.lane_cap.max(1)).saturating_mul(4);
+    let mut scheduler =
+        AuthenticatedFixedRateScheduler::new(queue_capacity, usize::from(spec.lane_cap.max(1)));
+    let mut ticker = interval(tick_duration);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut cover_sent = 0_u64;
+    let mut total_sent = 0_u64;
+    loop {
+        tokio::select! {
+            biased;
+            scheduled = ticker.tick() => {
+                let lateness = TokioInstant::now().saturating_duration_since(scheduled);
+                if lateness >= tick_duration {
+                    return Err(StrictConstantRateRuntimeError::TickMissed { lateness });
+                }
+                if connection.datagram_send_buffer_space() < CONSTANT_RATE_CELL_BYTES {
+                    return Err(StrictConstantRateRuntimeError::DatagramUnavailable);
+                }
+                let depths = scheduler.queue_depths();
+                let frame = scheduler.next_frame();
+                let is_cover = frame.channel == MuxChannel::Cover;
+                let payload = sealer.seal(&frame)?.encode();
+                connection.send_datagram(Bytes::copy_from_slice(&payload))?;
+                total_sent = total_sent.saturating_add(1);
+                if is_cover {
+                    cover_sent = cover_sent.saturating_add(1);
+                }
+                record_authenticated_constant_rate_metrics(
+                    metrics.as_ref(),
+                    depths,
+                    cover_sent,
+                    total_sent,
+                );
+            }
+            frame = outbound.recv() => {
+                let Some(frame) = frame else {
+                    return Err(StrictConstantRateRuntimeError::OutgoingQueueClosed);
+                };
+                scheduler.enqueue(frame)?;
+            }
+        }
+    }
+}
+
+fn record_authenticated_constant_rate_metrics(
+    metrics: &Metrics,
+    queues: AuthenticatedQueueDepths,
+    cover_sent: u64,
+    total_sent: u64,
+) {
+    metrics.set_constant_rate_queue_depth(queues.total() as u64);
+    metrics.set_constant_rate_queue_depths(
+        queues.control as u64,
+        queues.interactive as u64,
+        queues.bulk as u64,
+    );
+    let cover_ratio = if total_sent == 0 {
+        1.0
+    } else {
+        cover_sent as f64 / total_sent as f64
+    };
+    metrics.set_constant_rate_dummy_ratio(cover_ratio);
+}
+
+async fn run_strict_constant_rate_receiver(
+    connection: Connection,
+    mut opener: ConstantRateOpener,
+    inbound: mpsc::Sender<MuxFrame>,
+    maximum_lanes: usize,
+    tick_duration: Duration,
+    receive_deadline: Duration,
+) -> Result<(), StrictConstantRateRuntimeError> {
+    let mut lifecycle = iroha_crypto::soranet::constant_rate::MuxLifecycle::new(maximum_lanes);
+    let mut pacing =
+        ConstantRateReceivePacer::new(tick_duration).expect("strict profile tick is non-zero");
+    let mut first_cell_at = None;
+    loop {
+        let datagram = timeout(receive_deadline, connection.read_datagram())
+            .await
+            .map_err(|_| StrictConstantRateRuntimeError::ReceiveTickMissing {
+                deadline: receive_deadline,
+            })??;
+        let arrived_at = Instant::now();
+        let first_cell_at = *first_cell_at.get_or_insert(arrived_at);
+        if !pacing.admit(arrived_at.saturating_duration_since(first_cell_at)) {
+            return Err(StrictConstantRateRuntimeError::ReceiveRateExceeded);
+        }
+        let frame = opener.open(&datagram)?;
+        lifecycle.accept(&frame)?;
+        if frame.channel == MuxChannel::Cover {
+            continue;
+        }
+        inbound
+            .try_send(frame)
+            .map_err(|_| StrictConstantRateRuntimeError::IncomingQueueUnavailable)?;
+    }
+}
+fn strict_constant_rate_receive_deadline(tick_duration: Duration) -> Duration {
+    tick_duration.saturating_mul(STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS)
+}
 fn milliseconds_to_duration(millis: f64) -> Duration {
     let clamped = millis.max(1.0);
     let micros = (clamped * 1_000.0).round() as u64;
     Duration::from_micros(micros.max(1))
 }
-
 #[derive(Clone)]
 struct ExitStreamResources {
     norito: Option<Arc<NoritoStreamState>>,
@@ -418,43 +911,90 @@ struct ExitStreamResources {
     compliance: Option<Arc<ComplianceLogger>>,
     vpn: Option<Arc<VpnOverlay>>,
 }
-
+// TODO(soranet-route-open-proof): replace this permanently-false block with a
+// proof-bound adapter protocol only after durable route revocation exists.
+#[cfg(any())]
 #[derive(Clone, Copy)]
 struct PaddingSchedule {
     channel_id: [u8; 32],
     period: Duration,
 }
-
+#[cfg(any())]
 type ToriiWebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
-
+#[cfg(any())]
 #[allow(unexpected_cfgs)]
-#[derive(Clone, Debug, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize)]
 struct NoritoStreamOpen {
     channel_id: [u8; 32],
     route_id: [u8; 32],
     stream_id: [u8; 32],
-    authenticated: bool,
     padding_budget_ms: Option<u16>,
     access_kind: SoranetAccessKind,
     exit_token: Vec<u8>,
 }
-
+#[cfg(any())]
+impl fmt::Debug for NoritoStreamOpen {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NoritoStreamOpen")
+            .field("channel_id", &self.channel_id)
+            .field("route_id", &self.route_id)
+            .field("stream_id", &self.stream_id)
+            .field("padding_budget_ms", &self.padding_budget_ms)
+            .field("access_kind", &self.access_kind)
+            .field("exit_token", &"<redacted>")
+            .finish()
+    }
+}
+#[cfg(any())]
+impl Drop for NoritoStreamOpen {
+    fn drop(&mut self) {
+        self.exit_token.resize(self.exit_token.capacity(), 0);
+        zeroize::Zeroize::zeroize(self.exit_token.as_mut_slice());
+        self.exit_token.clear();
+    }
+}
+#[cfg(any())]
 #[allow(unexpected_cfgs)]
-#[derive(Clone, Debug, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize)]
 struct KaigiStreamOpen {
     channel_id: [u8; 32],
     route_id: [u8; 32],
     stream_id: [u8; 32],
     room_id: [u8; 32],
-    authenticated: bool,
     access_kind: SoranetAccessKind,
     exit_token: Vec<u8>,
     exit_multiaddr: String,
 }
-
+#[cfg(any())]
+impl fmt::Debug for KaigiStreamOpen {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KaigiStreamOpen")
+            .field("channel_id", &self.channel_id)
+            .field("route_id", &self.route_id)
+            .field("stream_id", &self.stream_id)
+            .field("room_id", &self.room_id)
+            .field("access_kind", &self.access_kind)
+            .field("exit_token", &"<redacted>")
+            .field("exit_multiaddr", &self.exit_multiaddr)
+            .finish()
+    }
+}
+#[cfg(any())]
+impl Drop for KaigiStreamOpen {
+    fn drop(&mut self) {
+        self.exit_token.resize(self.exit_token.capacity(), 0);
+        zeroize::Zeroize::zeroize(self.exit_token.as_mut_slice());
+        self.exit_token.clear();
+    }
+}
 fn derive_relay_id(identity_key: &KeyPair) -> Result<RelayId, RelayError> {
-    let (algorithm, payload) = identity_key.public_key().to_bytes();
+    let (algorithm, payload) = identity_key
+        .public_key()
+        .try_to_bytes()
+        .map_err(|err| RelayError::Crypto(format!("malformed relay identity public key: {err}")))?;
     if algorithm != Algorithm::Ed25519 {
         return Err(RelayError::Crypto(format!(
             "unsupported relay identity algorithm `{algorithm:?}`"
@@ -470,7 +1010,6 @@ fn derive_relay_id(identity_key: &KeyPair) -> Result<RelayId, RelayError> {
     relay_id.copy_from_slice(payload);
     Ok(relay_id)
 }
-
 fn current_epoch(window_secs: u64) -> u32 {
     if window_secs == 0 {
         return 0;
@@ -482,118 +1021,39 @@ fn current_epoch(window_secs: u64) -> u32 {
     let epoch = secs / window_secs;
     epoch.min(u32::MAX as u64) as u32
 }
-
-fn render_incentive_prometheus(
-    relay_id: RelayId,
-    summaries: &[EpochSummary],
-    mode: RelayMode,
-) -> String {
-    if summaries.is_empty() {
-        return String::new();
-    }
-
-    let mut output = String::new();
-    let mode_label = mode.as_label();
-    let relay_hex = hex::encode(relay_id);
-
-    let _ = writeln!(
-        output,
-        "# HELP soranet_relay_uptime_seconds_total Relay uptime observed within the incentive epoch."
-    );
-    let _ = writeln!(output, "# TYPE soranet_relay_uptime_seconds_total counter");
-    for summary in summaries {
-        let _ = writeln!(
-            output,
-            "soranet_relay_uptime_seconds_total{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {uptime}",
-            mode = mode_label,
-            relay = relay_hex,
-            epoch = summary.epoch,
-            uptime = summary.uptime_seconds
-        );
-    }
-
-    let _ = writeln!(
-        output,
-        "# HELP soranet_relay_scheduled_seconds_total Expected uptime window for the incentive epoch."
-    );
-    let _ = writeln!(
-        output,
-        "# TYPE soranet_relay_scheduled_seconds_total counter"
-    );
-    for summary in summaries {
-        let _ = writeln!(
-            output,
-            "soranet_relay_scheduled_seconds_total{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {scheduled}",
-            mode = mode_label,
-            relay = relay_hex,
-            epoch = summary.epoch,
-            scheduled = summary.scheduled_uptime_seconds
-        );
-    }
-
-    let _ = writeln!(
-        output,
-        "# HELP soranet_relay_bandwidth_verified_bytes_total Verified relay bandwidth contribution for the epoch."
-    );
-    let _ = writeln!(
-        output,
-        "# TYPE soranet_relay_bandwidth_verified_bytes_total counter"
-    );
-    for summary in summaries {
-        let _ = writeln!(
-            output,
-            "soranet_relay_bandwidth_verified_bytes_total{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {bytes}",
-            mode = mode_label,
-            relay = relay_hex,
-            epoch = summary.epoch,
-            bytes = summary.verified_bandwidth_bytes
-        );
-    }
-
-    let _ = writeln!(
-        output,
-        "# HELP soranet_relay_measurements_total Accepted blinded measurement proofs per epoch."
-    );
-    let _ = writeln!(output, "# TYPE soranet_relay_measurements_total counter");
-    for summary in summaries {
-        let _ = writeln!(
-            output,
-            "soranet_relay_measurements_total{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {count}",
-            mode = mode_label,
-            relay = relay_hex,
-            epoch = summary.epoch,
-            count = summary.measurement_ids.len()
-        );
-    }
-
-    let _ = writeln!(
-        output,
-        "# HELP soranet_relay_confidence_floor_per_mille Minimum measurement confidence per epoch."
-    );
-    let _ = writeln!(
-        output,
-        "# TYPE soranet_relay_confidence_floor_per_mille gauge"
-    );
-    for summary in summaries {
-        let _ = writeln!(
-            output,
-            "soranet_relay_confidence_floor_per_mille{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {confidence}",
-            mode = mode_label,
-            relay = relay_hex,
-            epoch = summary.epoch,
-            confidence = u64::from(summary.confidence_floor_per_mille)
-        );
-    }
-
-    output
+struct IncentiveMetricsWriter {
+    output: String,
+    max_bytes: usize,
 }
-
+impl IncentiveMetricsWriter {
+    fn new(max_bytes: usize) -> Result<Self, fmt::Error> {
+        let mut output = String::new();
+        output
+            .try_reserve_exact(max_bytes)
+            .map_err(|_| fmt::Error)?;
+        Ok(Self { output, max_bytes })
+    }
+}
+impl fmt::Write for IncentiveMetricsWriter {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let next = self
+            .output
+            .len()
+            .checked_add(value.len())
+            .ok_or(fmt::Error)?;
+        if next > self.max_bytes {
+            return Err(fmt::Error);
+        }
+        self.output.push_str(value);
+        Ok(())
+    }
+}
+include!("runtime/incentive_metrics.rs");
 #[derive(Copy, Clone, Debug)]
 enum SnapshotKind {
     Uptime,
     Measurement,
 }
-
 impl SnapshotKind {
     fn label(self) -> &'static str {
         match self {
@@ -602,10 +1062,9 @@ impl SnapshotKind {
         }
     }
 }
-
 fn snapshot_from_summary(
     relay_id: RelayId,
-    summary: &EpochSummary,
+    summary: EpochSummary,
     kind: SnapshotKind,
 ) -> RelayEpochMetricsV1 {
     let mut metadata = Metadata::default();
@@ -621,7 +1080,6 @@ fn snapshot_from_summary(
         Name::from_str("measurement_count").expect("valid metadata name"),
         Json::from(summary.measurement_ids.len() as u64),
     );
-
     RelayEpochMetricsV1 {
         relay_id,
         epoch: summary.epoch,
@@ -631,11 +1089,10 @@ fn snapshot_from_summary(
         compliance: RelayComplianceStatusV1::Clean,
         reward_score: 0,
         confidence_floor_per_mille: summary.confidence_floor_per_mille,
-        measurement_ids: summary.measurement_ids.clone(),
+        measurement_ids: summary.measurement_ids,
         metadata,
     }
 }
-
 struct HandshakeOutcome {
     negotiated: NegotiatedCapabilities,
     session: SessionSecrets,
@@ -643,14 +1100,17 @@ struct HandshakeOutcome {
     puzzle_verify_micros: Option<u64>,
     vpn_session: Option<VpnSessionHandle>,
     vpn_helper_ticket: Option<VpnHelperTicketV1>,
+    vpn_helper_ticket_replay: Option<VpnHelperTicketReplayReservation>,
 }
-
+struct RelayClientHelloPreflight {
+    metadata: ClientHelloMetadata,
+    negotiated: NegotiatedCapabilities,
+}
 struct HandshakeByteGuard<'a> {
     metrics: &'a Metrics,
     bytes: u64,
     consumed: bool,
 }
-
 #[derive(Debug, Error)]
 enum VpnBackendBridgeError {
     #[error(transparent)]
@@ -659,16 +1119,1372 @@ enum VpnBackendBridgeError {
     BackendIo(#[from] std::io::Error),
     #[error("backend control error: {0}")]
     BackendControl(String),
+    #[error("vpn usage voucher error: {0}")]
+    UsageVoucher(String),
+}
+impl From<VpnBillingError> for VpnBackendBridgeError {
+    fn from(error: VpnBillingError) -> Self {
+        Self::UsageVoucher(error.to_string())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VpnBackendSocketIdentity {
+    device: u64,
+    inode: u64,
+}
+/// Maximum accepted wire expansion over client-signed ingress payload.
+///
+/// A minimum-size IP packet can occupy one fixed 1 KiB cell. Sixty-four keeps
+/// that legitimate worst case possible while placing a hard cumulative bound
+/// on empty/partial framing abuse that never becomes billable packet payload.
+const VPN_CLIENT_WIRE_EXPANSION_LIMIT_V1: u64 = 64;
+/// Hard lifetime ceiling for signature-bearing voucher control cells.
+const VPN_MAX_ACCEPTED_VOUCHERS_V1: u16 = 256;
+#[derive(Debug, Clone)]
+struct VpnVoucherAuthorization {
+    session_id: [u8; 16],
+    quote_id: [u8; 32],
+    relay_id: RelayId,
+    metering_public_key: PublicKey,
+    tariff: VpnTariffV1,
+    valid_after_ms: u64,
+    expires_at_ms: u64,
+    max_credit_bytes: u64,
+    max_credit_active_ms: u64,
+    service_started_at: Option<TokioInstant>,
+    observed_ingress_bytes: u64,
+    observed_egress_bytes: u64,
+    observed_ingress_wire_bytes: u64,
+    authorized_ingress_bytes: u64,
+    authorized_egress_bytes: u64,
+    signed_active_ms: u64,
+    authorized_active_ms: u64,
+    authorized_fee_ceiling: Quantity,
+    highest_sequence: u64,
+    last_issued_at_ms: Option<u64>,
+    accepted_vouchers: u16,
+    has_voucher: bool,
+}
+impl VpnVoucherAuthorization {
+    fn new(
+        helper_ticket: &VpnHelperTicketV1,
+        max_credit_bytes: u64,
+        max_credit_active_ms: u64,
+    ) -> Self {
+        Self {
+            session_id: helper_ticket.session_id,
+            quote_id: helper_ticket.quote_id,
+            relay_id: helper_ticket.relay_id,
+            metering_public_key: helper_ticket.metering_public_key.clone(),
+            tariff: helper_ticket.tariff.clone(),
+            valid_after_ms: helper_ticket.valid_after_ms,
+            expires_at_ms: helper_ticket.expires_at_ms,
+            max_credit_bytes,
+            max_credit_active_ms,
+            service_started_at: None,
+            observed_ingress_bytes: 0,
+            observed_egress_bytes: 0,
+            observed_ingress_wire_bytes: 0,
+            authorized_ingress_bytes: 0,
+            authorized_egress_bytes: 0,
+            signed_active_ms: 0,
+            authorized_active_ms: 0,
+            authorized_fee_ceiling: Quantity::zero(),
+            highest_sequence: 0,
+            last_issued_at_ms: None,
+            accepted_vouchers: 0,
+            has_voucher: false,
+        }
+    }
+    fn begin_service(&mut self) {
+        self.service_started_at
+            .get_or_insert_with(TokioInstant::now);
+    }
+    fn observed_active_ms(&self) -> u64 {
+        self.service_started_at.map_or(0, |started_at| {
+            started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        })
+    }
+    fn active_deadline(&self) -> Result<TokioInstant, VpnBackendBridgeError> {
+        let started_at = self.service_started_at.ok_or_else(|| {
+            VpnBackendBridgeError::UsageVoucher(
+                "vpn service cannot start before an initial prepaid voucher".to_owned(),
+            )
+        })?;
+        started_at
+            .checked_add(Duration::from_millis(self.authorized_active_ms))
+            .ok_or_else(|| {
+                VpnBackendBridgeError::UsageVoucher(
+                    "voucher active-time authorization exceeds the monotonic clock range"
+                        .to_owned(),
+                )
+            })
+    }
+    fn authorize_ingress_packet(
+        &mut self,
+        bytes: u64,
+    ) -> Result<TokioInstant, VpnBackendBridgeError> {
+        let next = self
+            .observed_ingress_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| {
+                VpnBackendBridgeError::UsageVoucher(
+                    "vpn ingress usage counter overflowed its prepaid authorization".to_owned(),
+                )
+            })?;
+        self.ensure_authorized(next, self.observed_egress_bytes)?;
+        self.observed_ingress_bytes = next;
+        self.active_deadline()
+    }
+    fn authorize_ingress_wire_cell(&mut self) -> Result<TokioInstant, VpnBackendBridgeError> {
+        let next = self
+            .observed_ingress_wire_bytes
+            .checked_add(u64::try_from(VPN_CELL_LEN).expect("VPN_CELL_LEN fits u64"))
+            .ok_or_else(|| {
+                VpnBackendBridgeError::UsageVoucher(
+                    "vpn ingress wire counter overflowed its prepaid authorization".to_owned(),
+                )
+            })?;
+        let wire_ceiling = self
+            .authorized_ingress_bytes
+            .checked_mul(VPN_CLIENT_WIRE_EXPANSION_LIMIT_V1)
+            .ok_or_else(|| {
+                VpnBackendBridgeError::UsageVoucher(
+                    "vpn ingress wire authorization exceeds the first-release counter range"
+                        .to_owned(),
+                )
+            })?;
+        if next > wire_ceiling {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "vpn client-originated wire traffic exhausted its prepaid expansion budget"
+                    .to_owned(),
+            ));
+        }
+        self.ensure_authorized(self.observed_ingress_bytes, self.observed_egress_bytes)?;
+        self.observed_ingress_wire_bytes = next;
+        self.active_deadline()
+    }
+    fn authorize_egress_packet(
+        &mut self,
+        bytes: u64,
+    ) -> Result<TokioInstant, VpnBackendBridgeError> {
+        let next = self
+            .observed_egress_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| {
+                VpnBackendBridgeError::UsageVoucher(
+                    "vpn egress usage counter overflowed its prepaid authorization".to_owned(),
+                )
+            })?;
+        self.ensure_authorized(self.observed_ingress_bytes, next)?;
+        self.observed_egress_bytes = next;
+        self.active_deadline()
+    }
+    fn accept_envelope(
+        &mut self,
+        envelope: &VpnUsageVoucherEnvelopeV1,
+    ) -> Result<VpnUsageVoucherEnvelopeV1, VpnBackendBridgeError> {
+        self.accept_envelope_at(envelope, unix_time_ms(SystemTime::now()))
+    }
+    fn accept_envelope_at(
+        &mut self,
+        envelope: &VpnUsageVoucherEnvelopeV1,
+        now_ms: u64,
+    ) -> Result<VpnUsageVoucherEnvelopeV1, VpnBackendBridgeError> {
+        let voucher = &envelope.voucher;
+        let body = &voucher.body;
+        if body.session_id != self.session_id {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher session id does not match helper ticket".to_string(),
+            ));
+        }
+        if body.quote_id != self.quote_id {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher quote id does not match helper ticket".to_string(),
+            ));
+        }
+        if body.relay_id != self.relay_id {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher relay id does not match helper ticket".to_string(),
+            ));
+        }
+        if voucher.client_public_key != self.metering_public_key {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher public key does not match helper ticket".to_string(),
+            ));
+        }
+        if self.accepted_vouchers >= VPN_MAX_ACCEPTED_VOUCHERS_V1 {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "vpn session reached the first-release limit of {VPN_MAX_ACCEPTED_VOUCHERS_V1} usage vouchers"
+            )));
+        }
+        voucher.verify().map_err(|error| {
+            VpnBackendBridgeError::UsageVoucher(format!(
+                "voucher signature verification failed: {error}"
+            ))
+        })?;
+        if self.has_voucher && body.sequence <= self.highest_sequence {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher sequence must increase".to_string(),
+            ));
+        }
+        if body.ingress_bytes < self.authorized_ingress_bytes
+            || body.egress_bytes < self.authorized_egress_bytes
+        {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher counters must be cumulative".to_string(),
+            ));
+        }
+        if body.active_ms < self.signed_active_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher active time must be cumulative".to_string(),
+            ));
+        }
+        if body.issued_at_ms < self.valid_after_ms || body.issued_at_ms >= self.expires_at_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher issuance time falls outside the signed helper-ticket window".to_string(),
+            ));
+        }
+        if body.issued_at_ms > now_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher issuance time is ahead of the relay clock".to_string(),
+            ));
+        }
+        if now_ms.saturating_sub(body.issued_at_ms) > self.max_credit_active_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "voucher issuance time is older than {}ms",
+                self.max_credit_active_ms
+            )));
+        }
+        if self
+            .last_issued_at_ms
+            .is_some_and(|last| body.issued_at_ms < last)
+        {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher issuance time must not move backwards".to_string(),
+            ));
+        }
+        if body.ingress_bytes < self.observed_ingress_bytes
+            || body.egress_bytes < self.observed_egress_bytes
+        {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher byte ceilings are already below relay-observed user payload".to_string(),
+            ));
+        }
+        let observed_active_ms = self.observed_active_ms();
+        if body.active_ms < observed_active_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher active-time ceiling is already below relay-observed service time"
+                    .to_string(),
+            ));
+        }
+        let ingress_credit = body
+            .ingress_bytes
+            .saturating_sub(self.observed_ingress_bytes);
+        let egress_credit = body.egress_bytes.saturating_sub(self.observed_egress_bytes);
+        if ingress_credit > self.max_credit_bytes || egress_credit > self.max_credit_bytes {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "voucher byte credit exceeds the configured per-direction limit of {}B",
+                self.max_credit_bytes
+            )));
+        }
+        let active_credit = body.active_ms.saturating_sub(observed_active_ms);
+        if !self.has_voucher && active_credit > self.max_credit_active_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "initial voucher active-time credit exceeds the configured limit of {}ms",
+                self.max_credit_active_ms
+            )));
+        }
+        if !self.has_voucher
+            && (body.ingress_bytes == 0 || body.egress_bytes == 0 || body.active_ms == 0)
+        {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "initial voucher must preauthorize non-zero ingress, egress, and active-time credit"
+                    .to_owned(),
+            ));
+        }
+        if envelope.fee_ceiling > self.tariff.lease_fee {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher fee ceiling exceeds the escrowed helper-ticket lease fee".to_owned(),
+            ));
+        }
+        if envelope.fee_ceiling < self.authorized_fee_ceiling {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher fee ceiling must be cumulative".to_string(),
+            ));
+        }
+        let fee_ceiling = self.tariff.fee_ceiling(body).map_err(|error| {
+            VpnBackendBridgeError::UsageVoucher(format!(
+                "voucher tariff arithmetic failed: {error}"
+            ))
+        })?;
+        if envelope.fee_ceiling != fee_ceiling {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "voucher fee ceiling does not match helper ticket tariff".to_string(),
+            ));
+        }
+        self.has_voucher = true;
+        self.highest_sequence = body.sequence;
+        self.authorized_ingress_bytes = body.ingress_bytes;
+        self.authorized_egress_bytes = body.egress_bytes;
+        self.signed_active_ms = body.active_ms;
+        // Helper time starts before backend readiness, so later vouchers can
+        // include unused setup time. Honor at most one configured window ahead
+        // of relay-observed service while retaining the full signed ceiling for
+        // monotonic settlement verification.
+        self.authorized_active_ms = body
+            .active_ms
+            .min(observed_active_ms.saturating_add(self.max_credit_active_ms));
+        self.authorized_fee_ceiling = fee_ceiling.clone();
+        self.last_issued_at_ms = Some(body.issued_at_ms);
+        self.accepted_vouchers = self
+            .accepted_vouchers
+            .checked_add(1)
+            .expect("voucher limit is checked before increment");
+        Ok(VpnUsageVoucherEnvelopeV1 {
+            voucher: voucher.clone(),
+            fee_ceiling,
+        })
+    }
+    fn ensure_authorized(
+        &self,
+        ingress_bytes: u64,
+        egress_bytes: u64,
+    ) -> Result<(), VpnBackendBridgeError> {
+        let active_ms = self.observed_active_ms();
+        if ingress_bytes > self.authorized_ingress_bytes {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "vpn ingress packet would exceed the signed prepaid ceiling of {}B",
+                self.authorized_ingress_bytes
+            )));
+        }
+        if egress_bytes > self.authorized_egress_bytes {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "vpn egress packet would exceed the signed prepaid ceiling of {}B",
+                self.authorized_egress_bytes
+            )));
+        }
+        if active_ms >= self.authorized_active_ms {
+            return Err(VpnBackendBridgeError::UsageVoucher(format!(
+                "vpn service time reached the signed prepaid ceiling of {}ms",
+                self.authorized_active_ms
+            )));
+        }
+        Ok(())
+    }
+}
+const VPN_PACKET_PREFIX_LEN: usize = size_of::<u16>();
+
+/// A validated packet, including the length prefix used on both sides of the relay.
+#[derive(Debug)]
+struct VpnPacketFrame<'a> {
+    wire: &'a [u8],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+impl VpnPacketFrame<'_> {
+    fn payload_len(&self) -> u64 {
+        u64::try_from(self.wire.len() - VPN_PACKET_PREFIX_LEN)
+            .expect("first-release VPN packets are bounded by u16")
+    }
+}
+
+#[derive(Debug, Default)]
+struct VpnPacketStreamDecoder {
+    buffer: Vec<u8>,
+    // The next read can reclaim this prefix after the borrowed packet slices expire.
+    consumed: usize,
+    expected_len: Option<usize>,
+}
+impl VpnPacketStreamDecoder {
+    fn ingest_client_data_cell(
+        &mut self,
+        payload: &[u8],
+        max_packet_len: usize,
+    ) -> Result<Vec<VpnPacketFrame<'_>>, VpnBackendBridgeError> {
+        if payload.is_empty() {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "vpn data cells must carry packet-stream progress".to_owned(),
+            ));
+        }
+        let packets = self.ingest(payload, max_packet_len)?;
+        if packets.is_empty() && payload.len() != VpnCellV1::max_payload_len() {
+            return Err(VpnBackendBridgeError::UsageVoucher(
+                "a partial vpn packet must fill the complete cell payload".to_owned(),
+            ));
+        }
+        Ok(packets)
+    }
+
+    fn ingest(
+        &mut self,
+        framed: &[u8],
+        max_packet_len: usize,
+    ) -> Result<Vec<VpnPacketFrame<'_>>, VpnBackendBridgeError> {
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+        } else if self.consumed != 0 {
+            self.buffer.drain(..self.consumed);
+        }
+        self.consumed = 0;
+        self.buffer.extend_from_slice(framed);
+        let mut packets = Vec::new();
+        loop {
+            let remaining = &self.buffer[self.consumed..];
+            let packet_len = if let Some(len) = self.expected_len {
+                len
+            } else {
+                let Some(prefix) = remaining.first_chunk::<VPN_PACKET_PREFIX_LEN>() else {
+                    break;
+                };
+                let packet_len = usize::from(u16::from_be_bytes(*prefix));
+                if packet_len == 0 || packet_len > max_packet_len {
+                    self.consumed = self.buffer.len();
+                    return Err(VpnBackendBridgeError::BackendControl(format!(
+                        "vpn packet-stream frame length {packet_len} is outside 1..={max_packet_len}"
+                    )));
+                }
+                packet_len
+            };
+            // Retain the original prefix even when the body spans several reads.
+            let Some(wire) = remaining.get(..VPN_PACKET_PREFIX_LEN + packet_len) else {
+                self.expected_len = Some(packet_len);
+                break;
+            };
+            packets.push(VpnPacketFrame { wire });
+            self.consumed += wire.len();
+            self.expected_len = None;
+        }
+        Ok(packets)
+    }
+}
+fn decode_usage_voucher_control(
+    payload: &[u8],
+) -> Result<Option<VpnUsageVoucherEnvelopeV1>, VpnBackendBridgeError> {
+    if !payload.starts_with(VPN_USAGE_VOUCHER_CONTROL_MAGIC) {
+        return Ok(None);
+    }
+    let mut body = &payload[VPN_USAGE_VOUCHER_CONTROL_MAGIC.len()..];
+    let envelope = VpnUsageVoucherEnvelopeV1::decode(&mut body).map_err(|error| {
+        VpnBackendBridgeError::UsageVoucher(format!(
+            "voucher control payload decode failed: {error}"
+        ))
+    })?;
+    if !body.is_empty() {
+        return Err(VpnBackendBridgeError::UsageVoucher(
+            "voucher control payload has trailing bytes".to_string(),
+        ));
+    }
+    Ok(Some(envelope))
+}
+fn decode_required_usage_voucher_control(
+    payload: &[u8],
+) -> Result<VpnUsageVoucherEnvelopeV1, VpnBackendBridgeError> {
+    decode_usage_voucher_control(payload)?.ok_or_else(|| {
+        VpnBackendBridgeError::UsageVoucher(
+            "vpn control cells must contain exactly one signed usage voucher".to_owned(),
+        )
+    })
+}
+fn validate_client_originated_vpn_class(
+    class: VpnCellClassV1,
+) -> Result<(), VpnBackendBridgeError> {
+    match class {
+        VpnCellClassV1::Data | VpnCellClassV1::Control => Ok(()),
+        VpnCellClassV1::Cover => Err(VpnBackendBridgeError::UsageVoucher(
+            "client-originated vpn cover cells are forbidden".to_owned(),
+        )),
+        VpnCellClassV1::KeepAlive => Err(VpnBackendBridgeError::UsageVoucher(
+            "client-originated vpn keepalive cells are forbidden; prepaid vouchers provide liveness"
+                .to_owned(),
+        )),
+    }
+}
+async fn accept_initial_usage_voucher<R: AsyncRead + Unpin>(
+    adapter: &VpnAdapter,
+    vpn_reader: &mut R,
+    expected_circuit_id: [u8; 16],
+    expected_flow_label: VpnFlowLabelV1,
+) -> Result<VpnUsageVoucherEnvelopeV1, VpnBackendBridgeError> {
+    let mut frame = VpnPaddedCellV1::zeroed();
+    let cell = adapter
+        .read_bound_ingress_into(
+            vpn_reader,
+            &mut frame,
+            expected_circuit_id,
+            expected_flow_label,
+        )
+        .await?;
+    if cell.header.class != VpnCellClassV1::Control {
+        return Err(VpnBackendBridgeError::UsageVoucher(
+            "the first VPN tunnel cell must be a prepaid usage voucher".to_owned(),
+        ));
+    }
+    let envelope = decode_required_usage_voucher_control(cell.payload)?;
+    Ok(envelope)
+}
+#[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
 struct VpnBackendBootstrap {
     session_id_hex: String,
     server_tunnel_addresses: Vec<String>,
+    client_ipv4_address: [u8; 4],
+    client_ipv6_address: [u8; 16],
     session_routes: Vec<String>,
     mtu_bytes: u16,
 }
+#[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
+struct VpnBackendBootstrapEnvelope {
+    bootstrap: VpnBackendBootstrap,
+    timestamp_ms: u64,
+    nonce: [u8; 16],
+    mac: [u8; 32],
+}
+#[derive(
+    Debug, Clone, PartialEq, Eq, norito::derive::JsonSerialize, norito::derive::JsonDeserialize,
+)]
+struct VpnSettlementSubmitRequestArtifact {
+    relay_receipt_hex: String,
+    client_voucher_hex: String,
+    lease_id_hex: String,
+}
+#[derive(
+    Debug, Clone, PartialEq, Eq, norito::derive::JsonSerialize, norito::derive::JsonDeserialize,
+)]
+struct VpnSettlementSpoolRecord {
+    version: u8,
+    generated_at_ms: u64,
+    session_id_hex: String,
+    quote_id_hex: String,
+    payment_tx_hash_hex: String,
+    earned_fee: Quantity,
+    torii_receipt_path: String,
+    submit_receipt_request: VpnSettlementSubmitRequestArtifact,
+}
+#[derive(Debug, Clone, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
+struct VpnSettlementWalRecord {
+    version: u8,
+    phase: String,
+    helper_ticket_replay_id_hex: String,
+    valid_after_ms: u64,
+    expires_at_ms: u64,
+    tariff: VpnTariffV1,
+    reserved_settlement: VpnSettlementSpoolRecord,
+}
+#[derive(Debug, Clone, Copy)]
+enum VpnSettlementWalPhase {
+    PreService,
+    Finalizing,
+}
+impl VpnSettlementWalPhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreService => "pre_service",
+            Self::Finalizing => "finalizing",
+        }
+    }
+}
+#[derive(Debug)]
+struct VpnSettlementStore {
+    spool_dir: PathBuf,
+    _owner_lock: fs::File,
+    operation: StdMutex<VpnSettlementOperationState>,
+    poisoned: AtomicBool,
+}
+#[derive(Debug, Default)]
+struct VpnSettlementOperationState {
+    stable_entries: usize,
+    reserved_new_entries: usize,
+}
+impl VpnSettlementOperationState {
+    fn reconcile(&mut self, stable_entries: usize) -> Result<(), String> {
+        if self.reserved_new_entries != 0 {
+            return Err(
+                "vpn settlement entry budget changed while a reservation was live".to_owned(),
+            );
+        }
+        if stable_entries > VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 {
+            return Err(format!(
+                "vpn settlement spool exceeds the first-release limit of {VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1} stable entries"
+            ));
+        }
+        self.stable_entries = stable_entries;
+        Ok(())
+    }
 
+    fn reserve_new_entry(&mut self) -> Result<VpnSettlementEntryReservation<'_>, String> {
+        let occupied = self
+            .stable_entries
+            .checked_add(self.reserved_new_entries)
+            .ok_or_else(|| "vpn settlement entry budget overflowed usize".to_owned())?;
+        if occupied >= VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 {
+            return Err(format!(
+                "vpn settlement spool reached the first-release limit of {VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1} stable entries; drain submitted final artifacts before accepting more sessions"
+            ));
+        }
+        self.reserved_new_entries = self
+            .reserved_new_entries
+            .checked_add(1)
+            .ok_or_else(|| "vpn settlement entry reservation overflowed usize".to_owned())?;
+        Ok(VpnSettlementEntryReservation {
+            state: self,
+            committed: false,
+        })
+    }
+
+    fn release_stable_entry(&mut self) -> Result<(), String> {
+        self.stable_entries = self
+            .stable_entries
+            .checked_sub(1)
+            .ok_or_else(|| "vpn settlement stable entry accounting underflowed".to_owned())?;
+        Ok(())
+    }
+}
+struct VpnSettlementEntryReservation<'a> {
+    state: &'a mut VpnSettlementOperationState,
+    committed: bool,
+}
+impl VpnSettlementEntryReservation<'_> {
+    fn commit(mut self) {
+        self.state.reserved_new_entries -= 1;
+        self.state.stable_entries += 1;
+        self.committed = true;
+    }
+}
+impl Drop for VpnSettlementEntryReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.state.reserved_new_entries -= 1;
+        }
+    }
+}
+fn unix_time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+fn unix_time_ms_for_artifact() -> u64 {
+    unix_time_ms(SystemTime::now())
+}
+fn vpn_settlement_spool_record(
+    artifact: &VpnSettlementArtifact,
+    generated_at_ms: u64,
+) -> VpnSettlementSpoolRecord {
+    let relay_receipt_hex = hex::encode(artifact.receipt.encode());
+    let client_voucher_hex = hex::encode(artifact.voucher.encode());
+    let lease_id_hex = hex::encode(artifact.lease_id);
+    VpnSettlementSpoolRecord {
+        version: 1,
+        generated_at_ms,
+        session_id_hex: hex::encode(artifact.receipt.receipt.session_id),
+        quote_id_hex: hex::encode(artifact.receipt.receipt.quote_id),
+        payment_tx_hash_hex: hex::encode(artifact.receipt.receipt.payment_tx_hash),
+        earned_fee: artifact.earned_fee.clone(),
+        torii_receipt_path: "/v1/vpn/receipts".to_owned(),
+        submit_receipt_request: VpnSettlementSubmitRequestArtifact {
+            relay_receipt_hex,
+            client_voucher_hex,
+            lease_id_hex,
+        },
+    }
+}
+fn vpn_settlement_wal_record(
+    session: &VpnSessionHandle,
+    artifact: &VpnSettlementArtifact,
+    phase: VpnSettlementWalPhase,
+) -> Result<VpnSettlementWalRecord, String> {
+    let tariff = session
+        .tariff()
+        .cloned()
+        .ok_or_else(|| "vpn settlement WAL is missing the signed session tariff".to_owned())?;
+    Ok(VpnSettlementWalRecord {
+        version: 1,
+        phase: phase.as_str().to_owned(),
+        helper_ticket_replay_id_hex: hex::encode(vpn_helper_ticket_replay_id_from_parts(
+            &artifact.receipt.receipt.relay_id,
+            &artifact.receipt.receipt.session_id,
+        )),
+        valid_after_ms: session.valid_after_ms(),
+        expires_at_ms: session.expires_at_ms(),
+        tariff,
+        reserved_settlement: vpn_settlement_spool_record(artifact, unix_time_ms_for_artifact()),
+    })
+}
+#[cfg(unix)]
+fn create_private_vpn_spool_file(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(config::O_NOFOLLOW_FLAG)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != config::effective_uid()?
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o777 != 0o600
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN settlement artifact must be an owner-owned, single-link regular file with mode 0600",
+        ));
+    }
+    Ok(file)
+}
+#[cfg(not(unix))]
+fn create_private_vpn_spool_file(_path: &Path) -> io::Result<fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "secure VPN settlement spooling requires Unix filesystem custody guarantees",
+    ))
+}
+#[cfg(unix)]
+fn open_private_vpn_spool_lock(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(config::O_NOFOLLOW_FLAG)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != config::effective_uid()?
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o777 != 0o600
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN settlement owner lock must be an owner-owned, single-link regular file with mode 0600",
+        ));
+    }
+    file.try_lock().map_err(|error| {
+        io::Error::other(format!(
+            "failed to acquire exclusive VPN settlement spool ownership: {error}"
+        ))
+    })?;
+    let metadata = file.metadata()?;
+    let path_metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.uid() != config::effective_uid()?
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || path_metadata.dev() != metadata.dev()
+        || path_metadata.ino() != metadata.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN settlement owner lock changed identity during acquisition",
+        ));
+    }
+    Ok(file)
+}
+#[cfg(not(unix))]
+fn open_private_vpn_spool_lock(_path: &Path) -> io::Result<fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "secure VPN settlement spool ownership requires Unix file locks",
+    ))
+}
+fn sync_vpn_spool_directory(spool_dir: &Path) -> Result<(), String> {
+    fs::File::open(spool_dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            format!(
+                "failed to sync vpn settlement spool directory `{}`: {error}",
+                spool_dir.display()
+            )
+        })
+}
+fn vpn_settlement_spool_entry_count(spool_dir: &Path) -> Result<usize, String> {
+    vpn_settlement_spool_entry_count_with_limit(spool_dir, VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1)
+}
+fn vpn_settlement_spool_entry_count_with_limit(
+    spool_dir: &Path,
+    maximum: usize,
+) -> Result<usize, String> {
+    let entries = fs::read_dir(spool_dir).map_err(|error| {
+        format!(
+            "failed to enumerate vpn settlement spool `{}`: {error}",
+            spool_dir.display()
+        )
+    })?;
+    let mut count = 0usize;
+    for entry in entries {
+        entry.map_err(|error| format!("failed to inspect vpn settlement spool entry: {error}"))?;
+        count = count.checked_add(1).ok_or_else(|| {
+            "vpn settlement spool directory entry count overflowed usize".to_owned()
+        })?;
+        if count > maximum {
+            return Err(format!(
+                "vpn settlement spool contains more than the configured limit of {maximum} entries; drain submitted final artifacts before restarting"
+            ));
+        }
+    }
+    Ok(count)
+}
+fn private_vpn_spool_file_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                if !metadata.is_file()
+                    || metadata.uid()
+                        != config::effective_uid().map_err(|error| error.to_string())?
+                    || metadata.nlink() != 1
+                    || metadata.permissions().mode() & 0o777 != 0o600
+                {
+                    return Err(format!(
+                        "vpn settlement path `{}` is not an owner-owned, single-link regular file with mode 0600",
+                        path.display()
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = metadata;
+                return Err(
+                    "secure VPN settlement file validation requires Unix custody guarantees"
+                        .to_owned(),
+                );
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "failed to inspect vpn settlement path `{}`: {error}",
+            path.display()
+        )),
+    }
+}
+fn vpn_settlement_json_bytes<T: norito::json::JsonSerialize>(value: &T) -> Result<Vec<u8>, String> {
+    let mut bytes = norito::json::to_vec_pretty(value)
+        .map_err(|error| format!("failed to encode vpn settlement JSON: {error}"))?;
+    bytes.push(b'\n');
+    if bytes.len() > VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1 {
+        return Err(format!(
+            "vpn settlement record is {} bytes; first-release limit is {VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1} bytes",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+fn write_private_vpn_spool_file_atomically(
+    spool_dir: &Path,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let sequence = VPN_SETTLEMENT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let timestamp = unix_time_ms_for_artifact();
+    let temp_path = spool_dir.join(format!(
+        "{VPN_SETTLEMENT_TEMP_PREFIX_V1}{timestamp}-{sequence}.tmp"
+    ));
+    let write_result = (|| {
+        let mut file = create_private_vpn_spool_file(&temp_path).map_err(|error| {
+            format!(
+                "failed to create vpn settlement temporary file `{}`: {error}",
+                temp_path.display()
+            )
+        })?;
+        file.write_all(bytes).map_err(|error| {
+            format!(
+                "failed to write vpn settlement temporary file `{}`: {error}",
+                temp_path.display()
+            )
+        })?;
+        file.sync_all().map_err(|error| {
+            format!(
+                "failed to sync vpn settlement temporary file `{}`: {error}",
+                temp_path.display()
+            )
+        })?;
+        drop(file);
+        fs::rename(&temp_path, destination).map_err(|error| {
+            format!(
+                "failed to atomically install vpn settlement file `{}`: {error}",
+                destination.display()
+            )
+        })?;
+        sync_vpn_spool_directory(spool_dir)
+    })();
+    if let Err(error) = write_result {
+        if private_vpn_spool_file_exists(&temp_path).unwrap_or(false) {
+            let _ = fs::remove_file(&temp_path);
+            let _ = sync_vpn_spool_directory(spool_dir);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+fn vpn_settlement_wal_path(spool_dir: &Path, record: &VpnSettlementSpoolRecord) -> PathBuf {
+    spool_dir.join(format!(
+        "{VPN_SETTLEMENT_WAL_PREFIX_V1}{}-{}-{}{VPN_SETTLEMENT_WAL_SUFFIX_V1}",
+        record.session_id_hex, record.quote_id_hex, record.submit_receipt_request.lease_id_hex,
+    ))
+}
+fn vpn_settlement_final_path(
+    spool_dir: &Path,
+    record: &VpnSettlementSpoolRecord,
+    voucher_sequence: u64,
+) -> PathBuf {
+    spool_dir.join(format!(
+        "vpn-settlement-{}-{}-{}-seq{voucher_sequence}.json",
+        record.session_id_hex, record.quote_id_hex, record.submit_receipt_request.lease_id_hex,
+    ))
+}
+fn decode_vpn_spool_payload(
+    record: &VpnSettlementSpoolRecord,
+) -> Result<(VpnSignedSessionReceiptV1, VpnUsageVoucherV1, [u8; 32]), String> {
+    let receipt_bytes = hex::decode(&record.submit_receipt_request.relay_receipt_hex)
+        .map_err(|error| format!("vpn settlement receipt hex is invalid: {error}"))?;
+    let voucher_bytes = hex::decode(&record.submit_receipt_request.client_voucher_hex)
+        .map_err(|error| format!("vpn settlement voucher hex is invalid: {error}"))?;
+    let lease_bytes = hex::decode(&record.submit_receipt_request.lease_id_hex)
+        .map_err(|error| format!("vpn settlement lease id hex is invalid: {error}"))?;
+    let mut receipt_input = receipt_bytes.as_slice();
+    let receipt = VpnSignedSessionReceiptV1::decode(&mut receipt_input)
+        .map_err(|error| format!("vpn settlement receipt decode failed: {error}"))?;
+    if !receipt_input.is_empty() {
+        return Err("vpn settlement receipt has trailing bytes".to_owned());
+    }
+    let mut voucher_input = voucher_bytes.as_slice();
+    let voucher = VpnUsageVoucherV1::decode(&mut voucher_input)
+        .map_err(|error| format!("vpn settlement voucher decode failed: {error}"))?;
+    if !voucher_input.is_empty() {
+        return Err("vpn settlement voucher has trailing bytes".to_owned());
+    }
+    let lease_id: [u8; 32] = lease_bytes
+        .try_into()
+        .map_err(|_| "vpn settlement lease id must be exactly 32 bytes".to_owned())?;
+    Ok((receipt, voucher, lease_id))
+}
+fn validate_vpn_settlement_wal(
+    wal: &VpnSettlementWalRecord,
+) -> Result<(VpnSignedSessionReceiptV1, VpnUsageVoucherV1), String> {
+    if wal.version != 1 {
+        return Err("vpn settlement WAL version must be exactly 1".to_owned());
+    }
+    if !matches!(wal.phase.as_str(), "pre_service" | "finalizing") {
+        return Err("vpn settlement WAL phase is not recognized".to_owned());
+    }
+    if wal.valid_after_ms >= wal.expires_at_ms {
+        return Err("vpn settlement WAL has an empty signed time window".to_owned());
+    }
+    let record = &wal.reserved_settlement;
+    if record.version != 1 || record.torii_receipt_path != "/v1/vpn/receipts" {
+        return Err("vpn settlement WAL carries an invalid submit target".to_owned());
+    }
+    let (signed_receipt, voucher, lease_id) = decode_vpn_spool_payload(record)?;
+    if record.submit_receipt_request.lease_id_hex != hex::encode(lease_id) {
+        return Err("vpn settlement WAL lease id is not canonical".to_owned());
+    }
+    voucher
+        .verify()
+        .map_err(|error| format!("vpn settlement WAL voucher signature is invalid: {error}"))?;
+    signed_receipt.verify().map_err(|error| {
+        format!("vpn settlement WAL relay receipt signature is invalid: {error}")
+    })?;
+    let receipt = &signed_receipt.receipt;
+    let active_ms = receipt
+        .ended_at_ms
+        .checked_sub(receipt.started_at_ms)
+        .ok_or_else(|| "vpn settlement WAL receipt interval is inverted".to_owned())?;
+    if receipt.started_at_ms < wal.valid_after_ms || receipt.ended_at_ms > wal.expires_at_ms {
+        return Err("vpn settlement WAL receipt falls outside the signed ticket window".to_owned());
+    }
+    if voucher.body.issued_at_ms < wal.valid_after_ms
+        || voucher.body.issued_at_ms >= wal.expires_at_ms
+        || voucher.body.issued_at_ms > receipt.ended_at_ms
+    {
+        return Err("vpn settlement WAL voucher timestamp is not consensus-valid".to_owned());
+    }
+    if receipt.session_id != voucher.body.session_id
+        || receipt.quote_id != voucher.body.quote_id
+        || receipt.relay_id != voucher.body.relay_id
+    {
+        return Err("vpn settlement WAL receipt/voucher identity mismatch".to_owned());
+    }
+    if record.session_id_hex != hex::encode(receipt.session_id)
+        || record.quote_id_hex != hex::encode(receipt.quote_id)
+        || record.payment_tx_hash_hex != hex::encode(receipt.payment_tx_hash)
+    {
+        return Err("vpn settlement WAL metadata does not match its receipt".to_owned());
+    }
+    if receipt.client_voucher_hash != voucher.hash()
+        || receipt.highest_voucher_sequence != voucher.body.sequence
+    {
+        return Err("vpn settlement WAL does not commit to its embedded voucher".to_owned());
+    }
+    if !voucher
+        .body
+        .authorizes(receipt.ingress_bytes, receipt.egress_bytes, active_ms)
+    {
+        return Err("vpn settlement WAL usage exceeds the signed prepaid ceilings".to_owned());
+    }
+    let expected_uptime = u32::try_from(active_ms.div_ceil(1_000))
+        .map_err(|_| "vpn settlement WAL active time exceeds receipt range".to_owned())?;
+    if receipt.uptime_secs != expected_uptime || receipt.cover_bytes != 0 {
+        return Err("vpn settlement WAL receipt accounting is not canonical".to_owned());
+    }
+    if receipt.meter_hash != vpn_tariff_meter_hash_v1(&wal.tariff) {
+        return Err("vpn settlement WAL tariff commitment mismatch".to_owned());
+    }
+    let earned_fee = wal
+        .tariff
+        .fee_for_usage(receipt.ingress_bytes, receipt.egress_bytes, active_ms)
+        .map_err(|error| format!("vpn settlement WAL tariff arithmetic failed: {error}"))?;
+    if receipt.earned_fee != earned_fee || record.earned_fee != earned_fee {
+        return Err(
+            "vpn settlement WAL earned fee does not match actual reserved usage".to_owned(),
+        );
+    }
+    match wal.phase.as_str() {
+        "pre_service"
+            if receipt.ingress_bytes != 0
+                || receipt.egress_bytes != 0
+                || active_ms != 0
+                || receipt.uptime_secs != 0
+                || !receipt.earned_fee.is_zero()
+                || receipt.started_at_ms != voucher.body.issued_at_ms =>
+        {
+            return Err(
+                "pre-service VPN settlement WAL must reserve exactly zero usage and fee".to_owned(),
+            );
+        }
+        _ => {}
+    }
+    let replay_id = vpn_helper_ticket_replay_id_from_parts(&receipt.relay_id, &receipt.session_id);
+    if wal.helper_ticket_replay_id_hex != hex::encode(replay_id) {
+        return Err("vpn settlement WAL replay identifier mismatch".to_owned());
+    }
+    Ok((signed_receipt, voucher))
+}
+impl VpnSettlementStore {
+    fn open(spool_dir: &Path, replay_ledger: &VpnHelperTicketReplayState) -> Result<Self, String> {
+        let spool_dir = config::trusted_private_directory_path(
+            spool_dir,
+            "VPN settlement receipt spool directory",
+        )
+        .map_err(|error| {
+            format!(
+                "vpn receipt spool directory `{}` is not secure: {error}",
+                spool_dir.display()
+            )
+        })?;
+        let owner_lock_path = spool_dir.join(VPN_SETTLEMENT_OWNER_LOCK_V1);
+        let owner_lock_exists = match fs::symlink_metadata(&owner_lock_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect vpn settlement owner lock `{}`: {error}",
+                    owner_lock_path.display()
+                ));
+            }
+        };
+        let entry_count = vpn_settlement_spool_entry_count_with_limit(
+            &spool_dir,
+            VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1,
+        )?;
+        if !owner_lock_exists && entry_count >= VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 {
+            return Err(format!(
+                "vpn settlement spool has no capacity for its owner lock; drain submitted final artifacts below {VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1} entries"
+            ));
+        }
+        let owner_lock = open_private_vpn_spool_lock(&owner_lock_path).map_err(|error| {
+            format!(
+                "failed to open vpn settlement owner lock `{}`: {error}",
+                owner_lock_path.display()
+            )
+        })?;
+        vpn_settlement_spool_entry_count_with_limit(
+            &spool_dir,
+            VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1,
+        )?;
+        owner_lock.sync_all().map_err(|error| {
+            format!(
+                "failed to sync vpn settlement owner lock `{}`: {error}",
+                owner_lock_path.display()
+            )
+        })?;
+        sync_vpn_spool_directory(&spool_dir)?;
+        let store = Self {
+            spool_dir,
+            _owner_lock: owner_lock,
+            operation: StdMutex::new(VpnSettlementOperationState::default()),
+            poisoned: AtomicBool::new(false),
+        };
+        store.recover(replay_ledger)?;
+        let stable_entries = vpn_settlement_spool_entry_count(&store.spool_dir)?;
+        store
+            .operation
+            .lock()
+            .map_err(|_| "vpn settlement operation lock poisoned during startup".to_owned())?
+            .reconcile(stable_entries)?;
+        Ok(store)
+    }
+    fn ensure_healthy(&self) -> Result<(), String> {
+        if self.poisoned.load(Ordering::Acquire) {
+            Err("vpn settlement persistence is poisoned; refusing further service".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+    fn poison<T>(&self, error: String) -> Result<T, String> {
+        self.poisoned.store(true, Ordering::Release);
+        Err(error)
+    }
+    fn operation_guard(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, VpnSettlementOperationState>, String> {
+        self.ensure_healthy()?;
+        self.operation.lock().map_err(|_| {
+            self.poisoned.store(true, Ordering::Release);
+            "vpn settlement persistence operation lock is poisoned".to_owned()
+        })
+    }
+    fn write_initial_reservation(
+        &self,
+        session: &VpnSessionHandle,
+        artifact: &VpnSettlementArtifact,
+    ) -> Result<PathBuf, String> {
+        let mut guard = self.operation_guard()?;
+        let wal = vpn_settlement_wal_record(session, artifact, VpnSettlementWalPhase::PreService)?;
+        let path = vpn_settlement_wal_path(&self.spool_dir, &wal.reserved_settlement);
+        if private_vpn_spool_file_exists(&path)? {
+            return Err(format!(
+                "vpn settlement WAL `{}` already owns this session",
+                path.display()
+            ));
+        }
+        let stable_entries = vpn_settlement_spool_entry_count(&self.spool_dir)?;
+        guard.reconcile(stable_entries)?;
+        let reservation = guard.reserve_new_entry()?;
+        let bytes = vpn_settlement_json_bytes(&wal)?;
+        if let Err(error) = write_private_vpn_spool_file_atomically(&self.spool_dir, &path, &bytes)
+        {
+            drop(reservation);
+            drop(guard);
+            return self.poison(error);
+        }
+        reservation.commit();
+        Ok(path)
+    }
+    fn finalize(
+        &self,
+        session: &VpnSessionHandle,
+        artifact: &VpnSettlementArtifact,
+    ) -> Result<PathBuf, String> {
+        let mut guard = self.operation_guard()?;
+        let stable_entries = vpn_settlement_spool_entry_count(&self.spool_dir)?;
+        guard.reconcile(stable_entries)?;
+        let wal = vpn_settlement_wal_record(session, artifact, VpnSettlementWalPhase::Finalizing)?;
+        let wal_path = vpn_settlement_wal_path(&self.spool_dir, &wal.reserved_settlement);
+        match private_vpn_spool_file_exists(&wal_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                return self.poison(format!(
+                    "vpn settlement WAL `{}` is missing at finalization",
+                    wal_path.display()
+                ));
+            }
+            Err(error) => return self.poison(error),
+        }
+        let wal_bytes = vpn_settlement_json_bytes(&wal)?;
+        if let Err(error) =
+            write_private_vpn_spool_file_atomically(&self.spool_dir, &wal_path, &wal_bytes)
+        {
+            return self.poison(error);
+        }
+        let final_path = vpn_settlement_final_path(
+            &self.spool_dir,
+            &wal.reserved_settlement,
+            artifact.voucher.body.sequence,
+        );
+        let final_existed = match private_vpn_spool_file_exists(&final_path) {
+            Ok(exists) => exists,
+            Err(error) => return self.poison(error),
+        };
+        if !final_existed {
+            let final_bytes = vpn_settlement_json_bytes(&wal.reserved_settlement)?;
+            if let Err(error) =
+                write_private_vpn_spool_file_atomically(&self.spool_dir, &final_path, &final_bytes)
+            {
+                return self.poison(error);
+            }
+        } else {
+            let existing = read_bounded_private_regular_file(
+                &final_path,
+                VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
+                "VPN settlement final artifact",
+            )
+            .map_err(|error| error.to_string())?;
+            let existing: VpnSettlementSpoolRecord =
+                norito::json::from_slice(&existing).map_err(|error| {
+                    format!("existing vpn settlement final artifact is invalid: {error}")
+                })?;
+            if existing != wal.reserved_settlement {
+                return self.poison(format!(
+                    "vpn settlement final artifact `{}` conflicts with the WAL",
+                    final_path.display()
+                ));
+            }
+        }
+        if let Err(error) = fs::remove_file(&wal_path) {
+            return self.poison(format!(
+                "failed to remove finalized vpn settlement WAL `{}`: {error}",
+                wal_path.display()
+            ));
+        }
+        if let Err(error) = sync_vpn_spool_directory(&self.spool_dir) {
+            return self.poison(error);
+        }
+        if final_existed {
+            guard.release_stable_entry()?;
+        }
+        Ok(final_path)
+    }
+    fn recover(&self, replay_ledger: &VpnHelperTicketReplayState) -> Result<(), String> {
+        vpn_settlement_spool_entry_count_with_limit(
+            &self.spool_dir,
+            VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1,
+        )?;
+        let mut wal_paths = Vec::new();
+        let mut temp_paths = Vec::new();
+        let mut scanned_entries = 0usize;
+        for entry in fs::read_dir(&self.spool_dir).map_err(|error| {
+            format!(
+                "failed to enumerate vpn settlement spool `{}`: {error}",
+                self.spool_dir.display()
+            )
+        })? {
+            let entry = entry.map_err(|error| {
+                format!("failed to inspect vpn settlement spool entry: {error}")
+            })?;
+            scanned_entries = scanned_entries
+                .checked_add(1)
+                .ok_or_else(|| "vpn settlement recovery entry count overflowed usize".to_owned())?;
+            if scanned_entries > VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1 {
+                return Err(format!(
+                    "vpn settlement spool exceeds the first-release recovery corridor of {VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1} entries"
+                ));
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(VPN_SETTLEMENT_WAL_PREFIX_V1)
+                && name.ends_with(VPN_SETTLEMENT_WAL_SUFFIX_V1)
+            {
+                wal_paths.try_reserve(1).map_err(|_| {
+                    "failed to reserve bounded VPN settlement WAL recovery paths".to_owned()
+                })?;
+                wal_paths.push(entry.path());
+            } else if name.starts_with(VPN_SETTLEMENT_TEMP_PREFIX_V1) && name.ends_with(".tmp") {
+                temp_paths.try_reserve(1).map_err(|_| {
+                    "failed to reserve bounded VPN settlement temporary recovery paths".to_owned()
+                })?;
+                temp_paths.push(entry.path());
+            }
+        }
+        wal_paths.sort();
+        temp_paths.sort();
+        for path in temp_paths {
+            private_vpn_spool_file_exists(&path)?;
+            fs::remove_file(&path).map_err(|error| {
+                format!(
+                    "failed to remove interrupted vpn settlement temporary file `{}`: {error}",
+                    path.display()
+                )
+            })?;
+            sync_vpn_spool_directory(&self.spool_dir)?;
+        }
+        for wal_path in wal_paths {
+            let bytes = read_bounded_private_regular_file(
+                &wal_path,
+                VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
+                "VPN settlement recovery WAL",
+            )
+            .map_err(|error| {
+                format!(
+                    "failed to read vpn settlement recovery WAL `{}`: {error}",
+                    wal_path.display()
+                )
+            })?;
+            let wal: VpnSettlementWalRecord =
+                norito::json::from_slice(&bytes).map_err(|error| {
+                    format!(
+                        "failed to decode vpn settlement recovery WAL `{}`: {error}",
+                        wal_path.display()
+                    )
+                })?;
+            let (signed_receipt, voucher) = validate_vpn_settlement_wal(&wal)?;
+            let receipt = &signed_receipt.receipt;
+            let expected_wal = vpn_settlement_wal_path(&self.spool_dir, &wal.reserved_settlement);
+            if wal_path != expected_wal {
+                return Err(format!(
+                    "vpn settlement WAL filename `{}` does not match its authenticated session metadata",
+                    wal_path.display()
+                ));
+            }
+            recover_vpn_helper_ticket_replay(
+                replay_ledger,
+                vpn_helper_ticket_replay_id_from_parts(&receipt.relay_id, &receipt.session_id),
+                wal.expires_at_ms,
+                unix_time_ms(SystemTime::now()),
+            )?;
+            let final_path = vpn_settlement_final_path(
+                &self.spool_dir,
+                &wal.reserved_settlement,
+                voucher.body.sequence,
+            );
+            match private_vpn_spool_file_exists(&final_path) {
+                Ok(false) => {
+                    let final_bytes = vpn_settlement_json_bytes(&wal.reserved_settlement)?;
+                    write_private_vpn_spool_file_atomically(
+                        &self.spool_dir,
+                        &final_path,
+                        &final_bytes,
+                    )?;
+                }
+                Ok(true) => {
+                    let existing = read_bounded_private_regular_file(
+                        &final_path,
+                        VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
+                        "VPN settlement recovered final artifact",
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let existing: VpnSettlementSpoolRecord = norito::json::from_slice(&existing)
+                        .map_err(|error| {
+                            format!(
+                                "existing recovered vpn settlement artifact is invalid: {error}"
+                            )
+                        })?;
+                    if existing != wal.reserved_settlement {
+                        return Err(format!(
+                            "vpn settlement recovery target `{}` conflicts with its WAL",
+                            final_path.display()
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            fs::remove_file(&wal_path).map_err(|error| {
+                format!(
+                    "failed to remove recovered vpn settlement WAL `{}`: {error}",
+                    wal_path.display()
+                )
+            })?;
+            sync_vpn_spool_directory(&self.spool_dir)?;
+        }
+        Ok(())
+    }
+}
 impl<'a> HandshakeByteGuard<'a> {
     fn new(metrics: &'a Metrics) -> Self {
         Self {
@@ -677,13 +2493,11 @@ impl<'a> HandshakeByteGuard<'a> {
             consumed: false,
         }
     }
-
     fn add(&mut self, delta: usize) {
         if !self.consumed {
             self.bytes = self.bytes.saturating_add(delta as u64);
         }
     }
-
     fn finish(mut self) -> u64 {
         if !self.consumed && self.bytes > 0 {
             self.metrics.record_handshake_bytes(self.bytes);
@@ -692,7 +2506,6 @@ impl<'a> HandshakeByteGuard<'a> {
         self.bytes
     }
 }
-
 impl<'a> Drop for HandshakeByteGuard<'a> {
     fn drop(&mut self) {
         if !self.consumed && self.bytes > 0 {
@@ -701,45 +2514,60 @@ impl<'a> Drop for HandshakeByteGuard<'a> {
         }
     }
 }
-
-fn derive_vpn_session_id(remote: SocketAddr, transcript_hash: [u8; 32]) -> [u8; 16] {
-    let mut hasher = Hasher::new();
-    hasher.update(b"soranet-vpn-session-id");
-    match remote.ip() {
-        IpAddr::V4(v4) => hasher.update(&v4.octets()),
-        IpAddr::V6(v6) => hasher.update(&v6.octets()),
-    };
-    hasher.update(&remote.port().to_be_bytes());
-    hasher.update(&transcript_hash);
-    let digest = hasher.finalize();
-    let mut session_id = [0u8; 16];
-    session_id.copy_from_slice(&digest.as_bytes()[..16]);
-    session_id
-}
-
 fn vpn_flow_label_from_session_id(session_id: [u8; 16]) -> VpnFlowLabelV1 {
     let value = (u32::from(session_id[0]) << 16)
         | (u32::from(session_id[1]) << 8)
         | u32::from(session_id[2]);
     VpnFlowLabelV1::from_u32(value).expect("three-byte flow label should always fit")
 }
-
-fn build_vpn_backend_bootstrap(session_id: [u8; 16]) -> VpnBackendBootstrap {
-    let address_plan = derive_vpn_session_address_plan_v1(session_id);
+fn build_vpn_backend_bootstrap(helper_ticket: &VpnHelperTicketV1) -> VpnBackendBootstrap {
+    let address_plan = derive_vpn_session_address_plan_v1(helper_ticket.session_id);
     VpnBackendBootstrap {
-        session_id_hex: hex::encode(session_id),
+        session_id_hex: hex::encode(helper_ticket.session_id),
         server_tunnel_addresses: address_plan.server_tunnel_addresses,
+        client_ipv4_address: helper_ticket.client_ipv4_address,
+        client_ipv6_address: helper_ticket.client_ipv6_address,
         session_routes: address_plan.session_routes,
         mtu_bytes: VPN_DEFAULT_TUNNEL_MTU_BYTES,
     }
 }
-
+fn vpn_backend_bootstrap_mac(
+    secret: &[u8; 32],
+    bootstrap: &VpnBackendBootstrap,
+    timestamp_ms: u64,
+    nonce: &[u8; 16],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(secret);
+    hasher.update(b"soranet-vpn-backend-bootstrap-v1");
+    hasher.update(&bootstrap.encode());
+    hasher.update(&timestamp_ms.to_be_bytes());
+    hasher.update(nonce);
+    let mut digest = hasher.finalize();
+    let mac = *digest.as_bytes();
+    zeroize::Zeroize::zeroize(&mut digest);
+    zeroize::Zeroize::zeroize(&mut hasher);
+    mac
+}
+fn vpn_backend_bootstrap_envelope(
+    bootstrap: &VpnBackendBootstrap,
+    secret: &[u8; 32],
+) -> VpnBackendBootstrapEnvelope {
+    let timestamp_ms = unix_time_ms_for_artifact();
+    let nonce = rand::random::<[u8; 16]>();
+    let mac = vpn_backend_bootstrap_mac(secret, bootstrap, timestamp_ms, &nonce);
+    VpnBackendBootstrapEnvelope {
+        bootstrap: bootstrap.clone(),
+        timestamp_ms,
+        nonce,
+        mac,
+    }
+}
 async fn write_vpn_backend_bootstrap<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bootstrap: &VpnBackendBootstrap,
+    secret: &[u8; 32],
 ) -> Result<(), VpnBackendBridgeError> {
-    let payload = serde_json::to_vec(bootstrap)
-        .map_err(|error| VpnBackendBridgeError::BackendControl(error.to_string()))?;
+    let payload = vpn_backend_bootstrap_envelope(bootstrap, secret).encode();
     let len = u16::try_from(payload.len()).map_err(|_| {
         VpnBackendBridgeError::BackendControl(format!(
             "vpn backend bootstrap payload {} exceeds u16 length prefix",
@@ -751,7 +2579,100 @@ async fn write_vpn_backend_bootstrap<W: AsyncWrite + Unpin>(
     writer.write_all(&payload).await?;
     Ok(())
 }
-
+#[cfg(unix)]
+fn inspect_vpn_backend_socket(
+    path: &Path,
+    expected_uid: u32,
+    expected_gid: u32,
+) -> io::Result<VpnBackendSocketIdentity> {
+    let canonical = config::trusted_vpn_backend_socket_path(path, expected_uid)?;
+    if canonical != path {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "VPN backend Unix socket path {} is not the startup-pinned canonical path {}",
+                path.display(),
+                canonical.display()
+            ),
+        ));
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "VPN backend endpoint {} must be a direct Unix socket",
+                path.display()
+            ),
+        ));
+    }
+    if metadata.uid() != expected_uid || metadata.gid() != expected_gid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "VPN backend Unix socket owner {}/{} does not match pinned backend {expected_uid}/{expected_gid}",
+                metadata.uid(),
+                metadata.gid()
+            ),
+        ));
+    }
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN backend Unix socket must have exactly one hard link",
+        ));
+    }
+    if metadata.permissions().mode() & 0o007 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN backend Unix socket must have no permissions for other users",
+        ));
+    }
+    Ok(VpnBackendSocketIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+#[cfg(unix)]
+fn verify_vpn_backend_peer_credentials(
+    backend: &UnixStream,
+    expected_uid: u32,
+    expected_gid: u32,
+) -> io::Result<()> {
+    let credentials = backend.peer_cred()?;
+    if credentials.uid() != expected_uid || credentials.gid() != expected_gid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "VPN backend peer credentials {}/{} do not match pinned backend {expected_uid}/{expected_gid}",
+                credentials.uid(),
+                credentials.gid()
+            ),
+        ));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+async fn connect_authenticated_vpn_backend(
+    path: &Path,
+    expected_uid: u32,
+    expected_gid: u32,
+) -> io::Result<UnixStream> {
+    let expected_socket = inspect_vpn_backend_socket(path, expected_uid, expected_gid)?;
+    let backend = UnixStream::connect(path).await?;
+    // Authenticate the connected process before inspecting protocol data or
+    // sending the keyed bootstrap. Filesystem checks alone do not authenticate
+    // the process that accepted this particular connection.
+    verify_vpn_backend_peer_credentials(&backend, expected_uid, expected_gid)?;
+    let connected_socket = inspect_vpn_backend_socket(path, expected_uid, expected_gid)?;
+    if connected_socket != expected_socket {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN backend Unix socket inode changed while connecting",
+        ));
+    }
+    Ok(backend)
+}
 async fn read_vpn_backend_status<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<(), VpnBackendBridgeError> {
@@ -775,7 +2696,6 @@ async fn read_vpn_backend_status<R: AsyncRead + Unpin>(
         ))
     }
 }
-
 fn record_route_open_ingress_metrics(
     vpn_adapter: Option<&VpnAdapter>,
     vpn_session: Option<&VpnSessionHandle>,
@@ -793,22 +2713,12 @@ fn record_route_open_ingress_metrics(
             .record_vpn_control_ingress(bytes);
     }
 }
-
-fn record_route_open_egress_metrics(
-    vpn_adapter: Option<&VpnAdapter>,
-    vpn_session: Option<&VpnSessionHandle>,
-) {
-    let bytes = RouteOpenFrame::length() as u64;
-    if let Some(adapter) = vpn_adapter {
-        adapter.session().metrics().record_vpn_control_egress(bytes);
-    } else if let Some(session) = vpn_session {
-        session.session().metrics().record_vpn_control_egress(bytes);
-    }
-}
-
 /// Fully configured relay runtime ready to serve traffic.
 pub struct RelayRuntime {
     config: RelayConfig,
+    server_config: quinn::ServerConfig,
+    transport_trust: Option<Arc<RelayTransportTrust>>,
+    admin_authorization: Option<Arc<AdminAuthorization>>,
     metrics: Arc<Metrics>,
     privacy: Arc<PrivacyAggregator>,
     privacy_events: Arc<PrivacyEventBuffer>,
@@ -819,8 +2729,9 @@ pub struct RelayRuntime {
     handshake_suites: Arc<Vec<HandshakeSuite>>,
     grease: Arc<Vec<GreaseEntry>>,
     descriptor_commit: Arc<Vec<u8>>,
-    certificate_bundle: Option<Arc<RelayCertificateBundleV2>>,
+    certificate_bundle: Arc<RelayCertificateBundleV2>,
     identity_key: Arc<KeyPair>,
+    relay_authentication_signer: Arc<RelayAuthenticationSignerV1>,
     dos: Arc<DoSControls>,
     congestion: Option<CongestionController>,
     compliance: Option<Arc<ComplianceLogger>>,
@@ -831,8 +2742,10 @@ pub struct RelayRuntime {
     incentives: Option<Arc<IncentiveLogger>>,
     lane_manager: Arc<ConstantRateLaneManager>,
     vpn: Option<Arc<VpnOverlay>>,
+    vpn_helper_ticket_replays: Option<Arc<VpnHelperTicketReplayState>>,
+    vpn_settlement_store: Option<Arc<VpnSettlementStore>>,
+    ticket_replays: Arc<StdMutex<TicketReplayState>>,
 }
-
 #[derive(Clone)]
 struct CircuitContext {
     metrics: Arc<Metrics>,
@@ -848,44 +2761,642 @@ struct CircuitContext {
     mode: RelayMode,
     descriptor_commit: Arc<Vec<u8>>,
     identity_key: Arc<KeyPair>,
+    relay_authentication_signer: Arc<RelayAuthenticationSignerV1>,
     dos: Arc<DoSControls>,
     congestion: Option<CongestionController>,
     compliance: Option<Arc<ComplianceLogger>>,
     performance: Arc<Mutex<RelayPerformanceAccumulator>>,
     relay_id: RelayId,
+    transport_trust: Option<Arc<RelayTransportTrust>>,
     exit_routing: Arc<ExitRoutingState>,
     incentives: Option<Arc<IncentiveLogger>>,
     lane_manager: Arc<ConstantRateLaneManager>,
     vpn: Option<Arc<VpnOverlay>>,
+    vpn_helper_ticket_replays: Option<Arc<VpnHelperTicketReplayState>>,
+    vpn_settlement_store: Option<Arc<VpnSettlementStore>>,
+    ticket_replays: Arc<StdMutex<TicketReplayState>>,
 }
+#[derive(Debug, Clone)]
+struct RelayTransportTrust {
+    quic_multiaddr: String,
+    tls_server_name: String,
+    relay_mldsa65_public_key: [u8; VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1],
+    tls_spki_sha256: [u8; 32],
+    relay_certificate_sha256: [u8; 32],
+    directory_snapshot_digest: [u8; 32],
+    valid_until_ms: u64,
+}
+fn ensure_transport_trust_current(
+    trust: Option<&RelayTransportTrust>,
+    now_ms: u64,
+) -> Result<(), HandshakeError> {
+    if trust.is_some_and(|trust| now_ms >= trust.valid_until_ms) {
+        return Err(HandshakeError::TransportTrustExpired);
+    }
+    Ok(())
+}
+#[derive(Debug)]
+struct TicketReplayState {
+    persisted: TicketRevocationStore,
+    pending: HashSet<[u8; 32]>,
+    capacity: usize,
+}
+#[derive(Debug)]
+struct VpnHelperTicketReplayState {
+    persisted: StdMutex<PersistentReplayLedger>,
+    pending: StdMutex<HashSet<[u8; 32]>>,
+}
+impl VpnHelperTicketReplayState {
+    fn new(persisted: PersistentReplayLedger) -> Self {
+        Self {
+            persisted: StdMutex::new(persisted),
+            pending: StdMutex::new(HashSet::new()),
+        }
+    }
+}
+struct VpnHelperTicketReplayReservation {
+    state: Arc<VpnHelperTicketReplayState>,
+    replay_id: [u8; 32],
+    expires_at_ms: u64,
+    pending: bool,
+}
+impl fmt::Debug for VpnHelperTicketReplayReservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VpnHelperTicketReplayReservation")
+            .field("replay_id", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+impl VpnHelperTicketReplayReservation {
+    fn reserve(
+        state: Arc<VpnHelperTicketReplayState>,
+        ticket: &VpnHelperTicketV1,
+        now_ms: u64,
+    ) -> Result<Self, HandshakeError> {
+        let replay_id = vpn_helper_ticket_replay_id(ticket);
+        let expires_at_ms = ticket.expires_at_ms;
+        {
+            let persisted = state.persisted.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => HandshakeError::ReplayStore(
+                    "VPN helper-ticket replay ledger is busy".to_owned(),
+                ),
+                std::sync::TryLockError::Poisoned(_) => HandshakeError::ReplayStore(
+                    "VPN helper-ticket replay ledger lock poisoned".to_owned(),
+                ),
+            })?;
+            match persisted.preflight(&replay_id, expires_at_ms, now_ms) {
+                ReplayInsertStatus::Accepted => {}
+                ReplayInsertStatus::Duplicate => {
+                    return Err(HandshakeError::HelperTicket(VpnHelperTicketError::Replayed));
+                }
+                ReplayInsertStatus::Expired => {
+                    return Err(HandshakeError::HelperTicket(
+                        VpnHelperTicketError::Expired {
+                            expires_at_ms,
+                            now_ms,
+                        },
+                    ));
+                }
+                ReplayInsertStatus::TtlExceeded => {
+                    return Err(HandshakeError::ReplayStore(
+                        "VPN helper ticket lifetime exceeds configured vpn.lease_secs".to_owned(),
+                    ));
+                }
+                ReplayInsertStatus::Capacity => {
+                    return Err(HandshakeError::ReplayStore(
+                        "VPN helper-ticket replay ledger is at capacity".to_owned(),
+                    ));
+                }
+            }
+            let mut pending = state.pending.lock().map_err(|_| {
+                HandshakeError::ReplayStore(
+                    "VPN helper-ticket pending-set lock poisoned".to_owned(),
+                )
+            })?;
+            if pending.contains(&replay_id) {
+                return Err(HandshakeError::HelperTicket(VpnHelperTicketError::Replayed));
+            }
+            if persisted
+                .active_len_at(now_ms)
+                .saturating_add(pending.len())
+                >= persisted.capacity()
+            {
+                return Err(HandshakeError::ReplayStore(
+                    "VPN helper-ticket replay ledger is at capacity".to_owned(),
+                ));
+            }
+            pending.try_reserve(1).map_err(|_| {
+                HandshakeError::ReplayStore(
+                    "VPN helper-ticket pending-set allocation failed".to_owned(),
+                )
+            })?;
+            pending.insert(replay_id);
+        }
+        Ok(Self {
+            state,
+            replay_id,
+            expires_at_ms,
+            pending: true,
+        })
+    }
 
+    fn commit(&mut self, now_ms: u64) -> Result<(), HandshakeError> {
+        if !self.pending {
+            return Err(HandshakeError::ReplayStore(
+                "VPN helper-ticket reservation was already committed".to_owned(),
+            ));
+        }
+        let mut persisted = self.state.persisted.lock().map_err(|_| {
+            HandshakeError::ReplayStore("VPN helper-ticket replay ledger lock poisoned".to_owned())
+        })?;
+        let reserved = self
+            .state
+            .pending
+            .lock()
+            .map_err(|_| {
+                HandshakeError::ReplayStore(
+                    "VPN helper-ticket pending-set lock poisoned".to_owned(),
+                )
+            })?
+            .contains(&self.replay_id);
+        if !reserved {
+            return Err(HandshakeError::ReplayStore(
+                "VPN helper-ticket replay reservation disappeared before commit".to_owned(),
+            ));
+        }
+        let status = persisted
+            .insert(self.replay_id, self.expires_at_ms, now_ms)
+            .map_err(|error| {
+                HandshakeError::ReplayStore(format!(
+                    "VPN helper-ticket replay ledger persistence failed: {error}"
+                ))
+            })?;
+        match status {
+            ReplayInsertStatus::Accepted => {
+                self.state
+                    .pending
+                    .lock()
+                    .map_err(|_| {
+                        HandshakeError::ReplayStore(
+                            "VPN helper-ticket pending-set lock poisoned".to_owned(),
+                        )
+                    })?
+                    .remove(&self.replay_id);
+                self.pending = false;
+                Ok(())
+            }
+            ReplayInsertStatus::Duplicate => {
+                Err(HandshakeError::HelperTicket(VpnHelperTicketError::Replayed))
+            }
+            ReplayInsertStatus::Expired => Err(HandshakeError::HelperTicket(
+                VpnHelperTicketError::Expired {
+                    expires_at_ms: self.expires_at_ms,
+                    now_ms,
+                },
+            )),
+            ReplayInsertStatus::TtlExceeded => Err(HandshakeError::ReplayStore(
+                "VPN helper ticket lifetime exceeds configured vpn.lease_secs".to_owned(),
+            )),
+            ReplayInsertStatus::Capacity => Err(HandshakeError::ReplayStore(
+                "VPN helper-ticket replay ledger is at capacity".to_owned(),
+            )),
+        }
+    }
+}
+impl Drop for VpnHelperTicketReplayReservation {
+    fn drop(&mut self) {
+        if self.pending {
+            if let Ok(mut pending) = self.state.pending.lock() {
+                pending.remove(&self.replay_id);
+            }
+            self.pending = false;
+        }
+        zeroize::Zeroize::zeroize(&mut self.replay_id);
+    }
+}
+fn absolute_replay_state_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+impl TicketReplayState {
+    fn load(config: &config::PowConfig, now: SystemTime) -> Result<Self, ConfigError> {
+        let capacity = usize::try_from(config.revocation_store_capacity).map_err(|_| {
+            ConfigError::TicketReplayStore(format!(
+                "pow.revocation_store_capacity {} exceeds this platform's usize",
+                config.revocation_store_capacity
+            ))
+        })?;
+        let limits = TicketRevocationStoreLimits::new(
+            capacity,
+            Duration::from_secs(config.revocation_store_ttl_secs),
+        )
+        .map_err(|error| ConfigError::TicketReplayStore(error.to_string()))?;
+        let replay_path = absolute_replay_state_path(&config.revocation_store_path)
+            .map_err(|error| ConfigError::TicketReplayStore(error.to_string()))?;
+        let persisted = TicketRevocationStore::load(replay_path, limits, now)
+            .map_err(|error| ConfigError::TicketReplayStore(error.to_string()))?;
+        Ok(Self {
+            persisted,
+            pending: HashSet::new(),
+            capacity,
+        })
+    }
+}
+fn verify_and_consume_ticket(
+    ticket: &PowTicket,
+    replay_state: &StdMutex<TicketReplayState>,
+    verify: impl FnOnce() -> Result<(), HandshakeError>,
+) -> Result<(), HandshakeError> {
+    let fingerprint = ticket.revocation_fingerprint();
+    {
+        let mut state = replay_state
+            .lock()
+            .map_err(|_| HandshakeError::ReplayStore("ticket replay lock poisoned".to_owned()))?;
+        let now = SystemTime::now();
+        let persisted_revoked = state
+            .persisted
+            .is_ticket_payload_revoked(ticket, now)
+            .map_err(|error| HandshakeError::ReplayStore(error.to_string()))?;
+        if persisted_revoked || state.pending.contains(&fingerprint) {
+            return Err(HandshakeError::Pow(pow::Error::Replay));
+        }
+        let persisted_len = state
+            .persisted
+            .len(now)
+            .map_err(|error| HandshakeError::ReplayStore(error.to_string()))?;
+        if persisted_len.saturating_add(state.pending.len()) >= state.capacity {
+            return Err(HandshakeError::ReplayStore(
+                "ticket replay store at capacity".to_owned(),
+            ));
+        }
+        state.pending.try_reserve(1).map_err(|_| {
+            HandshakeError::ReplayStore("ticket replay pending-set allocation failed".to_owned())
+        })?;
+        state.pending.insert(fingerprint);
+    }
+    if let Err(error) = verify() {
+        let mut state = replay_state
+            .lock()
+            .map_err(|_| HandshakeError::ReplayStore("ticket replay lock poisoned".to_owned()))?;
+        state.pending.remove(&fingerprint);
+        return Err(error);
+    }
+    let mut state = replay_state
+        .lock()
+        .map_err(|_| HandshakeError::ReplayStore("ticket replay lock poisoned".to_owned()))?;
+    let now = SystemTime::now();
+    let consumed = state
+        .persisted
+        .revoke_ticket_payload(ticket, now)
+        .map_err(|error| HandshakeError::ReplayStore(error.to_string()))
+        .and_then(|outcome| match outcome.status {
+            TicketRevocationInsertStatus::Accepted => Ok(()),
+            TicketRevocationInsertStatus::Duplicate => Err(HandshakeError::Pow(pow::Error::Replay)),
+            TicketRevocationInsertStatus::Expired => {
+                let now_secs = now
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|error| HandshakeError::Puzzle(puzzle::Error::Clock(error)))?;
+                Err(HandshakeError::Puzzle(puzzle::Error::Expired(
+                    ticket.expires_at,
+                    now_secs.as_secs(),
+                )))
+            }
+            TicketRevocationInsertStatus::TtlExceeded => Err(HandshakeError::ReplayStore(
+                "revocation ttl exceeded configured maximum".to_owned(),
+            )),
+            TicketRevocationInsertStatus::Capacity => Err(HandshakeError::ReplayStore(
+                "ticket replay store at capacity".to_owned(),
+            )),
+        });
+    state.pending.remove(&fingerprint);
+    consumed
+}
 fn verify_puzzle_ticket_binding(
     ticket: &PowTicket,
     params: &puzzle::Parameters,
     descriptor_commit: &[u8],
     relay_id: &[u8],
-    transcript_hash: Option<&[u8]>,
-) -> Result<(), puzzle::Error> {
+    transcript_hash: &[u8; 32],
+    replay_state: &StdMutex<TicketReplayState>,
+) -> Result<(), HandshakeError> {
     let binding = PuzzleBinding::new(descriptor_commit, relay_id, transcript_hash);
-    puzzle::verify(ticket, &binding, params)
+    verify_and_consume_ticket(ticket, replay_state, || {
+        puzzle::verify(ticket, &binding, params).map_err(HandshakeError::Puzzle)
+    })
 }
-
-fn verify_pow_ticket_binding(
-    ticket: &PowTicket,
-    params: &PowParameters,
+fn verify_signed_puzzle_ticket_binding(
+    signed_ticket: &SignedTicket,
+    public_key: &[u8],
+    params: &puzzle::Parameters,
     descriptor_commit: &[u8],
     relay_id: &[u8],
-    transcript_hash: Option<&[u8]>,
-) -> Result<(), pow::Error> {
-    let binding = pow::ChallengeBinding::new(descriptor_commit, relay_id, transcript_hash);
-    pow::verify(ticket, &binding, params)
+    transcript_hash: &[u8; 32],
+    replay_state: &StdMutex<TicketReplayState>,
+) -> Result<(), HandshakeError> {
+    let binding = PuzzleBinding::new(descriptor_commit, relay_id, transcript_hash);
+    verify_and_consume_ticket(&signed_ticket.ticket, replay_state, || {
+        puzzle::verify_signed_ticket(signed_ticket, public_key, &binding, params).map_err(|error| {
+            match error {
+                puzzle::SignedTicketVerifyError::Envelope(error) => HandshakeError::Pow(error),
+                puzzle::SignedTicketVerifyError::Puzzle(error) => HandshakeError::Puzzle(error),
+            }
+        })
+    })
 }
-
+fn continue_after_admission<T>(
+    admission: Result<(), HandshakeError>,
+    expensive_handshake: impl FnOnce() -> Result<T, HandshakeError>,
+) -> Result<T, HandshakeError> {
+    admission?;
+    expensive_handshake()
+}
+async fn run_blocking_admission_work<T, F>(work: F) -> Result<T, HandshakeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HandshakeError> + Send + 'static,
+{
+    run_blocking_admission_work_with_gate(Arc::clone(&BLOCKING_ADMISSION_GATE), work).await
+}
+async fn run_blocking_admission_work_with_gate<T, F>(
+    gate: Arc<Semaphore>,
+    work: F,
+) -> Result<T, HandshakeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HandshakeError> + Send + 'static,
+{
+    let permit = gate
+        .try_acquire_owned()
+        .map_err(|_| HandshakeError::AdmissionWorkUnavailable)?;
+    tokio::task::spawn_blocking(move || {
+        // The physical worker owns the permit. Cancelling or timing out the
+        // request future cannot release capacity while Argon2/ML-DSA or replay
+        // persistence is still running.
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|error| HandshakeError::AdmissionWorker(error.to_string()))?
+}
+fn load_vpn_helper_ticket_replay_ledger(
+    config: &config::VpnConfig,
+    relay_id: &RelayId,
+    now_ms: u64,
+) -> Result<VpnHelperTicketReplayState, ConfigError> {
+    let max_ttl_ms = u64::from(config.lease_secs)
+        .checked_mul(1_000)
+        .ok_or_else(|| ConfigError::Vpn("vpn.lease_secs overflows milliseconds".to_owned()))?;
+    let limits = ReplayLedgerLimits::new(config.helper_ticket_replay_store_capacity, max_ttl_ms)
+        .map_err(|error| {
+            ConfigError::Vpn(format!(
+                "invalid VPN helper-ticket replay ledger settings: {error}"
+            ))
+        })?;
+    let mut namespace =
+        Vec::with_capacity(VPN_HELPER_TICKET_REPLAY_NAMESPACE.len() + relay_id.len());
+    namespace.extend_from_slice(VPN_HELPER_TICKET_REPLAY_NAMESPACE);
+    namespace.extend_from_slice(relay_id);
+    let replay_path = absolute_replay_state_path(&config.helper_ticket_replay_store_path)
+        .map_err(|error| ConfigError::Vpn(format!("failed to resolve replay path: {error}")))?;
+    PersistentReplayLedger::load(&replay_path, &namespace, limits, now_ms)
+        .map(VpnHelperTicketReplayState::new)
+        .map_err(|error| {
+            ConfigError::Vpn(format!(
+                "failed to load VPN helper-ticket replay ledger ({}): {error}",
+                replay_path.display()
+            ))
+        })
+}
+fn vpn_helper_ticket_replay_id(ticket: &VpnHelperTicketV1) -> [u8; 32] {
+    vpn_helper_ticket_replay_id_from_parts(&ticket.relay_id, &ticket.session_id)
+}
+fn vpn_helper_ticket_replay_id_from_parts(relay_id: &RelayId, session_id: &[u8; 16]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(VPN_HELPER_TICKET_REPLAY_ID_DOMAIN);
+    hasher.update(relay_id);
+    hasher.update(session_id);
+    *hasher.finalize().as_bytes()
+}
+fn recover_vpn_helper_ticket_replay(
+    replay_ledger: &VpnHelperTicketReplayState,
+    replay_id: [u8; 32],
+    expires_at_ms: u64,
+    now_ms: u64,
+) -> Result<(), String> {
+    let mut replay_ledger = replay_ledger
+        .persisted
+        .lock()
+        .map_err(|_| "VPN helper-ticket replay ledger lock poisoned during recovery".to_owned())?;
+    let status = replay_ledger
+        .insert(replay_id, expires_at_ms, now_ms)
+        .map_err(|error| {
+            format!("VPN helper-ticket replay recovery persistence failed: {error}")
+        })?;
+    match status {
+        ReplayInsertStatus::Accepted
+        | ReplayInsertStatus::Duplicate
+        | ReplayInsertStatus::Expired => Ok(()),
+        ReplayInsertStatus::TtlExceeded => {
+            Err("recovered VPN helper ticket exceeds the configured replay lifetime".to_owned())
+        }
+        ReplayInsertStatus::Capacity => Err(
+            "VPN helper-ticket replay ledger is at capacity during settlement recovery".to_owned(),
+        ),
+    }
+}
+#[cfg(test)]
+fn consume_vpn_helper_ticket(
+    replay_ledger: &VpnHelperTicketReplayState,
+    replay_id: [u8; 32],
+    expires_at_ms: u64,
+    now_ms: u64,
+) -> Result<(), HandshakeError> {
+    let mut replay_ledger = replay_ledger.persisted.lock().map_err(|_| {
+        HandshakeError::ReplayStore("VPN helper-ticket replay ledger lock poisoned".to_owned())
+    })?;
+    let status = replay_ledger
+        .insert(replay_id, expires_at_ms, now_ms)
+        .map_err(|error| {
+            HandshakeError::ReplayStore(format!(
+                "VPN helper-ticket replay ledger persistence failed: {error}"
+            ))
+        })?;
+    match status {
+        ReplayInsertStatus::Accepted => Ok(()),
+        ReplayInsertStatus::Duplicate => {
+            Err(HandshakeError::HelperTicket(VpnHelperTicketError::Replayed))
+        }
+        ReplayInsertStatus::Expired => Err(HandshakeError::HelperTicket(
+            VpnHelperTicketError::Expired {
+                expires_at_ms,
+                now_ms,
+            },
+        )),
+        ReplayInsertStatus::TtlExceeded => Err(HandshakeError::ReplayStore(
+            "VPN helper ticket lifetime exceeds configured vpn.lease_secs".to_owned(),
+        )),
+        ReplayInsertStatus::Capacity => Err(HandshakeError::ReplayStore(
+            "VPN helper-ticket replay ledger is at capacity".to_owned(),
+        )),
+    }
+}
+#[cfg(test)]
+async fn redeem_vpn_helper_ticket(
+    replay_ledger: Arc<VpnHelperTicketReplayState>,
+    ticket: &VpnHelperTicketV1,
+    now_ms: u64,
+) -> Result<(), HandshakeError> {
+    let reservation = VpnHelperTicketReplayReservation::reserve(replay_ledger, ticket, now_ms)?;
+    commit_vpn_helper_ticket_reservation(reservation, now_ms).await
+}
+async fn commit_vpn_helper_ticket_reservation(
+    mut reservation: VpnHelperTicketReplayReservation,
+    now_ms: u64,
+) -> Result<(), HandshakeError> {
+    tokio::task::spawn_blocking(move || reservation.commit(now_ms))
+        .await
+        .map_err(|error| {
+            HandshakeError::ReplayStore(format!(
+                "VPN helper-ticket replay ledger worker failed: {error}"
+            ))
+        })?
+}
+async fn persist_initial_settlement(
+    settlement_store: Arc<VpnSettlementStore>,
+    session: VpnSessionHandle,
+    artifact: VpnSettlementArtifact,
+) -> Result<(), VpnBackendBridgeError> {
+    let worker_store = Arc::clone(&settlement_store);
+    tokio::task::spawn_blocking(move || {
+        worker_store
+            .write_initial_reservation(&session, &artifact)
+            .map_err(|error| {
+                VpnBackendBridgeError::UsageVoucher(format!(
+                    "failed to durably reserve initial VPN settlement: {error}"
+                ))
+            })?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        settlement_store.poisoned.store(true, Ordering::Release);
+        VpnBackendBridgeError::UsageVoucher(format!(
+            "VPN settlement/replay persistence worker failed: {error}"
+        ))
+    })?
+}
+fn ensure_vpn_helper_ticket_within_trust(
+    ticket: &VpnHelperTicketV1,
+    trust: &RelayTransportTrust,
+) -> Result<(), NoiseHandshakeError> {
+    if ticket.expires_at_ms > trust.valid_until_ms {
+        return Err(NoiseHandshakeError::Validation(
+            "VPN helper ticket outlives authenticated relay trust".to_owned(),
+        ));
+    }
+    Ok(())
+}
+fn vpn_helper_handshake_binding(
+    helper_ticket: &[u8],
+    relay_id: &RelayId,
+    descriptor_commit: &[u8],
+    trust: &RelayTransportTrust,
+) -> [u8; 32] {
+    fn update(hasher: &mut blake3::Hasher, value: &[u8]) {
+        let len = u64::try_from(value.len())
+            .expect("VPN helper handshake fields are protocol-bounded below u64::MAX");
+        hasher.update(&len.to_be_bytes());
+        hasher.update(value);
+    }
+    let mut hasher = blake3::Hasher::new();
+    for value in [
+        b"iroha.soranet.vpn.helper-handshake-dual-auth.v1".as_slice(),
+        helper_ticket,
+        trust.quic_multiaddr.as_bytes(),
+        relay_id.as_slice(),
+        trust.relay_mldsa65_public_key.as_slice(),
+        descriptor_commit,
+        trust.tls_spki_sha256.as_slice(),
+        trust.relay_certificate_sha256.as_slice(),
+        trust.directory_snapshot_digest.as_slice(),
+        trust.tls_server_name.as_bytes(),
+        SORANET_QUIC_ALPN,
+    ] {
+        update(&mut hasher, value);
+    }
+    let mut digest = hasher.finalize();
+    let binding = *digest.as_bytes();
+    zeroize::Zeroize::zeroize(&mut digest);
+    zeroize::Zeroize::zeroize(&mut hasher);
+    binding
+}
+fn require_guard_pinning_proof_persistence<E>(
+    path: &Path,
+    result: Result<(), E>,
+) -> Result<(), ConfigError>
+where
+    E: fmt::Display,
+{
+    result.map_err(|error| {
+        ConfigError::GuardDirectory(format!(
+            "failed to persist configured guard pinning proof at `{}`: {error}",
+            path.display()
+        ))
+    })
+}
+#[cfg(unix)]
+async fn shutdown_signal() -> io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        received = terminate.recv() => received.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "SIGTERM signal stream ended")
+        }),
+    }
+}
+#[cfg(not(unix))]
+async fn shutdown_signal() -> io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
 impl RelayRuntime {
     /// Build a relay runtime from configuration, validating certificates,
     /// descriptor commits, guard snapshots, and identity keys along the way.
-    pub fn new(mut config: RelayConfig) -> Result<Self, RelayError> {
+    pub fn new(config: RelayConfig) -> Result<Self, RelayError> {
+        Self::new_with_transport_policy(config, false)
+    }
+    #[cfg(test)]
+    fn new_for_test(config: RelayConfig) -> Result<Self, RelayError> {
+        Self::new_with_transport_policy(config, true)
+    }
+    fn new_with_transport_policy(
+        mut config: RelayConfig,
+        allow_test_self_signed: bool,
+    ) -> Result<Self, RelayError> {
         config.validate()?;
+        let admin_authorization = config
+            .admin_auth_token_path()
+            .map(AdminAuthorization::load)
+            .transpose()?
+            .map(Arc::new);
+        let validation_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| {
+                RelayError::Config(ConfigError::Handshake(
+                    "system clock is before the Unix epoch".to_string(),
+                ))
+            })
+            .and_then(|duration| {
+                i64::try_from(duration.as_secs()).map_err(|_| {
+                    RelayError::Config(ConfigError::Handshake(
+                        "current Unix time exceeds i64::MAX".to_string(),
+                    ))
+                })
+            })?;
         if let Some(vpn) = config.vpn_config() {
             vpn.require_runtime_available()?;
         }
@@ -909,18 +3420,16 @@ impl RelayRuntime {
             );
         }
         let policy = config.handshake_policy().clone();
-        let certificate_bundle = policy.load_certificate_bundle()?;
+        let certificate_bundle = policy.load_certificate_bundle_at(validation_time)?;
         let manual_descriptor = policy.descriptor_commit_bytes()?;
-        let descriptor_commit_vec = match (&certificate_bundle, manual_descriptor) {
-            (Some(bundle), Some(manual)) if manual != bundle.certificate.descriptor_commit => {
+        let descriptor_commit_vec = match manual_descriptor {
+            Some(manual) if manual != certificate_bundle.certificate.descriptor_commit => {
                 return Err(RelayError::Config(ConfigError::Handshake(
                     "descriptor_commit_hex does not match certificate descriptor_commit"
                         .to_string(),
                 )));
             }
-            (Some(bundle), _) => bundle.certificate.descriptor_commit.to_vec(),
-            (None, Some(manual)) => manual.to_vec(),
-            (None, None) => Vec::new(),
+            _ => certificate_bundle.certificate.descriptor_commit.to_vec(),
         };
         let descriptor_commit_bytes = if descriptor_commit_vec.is_empty() {
             None
@@ -935,133 +3444,158 @@ impl RelayRuntime {
             ))));
         };
         let descriptor_commit = Arc::new(descriptor_commit_vec);
-
-        let manifest_path = policy
-            .descriptor_manifest_path()
-            .map(|path| path.to_path_buf());
-        let manifest_identity = policy.identity_private_key_from_manifest()?;
-        let ml_kem_public = policy.ml_kem_keys_from_manifest()?.map(|keys| keys.public);
-        if let (Some(bundle), Some(public)) = (certificate_bundle.as_ref(), ml_kem_public.as_ref())
-            && public.as_slice() != bundle.certificate.pq_kem_public.as_slice()
-        {
-            return Err(RelayError::Config(ConfigError::Handshake(
-                "ML-KEM public key from descriptor manifest does not match certificate pq_kem_public"
-                    .to_string(),
-            )));
-        }
-        let identity_seed = if let Some(seed) = policy.identity_private_key_bytes()? {
-            seed
-        } else if let Some(seed) = manifest_identity {
-            if let Some(path) = &manifest_path {
-                debug!(
-                    manifest = %path.display(),
-                    "relay identity key loaded from descriptor manifest"
-                );
-            }
-            seed
-        } else if let Some(path) = &manifest_path {
-            return Err(RelayError::Config(ConfigError::DescriptorManifest {
-                path: path.clone(),
-                message: "descriptor manifest missing identity private key".to_string(),
-            }));
-        } else {
-            warn!("relay handshake identity key missing from config; using fallback test key");
-            FALLBACK_IDENTITY_SEED
-        };
-        let private_key =
-            PrivateKey::from_bytes(Algorithm::Ed25519, &identity_seed).map_err(|err| {
-                RelayError::Crypto(format!("failed to parse relay identity key: {err}"))
-            })?;
+        let manifest_path = policy.descriptor_manifest_path().ok_or_else(|| {
+            RelayError::Config(ConfigError::Handshake(
+                "first-release relay authentication requires handshake.descriptor_manifest_path"
+                    .to_owned(),
+            ))
+        })?;
+        let manifest_secrets = policy.manifest_secrets()?;
+        let (mut identity_seed, mut mldsa65_private_bytes) = manifest_secrets.into_private_keys();
+        debug!(
+            manifest = %manifest_path.display(),
+            "relay authentication identity material loaded from descriptor manifest"
+        );
+        let private_key = PrivateKey::from_bytes(Algorithm::Ed25519, &identity_seed);
+        zeroize::Zeroize::zeroize(&mut identity_seed);
+        let private_key = private_key.map_err(|err| {
+            RelayError::Crypto(format!("failed to parse relay identity key: {err}"))
+        })?;
         let identity_key = KeyPair::from_private_key(private_key).map_err(|err| {
             RelayError::Crypto(format!("failed to derive relay identity key pair: {err}"))
         })?;
+        let mldsa65_private_key = PrivateKey::from_bytes(Algorithm::MlDsa, &mldsa65_private_bytes);
+        clear_sensitive_bytes(&mut mldsa65_private_bytes);
+        mldsa65_private_bytes.clear();
+        let mldsa65_private_key = mldsa65_private_key.map_err(|err| {
+            RelayError::Crypto(format!(
+                "failed to parse relay ML-DSA-65 identity key: {err}"
+            ))
+        })?;
+        let mldsa65_key = Arc::new(KeyPair::from_private_key(mldsa65_private_key).map_err(
+            |err| {
+                RelayError::Crypto(format!(
+                    "failed to derive relay ML-DSA-65 identity key pair: {err}"
+                ))
+            },
+        )?);
         let relay_id = derive_relay_id(&identity_key)?;
         let identity_key = Arc::new(identity_key);
-
-        if let Some(bundle) = certificate_bundle.as_ref() {
-            let (algorithm, public_bytes) = identity_key.public_key().to_bytes();
-            if algorithm != Algorithm::Ed25519
-                || public_bytes != bundle.certificate.identity_ed25519
-            {
-                return Err(RelayError::Config(ConfigError::Handshake(
-                    "relay identity key does not match certificate identity_ed25519".to_string(),
-                )));
-            }
-            if relay_id != bundle.certificate.relay_id {
-                return Err(RelayError::Config(ConfigError::Handshake(
-                    "derived relay identifier does not match certificate relay_id".to_string(),
-                )));
-            }
+        let (algorithm, public_bytes) =
+            identity_key.public_key().try_to_bytes().map_err(|err| {
+                RelayError::Crypto(format!("malformed relay identity public key: {err}"))
+            })?;
+        if algorithm != Algorithm::Ed25519
+            || public_bytes != certificate_bundle.certificate.identity_ed25519
+        {
+            return Err(RelayError::Config(ConfigError::Handshake(
+                "relay identity key does not match certificate identity_ed25519".to_string(),
+            )));
         }
-
+        if relay_id != certificate_bundle.certificate.relay_id {
+            return Err(RelayError::Config(ConfigError::Handshake(
+                "derived relay identifier does not match certificate relay_id".to_string(),
+            )));
+        }
+        let (algorithm, mldsa65_public_bytes) =
+            mldsa65_key.public_key().try_to_bytes().map_err(|err| {
+                RelayError::Crypto(format!("malformed relay ML-DSA-65 public key: {err}"))
+            })?;
+        if algorithm != Algorithm::MlDsa
+            || mldsa65_public_bytes != certificate_bundle.certificate.identity_mldsa65
+        {
+            return Err(RelayError::Config(ConfigError::Handshake(
+                "relay ML-DSA-65 identity key does not match certificate identity_mldsa65"
+                    .to_owned(),
+            )));
+        }
+        let canonical_certificate_bundle = certificate_bundle.try_to_cbor().map_err(|err| {
+            RelayError::Crypto(format!("failed to encode relay certificate binding: {err}"))
+        })?;
+        let authenticated_binding_digest: [u8; 32] =
+            Sha256::digest(&canonical_certificate_bundle).into();
+        let relay_authentication_signer = Arc::new(
+            RelayAuthenticationSignerV1::try_new(
+                Arc::clone(&identity_key),
+                mldsa65_key,
+                authenticated_binding_digest,
+            )
+            .map_err(|err| {
+                RelayError::Crypto(format!("failed to bind relay authentication keys: {err}"))
+            })?,
+        );
         if config.guard_directory_config().is_some() && descriptor_commit_bytes.is_none() {
             return Err(RelayError::Config(ConfigError::GuardDirectory(
                 "guard_directory requires descriptor_commit_hex or certificate bundle".to_string(),
             )));
         }
-
+        let mut authenticated_guard_entry = None;
         if let Some(guard_cfg) = config.guard_directory_config() {
             let commit_bytes = descriptor_commit_bytes.expect("checked above");
-            match guard::load_guard_entry(guard_cfg, &relay_id, &commit_bytes) {
+            match guard::load_guard_entry_at(guard_cfg, &relay_id, &commit_bytes, validation_time) {
                 Ok(entry) => {
-                    if let Some(public) = ml_kem_public.as_ref()
-                        && public.as_slice() != entry.bundle.certificate.pq_kem_public.as_slice()
-                    {
+                    if certificate_bundle != entry.bundle {
                         return Err(RelayError::Config(ConfigError::GuardDirectory(
-                            "ML-KEM public key from descriptor manifest does not match guard directory entry"
-                                .to_string(),
+                            "configured relay certificate bundle does not exactly match the authenticated guard-directory entry"
+                                .to_owned(),
                         )));
                     }
                     info!(
                         directory_hash = %hex::encode(entry.directory_hash),
-                        phase = ?entry.validation_phase,
                         "validated guard directory snapshot"
                     );
-                    if let Some(proof_path) = guard_cfg.pinning_proof_path()
-                        && let Err(error) = guard::persist_guard_pinning_proof(
+                    if let Some(proof_path) = guard_cfg.pinning_proof_path() {
+                        require_guard_pinning_proof_persistence(
                             proof_path,
-                            guard_cfg.snapshot_path(),
-                            &entry,
-                            &relay_id,
-                            SystemTime::now(),
+                            guard::persist_guard_pinning_proof(
+                                proof_path,
+                                guard_cfg.snapshot_path(),
+                                &entry,
+                                &relay_id,
+                                SystemTime::now(),
+                            ),
                         )
-                    {
-                        warn!(
-                            proof = %proof_path.display(),
-                            %error,
-                            "failed to persist guard pinning proof"
-                        );
+                        .map_err(RelayError::Config)?;
                     }
-                }
-                Err(GuardDirectoryError::RelayEntryMissing { identity_hex, .. })
-                    if guard_cfg.allow_missing_entry() =>
-                {
-                    warn!(
-                        relay = %identity_hex,
-                        "guard directory entry missing but allow_missing_entry=true; continuing without pinning proof"
-                    );
+                    authenticated_guard_entry = Some(entry);
                 }
                 Err(err) => return Err(RelayError::Config(err.into())),
             }
         }
-
+        if !allow_test_self_signed && authenticated_guard_entry.is_none() {
+            return Err(RelayError::Config(ConfigError::GuardDirectory(
+                "production relay transport requires exact membership in an authenticated guard directory"
+                    .to_owned(),
+            )));
+        }
+        let transport_certificate_bundle = authenticated_guard_entry
+            .as_ref()
+            .map(|entry| &entry.bundle)
+            .or(Some(&certificate_bundle));
+        let directory_valid_until_unix = authenticated_guard_entry
+            .as_ref()
+            .map(|entry| entry.snapshot_valid_until_unix);
+        let (server_config, transport_trust) = Self::prepare_server_transport(
+            &config,
+            transport_certificate_bundle,
+            directory_valid_until_unix,
+            allow_test_self_signed,
+        )?;
         let incentive_logger = config
             .incentive_log_config()
             .as_logger(&hex::encode(relay_id))
             .map_err(RelayError::from)?
             .map(Arc::new);
-
+        let incentive_max_active_epochs = config.incentive_log_config().max_active_epochs;
+        let incentive_max_measurements_per_epoch =
+            config.incentive_log_config().max_measurements_per_epoch;
         let pow_config = config.pow_config().clone();
-        let base_pow_params = PowParameters::new(
-            pow_config.difficulty.min(u8::MAX as u32) as u8,
-            Duration::from_secs(pow_config.max_future_skew_secs),
-            Duration::from_secs(pow_config.min_ticket_ttl_secs),
-        );
-        let puzzle_params = pow_config.puzzle_parameters(&base_pow_params)?;
         let token_policy = pow_config.token_policy().map_err(RelayError::Config)?;
-
+        let ticket_replays = Arc::new(StdMutex::new(TicketReplayState::load(
+            &pow_config,
+            SystemTime::now(),
+        )?));
         let grease_entries = policy.grease_entries()?;
-
         let congestion_controller = {
             let cfg = config.congestion_config().clone();
             if cfg.max_circuits_per_client == 0 {
@@ -1070,7 +3604,6 @@ impl RelayRuntime {
                 Some(CongestionController::new(cfg))
             }
         };
-
         let compliance_logger = match ComplianceLogger::from_config(config.compliance_config()) {
             Ok(Some(logger)) => Some(Arc::new(logger)),
             Ok(None) => None,
@@ -1080,7 +3613,6 @@ impl RelayRuntime {
                 )));
             }
         };
-
         let kem_caps = policy
             .kem
             .iter()
@@ -1089,7 +3621,6 @@ impl RelayRuntime {
                 required: entry.required,
             })
             .collect::<Vec<_>>();
-
         let signature_caps = policy
             .signatures
             .iter()
@@ -1099,7 +3630,6 @@ impl RelayRuntime {
                 required: entry.required,
             })
             .collect::<Vec<_>>();
-
         let constant_rate_capability = config.constant_rate_capability();
         let server_caps = ServerCapabilities::new(
             kem_caps,
@@ -1109,7 +3639,6 @@ impl RelayRuntime {
             role_bits(config.mode),
             constant_rate_capability,
         );
-
         let metrics = Arc::new(Metrics::new());
         metrics.set_constant_rate_profile(
             constant_rate_profile.as_str(),
@@ -1121,8 +3650,45 @@ impl RelayRuntime {
             .vpn_config()
             .cloned()
             .filter(|cfg| cfg.enabled)
-            .map(VpnOverlay::from_config)
+            .map(VpnOverlay::try_from_config)
+            .transpose()?
             .map(Arc::new);
+        let vpn_helper_ticket_replays = vpn_overlay
+            .as_ref()
+            .map(|vpn| {
+                load_vpn_helper_ticket_replay_ledger(
+                    vpn.config(),
+                    &relay_id,
+                    unix_time_ms(SystemTime::now()),
+                )
+            })
+            .transpose()?
+            .map(Arc::new);
+        let vpn_settlement_store = match (vpn_overlay.as_ref(), vpn_helper_ticket_replays.as_ref())
+        {
+            (Some(vpn), Some(replay_ledger)) => {
+                let spool_dir = vpn.config().receipt_spool_dir.as_deref().ok_or_else(|| {
+                    RelayError::Config(ConfigError::Vpn(
+                        "vpn receipt spool directory is unavailable after validation".to_owned(),
+                    ))
+                })?;
+                Some(Arc::new(
+                    VpnSettlementStore::open(spool_dir, replay_ledger.as_ref()).map_err(
+                        |error| {
+                            RelayError::Io(io::Error::other(format!(
+                                "failed to initialize VPN settlement persistence: {error}"
+                            )))
+                        },
+                    )?,
+                ))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(RelayError::Io(io::Error::other(
+                    "VPN settlement persistence and helper-ticket replay state must initialize together",
+                )));
+            }
+        };
         if let Some(vpn) = vpn_overlay.as_ref() {
             let (session_label, byte_label) = vpn.billing_labels();
             metrics.set_vpn_meter_labels(session_label, byte_label);
@@ -1144,47 +3710,30 @@ impl RelayRuntime {
         } else {
             metrics.set_descriptor_commit_hex(None);
         }
-        if let Some(public) = ml_kem_public.as_ref() {
-            let hex = hex::encode(public);
-            metrics.set_ml_kem_public_hex(Some(hex.clone()));
-            if let Some(path) = &manifest_path {
-                info!(
-                    manifest = %path.display(),
-                    "relay ML-KEM public key loaded from descriptor manifest"
-                );
-            } else {
-                info!("relay ML-KEM public key loaded from inline configuration");
-            }
-            debug!(ml_kem_public_hex = %hex, "ML-KEM public key advertised for guard directory generation");
-        } else {
-            metrics.set_ml_kem_public_hex(None);
-        }
-
         let dos = Arc::new(DoSControls::new(
-            base_pow_params,
             &pow_config,
-            puzzle_params,
             token_policy,
             Arc::clone(&metrics),
             config.mode,
-        ));
-
+        )?);
         let privacy = Arc::new(PrivacyAggregator::new(config.privacy_config().into()));
         let event_capacity = config.privacy_config().event_buffer_capacity;
         let privacy_events = Arc::new(PrivacyEventBuffer::new(event_capacity));
         let proxy_policy_events = Arc::new(ProxyPolicyEventBuffer::new(event_capacity));
-        let certificate_bundle_arc = certificate_bundle
-            .as_ref()
-            .map(|bundle| Arc::new(bundle.clone()));
-        let handshake_suites = Arc::new(resolve_handshake_suites(certificate_bundle.as_ref())?);
-
-        let registry = Arc::new(CircuitRegistry::default());
+        let certificate_bundle_arc = Arc::new(certificate_bundle.clone());
+        let handshake_suites = Arc::new(certificate_bundle.certificate.handshake_suites.clone());
+        let registry = Arc::new(CircuitRegistry::with_max_entries(
+            config.congestion_config().max_active_circuits,
+        ));
         let lane_manager = Arc::new(ConstantRateLaneManager::new(
             profile_spec,
             Arc::clone(&registry),
         ));
         Ok(Self {
             config,
+            server_config,
+            transport_trust: transport_trust.map(Arc::new),
+            admin_authorization,
             metrics: Arc::clone(&metrics),
             privacy,
             privacy_events,
@@ -1197,44 +3746,46 @@ impl RelayRuntime {
             descriptor_commit,
             certificate_bundle: certificate_bundle_arc,
             identity_key,
+            relay_authentication_signer,
             dos,
             congestion: congestion_controller,
             compliance: compliance_logger,
-            performance: Arc::new(Mutex::new(RelayPerformanceAccumulator::new(relay_id))),
+            performance: Arc::new(Mutex::new(RelayPerformanceAccumulator::with_limits(
+                relay_id,
+                incentive_max_active_epochs,
+                incentive_max_measurements_per_epoch,
+            ))),
             epoch_window_secs: INCENTIVE_EPOCH_WINDOW_SECS,
             relay_id,
             exit_routing,
             incentives: incentive_logger,
             lane_manager,
             vpn: vpn_overlay,
+            vpn_helper_ticket_replays,
+            vpn_settlement_store,
+            ticket_replays,
         })
     }
-
     /// Expose the metrics registry used by the runtime.
     pub fn metrics(&self) -> Arc<Metrics> {
         Arc::clone(&self.metrics)
     }
-
     /// Return the relay operating mode (entry/middle/exit).
     pub fn mode(&self) -> RelayMode {
         self.config.mode
     }
-
     /// Return the configured QUIC listen address string.
     pub fn listen(&self) -> &str {
         &self.config.listen
     }
-
     /// Return the descriptor commit used to pin handshakes.
     pub fn descriptor_commit(&self) -> &[u8] {
         self.descriptor_commit.as_slice()
     }
-
-    /// Return the validated certificate bundle, if configured.
-    pub fn certificate_bundle(&self) -> Option<Arc<RelayCertificateBundleV2>> {
-        self.certificate_bundle.as_ref().map(Arc::clone)
+    /// Return the mandatory validated first-release certificate bundle.
+    pub fn certificate_bundle(&self) -> Arc<RelayCertificateBundleV2> {
+        Arc::clone(&self.certificate_bundle)
     }
-
     fn circuit_context(&self) -> CircuitContext {
         CircuitContext {
             metrics: Arc::clone(&self.metrics),
@@ -1250,36 +3801,32 @@ impl RelayRuntime {
             mode: self.config.mode,
             descriptor_commit: Arc::clone(&self.descriptor_commit),
             identity_key: Arc::clone(&self.identity_key),
+            relay_authentication_signer: Arc::clone(&self.relay_authentication_signer),
             dos: Arc::clone(&self.dos),
             congestion: self.congestion.clone(),
             compliance: self.compliance.clone(),
             performance: Arc::clone(&self.performance),
             relay_id: self.relay_id,
+            transport_trust: self.transport_trust.as_ref().map(Arc::clone),
             exit_routing: Arc::clone(&self.exit_routing),
             incentives: self.incentives.clone(),
             lane_manager: Arc::clone(&self.lane_manager),
             vpn: self.vpn.clone(),
+            vpn_helper_ticket_replays: self.vpn_helper_ticket_replays.clone(),
+            vpn_settlement_store: self.vpn_settlement_store.clone(),
+            ticket_replays: Arc::clone(&self.ticket_replays),
         }
     }
-
     /// Start the relay control/data planes until shutdown is requested.
     pub async fn run(self) -> Result<(), RelayError> {
+        // Reject before constructing the endpoint so unqualified Quinn cannot
+        // bind a socket or receive unauthenticated traffic.
+        validate_shipping_quinn_dependency()?;
         let listen_addr = self.config.listen_addr()?;
         let admin_addr = self.config.admin_addr()?;
         let mode = self.config.mode;
-
-        let server_config = if let (Some(cert), Some(key)) = (
-            self.config.certificate_path(),
-            self.config.private_key_path(),
-        ) {
-            Self::load_server_config_from_files(cert, key)?
-        } else {
-            Self::self_signed_server_config(self.config.self_signed_subject())?
-        };
-
-        let endpoint = Endpoint::server(server_config, listen_addr)
+        let endpoint = Endpoint::server(self.server_config.clone(), listen_addr)
             .map_err(|error| RelayError::Quic(error.to_string()))?;
-
         let actual_addr = endpoint
             .local_addr()
             .map_err(|error| RelayError::Quic(error.to_string()))?;
@@ -1288,10 +3835,13 @@ impl RelayRuntime {
             listen = %actual_addr,
             "relay listening for SoraNet connections"
         );
-
         let metrics_task = if let Some(admin_addr) = admin_addr {
             let relay_id = self.relay_id;
-            let resources = MetricsResources {
+            let authorization = self
+                .admin_authorization
+                .clone()
+                .expect("validated admin listener has authentication");
+            let resources = AdminResources {
                 metrics: Arc::clone(&self.metrics),
                 privacy: Arc::clone(&self.privacy),
                 privacy_events: Arc::clone(&self.privacy_events),
@@ -1300,9 +3850,10 @@ impl RelayRuntime {
             };
             Some(tokio::spawn(async move {
                 if let Err(error) =
-                    RelayRuntime::serve_metrics(resources, relay_id, admin_addr, mode).await
+                    RelayRuntime::serve_admin(resources, relay_id, admin_addr, mode, authorization)
+                        .await
                 {
-                    warn!(%error, "metrics server terminated");
+                    warn!(%error, "admin server terminated");
                 }
             }))
         } else {
@@ -1315,10 +3866,8 @@ impl RelayRuntime {
             self.relay_id,
             uptime_logger,
         ));
-
         let accept = self.accept_loop(endpoint.clone());
         tokio::pin!(accept);
-
         loop {
             tokio::select! {
                 res = &mut accept => {
@@ -1332,9 +3881,9 @@ impl RelayRuntime {
                     }
                     break;
                 }
-                ctrl_c = tokio::signal::ctrl_c() => {
-                    if let Err(error) = ctrl_c {
-                        warn!(%error, "failed waiting for ctrl-c");
+                shutdown = shutdown_signal() => {
+                    if let Err(error) = shutdown {
+                        warn!(%error, "failed waiting for shutdown signal");
                         if let Some(handle) = metrics_task.as_ref() {
                             handle.abort();
                         }
@@ -1346,43 +3895,65 @@ impl RelayRuntime {
                 }
             }
         }
-
         if let Some(handle) = metrics_task {
             handle.abort();
         }
         uptime_task.abort();
-
         Ok(())
     }
-
     async fn accept_loop(&self, endpoint: Endpoint) -> Result<(), RelayError> {
+        let handshake_permits = Arc::new(Semaphore::new(QUIC_MAX_PENDING_HANDSHAKES_V1));
         while let Some(incoming) = endpoint.accept().await {
+            let Some(incoming) = Self::require_validated_quic_address(incoming) else {
+                continue;
+            };
+            let Some(handshake_permit) = Self::try_quic_handshake_permit(&handshake_permits) else {
+                self.metrics.record_capacity_reject();
+                incoming.refuse();
+                warn!(
+                    limit = QUIC_MAX_PENDING_HANDSHAKES_V1,
+                    "refusing QUIC connection: pending-handshake capacity reached"
+                );
+                continue;
+            };
             let context = self.circuit_context();
-            tokio::spawn(async move { RelayRuntime::handle_incoming(incoming, context).await });
+            tokio::spawn(async move {
+                RelayRuntime::handle_incoming(incoming, context, handshake_permit).await;
+            });
         }
-
         Ok(())
     }
-
-    async fn handle_incoming(incoming: Incoming, context: CircuitContext) {
+    fn require_validated_quic_address(incoming: Incoming) -> Option<Incoming> {
+        if incoming.remote_address_validated() {
+            return Some(incoming);
+        }
+        if let Err(error) = incoming.retry() {
+            error.into_incoming().refuse();
+            warn!("failed to issue mandatory QUIC address-validation retry");
+        }
+        None
+    }
+    fn try_quic_handshake_permit(permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(permits).try_acquire_owned().ok()
+    }
+    async fn handle_incoming(
+        incoming: Incoming,
+        context: CircuitContext,
+        handshake_permit: OwnedSemaphorePermit,
+    ) {
         let metrics = Arc::clone(&context.metrics);
         let privacy = Arc::clone(&context.privacy);
         let privacy_events = Arc::clone(&context.privacy_events);
         let mode = context.mode;
         let privacy_mode: SoranetPrivacyModeV1 = mode.into();
-
         match incoming.accept() {
-            Ok(connecting) => match connecting.await {
-                Ok(connection) => {
+            Ok(connecting) => match timeout(QUIC_TLS_HANDSHAKE_TIMEOUT, connecting).await {
+                Ok(Ok(connection)) => {
                     let remote = connection.remote_address();
-                    info!(
-                        remote = %remote,
-                        mode = mode.as_label(),
-                        "accepted SoraNet connection"
-                    );
-                    tokio::spawn(Self::establish_circuit(connection, context, remote));
+                    info!(mode = mode.as_label(), "accepted SoraNet connection");
+                    Self::establish_circuit(connection, context, remote, handshake_permit).await;
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     metrics.record_failure();
                     let now = SystemTime::now();
                     privacy.record_circuit_rejected(now, RejectReason::Other, None);
@@ -1394,6 +3965,22 @@ impl RelayRuntime {
                         None,
                     );
                     warn!(%error, "QUIC handshake failed");
+                }
+                Err(_) => {
+                    metrics.record_failure();
+                    let now = SystemTime::now();
+                    privacy.record_circuit_rejected(now, RejectReason::Other, None);
+                    privacy_events.record_handshake_failure(
+                        privacy_mode,
+                        now,
+                        SoranetPrivacyHandshakeFailureV1::Other,
+                        None,
+                        None,
+                    );
+                    warn!(
+                        timeout_secs = QUIC_TLS_HANDSHAKE_TIMEOUT.as_secs(),
+                        "QUIC TLS handshake timed out"
+                    );
                 }
             },
             Err(error) => {
@@ -1411,11 +3998,11 @@ impl RelayRuntime {
             }
         }
     }
-
     async fn establish_circuit(
         connection: Connection,
         context: CircuitContext,
         remote: SocketAddr,
+        handshake_permit: OwnedSemaphorePermit,
     ) {
         let metrics = Arc::clone(&context.metrics);
         let privacy = Arc::clone(&context.privacy);
@@ -1432,6 +4019,80 @@ impl RelayRuntime {
         let mut reservation = match context.congestion.as_ref() {
             Some(controller) => match controller.reserve(remote, Instant::now()) {
                 Ok(res) => Some(res),
+                Err(CongestionError::GlobalCircuitCapacity { limit }) => {
+                    metrics.record_capacity_reject();
+                    let event_time = SystemTime::now();
+                    privacy.record_capacity_reject(event_time);
+                    privacy.record_throttle(event_time, ThrottleScope::Congestion);
+                    privacy.record_gar_category(event_time, "throttle.congestion");
+                    privacy_events.record_throttle(
+                        privacy_mode,
+                        event_time,
+                        SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
+                    );
+                    privacy_events.record_gar_category(
+                        privacy_mode,
+                        event_time,
+                        "throttle.congestion",
+                    );
+                    warn!(
+                        mode = mode.as_label(),
+                        limit, "rejecting handshake: global active-circuit capacity reached"
+                    );
+                    let reason = format!("global circuit capacity reached (limit {limit})");
+                    if let Some(logger) = context.compliance.as_ref()
+                        && let Err(error) = logger.log_handshake_reject(
+                            remote,
+                            mode,
+                            descriptor_commit,
+                            &reason,
+                            None,
+                            None,
+                            &[],
+                        )
+                    {
+                        warn!(%error, "failed to write compliance log entry");
+                    }
+                    connection.close(0u32.into(), b"capacity exceeded");
+                    return;
+                }
+                Err(CongestionError::StateUnavailable) => {
+                    metrics.record_capacity_reject();
+                    let event_time = SystemTime::now();
+                    privacy.record_capacity_reject(event_time);
+                    privacy.record_throttle(event_time, ThrottleScope::Congestion);
+                    privacy.record_gar_category(event_time, "throttle.congestion");
+                    privacy_events.record_throttle(
+                        privacy_mode,
+                        event_time,
+                        SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
+                    );
+                    privacy_events.record_gar_category(
+                        privacy_mode,
+                        event_time,
+                        "throttle.congestion",
+                    );
+                    warn!(
+                        mode = mode.as_label(),
+                        "rejecting handshake: congestion state unavailable"
+                    );
+                    let reason = "congestion state unavailable";
+                    if let Some(logger) = context.compliance.as_ref()
+                        && let Err(error) = logger.log_handshake_reject(
+                            remote,
+                            mode,
+                            descriptor_commit,
+                            reason,
+                            None,
+                            None,
+                            &[],
+                        )
+                    {
+                        warn!(%error, "failed to write compliance log entry");
+                    }
+                    connection.close(0u32.into(), b"congestion state unavailable");
+                    return;
+                }
                 Err(CongestionError::TooManyCircuits { limit }) => {
                     metrics.record_capacity_reject();
                     let event_time = SystemTime::now();
@@ -1449,10 +4110,8 @@ impl RelayRuntime {
                         "throttle.congestion",
                     );
                     warn!(
-                        remote = %remote,
                         mode = mode.as_label(),
-                        limit,
-                        "rejecting handshake: maximum circuits per client reached"
+                        limit, "rejecting handshake: maximum circuits per client reached"
                     );
                     let reason = format!("circuit limit reached (limit {limit})");
                     if let Some(logger) = context.compliance.as_ref()
@@ -1491,7 +4150,6 @@ impl RelayRuntime {
                         "throttle.cooldown",
                     );
                     debug!(
-                        remote = %remote,
                         mode = mode.as_label(),
                         cooldown_millis,
                         observed_gap_millis,
@@ -1527,7 +4185,6 @@ impl RelayRuntime {
             },
             None => None,
         };
-
         let attempt = match context.dos.begin(remote, descriptor_commit) {
             Ok(attempt) => attempt,
             Err(throttle) => {
@@ -1559,51 +4216,6 @@ impl RelayRuntime {
                             observed_gap: None,
                         })
                     }
-                    ThrottleReason::DescriptorQuota => {
-                        metrics.record_descriptor_quota_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::DescriptorQuota);
-                        privacy.record_gar_category(event_time, "throttle.descriptor_quota");
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
-                            privacy_mode,
-                            event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::DescriptorQuota),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.descriptor_quota",
-                        );
-                        context
-                            .dos
-                            .descriptor_quota_limits()
-                            .map(|limits| ThrottleAudit {
-                                scope: "per_descriptor",
-                                cooldown: Some(throttle.cooldown),
-                                window: Some(limits.window()),
-                                burst_limit: Some(limits.burst()),
-                                max_entries: Some(limits.max_entries()),
-                                observed_gap: None,
-                            })
-                    }
-                    ThrottleReason::DescriptorReplay => {
-                        metrics.record_descriptor_replay_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::DescriptorReplay);
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
-                            privacy_mode,
-                            event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::DescriptorReplay),
-                        );
-                        Some(ThrottleAudit {
-                            scope: "descriptor_replay",
-                            cooldown: Some(throttle.cooldown),
-                            window: None,
-                            burst_limit: None,
-                            max_entries: None,
-                            observed_gap: None,
-                        })
-                    }
                     ThrottleReason::Emergency => {
                         metrics.record_emergency_throttle();
                         privacy.record_throttle(event_time, ThrottleScope::Emergency);
@@ -1630,7 +4242,6 @@ impl RelayRuntime {
                     }
                 };
                 warn!(
-                    remote = %remote,
                     mode = mode.as_label(),
                     reason = %throttle.reason,
                     cooldown_secs = throttle.cooldown.as_secs_f32(),
@@ -1658,8 +4269,19 @@ impl RelayRuntime {
                 return;
             }
         };
-
-        match Self::perform_handshake(&connection, &context, remote).await {
+        let handshake_result = match timeout(
+            QUIC_APPLICATION_HANDSHAKE_TIMEOUT,
+            Self::perform_handshake(&connection, &context, remote),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(HandshakeError::Timeout("application handshake")),
+        };
+        // Established circuits are bounded separately. Release admission
+        // capacity as soon as the authenticated application handshake ends.
+        drop(handshake_permit);
+        match handshake_result {
             Ok(HandshakeOutcome {
                 negotiated,
                 session,
@@ -1667,7 +4289,47 @@ impl RelayRuntime {
                 puzzle_verify_micros,
                 vpn_session,
                 vpn_helper_ticket,
+                vpn_helper_ticket_replay,
             }) => {
+                let helper_admission_parts = usize::from(vpn_session.is_some())
+                    + usize::from(vpn_helper_ticket.is_some())
+                    + usize::from(vpn_helper_ticket_replay.is_some());
+                if helper_admission_parts != 0 && helper_admission_parts != 3 {
+                    metrics.record_failure();
+                    warn!("rejecting incomplete VPN helper replay reservation before accounting");
+                    connection.close(0u32.into(), b"vpn replay protection unavailable");
+                    return;
+                }
+                // A verified helper ticket is a one-use bearer. Burn it as soon as the
+                // authenticated application handshake succeeds, before success accounting,
+                // circuit registration, child tasks, or any local backend connection. A
+                // disconnect after this point deliberately leaves the ticket spent.
+                if let Some(replay_reservation) = vpn_helper_ticket_replay
+                    && let Err(error) = commit_vpn_helper_ticket_reservation(
+                        replay_reservation,
+                        unix_time_ms(SystemTime::now()),
+                    )
+                    .await
+                {
+                    metrics.record_failure();
+                    warn!(%error, "failed to durably consume VPN helper ticket");
+                    connection.close(0u32.into(), b"vpn durable admission failed");
+                    return;
+                }
+                let record_key_len = session.session_key.payload().len();
+                let record_layer =
+                    match RecordLayer::new(session.session_key, RecordEndpoint::Relay) {
+                        Ok(layer) => Arc::new(layer),
+                        Err(error) => {
+                            metrics.record_failure();
+                            warn!(
+                                %error,
+                                "rejecting handshake with unusable application record key"
+                            );
+                            connection.close(0u32.into(), b"invalid record key");
+                            return;
+                        }
+                    };
                 let elapsed = attempt.elapsed();
                 metrics.record_success();
                 context.dos.record_success(&attempt, elapsed);
@@ -1681,7 +4343,6 @@ impl RelayRuntime {
                     .collect();
                 info!(
                     target: SORANET_HANDSHAKE_LOG_TARGET,
-                    remote = %remote,
                     mode = mode.as_label(),
                     kem = %negotiated.kem.id,
                     padding = negotiated.padding,
@@ -1691,7 +4352,6 @@ impl RelayRuntime {
                     puzzle_verify_micros = puzzle_verify_micros,
                     "handshake negotiated"
                 );
-
                 let warning_messages = session
                     .warnings
                     .iter()
@@ -1703,7 +4363,6 @@ impl RelayRuntime {
                 if !warning_messages.is_empty() {
                     warn!(
                         target: SORANET_HANDSHAKE_LOG_TARGET,
-                        remote = %remote,
                         mode = mode.as_label(),
                         warnings = ?warning_messages,
                         "SoraNet handshake reported capability warnings"
@@ -1712,20 +4371,17 @@ impl RelayRuntime {
                 if let Some(payload) = session.telemetry_payload.as_ref() {
                     debug!(
                         target: SORANET_HANDSHAKE_LOG_TARGET,
-                        remote = %remote,
                         mode = mode.as_label(),
-                        payload = %String::from_utf8_lossy(payload),
+                        payload_bytes = payload.len(),
                         "SoraNet handshake telemetry"
                     );
                 }
                 debug!(
                     target: SORANET_HANDSHAKE_LOG_TARGET,
-                    remote = %remote,
                     mode = mode.as_label(),
-                    key_len = session.session_key.len(),
+                    key_len = record_key_len,
                     "derived SoraNet session key"
                 );
-
                 if let Some(logger) = context.compliance.as_ref()
                     && let Err(error) = logger.log_handshake_success(
                         remote,
@@ -1741,7 +4397,6 @@ impl RelayRuntime {
                 {
                     warn!(%error, "failed to write compliance log entry");
                 }
-
                 let register_outcome = match registry.register(
                     remote,
                     &negotiated,
@@ -1772,10 +4427,8 @@ impl RelayRuntime {
                             "throttle.constant_rate_neighbors",
                         );
                         warn!(
-                            remote = %remote,
                             mode = mode.as_label(),
-                            limit,
-                            "rejecting handshake: constant-rate neighbor cap reached"
+                            limit, "rejecting handshake: constant-rate neighbor cap reached"
                         );
                         let reason = format!("constant-rate neighbor cap reached (limit {limit})");
                         if let Some(logger) = context.compliance.as_ref()
@@ -1794,6 +4447,75 @@ impl RelayRuntime {
                         connection.close(0u32.into(), b"constant-rate capacity exceeded");
                         return;
                     }
+                    Err(CircuitAdmissionError::CircuitCapacity { limit }) => {
+                        metrics.record_capacity_reject();
+                        let event_time = SystemTime::now();
+                        privacy.record_capacity_reject(event_time);
+                        privacy.record_throttle(event_time, ThrottleScope::Congestion);
+                        privacy.record_gar_category(event_time, "throttle.congestion");
+                        privacy_events.record_throttle(
+                            privacy_mode,
+                            event_time,
+                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
+                        );
+                        privacy_events.record_gar_category(
+                            privacy_mode,
+                            event_time,
+                            "throttle.congestion",
+                        );
+                        warn!(
+                            mode = mode.as_label(),
+                            limit, "rejecting handshake: circuit registry capacity reached"
+                        );
+                        connection.close(0u32.into(), b"capacity exceeded");
+                        return;
+                    }
+                    Err(CircuitAdmissionError::MemoryCapacity) => {
+                        metrics.record_capacity_reject();
+                        let event_time = SystemTime::now();
+                        privacy.record_capacity_reject(event_time);
+                        privacy.record_throttle(event_time, ThrottleScope::Congestion);
+                        privacy.record_gar_category(event_time, "throttle.congestion");
+                        privacy_events.record_throttle(
+                            privacy_mode,
+                            event_time,
+                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
+                        );
+                        privacy_events.record_gar_category(
+                            privacy_mode,
+                            event_time,
+                            "throttle.congestion",
+                        );
+                        warn!(
+                            mode = mode.as_label(),
+                            "rejecting handshake: circuit registry memory unavailable"
+                        );
+                        connection.close(0u32.into(), b"capacity exceeded");
+                        return;
+                    }
+                    Err(CircuitAdmissionError::StateUnavailable) => {
+                        metrics.record_capacity_reject();
+                        let event_time = SystemTime::now();
+                        privacy.record_capacity_reject(event_time);
+                        privacy.record_throttle(event_time, ThrottleScope::Congestion);
+                        privacy.record_gar_category(event_time, "throttle.congestion");
+                        privacy_events.record_throttle(
+                            privacy_mode,
+                            event_time,
+                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
+                        );
+                        privacy_events.record_gar_category(
+                            privacy_mode,
+                            event_time,
+                            "throttle.congestion",
+                        );
+                        warn!(
+                            mode = mode.as_label(),
+                            "rejecting handshake: circuit registry state unavailable"
+                        );
+                        connection.close(0u32.into(), b"circuit registry state unavailable");
+                        return;
+                    }
                 };
                 let circuit_id = register_outcome.circuit_id;
                 let active_len = registry.active_len() as u64;
@@ -1810,21 +4532,56 @@ impl RelayRuntime {
                     Some(active_len),
                 );
                 let lease = reservation.take().map(|res| res.into_lease());
-                let padding_task = spawn_padding_task(
-                    connection.clone(),
-                    negotiated.padding,
-                    padding.max_idle_millis,
-                    remote,
-                    Arc::clone(&context.metrics),
-                    context.padding_budget.clone(),
-                );
-                let constant_rate_task = negotiated.constant_rate.map(|_| {
-                    spawn_constant_rate_task(
+                let strict_constant_rate = negotiated
+                    .constant_rate
+                    .is_some_and(|capability| capability.mode == ConstantRateMode::Strict);
+                // Strict fixed-rate cells subsume the older independent padding
+                // loop. Running both would make packet timing payload-dependent.
+                let padding_task = if strict_constant_rate {
+                    None
+                } else {
+                    spawn_padding_task(
+                        connection.clone(),
+                        negotiated.padding,
+                        padding.max_idle_millis,
+                        remote,
+                        Arc::clone(&context.metrics),
+                        context.padding_budget.clone(),
+                    )
+                };
+                let (constant_rate_task, strict_mux) = if strict_constant_rate {
+                    match spawn_strict_constant_rate_transport(
                         connection.clone(),
                         context.lane_manager.profile_spec(),
                         Arc::clone(&context.metrics),
+                        record_layer.as_ref(),
+                    ) {
+                        Ok((task, transport)) => (Some(task), Some(transport)),
+                        Err(error) => {
+                            metrics.record_failure();
+                            warn!(%error, "strict constant-rate transport failed during circuit setup");
+                            abort_padding_task(padding_task);
+                            let _ = registry.remove(circuit_id);
+                            drop(lease);
+                            connection.close(
+                                VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                                b"strict constant-rate transport unavailable",
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    (
+                        negotiated.constant_rate.map(|_| {
+                            spawn_constant_rate_task(
+                                connection.clone(),
+                                context.lane_manager.profile_spec(),
+                                Arc::clone(&context.metrics),
+                            )
+                        }),
+                        None,
                     )
-                });
+                };
                 let performance = Arc::clone(&context.performance);
                 let incentives = context.incentives.clone();
                 let relay_id = context.relay_id;
@@ -1841,6 +4598,7 @@ impl RelayRuntime {
                     metrics: Arc::clone(&context.metrics),
                     lane_manager: Arc::clone(&context.lane_manager),
                     vpn: context.vpn.clone(),
+                    vpn_settlement_store: context.vpn_settlement_store.clone(),
                 };
                 Self::monitor_circuit(
                     connection,
@@ -1848,10 +4606,12 @@ impl RelayRuntime {
                     circuit_id,
                     padding_task,
                     constant_rate_task,
+                    strict_mux,
                     lease,
                     resources,
                     vpn_session,
                     vpn_helper_ticket,
+                    record_layer,
                 )
                 .await;
             }
@@ -1867,7 +4627,6 @@ impl RelayRuntime {
                         metrics.record_downgrade(&warning.message);
                     }
                 }
-                let downgrade_detail = downgrade_detail_from_warnings(&warnings);
                 let elapsed = attempt.elapsed();
                 let millis = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
                 let event_time = SystemTime::now();
@@ -1876,20 +4635,17 @@ impl RelayRuntime {
                     privacy_mode,
                     event_time,
                     SoranetPrivacyHandshakeFailureV1::Downgrade,
-                    downgrade_detail.as_deref(),
+                    None,
                     Some(millis),
                 );
-                context.proxy_policy_events.record_downgrade(
-                    privacy_mode,
-                    event_time,
-                    downgrade_detail.as_deref(),
-                );
+                context
+                    .proxy_policy_events
+                    .record_downgrade(privacy_mode, event_time);
                 if let Some(payload) = telemetry.as_ref() {
                     warn!(
                         target: SORANET_HANDSHAKE_LOG_TARGET,
-                        remote = %remote,
                         mode = mode.as_label(),
-                        payload = %String::from_utf8_lossy(payload),
+                        payload_bytes = payload.len(),
                         "SoraNet handshake downgrade telemetry"
                     );
                 }
@@ -1899,7 +4655,6 @@ impl RelayRuntime {
                     .collect::<Vec<_>>();
                 warn!(
                     target: SORANET_HANDSHAKE_LOG_TARGET,
-                    remote = %remote,
                     mode = mode.as_label(),
                     warnings = ?warning_messages,
                     "SoraNet handshake downgrade detected"
@@ -1928,7 +4683,6 @@ impl RelayRuntime {
                 let elapsed = attempt.elapsed();
                 metrics.record_failure();
                 warn!(
-                    remote = %remote,
                     mode = mode.as_label(),
                     error = %error,
                     "handshake failed"
@@ -1936,6 +4690,9 @@ impl RelayRuntime {
                 let millis = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
                 let pow_detail = match &error {
                     HandshakeError::Pow(pow_error) => Some(pow_failure_reason(pow_error)),
+                    HandshakeError::Puzzle(puzzle_error) => {
+                        Some(puzzle_failure_reason(puzzle_error))
+                    }
                     _ => None,
                 };
                 let reason = match &error {
@@ -1949,7 +4706,7 @@ impl RelayRuntime {
                     privacy_mode,
                     event_time,
                     SoranetPrivacyHandshakeFailureV1::from(reason),
-                    pow_detail.as_ref().map(|detail| detail.as_label()),
+                    pow_detail,
                     Some(millis),
                 );
                 match &error {
@@ -2027,7 +4784,6 @@ impl RelayRuntime {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn monitor_circuit(
         connection: Connection,
@@ -2035,10 +4791,12 @@ impl RelayRuntime {
         circuit_id: u64,
         padding_task: Option<JoinHandle<()>>,
         constant_rate_task: Option<JoinHandle<()>>,
+        strict_mux: Option<StrictMuxTransport>,
         congestion_lease: Option<CongestionLease>,
         resources: MonitorCircuitResources,
         vpn_session: Option<VpnSessionHandle>,
         vpn_helper_ticket: Option<VpnHelperTicketV1>,
+        record_layer: Arc<RecordLayer>,
     ) {
         let privacy_mode: SoranetPrivacyModeV1 = resources.mode.into();
         let measurement_resources = resources.clone();
@@ -2056,34 +4814,67 @@ impl RelayRuntime {
         let privacy = Arc::clone(&resources.privacy);
         let privacy_events = Arc::clone(&resources.privacy_events);
         let metrics = Arc::clone(&resources.metrics);
-
-        let measurement_task = tokio::spawn(Self::ingest_measurement_streams(
-            connection.clone(),
-            measurement_resources,
-            remote,
-        ));
-        let exit_task = match (
-            resources.vpn.clone(),
-            vpn_session.clone(),
-            vpn_helper_ticket,
-        ) {
-            (Some(vpn), Some(session), Some(helper_ticket)) => {
-                tokio::spawn(Self::serve_vpn_backend_tunnel(
-                    connection.clone(),
-                    remote,
-                    vpn,
-                    session,
-                    helper_ticket,
-                ))
-            }
-            _ => tokio::spawn(Self::serve_exit_streams(
+        let helper_admission_parts =
+            usize::from(vpn_session.is_some()) + usize::from(vpn_helper_ticket.is_some());
+        if helper_admission_parts != 0 && helper_admission_parts != 2 {
+            warn!("rejecting incomplete VPN helper admission state");
+            connection.close(0u32.into(), b"vpn replay protection unavailable");
+            return;
+        }
+        let (measurement_task, exit_task) = if let Some(strict_mux) = strict_mux {
+            let strict_connection = connection.clone();
+            let task = tokio::spawn(Self::serve_strict_mux(
+                strict_mux,
                 connection.clone(),
+                measurement_resources,
                 exit_resources,
                 remote,
+                resources.vpn.clone(),
                 vpn_session.clone(),
-            )),
+                vpn_helper_ticket,
+                resources.vpn_settlement_store.clone(),
+                Arc::clone(&record_layer),
+            ));
+            (
+                task,
+                tokio::spawn(async move {
+                    let _ = strict_connection.closed().await;
+                }),
+            )
+        } else {
+            let measurement_task = tokio::spawn(Self::ingest_measurement_streams(
+                connection.clone(),
+                measurement_resources,
+                remote,
+                Arc::clone(&record_layer),
+            ));
+            let exit_task = match (
+                resources.vpn.clone(),
+                vpn_session.clone(),
+                vpn_helper_ticket,
+            ) {
+                (Some(vpn), Some(session), Some(helper_ticket)) => {
+                    tokio::spawn(Self::serve_vpn_backend_tunnel(
+                        connection.clone(),
+                        remote,
+                        vpn,
+                        session,
+                        helper_ticket,
+                        Arc::clone(&record_layer),
+                        None,
+                        resources.vpn_settlement_store.clone(),
+                    ))
+                }
+                _ => tokio::spawn(Self::serve_exit_streams(
+                    connection.clone(),
+                    exit_resources,
+                    remote,
+                    vpn_session.clone(),
+                    record_layer,
+                )),
+            };
+            (measurement_task, exit_task)
         };
-
         let reason = connection.closed().await;
         abort_padding_task(padding_task);
         abort_constant_rate_task(constant_rate_task);
@@ -2099,7 +4890,6 @@ impl RelayRuntime {
         privacy.record_active_sample(sample_time, active_len);
         privacy_events.record_active_sample(privacy_mode, sample_time, active_len);
         drop(congestion_lease);
-
         if let Some(logger) = resources.compliance.as_ref() {
             let lifetime_ms = removed.as_ref().map(|removal| {
                 removal
@@ -2122,7 +4912,6 @@ impl RelayRuntime {
             });
             let padding = removed.as_ref().map(|removal| removal.state.padding);
             let reason_text = reason.to_string();
-
             if let Err(error) = logger.log_circuit_closed(
                 remote,
                 resources.mode,
@@ -2137,44 +4926,363 @@ impl RelayRuntime {
                 warn!(%error, "failed to write compliance log entry");
             }
         }
-
         if let Err(error) = measurement_task.await {
-            debug!(
-                remote = %remote,
-                %error,
-                "measurement ingestion task join error"
-            );
+            debug!(%error, "measurement ingestion task join error");
         }
         if let Err(error) = exit_task.await {
-            debug!(
-                remote = %remote,
-                %error,
-                "exit stream task join error"
-            );
+            debug!(%error, "exit stream task join error");
         }
-
         if let Some(vpn_session) = vpn_session {
-            let receipt = vpn_session.receipt();
-            metrics.record_vpn_receipt(&receipt);
-            debug!(
-                remote = %remote,
-                session_id = %hex::encode(receipt.session_id),
-                exit_class = receipt.exit_class.as_label(),
-                ingress = receipt.ingress_bytes,
-                egress = receipt.egress_bytes,
-                cover = receipt.cover_bytes,
-                uptime_secs = receipt.uptime_secs,
-                "vpn session closed; receipt emitted"
-            );
+            let (settlement_artifact, receipt) = match vpn_session.settlement_artifact() {
+                Ok(Some(artifact)) => {
+                    let receipt = artifact.receipt.receipt.clone();
+                    (Some(artifact), Some(receipt))
+                }
+                Ok(None) => match vpn_session.receipt() {
+                    Ok(receipt) => (None, Some(receipt)),
+                    Err(error) => {
+                        warn!(%error, "failed to finalize VPN session receipt");
+                        (None, None)
+                    }
+                },
+                Err(error) => {
+                    warn!(%error, "failed to authenticate final VPN settlement receipt");
+                    (None, None)
+                }
+            };
+            if let Some(receipt) = receipt.as_ref() {
+                metrics.record_vpn_receipt(receipt);
+            }
+            if let (Some(store), Some(artifact)) = (
+                resources.vpn_settlement_store.as_ref(),
+                settlement_artifact.as_ref(),
+            ) {
+                let store = Arc::clone(store);
+                let session = vpn_session.clone();
+                let artifact = artifact.clone();
+                let worker_store = Arc::clone(&store);
+                match tokio::task::spawn_blocking(move || {
+                    worker_store.finalize(&session, &artifact)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => info!("vpn settlement artifact durably finalized"),
+                    Ok(Err(error)) => warn!(
+                        %error,
+                        "failed to finalize vpn settlement artifact; recovery WAL retained"
+                    ),
+                    Err(error) => {
+                        store.poisoned.store(true, Ordering::Release);
+                        warn!(
+                            %error,
+                            "vpn settlement finalization worker failed; recovery WAL retained"
+                        );
+                    }
+                }
+            } else if settlement_artifact.is_none() && receipt.is_some() {
+                debug!("vpn settlement artifact absent because no client voucher was committed");
+            }
+            if let Some(receipt) = receipt {
+                debug!(
+                    exit_class = receipt.exit_class.as_label(),
+                    ingress = receipt.ingress_bytes,
+                    egress = receipt.egress_bytes,
+                    cover = receipt.cover_bytes,
+                    uptime_secs = receipt.uptime_secs,
+                    "vpn session closed; receipt emitted"
+                );
+            }
         }
+        debug!(?reason, "SoraNet connection closed");
+    }
 
-        debug!(remote = %remote, ?reason, "SoraNet connection closed");
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_strict_mux(
+        mut transport: StrictMuxTransport,
+        connection: Connection,
+        measurement_resources: MonitorCircuitResources,
+        exit_resources: ExitStreamResources,
+        remote: SocketAddr,
+        mut vpn: Option<Arc<VpnOverlay>>,
+        mut vpn_session: Option<VpnSessionHandle>,
+        mut vpn_helper_ticket: Option<VpnHelperTicketV1>,
+        vpn_settlement_store: Option<Arc<VpnSettlementStore>>,
+        record_layer: Arc<RecordLayer>,
+    ) {
+        let mut lanes: HashMap<(MuxChannel, u64), TokioWriteHalf<DuplexStream>> = HashMap::new();
+        let lane_task_budget = strict_lane_task_budget(transport.maximum_lanes);
+        let mut lane_tasks = JoinSet::new();
+        let mut lane_task_owners = HashMap::new();
+        loop {
+            let frame = tokio::select! {
+                frame = transport.inbound.recv() => {
+                    let Some(frame) = frame else {
+                        break;
+                    };
+                    frame
+                }
+                stream = connection.accept_bi() => {
+                    if let Ok((mut send, mut recv)) = stream {
+                        let _ = send.reset(VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE));
+                        let _ = recv.stop(VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE));
+                    }
+                    warn!("strict constant-rate peer attempted an unscheduled bidirectional stream");
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"unscheduled stream forbidden in strict mode",
+                    );
+                    break;
+                }
+                stream = connection.accept_uni() => {
+                    if let Ok(mut recv) = stream {
+                        let _ = recv.stop(VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE));
+                    }
+                    warn!("strict constant-rate peer attempted an unscheduled unidirectional stream");
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"unscheduled stream forbidden in strict mode",
+                    );
+                    break;
+                }
+            };
+            if let Err(error) =
+                reap_completed_strict_lane_tasks(&mut lane_tasks, &mut lane_task_owners)
+            {
+                warn!(%error, "strict constant-rate lane worker failed");
+                connection.close(
+                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                    b"strict constant-rate lane worker failed",
+                );
+                break;
+            }
+            let key = (frame.channel, frame.lane_id);
+            if frame.flags.is_open() {
+                let Some((expected_class, consumer)) = strict_mux_consumer(frame.channel) else {
+                    unreachable!("cover is consumed by the transport")
+                };
+                if frame.class != expected_class
+                    || lanes.contains_key(&key)
+                    || lane_task_owners.contains_key(&key)
+                {
+                    warn!(
+                        channel = ?frame.channel,
+                        lane_id = frame.lane_id,
+                        class = ?frame.class,
+                        "strict constant-rate lane has invalid class or duplicate routing state"
+                    );
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"invalid strict constant-rate lane",
+                    );
+                    break;
+                }
+                if lane_tasks.len().saturating_add(2) > lane_task_budget {
+                    warn!(
+                        retained_tasks = lane_tasks.len(),
+                        task_budget = lane_task_budget,
+                        "strict constant-rate lane worker budget exhausted"
+                    );
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"strict constant-rate lane worker budget exhausted",
+                    );
+                    break;
+                }
+                if lane_task_owners.try_reserve(1).is_err() {
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"strict constant-rate lane ownership allocation failed",
+                    );
+                    break;
+                }
+                let (handler_io, mux_io) = tokio::io::duplex(CONSTANT_RATE_CELL_BYTES * 64);
+                let (mux_reader, mux_writer) = tokio::io::split(mux_io);
+                lanes.insert(key, mux_writer);
+                lane_task_owners.insert(key, 2);
+                let pump_key = key;
+                let pump_outbound = transport.outbound.clone();
+                let pump_connection = connection.clone();
+                let pump_channel = frame.channel;
+                let pump_class = frame.class;
+                let pump_lane_id = frame.lane_id;
+                lane_tasks.spawn(async move {
+                    Self::pump_strict_lane_outbound(
+                        mux_reader,
+                        pump_outbound,
+                        pump_connection,
+                        pump_channel,
+                        pump_class,
+                        pump_lane_id,
+                    )
+                    .await;
+                    pump_key
+                });
+                match consumer {
+                    StrictMuxConsumer::Measurement => {
+                        let resources = measurement_resources.clone();
+                        lane_tasks.spawn(async move {
+                            if let Err(error) = Self::process_measurement_stream(
+                                handler_io,
+                                resources.performance,
+                                resources.relay_id,
+                                resources.incentives,
+                                resources.privacy,
+                                resources.privacy_events,
+                                resources.mode,
+                                resources.compliance,
+                                remote,
+                            )
+                            .await
+                            {
+                                warn!(
+                                    ?error,
+                                    "failed to ingest strict constant-rate measurement lane"
+                                );
+                            }
+                            key
+                        });
+                    }
+                    StrictMuxConsumer::Exit => {
+                        let resources = exit_resources.clone();
+                        let session = vpn_session.clone();
+                        lane_tasks.spawn(async move {
+                            let (mut recv, mut send) = tokio::io::split(handler_io);
+                            if let Err(error) = Self::process_exit_stream(
+                                &resources, &mut send, &mut recv, remote, session,
+                            )
+                            .await
+                            {
+                                warn!(?error, "failed to process strict constant-rate exit lane");
+                            }
+                            key
+                        });
+                    }
+                    StrictMuxConsumer::Vpn => {
+                        let (Some(overlay), Some(session), Some(helper_ticket)) =
+                            (vpn.take(), vpn_session.take(), vpn_helper_ticket.take())
+                        else {
+                            warn!("strict VPN lane lacks authenticated helper admission state");
+                            connection.close(
+                                VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                                b"strict VPN lane is not authorized",
+                            );
+                            break;
+                        };
+                        let vpn_connection = connection.clone();
+                        let vpn_record_layer = Arc::clone(&record_layer);
+                        let settlement_store = vpn_settlement_store.clone();
+                        lane_tasks.spawn(async move {
+                            Self::serve_vpn_backend_tunnel(
+                                vpn_connection,
+                                remote,
+                                overlay,
+                                session,
+                                helper_ticket,
+                                vpn_record_layer,
+                                Some(handler_io),
+                                settlement_store,
+                            )
+                            .await;
+                            key
+                        });
+                    }
+                }
+            }
+
+            let Some(writer) = lanes.get_mut(&key) else {
+                warn!(
+                    channel = ?frame.channel,
+                    lane_id = frame.lane_id,
+                    "strict constant-rate payload has no routed lane"
+                );
+                connection.close(
+                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                    b"strict constant-rate lane routing failure",
+                );
+                break;
+            };
+            if !frame.payload.is_empty() && writer.write_all(&frame.payload).await.is_err() {
+                connection.close(
+                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                    b"strict constant-rate lane consumer failed",
+                );
+                break;
+            }
+            if frame.flags.is_fin() {
+                let _ = writer.shutdown().await;
+                lanes.remove(&key);
+            } else if frame.flags.is_reset() {
+                lanes.remove(&key);
+            }
+        }
+        lane_tasks.abort_all();
+        while lane_tasks.join_next().await.is_some() {}
+    }
+
+    async fn pump_strict_lane_outbound(
+        mut source: TokioReadHalf<DuplexStream>,
+        outbound: mpsc::Sender<MuxFrame>,
+        connection: Connection,
+        channel: MuxChannel,
+        class: AuthenticatedCellClass,
+        lane_id: u64,
+    ) {
+        let mut buffer = vec![0_u8; CONSTANT_RATE_MAX_PAYLOAD_BYTES];
+        let mut first = true;
+        loop {
+            let read = match source.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(error) => {
+                    warn!(%error, ?channel, lane_id, "strict lane producer read failed");
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"strict constant-rate producer failed",
+                    );
+                    return;
+                }
+            };
+            let flags = if read == 0 {
+                MuxFlags::new(if first {
+                    MuxFlags::OPEN | MuxFlags::FIN
+                } else {
+                    MuxFlags::FIN
+                })
+            } else {
+                MuxFlags::new(if first { MuxFlags::OPEN } else { 0 })
+            };
+            let frame = flags.and_then(|flags| {
+                MuxFrame::new(channel, class, lane_id, flags, buffer[..read].to_vec())
+            });
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    warn!(%error, ?channel, lane_id, "strict lane producer encoded an invalid frame");
+                    connection.close(
+                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                        b"strict constant-rate producer frame failed",
+                    );
+                    return;
+                }
+            };
+            if outbound.try_send(frame).is_err() {
+                connection.close(
+                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                    b"strict constant-rate producer queue full",
+                );
+                return;
+            }
+            first = false;
+            if read == 0 {
+                return;
+            }
+        }
     }
 
     async fn ingest_measurement_streams(
         connection: Connection,
         resources: MonitorCircuitResources,
         remote: SocketAddr,
+        record_layer: Arc<RecordLayer>,
     ) {
         let MonitorCircuitResources {
             performance,
@@ -2191,6 +5299,18 @@ impl RelayRuntime {
             match connection.accept_uni().await {
                 Ok(stream) => {
                     let compliance = compliance_logger.clone();
+                    let record_stream =
+                        match record_layer.stream(record_stream_context(stream.id())) {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                warn!(
+                                    %error,
+                                    "failed to derive measurement record keys"
+                                );
+                                break;
+                            }
+                        };
+                    let stream = RecordReader::new(stream, record_stream.opener);
                     if let Err(error) = Self::process_measurement_stream(
                         stream,
                         Arc::clone(&performance),
@@ -2204,115 +5324,70 @@ impl RelayRuntime {
                     )
                     .await
                     {
-                        warn!(
-                            remote = %remote,
-                            ?error,
-                            "failed to ingest blinded bandwidth proof stream"
-                        );
+                        warn!(?error, "failed to ingest blinded bandwidth proof stream");
                     }
                 }
                 Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                 Err(quinn::ConnectionError::LocallyClosed) => break,
                 Err(error) => {
-                    debug!(
-                        remote = %remote,
-                        %error,
-                        "stopping measurement stream accept loop"
-                    );
+                    debug!(%error, "stopping measurement stream accept loop");
                     break;
                 }
             }
         }
     }
-
     async fn serve_exit_streams(
         connection: Connection,
         resources: ExitStreamResources,
         remote: SocketAddr,
         vpn_session: Option<VpnSessionHandle>,
+        record_layer: Arc<RecordLayer>,
     ) {
         loop {
             match connection.accept_bi().await {
                 Ok((mut send, mut recv)) => {
+                    let record_stream = match record_layer.stream(record_stream_context(send.id()))
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                "failed to derive exit-stream record keys"
+                            );
+                            let _ = send.reset(VarInt::from_u32(0));
+                            let _ = recv.stop(VarInt::from_u32(0));
+                            continue;
+                        }
+                    };
+                    let mut protected_send = RecordWriter::new(&mut send, record_stream.sealer);
+                    let mut protected_recv = RecordReader::new(&mut recv, record_stream.opener);
                     if let Err(error) = Self::process_exit_stream(
                         &resources,
-                        &mut send,
-                        &mut recv,
+                        &mut protected_send,
+                        &mut protected_recv,
                         remote,
                         vpn_session.clone(),
                     )
                     .await
                     {
-                        if let Some(logger) = resources.compliance.as_ref() {
-                            let (stream_name, channel) = match &error {
-                                ExitStreamError::StreamDisabled { stream } => (Some(*stream), None),
-                                ExitStreamError::RouteNotProvisioned { stream, channel } => {
-                                    (Some(*stream), Some(channel.as_str()))
-                                }
-                                ExitStreamError::RouteRequiresAuthentication {
-                                    stream,
-                                    channel,
-                                } => (Some(*stream), Some(channel.as_str())),
-                                ExitStreamError::AdapterTimeout { stream, .. } => {
-                                    (Some(*stream), None)
-                                }
-                                ExitStreamError::AdapterConnect { stream, .. } => {
-                                    (Some(*stream), None)
-                                }
-                                ExitStreamError::AdapterSend { stream, .. } => {
-                                    (Some(*stream), None)
-                                }
-                                ExitStreamError::AdapterReceive { stream, .. } => {
-                                    (Some(*stream), None)
-                                }
-                                ExitStreamError::HandshakeEncode { stream, .. } => {
-                                    (Some(*stream), None)
-                                }
-                                ExitStreamError::RouteLookup(_) => (None, None),
-                                ExitStreamError::Truncated { .. }
-                                | ExitStreamError::Read(_)
-                                | ExitStreamError::Decode(_)
-                                | ExitStreamError::RecvRead(_)
-                                | ExitStreamError::SendWrite(_)
-                                | ExitStreamError::SendFinish(_) => (None, None),
-                            };
-                            let reason_str = error.to_string();
-                            if let Err(err) = logger.log_exit_route_reject(
+                        let (stream_name, channel, reason) = error.compliance_context();
+                        if let Some(logger) = resources.compliance.as_ref()
+                            && let Err(err) = logger.log_exit_route_reject(
                                 remote,
                                 resources.mode,
                                 stream_name,
                                 channel,
-                                &reason_str,
-                            ) {
-                                warn!(%err, "failed to write compliance log entry");
-                            }
+                                reason,
+                            )
+                        {
+                            warn!(%err, "failed to write compliance log entry");
                         }
-                        match error {
-                            ExitStreamError::StreamDisabled { stream } => warn!(
-                                remote = %remote,
-                                stream,
-                                "exit routing disabled; update configuration"
-                            ),
-                            ExitStreamError::RouteNotProvisioned { stream, channel } => warn!(
-                                remote = %remote,
-                                stream,
-                                channel = %channel,
-                                "exit request rejected: channel not provisioned"
-                            ),
-                            ExitStreamError::RouteRequiresAuthentication { stream, channel } => {
-                                warn!(
-                                    remote = %remote,
-                                    stream,
-                                    channel = %channel,
-                                    "exit request rejected: authentication required"
-                                )
-                            }
-                            other => warn!(
-                                remote = %remote,
-                                error = %other,
-                                "failed to process exit stream"
-                            ),
-                        }
+                        warn!(
+                            stream = stream_name.unwrap_or("unknown"),
+                            reason, "failed to process exit stream"
+                        );
+                        drop(protected_send);
+                        drop(protected_recv);
                         let _ = send.reset(VarInt::from_u32(0));
                         let _ = recv.stop(VarInt::from_u32(0));
                     }
@@ -2320,141 +5395,333 @@ impl RelayRuntime {
                 Err(quinn::ConnectionError::ApplicationClosed(_))
                 | Err(quinn::ConnectionError::LocallyClosed) => break,
                 Err(error) => {
-                    debug!(remote = %remote, %error, "stopping exit stream accept loop");
+                    debug!(%error, "stopping exit stream accept loop");
                     break;
                 }
             }
         }
     }
-
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is distinct connection or VPN admission state moved into the tunnel task"
+    )]
     async fn serve_vpn_backend_tunnel(
         connection: Connection,
         remote: SocketAddr,
         overlay: Arc<VpnOverlay>,
         vpn_session: VpnSessionHandle,
         helper_ticket: VpnHelperTicketV1,
+        record_layer: Arc<RecordLayer>,
+        strict_io: Option<DuplexStream>,
+        settlement_store: Option<Arc<VpnSettlementStore>>,
     ) {
-        let Some(backend_addr) = overlay.config().backend_socket_addr() else {
-            warn!(
-                remote = %remote,
-                session_id = %hex::encode(helper_ticket.session_id),
-                "vpn helper connection rejected: vpn.backend_addr is not configured"
-            );
+        let Some(backend_endpoint) = overlay.config().backend_endpoint() else {
+            warn!("vpn helper connection rejected: vpn.backend_endpoint is not configured");
             connection.close(0u32.into(), b"vpn backend unavailable");
             return;
         };
-
-        let backend =
-            match timeout(HANDSHAKE_STREAM_TIMEOUT, TcpStream::connect(backend_addr)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => {
-                    warn!(
-                        remote = %remote,
-                        backend = %backend_addr,
-                        %error,
-                        "failed to connect relay VPN backend"
-                    );
-                    connection.close(0u32.into(), b"vpn backend connect failed");
-                    return;
-                }
-                Err(_) => {
-                    warn!(
-                        remote = %remote,
-                        backend = %backend_addr,
-                        "timed out connecting relay VPN backend"
-                    );
-                    connection.close(0u32.into(), b"vpn backend connect timeout");
-                    return;
-                }
-            };
-
-        let (mut send, mut recv) =
-            match timeout(HANDSHAKE_STREAM_TIMEOUT, connection.accept_bi()).await {
+        let (mut protected_send, mut protected_recv) = if let Some(strict_io) = strict_io {
+            let (reader, writer) = tokio::io::split(strict_io);
+            (
+                VpnTunnelWriter::Strict(writer),
+                VpnTunnelReader::Strict(reader),
+            )
+        } else {
+            let (send, recv) = match timeout(HANDSHAKE_STREAM_TIMEOUT, connection.accept_bi()).await
+            {
                 Ok(Ok(streams)) => streams,
                 Ok(Err(error)) => {
-                    warn!(
-                        remote = %remote,
-                        %error,
-                        "failed to accept vpn helper tunnel stream"
-                    );
+                    warn!(%error, "failed to accept vpn helper tunnel stream");
                     connection.close(0u32.into(), b"vpn tunnel stream failed");
                     return;
                 }
                 Err(_) => {
-                    warn!(
-                        remote = %remote,
-                        "timed out waiting for vpn helper tunnel stream"
-                    );
+                    warn!("timed out waiting for vpn helper tunnel stream");
                     connection.close(0u32.into(), b"vpn tunnel stream timeout");
                     return;
                 }
             };
-
+            let record_stream = match record_layer.stream(record_stream_context(send.id())) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    warn!(%error, "failed to derive vpn tunnel record keys");
+                    connection.close(0u32.into(), b"vpn record key failure");
+                    return;
+                }
+            };
+            (
+                VpnTunnelWriter::Quic(RecordWriter::new(send, record_stream.sealer)),
+                VpnTunnelReader::Quic(RecordReader::new(recv, record_stream.opener)),
+            )
+        };
+        let now_ms = unix_time_ms(SystemTime::now());
+        if helper_ticket.expires_at_ms <= now_ms {
+            connection.close(0u32.into(), b"vpn helper ticket expired");
+            return;
+        }
         let flow_label = vpn_flow_label_from_session_id(helper_ticket.session_id);
-        let adapter = VpnAdapter::new(vpn_session.session().clone(), overlay.as_ref().clone());
-        let bridge = VpnBridge::new(adapter.clone(), helper_ticket.session_id, flow_label);
+        let adapter = VpnAdapter::new(vpn_session.session().clone(), Arc::clone(&overlay));
+        let bridge = match VpnBridge::new(adapter.clone(), helper_ticket.session_id, flow_label) {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                warn!(%error, "failed to initialize VPN cover scheduler");
+                connection.close(0u32.into(), b"vpn cover scheduler unavailable");
+                return;
+            }
+        };
         let mtu = bridge.max_payload_len();
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend);
-        let bootstrap = build_vpn_backend_bootstrap(helper_ticket.session_id);
-
-        info!(
-            remote = %remote,
-            backend = %backend_addr,
-            session_id = %hex::encode(helper_ticket.session_id),
-            expires_at_ms = helper_ticket.expires_at_ms,
-            "bridging helper-authenticated vpn tunnel to relay backend"
-        );
-        if let Err(error) = write_vpn_backend_bootstrap(&mut backend_write, &bootstrap).await {
-            warn!(
-                remote = %remote,
-                backend = %backend_addr,
-                session_id = %hex::encode(helper_ticket.session_id),
-                %error,
-                "failed to send vpn backend bootstrap"
-            );
-            connection.close(0u32.into(), b"vpn backend bootstrap failed");
+        let Some(settlement_store) = settlement_store else {
+            warn!("vpn settlement persistence is unavailable before prepaid admission");
+            connection.close(0u32.into(), b"vpn settlement persistence unavailable");
+            return;
+        };
+        if let Err(error) = settlement_store.ensure_healthy() {
+            warn!(%error, "vpn settlement persistence is poisoned before prepaid admission");
+            connection.close(0u32.into(), b"vpn settlement persistence poisoned");
             return;
         }
-        if let Err(error) = read_vpn_backend_status(&mut backend_read).await {
-            warn!(
-                remote = %remote,
-                backend = %backend_addr,
-                session_id = %hex::encode(helper_ticket.session_id),
-                %error,
-                "vpn backend failed session bootstrap"
-            );
-            connection.close(0u32.into(), b"vpn backend bootstrap rejected");
-            return;
-        }
-        if let Err(error) = Self::bridge_vpn_backend_streams(
-            &mut send,
-            &mut recv,
-            bridge,
-            &adapter,
-            &mut backend_read,
-            &mut backend_write,
-            mtu,
+        let voucher_authorization = Arc::new(Mutex::new(VpnVoucherAuthorization::new(
+            &helper_ticket,
+            overlay.config().usage_voucher_credit_window_bytes,
+            overlay.config().usage_voucher_max_age_ms,
+        )));
+        let setup_timeout = Duration::from_millis(overlay.config().usage_voucher_setup_timeout_ms);
+        let initial_envelope = match timeout(
+            setup_timeout,
+            accept_initial_usage_voucher(
+                &adapter,
+                &mut protected_recv,
+                helper_ticket.session_id,
+                flow_label,
+            ),
         )
         .await
         {
-            warn!(
-                remote = %remote,
-                backend = %backend_addr,
-                session_id = %hex::encode(helper_ticket.session_id),
-                %error,
-                "vpn helper bridge stopped"
-            );
+            Ok(Ok(envelope)) => envelope,
+            Ok(Err(error)) => {
+                warn!(%error, "vpn helper failed prepaid voucher admission");
+                connection.close(0u32.into(), b"vpn prepaid voucher rejected");
+                return;
+            }
+            Err(_) => {
+                warn!("timed out waiting for initial prepaid vpn voucher");
+                connection.close(0u32.into(), b"vpn prepaid voucher timeout");
+                return;
+            }
+        };
+        let (initial_authorization, initial_envelope) = {
+            let authorization = voucher_authorization.lock().await;
+            let mut candidate = authorization.clone();
+            let envelope = match candidate.accept_envelope(&initial_envelope) {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    warn!(%error, "vpn helper failed initial prepaid voucher validation");
+                    connection.close(0u32.into(), b"vpn prepaid voucher rejected");
+                    return;
+                }
+            };
+            (candidate, envelope)
+        };
+        let initial_reservation =
+            match vpn_session.pre_service_settlement_artifact(&initial_envelope) {
+                Ok(artifact) => artifact,
+                Err(error) => {
+                    warn!(%error, "failed to construct initial vpn settlement reservation");
+                    connection.close(0u32.into(), b"vpn settlement reservation invalid");
+                    return;
+                }
+            };
+        let path = backend_endpoint.path();
+        let Some((backend_uid, backend_gid)) = overlay.config().backend_expected_peer_ids() else {
+            warn!("vpn helper connection rejected: backend peer identity is not pinned");
+            connection.close(0u32.into(), b"vpn backend identity unavailable");
+            return;
+        };
+        let backend_label = format!("unix:{}", path.display());
+        // The one-use helper ticket was already consumed durably before circuit
+        // registration. Authenticate the local endpoint first, then persist the
+        // prepaid settlement reservation before sending any backend protocol byte.
+        let backend = match timeout(
+            HANDSHAKE_STREAM_TIMEOUT,
+            connect_authenticated_vpn_backend(path, backend_uid, backend_gid),
+        )
+        .await
+        {
+            Ok(Ok(backend)) => backend,
+            Ok(Err(error)) => {
+                warn!(%error, "failed to authenticate local VPN backend");
+                connection.close(0u32.into(), b"vpn backend authentication failed");
+                return;
+            }
+            Err(_) => {
+                warn!("timed out authenticating local VPN backend");
+                connection.close(0u32.into(), b"vpn backend authentication timeout");
+                return;
+            }
+        };
+        if let Err(error) = persist_initial_settlement(
+            Arc::clone(&settlement_store),
+            vpn_session.clone(),
+            initial_reservation,
+        )
+        .await
+        {
+            warn!(%error, "vpn settlement reservation failed");
+            connection.close(0u32.into(), b"vpn durable admission failed");
+            return;
+        }
+        *voucher_authorization.lock().await = initial_authorization;
+        if let Err(error) = vpn_session.record_usage_voucher(initial_envelope.clone()) {
+            warn!(%error, "vpn billing state unavailable after durable admission");
+            connection.close(0u32.into(), b"vpn billing state unavailable");
+            return;
+        }
+        let backend_result = Self::serve_vpn_backend_tunnel_stream(
+            &mut protected_send,
+            &mut protected_recv,
+            &overlay,
+            &vpn_session,
+            &helper_ticket,
+            backend,
+            &backend_label,
+            bridge,
+            &adapter,
+            voucher_authorization,
+            settlement_store,
+            mtu,
+        )
+        .await;
+        let close_reason = match backend_result {
+            Ok(()) => b"vpn tunnel closed".as_slice(),
+            Err(error) => {
+                warn!(%error, %remote, "vpn helper bridge stopped");
+                b"vpn bridge policy failure".as_slice()
+            }
+        };
+        let finish_queued = match timeout(HANDSHAKE_STREAM_TIMEOUT, protected_send.shutdown()).await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                debug!(%error, "failed to finish protected vpn tunnel stream");
+                false
+            }
+            Err(error) => {
+                debug!(%error, "timed out finishing protected vpn tunnel stream");
+                false
+            }
+        };
+        if finish_queued && let Some(send) = protected_send.quic_send() {
+            match timeout(
+                HANDSHAKE_STREAM_TIMEOUT,
+                wait_for_finished_quic_send_stream(send),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    debug!(%error, "peer did not acknowledge the finished vpn tunnel stream")
+                }
+                Err(error) => {
+                    debug!(%error, "timed out awaiting vpn tunnel stream acknowledgement")
+                }
+            }
+        }
+        drop(protected_send);
+        drop(protected_recv);
+        connection.close(0u32.into(), close_reason);
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the tunnel handoff binds one authenticated prepaid session and backend"
+    )]
+    async fn serve_vpn_backend_tunnel_stream<VW, VR, S>(
+        vpn_writer: &mut VW,
+        vpn_reader: &mut VR,
+        overlay: &VpnOverlay,
+        vpn_session: &VpnSessionHandle,
+        helper_ticket: &VpnHelperTicketV1,
+        backend: S,
+        _backend_addr: &str,
+        bridge: VpnBridge,
+        adapter: &VpnAdapter,
+        voucher_authorization: Arc<Mutex<VpnVoucherAuthorization>>,
+        settlement_store: Arc<VpnSettlementStore>,
+        mtu: usize,
+    ) -> Result<(), VpnBackendBridgeError>
+    where
+        VW: AsyncWrite + Unpin,
+        VR: AsyncRead + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let now_ms = unix_time_ms(SystemTime::now());
+        if helper_ticket.expires_at_ms <= now_ms {
+            return Err(VpnBackendBridgeError::BackendControl(
+                "vpn helper ticket expired before backend service started".to_owned(),
+            ));
+        }
+        let expected_flow_label = vpn_flow_label_from_session_id(helper_ticket.session_id);
+        let (mut backend_read, mut backend_write) = tokio::io::split(backend);
+        let bootstrap = build_vpn_backend_bootstrap(helper_ticket);
+        info!(
+            expires_at_ms = helper_ticket.expires_at_ms,
+            "bridging helper-authenticated vpn tunnel to relay backend"
+        );
+        let bootstrap_secret = overlay.backend_bootstrap_secret().ok_or_else(|| {
+            VpnBackendBridgeError::BackendControl(
+                "vpn backend bootstrap secret is unavailable".to_owned(),
+            )
+        })?;
+        write_vpn_backend_bootstrap(&mut backend_write, &bootstrap, bootstrap_secret).await?;
+        read_vpn_backend_status(&mut backend_read).await?;
+        let now_ms = unix_time_ms(SystemTime::now());
+        if helper_ticket.expires_at_ms <= now_ms {
+            return Err(VpnBackendBridgeError::BackendControl(
+                "vpn helper ticket expired before backend service started".to_owned(),
+            ));
+        }
+        let remaining = Duration::from_millis(helper_ticket.expires_at_ms.saturating_sub(now_ms));
+        {
+            let mut authorization = voucher_authorization.lock().await;
+            authorization.begin_service();
+        }
+        vpn_session.begin_metered_service(now_ms)?;
+        // Keep the durable WAL at its zero-usage pre-service receipt throughout
+        // live forwarding. A crash can undercharge uncheckpointed work, but can
+        // never promote a client's prepaid ceilings into relay-observed usage.
+        let result = timeout(
+            remaining,
+            Self::bridge_vpn_backend_streams(
+                vpn_writer,
+                vpn_reader,
+                VpnBackendBridgeContext {
+                    bridge,
+                    adapter,
+                    vpn_session,
+                    voucher_authorization,
+                    settlement_store,
+                    expected_circuit_id: helper_ticket.session_id,
+                    expected_flow_label,
+                    mtu,
+                },
+                &mut backend_read,
+                &mut backend_write,
+            ),
+        )
+        .await;
+        vpn_session.end_metered_service(unix_time_ms(SystemTime::now()))?;
+        match result {
+            Ok(result) => result,
+            Err(_) => Err(VpnBackendBridgeError::UsageVoucher(
+                "vpn helper ticket expired".to_owned(),
+            )),
         }
     }
-
     async fn bridge_vpn_backend_streams<VW, VR, BR, BW>(
         vpn_writer: &mut VW,
         vpn_reader: &mut VR,
-        mut bridge: VpnBridge,
-        adapter: &VpnAdapter,
+        context: VpnBackendBridgeContext<'_>,
         backend_reader: &mut BR,
         backend_writer: &mut BW,
-        mtu: usize,
     ) -> Result<(), VpnBackendBridgeError>
     where
         VW: AsyncWrite + Unpin,
@@ -2462,102 +5729,233 @@ impl RelayRuntime {
         BR: AsyncRead + Unpin,
         BW: AsyncWrite + Unpin,
     {
+        let VpnBackendBridgeContext {
+            mut bridge,
+            adapter,
+            vpn_session,
+            voucher_authorization,
+            settlement_store,
+            expected_circuit_id,
+            expected_flow_label,
+            mtu,
+        } = context;
+        let upstream_authorization = Arc::clone(&voucher_authorization);
+        let upstream_settlement_store = Arc::clone(&settlement_store);
         let upstream = async {
-            bridge
-                .pump_tun_to_vpn(backend_reader, vpn_writer, mtu)
-                .await
-                .map(|_| ())
-                .map_err(VpnBackendBridgeError::from)
-        };
-        let downstream = async {
+            let max_payload = mtu.min(bridge.max_payload_len()).max(1);
+            let mut buffer = vec![0u8; max_payload];
+            let mut packet_decoder = VpnPacketStreamDecoder::default();
             loop {
-                match adapter.read_ingress_frame(vpn_reader).await {
-                    Ok(cell) => {
-                        if cell.header.class == VpnCellClassV1::Data {
-                            backend_writer.write_all(&cell.payload).await?;
-                        }
-                    }
-                    Err(VpnFrameIoError::FrameLength { actual: 0, .. }) => break Ok(()),
-                    Err(error) => break Err(VpnBackendBridgeError::from(error)),
+                let read = backend_reader.read(&mut buffer).await?;
+                if read == 0 {
+                    break Ok(());
+                }
+                for frame in packet_decoder.ingest(&buffer[..read], mtu)? {
+                    upstream_settlement_store
+                        .ensure_healthy()
+                        .map_err(VpnBackendBridgeError::UsageVoucher)?;
+                    let packet_len = frame.payload_len();
+                    let active_deadline = upstream_authorization
+                        .lock()
+                        .await
+                        .authorize_egress_packet(packet_len)?;
+                    vpn_session.ensure_forwarding_available()?;
+                    tokio::time::timeout_at(
+                        active_deadline,
+                        bridge.send_buffer(vpn_writer, frame.wire),
+                    )
+                    .await
+                    .map_err(|_| {
+                        VpnBackendBridgeError::UsageVoucher(
+                            "vpn active-time credit expired while forwarding an egress packet"
+                                .to_owned(),
+                        )
+                    })??;
+                    vpn_session.record_metered_egress(packet_len)?;
                 }
             }
         };
-
+        let downstream_authorization = Arc::clone(&voucher_authorization);
+        let downstream_settlement_store = Arc::clone(&settlement_store);
+        let voucher_max_age =
+            Duration::from_millis(adapter.overlay().config().usage_voucher_max_age_ms);
+        let downstream = async {
+            let mut voucher_deadline = TokioInstant::now() + voucher_max_age;
+            let mut packet_decoder = VpnPacketStreamDecoder::default();
+            loop {
+                // Keep the absolute voucher deadline around the complete
+                // receive-and-forward step. A blocked local backend must not
+                // suspend the payment-liveness watchdog.
+                let active_deadline = downstream_authorization.lock().await.active_deadline()?;
+                let deadline = voucher_deadline.min(active_deadline);
+                let progress = tokio::time::timeout_at(deadline, async {
+                    let mut padded = VpnPaddedCellV1::zeroed();
+                    match adapter
+                        .read_bound_ingress_into(
+                            vpn_reader,
+                            &mut padded,
+                            expected_circuit_id,
+                            expected_flow_label,
+                        )
+                        .await
+                    {
+                        Ok(cell) => {
+                            validate_client_originated_vpn_class(cell.header.class)?;
+                            downstream_authorization
+                                .lock()
+                                .await
+                                .authorize_ingress_wire_cell()?;
+                            match cell.header.class {
+                            VpnCellClassV1::Data => {
+                                let packets = packet_decoder.ingest_client_data_cell(cell.payload, mtu)?;
+                                drop(padded);
+                                for frame in packets {
+                                    downstream_settlement_store
+                                        .ensure_healthy()
+                                        .map_err(VpnBackendBridgeError::UsageVoucher)?;
+                                    let packet_len = frame.payload_len();
+                                    let active_deadline = downstream_authorization
+                                        .lock()
+                                        .await
+                                        .authorize_ingress_packet(packet_len)?;
+                                    vpn_session.ensure_forwarding_available()?;
+                                    tokio::time::timeout_at(
+                                        active_deadline,
+                                        backend_writer.write_all(frame.wire),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        VpnBackendBridgeError::UsageVoucher(
+                                            "vpn active-time credit expired while forwarding an ingress packet"
+                                                .to_owned(),
+                                        )
+                                    })??;
+                                    vpn_session.record_metered_ingress(packet_len)?;
+                                }
+                                Ok(Some(false))
+                            }
+                            VpnCellClassV1::Control => {
+                                let envelope =
+                                    decode_required_usage_voucher_control(cell.payload)?;
+                                drop(padded);
+                                let mut authorization = downstream_authorization.lock().await;
+                                let mut candidate = authorization.clone();
+                                let envelope = candidate.accept_envelope(&envelope)?;
+                                *authorization = candidate;
+                                drop(authorization);
+                                vpn_session.record_usage_voucher(envelope)?;
+                                Ok(Some(true))
+                            }
+                            VpnCellClassV1::Cover | VpnCellClassV1::KeepAlive => unreachable!(
+                                "client-only cover and keepalive classes are rejected before dispatch"
+                            ),
+                        }
+                        }
+                        Err(VpnFrameIoError::FrameLength { actual: 0, .. }) => Ok(None),
+                        Err(error) => Err(VpnBackendBridgeError::from(error)),
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    if TokioInstant::now() >= active_deadline {
+                        VpnBackendBridgeError::UsageVoucher(
+                            "vpn service reached its signed prepaid active-time ceiling".to_owned(),
+                        )
+                    } else {
+                        VpnBackendBridgeError::UsageVoucher(format!(
+                            "no fresh vpn usage voucher arrived within {}ms",
+                            voucher_max_age.as_millis()
+                        ))
+                    }
+                })??;
+                match progress {
+                    Some(true) => {
+                        voucher_deadline = TokioInstant::now() + voucher_max_age;
+                    }
+                    Some(false) => {}
+                    None => break Ok(()),
+                }
+            }
+        };
         tokio::select! {
             result = upstream => result,
             result = downstream => result,
         }
     }
-
-    async fn process_exit_stream(
+    async fn process_exit_stream<W, R>(
         resources: &ExitStreamResources,
-        send: &mut SendStream,
-        recv: &mut RecvStream,
-        remote: SocketAddr,
+        _send: &mut W,
+        recv: &mut R,
+        _remote: SocketAddr,
         vpn_session: Option<VpnSessionHandle>,
-    ) -> Result<(), ExitStreamError> {
+    ) -> Result<(), ExitStreamError>
+    where
+        W: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
         let mut header = [0u8; RouteOpenFrame::length()];
-        match recv.read_exact(&mut header).await {
-            Ok(()) => {}
-            Err(quinn::ReadExactError::FinishedEarly(received)) => {
-                return Err(ExitStreamError::Truncated { received });
-            }
-            Err(quinn::ReadExactError::ReadError(error)) => {
-                return Err(ExitStreamError::Read(error));
-            }
-        }
-
+        recv.read_exact(&mut header)
+            .await
+            .map_err(ExitStreamError::Read)?;
         let frame = RouteOpenFrame::decode(&header)?;
         let vpn_adapter = vpn_session.as_ref().and_then(|session| {
             resources
                 .vpn
                 .as_ref()
-                .map(|overlay| VpnAdapter::new(session.session().clone(), overlay.as_ref().clone()))
+                .map(|overlay| VpnAdapter::new(session.session().clone(), Arc::clone(overlay)))
         });
         record_route_open_ingress_metrics(vpn_adapter.as_ref(), vpn_session.as_ref());
-
-        match frame.tag() {
-            ExitStreamTag::NoritoStream => {
-                Self::handle_norito_stream(
-                    resources,
-                    send,
-                    recv,
-                    remote,
-                    frame,
-                    vpn_adapter.clone(),
-                )
-                .await?;
-            }
-            ExitStreamTag::KaigiStream => {
-                Self::handle_kaigi_stream(
-                    resources,
-                    send,
-                    recv,
-                    remote,
-                    frame,
-                    vpn_adapter.clone(),
-                )
-                .await?;
-            }
+        let (stream, category, configured) = match frame.tag() {
+            ExitStreamTag::NoritoStream => (
+                "norito-stream",
+                resources
+                    .norito
+                    .as_ref()
+                    .map_or(FALLBACK_NORITO_UNSUPPORTED_CATEGORY, |state| {
+                        state.gar_category(false)
+                    }),
+                resources.norito.is_some(),
+            ),
+            ExitStreamTag::KaigiStream => (
+                "kaigi-stream",
+                resources
+                    .kaigi
+                    .as_ref()
+                    .map_or(FALLBACK_KAIGI_UNSUPPORTED_CATEGORY, |state| {
+                        state.gar_category(false)
+                    }),
+                resources.kaigi.is_some(),
+            ),
+        };
+        let now = SystemTime::now();
+        resources.privacy.record_gar_category(now, category);
+        resources
+            .privacy_events
+            .record_gar_category(resources.privacy_mode, now, category);
+        if !configured {
+            return Err(ExitStreamError::StreamDisabled { stream });
         }
-
-        record_route_open_egress_metrics(vpn_adapter.as_ref(), vpn_session.as_ref());
-
-        Ok(())
+        Err(ExitStreamError::FilesystemPublicationDisabled {
+            stream,
+            channel: hex::encode(frame.channel_id()),
+        })
     }
-
-    async fn handle_norito_stream(
+    #[cfg(any())]
+    async fn handle_norito_stream<W, R>(
         resources: &ExitStreamResources,
-        send: &mut SendStream,
-        recv: &mut RecvStream,
+        send: &mut W,
+        recv: &mut R,
         remote: SocketAddr,
         frame: RouteOpenFrame,
         vpn_adapter: Option<VpnAdapter>,
-    ) -> Result<(), ExitStreamError> {
-        let authenticated = frame.flags().is_authenticated();
+    ) -> Result<(), ExitStreamError>
+    where
+        W: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
         let (category, norito_state) = match resources.norito.as_ref() {
             Some(state) => (
-                state.gar_category(authenticated).to_owned(),
+                state.gar_category(false).to_owned(),
                 Some(Arc::clone(state)),
             ),
             None => (FALLBACK_NORITO_UNSUPPORTED_CATEGORY.to_owned(), None),
@@ -2567,40 +5965,29 @@ impl RelayRuntime {
         resources
             .privacy_events
             .record_gar_category(resources.privacy_mode, now, &category);
-
         let channel_id = *frame.channel_id();
         let channel_hex = hex::encode(channel_id);
         let Some(state) = norito_state else {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                authenticated,
-                "no norito-stream exit route configured"
-            );
+            warn!("no norito-stream exit route configured");
             return Err(ExitStreamError::StreamDisabled {
                 stream: "norito-stream",
             });
         };
-
-        let record = state.lookup_channel(&channel_id)?.ok_or_else(|| {
+        let record = state.lookup_channel(&channel_id).await?.ok_or_else(|| {
             ExitStreamError::RouteNotProvisioned {
                 stream: "norito-stream",
                 channel: channel_hex.clone(),
             }
         })?;
-
-        if record.access_kind == SoranetAccessKind::Authenticated && !authenticated {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                "norito-stream route requires authenticated viewers"
-            );
+        // Defense in depth: the catalog rejects this today, and RouteOpen has
+        // no credential from which the relay could derive viewer authority.
+        if record.access_kind == SoranetAccessKind::Authenticated {
+            warn!("norito-stream route authentication proof is unavailable");
             return Err(ExitStreamError::RouteRequiresAuthentication {
                 stream: "norito-stream",
                 channel: channel_hex,
             });
         }
-
         let padding_interval = record
             .padding_budget_ms
             .map(|ms| Duration::from_millis(u64::from(ms)))
@@ -2613,23 +6000,16 @@ impl RelayRuntime {
                     Some(default)
                 }
             });
-
         info!(
-            remote = %remote,
-            channel = %hex::encode(channel_id),
-            route = %hex::encode(record.route_id),
-            stream = %hex::encode(record.stream_id),
-            authenticated,
-            exit_multiaddr = %record.exit_multiaddr,
             padding_budget_ms = record.padding_budget_ms.unwrap_or_default(),
-            "norito-stream exit route resolved from spool"
+            "read-only norito-stream exit route resolved from spool"
         );
         if let Some(logger) = resources.compliance.as_ref()
             && let Err(error) = logger.log_exit_route_open(
                 remote,
                 resources.mode,
                 "norito-stream",
-                authenticated,
+                false,
                 &channel_id,
                 &record.route_id,
                 &record.stream_id,
@@ -2642,7 +6022,6 @@ impl RelayRuntime {
         {
             warn!(%error, "failed to write compliance log entry");
         }
-
         let connect_timeout = state.connect_timeout();
         let (ws_stream, response) = timeout(connect_timeout, connect_async(state.torii_ws_url()))
             .await
@@ -2654,32 +6033,27 @@ impl RelayRuntime {
                 stream: "norito-stream",
                 error,
             })?;
-
         debug!(
-            remote = %remote,
-            channel = %hex::encode(channel_id),
             status = %response.status(),
             "connected to norito-stream adapter"
         );
-
         let handshake = NoritoStreamOpen {
             channel_id,
             route_id: record.route_id,
             stream_id: record.stream_id,
-            authenticated,
             padding_budget_ms: record.padding_budget_ms,
             access_kind: record.access_kind,
-            exit_token: record.exit_token.clone(),
+            exit_token: record.clone_exit_token(),
         };
-        let handshake_bytes = Bytes::from(to_bytes(&handshake).map_err(|error| {
-            ExitStreamError::HandshakeEncode {
+        let encoded_handshake =
+            to_bytes(&handshake).map_err(|error| ExitStreamError::HandshakeEncode {
                 stream: "norito-stream",
                 error,
-            }
-        })?);
+            })?;
+        drop(handshake);
+        let handshake_bytes = Bytes::from_owner(SensitiveBytes::from_vec(encoded_handshake));
         let padding_schedule =
             padding_interval.map(|period| PaddingSchedule { channel_id, period });
-
         Self::bridge_websocket_stream(
             send,
             recv,
@@ -2692,19 +6066,22 @@ impl RelayRuntime {
         )
         .await
     }
-
-    async fn handle_kaigi_stream(
+    #[cfg(any())]
+    async fn handle_kaigi_stream<W, R>(
         resources: &ExitStreamResources,
-        send: &mut SendStream,
-        recv: &mut RecvStream,
+        send: &mut W,
+        recv: &mut R,
         remote: SocketAddr,
         frame: RouteOpenFrame,
         vpn_adapter: Option<VpnAdapter>,
-    ) -> Result<(), ExitStreamError> {
-        let authenticated = frame.flags().is_authenticated();
+    ) -> Result<(), ExitStreamError>
+    where
+        W: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
         let (category, kaigi_state) = match resources.kaigi.as_ref() {
             Some(state) => (
-                state.gar_category(authenticated).to_owned(),
+                state.gar_category(false).to_owned(),
                 Some(Arc::clone(state)),
             ),
             None => (FALLBACK_KAIGI_UNSUPPORTED_CATEGORY.to_owned(), None),
@@ -2714,72 +6091,43 @@ impl RelayRuntime {
         resources
             .privacy_events
             .record_gar_category(resources.privacy_mode, now, &category);
-
         let channel_id = *frame.channel_id();
         let channel_hex = hex::encode(channel_id);
         let Some(state) = kaigi_state else {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                authenticated,
-                "kaigi-stream exit route disabled in configuration"
-            );
+            warn!("kaigi-stream exit route disabled in configuration");
             return Err(ExitStreamError::StreamDisabled {
                 stream: "kaigi-stream",
             });
         };
-
-        let record = state.lookup_channel(&channel_id)?.ok_or_else(|| {
+        let record = state.lookup_channel(&channel_id).await?.ok_or_else(|| {
             ExitStreamError::RouteNotProvisioned {
                 stream: "kaigi-stream",
                 channel: channel_hex.clone(),
             }
         })?;
-
-        if record.access_kind == SoranetAccessKind::Authenticated && !authenticated {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                "kaigi-stream route requires authenticated viewers"
-            );
+        // Defense in depth: the catalog rejects this today, and RouteOpen has
+        // no credential from which the relay could derive viewer authority.
+        if record.access_kind == SoranetAccessKind::Authenticated {
+            warn!("kaigi-stream route authentication proof is unavailable");
             return Err(ExitStreamError::RouteRequiresAuthentication {
                 stream: "kaigi-stream",
                 channel: channel_hex,
             });
         }
-
         let room_id = derive_kaigi_room_id(&channel_id, &record.route_id, &record.stream_id);
-        let target_url = match Self::kaigi_multiaddr_to_websocket(&record.exit_multiaddr) {
-            Some(url) => url,
-            None => {
-                warn!(
-                    remote = %remote,
-                    channel = %hex::encode(channel_id),
-                    exit_multiaddr = %record.exit_multiaddr,
-                    fallback = state.hub_ws_url(),
-                    "kaigi-stream exit multiaddr unsupported; falling back to configured hub"
-                );
-                state.hub_ws_url().to_owned()
-            }
-        };
-
-        info!(
-            remote = %remote,
-            channel = %hex::encode(channel_id),
-            route = %hex::encode(record.route_id),
-            stream = %hex::encode(record.stream_id),
-            room = %hex::encode(room_id),
-            authenticated,
-            exit_multiaddr = %record.exit_multiaddr,
-            target = %target_url,
-            "kaigi-stream exit route resolved from spool"
-        );
+        // `exit_multiaddr` is untrusted route metadata. Never turn it into a
+        // dial target: doing so would let a catalog record redirect the trusted
+        // exit token to an arbitrary WebSocket origin (including loopback).
+        // Tokio Tungstenite's async connector performs exactly one handshake;
+        // a 3xx response is an error and is never followed.
+        let target_url = state.hub_ws_url();
+        info!("read-only kaigi-stream exit route resolved to the pinned configured hub");
         if let Some(logger) = resources.compliance.as_ref()
             && let Err(error) = logger.log_exit_route_open(
                 remote,
                 resources.mode,
                 "kaigi-stream",
-                authenticated,
+                false,
                 &channel_id,
                 &record.route_id,
                 &record.stream_id,
@@ -2787,14 +6135,13 @@ impl RelayRuntime {
                 &format!("{:?}", record.access_kind),
                 record.padding_budget_ms,
                 &record.exit_multiaddr,
-                &target_url,
+                target_url,
             )
         {
             warn!(%error, "failed to write compliance log entry");
         }
-
         let connect_timeout = state.connect_timeout();
-        let (ws_stream, response) = timeout(connect_timeout, connect_async(target_url.as_str()))
+        let (ws_stream, response) = timeout(connect_timeout, connect_async(target_url))
             .await
             .map_err(|_| ExitStreamError::AdapterTimeout {
                 stream: "kaigi-stream",
@@ -2804,32 +6151,26 @@ impl RelayRuntime {
                 stream: "kaigi-stream",
                 error,
             })?;
-
         debug!(
-            remote = %remote,
-            channel = %hex::encode(channel_id),
             status = %response.status(),
-            target = %target_url,
             "connected to kaigi-stream adapter"
         );
-
         let handshake = KaigiStreamOpen {
             channel_id,
             route_id: record.route_id,
             stream_id: record.stream_id,
             room_id,
-            authenticated,
             access_kind: record.access_kind,
-            exit_token: record.exit_token.clone(),
+            exit_token: record.clone_exit_token(),
             exit_multiaddr: record.exit_multiaddr.clone(),
         };
-        let handshake_bytes = Bytes::from(to_bytes(&handshake).map_err(|error| {
-            ExitStreamError::HandshakeEncode {
+        let encoded_handshake =
+            to_bytes(&handshake).map_err(|error| ExitStreamError::HandshakeEncode {
                 stream: "kaigi-stream",
                 error,
-            }
-        })?);
-
+            })?;
+        drop(handshake);
+        let handshake_bytes = Bytes::from_owner(SensitiveBytes::from_vec(encoded_handshake));
         Self::bridge_websocket_stream(
             send,
             recv,
@@ -2842,24 +6183,27 @@ impl RelayRuntime {
         )
         .await
     }
-
+    #[cfg(any())]
     #[allow(clippy::too_many_arguments)]
-    async fn bridge_websocket_stream(
-        send: &mut SendStream,
-        recv: &mut RecvStream,
+    async fn bridge_websocket_stream<W, R>(
+        send: &mut W,
+        recv: &mut R,
         ws_stream: ToriiWebSocket,
         handshake_bytes: Bytes,
         label: &'static str,
-        remote: SocketAddr,
+        _remote: SocketAddr,
         padding: Option<PaddingSchedule>,
         vpn_adapter: Option<VpnAdapter>,
-    ) -> Result<(), ExitStreamError> {
+    ) -> Result<(), ExitStreamError>
+    where
+        W: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
         let (sink, stream) = ws_stream.split();
         let sink = Arc::new(Mutex::new(sink));
         let last_send = Arc::new(Mutex::new(Instant::now()));
         let shutdown = Arc::new(Notify::new());
         let vpn_adapter = vpn_adapter.map(Arc::new);
-
         let handshake_len = handshake_bytes.len();
         {
             let mut guard = sink.lock().await;
@@ -2893,7 +6237,6 @@ impl RelayRuntime {
             now
         };
         *last_send.lock().await = initial_last_send;
-
         let to_torii = {
             let sink = Arc::clone(&sink);
             let shutdown = Arc::clone(&shutdown);
@@ -2911,7 +6254,7 @@ impl RelayRuntime {
                         }
                         result = recv_stream.read(&mut buf) => {
                             match result.map_err(ExitStreamError::RecvRead)? {
-                                Some(bytes) if bytes > 0 => {
+                                bytes if bytes > 0 => {
                                     let payload = Bytes::copy_from_slice(&buf[..bytes]);
                                     if let Some(adapter) = vpn_adapter.as_ref() {
                                         adapter.record_ingress_frame_count(bytes as u64, false);
@@ -2949,7 +6292,6 @@ impl RelayRuntime {
                 Ok::<(), ExitStreamError>(())
             }
         };
-
         let from_torii = {
             let sink = Arc::clone(&sink);
             let shutdown = Arc::clone(&shutdown);
@@ -2977,14 +6319,7 @@ impl RelayRuntime {
                         Message::Close(frame) => {
                             if let Some(frame) = frame {
                                 let code = u16::from(frame.code);
-                                let reason = frame.reason.to_string();
-                                debug!(
-                                    remote = %remote,
-                                    stream = label,
-                                    code,
-                                    reason = %reason,
-                                    "exit adapter closed"
-                                );
+                                debug!(stream = label, code, "exit adapter closed");
                             }
                             break;
                         }
@@ -3000,22 +6335,23 @@ impl RelayRuntime {
                         Message::Pong(_) => {
                             *last_send.lock().await = Instant::now();
                         }
-                        Message::Text(text) => {
+                        Message::Text(_) => {
                             warn!(
-                                remote = %remote,
                                 stream = label,
-                                "ignoring text frame from exit adapter: {text}"
+                                "ignoring unexpected text frame from exit adapter"
                             );
                         }
                         Message::Frame(_) => {}
                     }
                 }
-                send_stream.finish().map_err(ExitStreamError::SendFinish)?;
+                send_stream
+                    .shutdown()
+                    .await
+                    .map_err(ExitStreamError::SendFinish)?;
                 shutdown.notify_waiters();
                 Ok::<(), ExitStreamError>(())
             }
         };
-
         let padding_future = schedule.map(|(period, delay)| {
             let sink = Arc::clone(&sink);
             let last_send = Arc::clone(&last_send);
@@ -3053,17 +6389,15 @@ impl RelayRuntime {
                 Ok::<(), ExitStreamError>(())
             }
         });
-
         if let Some(padding) = padding_future {
             tokio::try_join!(to_torii, from_torii, padding)?;
         } else {
             tokio::try_join!(to_torii, from_torii)?;
         }
-
         shutdown.notify_waiters();
         Ok(())
     }
-
+    #[cfg(any())]
     fn norito_padding_delay(channel_id: &[u8; 32], period: Duration, now: SystemTime) -> Duration {
         if period.is_zero() {
             return Duration::ZERO;
@@ -3081,57 +6415,9 @@ impl RelayRuntime {
         let delta_millis = (period_millis + offset - now_mod) % period_millis;
         Duration::from_millis(delta_millis as u64)
     }
-
-    fn kaigi_multiaddr_to_websocket(addr: &str) -> Option<String> {
-        let trimmed = addr.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let segments: Vec<&str> = trimmed.trim_matches('/').split('/').collect();
-        if segments.len() < 4 {
-            return None;
-        }
-        let mut idx = 0;
-        let proto = segments[idx];
-        idx += 1;
-        let host_segment = *segments.get(idx)?;
-        idx += 1;
-        let host = match proto {
-            "ip4" | "dns" | "dns4" | "dns6" => host_segment.to_string(),
-            "ip6" => format!("[{host_segment}]"),
-            _ => return None,
-        };
-        if segments.get(idx)? != &"tcp" {
-            return None;
-        }
-        idx += 1;
-        let port_segment = *segments.get(idx)?;
-        idx += 1;
-        let port: u16 = port_segment.parse().ok()?;
-
-        let mut scheme = "ws";
-        if let Some(proto_segment) = segments.get(idx) {
-            match *proto_segment {
-                "ws" | "wss" => {
-                    scheme = proto_segment;
-                    idx += 1;
-                }
-                _ => return None,
-            }
-        }
-
-        let path = if idx < segments.len() {
-            format!("/{}", segments[idx..].join("/"))
-        } else {
-            "/".to_string()
-        };
-
-        Some(format!("{scheme}://{host}:{port}{path}"))
-    }
-
     #[allow(clippy::too_many_arguments)]
-    async fn process_measurement_stream(
-        mut stream: RecvStream,
+    async fn process_measurement_stream<R>(
+        mut stream: R,
         performance: Arc<Mutex<RelayPerformanceAccumulator>>,
         relay_id: RelayId,
         incentives: Option<Arc<IncentiveLogger>>,
@@ -3140,7 +6426,10 @@ impl RelayRuntime {
         mode: RelayMode,
         compliance: Option<Arc<ComplianceLogger>>,
         remote: SocketAddr,
-    ) -> Result<(), IncentiveStreamError> {
+    ) -> Result<(), IncentiveStreamError>
+    where
+        R: AsyncRead + Unpin,
+    {
         let mut len_buf = [0u8; 4];
         while let Some(frame) = Self::read_measurement_frame(&mut stream, &mut len_buf).await? {
             Self::handle_bandwidth_proof(
@@ -3158,11 +6447,13 @@ impl RelayRuntime {
         }
         Ok(())
     }
-
-    async fn read_measurement_frame(
-        stream: &mut RecvStream,
+    async fn read_measurement_frame<R>(
+        stream: &mut R,
         len_buf: &mut [u8; 4],
-    ) -> Result<Option<Vec<u8>>, IncentiveStreamError> {
+    ) -> Result<Option<Vec<u8>>, IncentiveStreamError>
+    where
+        R: AsyncRead + Unpin,
+    {
         if !Self::read_exact_or_eof(stream, len_buf).await? {
             return Ok(None);
         }
@@ -3173,34 +6464,49 @@ impl RelayRuntime {
         if frame_len > MAX_BANDWIDTH_PROOF_FRAME_LEN {
             return Err(IncentiveStreamError::FrameTooLarge { length: frame_len });
         }
-        let mut frame = vec![0u8; frame_len];
-        Self::read_exact_or_eof(stream, &mut frame).await?;
+        let mut frame = Vec::new();
+        frame
+            .try_reserve_exact(frame_len)
+            .map_err(|_| IncentiveStreamError::Allocation)?;
+        frame.resize(frame_len, 0);
+        if !Self::read_exact_or_eof(stream, &mut frame).await? {
+            return Err(IncentiveStreamError::UnexpectedEof {
+                expected: frame_len,
+                received: 0,
+            });
+        }
         Ok(Some(frame))
     }
-
-    async fn read_exact_or_eof(
-        stream: &mut RecvStream,
+    async fn read_exact_or_eof<R>(
+        stream: &mut R,
         buf: &mut [u8],
-    ) -> Result<bool, IncentiveStreamError> {
+    ) -> Result<bool, IncentiveStreamError>
+    where
+        R: AsyncRead + Unpin,
+    {
         if buf.is_empty() {
             return Ok(true);
         }
-        match stream.read_exact(buf).await {
-            Ok(()) => Ok(true),
-            Err(quinn::ReadExactError::FinishedEarly(read)) => {
-                if read == 0 {
+        let mut received = 0;
+        while received < buf.len() {
+            let read = stream
+                .read(&mut buf[received..])
+                .await
+                .map_err(IncentiveStreamError::Read)?;
+            if read == 0 {
+                return if received == 0 {
                     Ok(false)
                 } else {
                     Err(IncentiveStreamError::UnexpectedEof {
                         expected: buf.len(),
-                        received: read,
+                        received,
                     })
-                }
+                };
             }
-            Err(quinn::ReadExactError::ReadError(error)) => Err(IncentiveStreamError::Read(error)),
+            received += read;
         }
+        Ok(true)
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn handle_bandwidth_proof(
         frame: &[u8],
@@ -3214,38 +6520,52 @@ impl RelayRuntime {
         remote: SocketAddr,
     ) -> Result<(), IncentiveStreamError> {
         let mut cursor = frame;
-        let proof = RelayBandwidthProofV1::decode(&mut cursor)?;
+        let proof = norito::with_decode_limits_scope(BANDWIDTH_PROOF_DECODE_LIMITS_V1, || {
+            RelayBandwidthProofV1::decode(&mut cursor)
+        })?;
         if !cursor.is_empty() {
             return Err(IncentiveStreamError::TrailingBytes(cursor.len()));
         }
-
-        let measurement_hex = hex::encode(proof.measurement_id);
         let verifier_label = proof.verifier_id.to_string();
+        let incentive_logger = incentives
+            .as_ref()
+            .ok_or(IncentiveStreamError::IncentivesDisabled)?;
+        if !incentive_logger.trusts_verifier(&proof.verifier_id) {
+            return Err(IncentiveStreamError::UntrustedVerifier(verifier_label));
+        }
+        proof
+            .verify_signature()
+            .map_err(|error| IncentiveStreamError::InvalidSignature(error.to_string()))?;
         enum ProofOutcome {
             Accepted { summary: Option<EpochSummary> },
             Duplicate,
             ForeignRelay,
+            Capacity(IncentiveCapacityError),
         }
-        let outcome = if proof.relay_id != relay_id {
-            ProofOutcome::ForeignRelay
-        } else {
+        let outcome = {
             let mut guard = performance.lock().await;
-            if guard.ingest_bandwidth_proof(&proof) {
-                let summary = guard
-                    .summaries()
-                    .into_iter()
-                    .find(|snapshot| snapshot.epoch == proof.epoch);
-                ProofOutcome::Accepted { summary }
-            } else {
-                ProofOutcome::Duplicate
+            match guard.try_ingest_bandwidth_proof(&proof) {
+                Ok(BandwidthProofIngest::Accepted) => {
+                    let summary = match guard.summary(proof.epoch) {
+                        Ok(summary) => summary,
+                        Err(error) => {
+                            warn!(epoch = proof.epoch, %error, "failed to snapshot bounded incentive epoch");
+                            None
+                        }
+                    };
+                    ProofOutcome::Accepted { summary }
+                }
+                Ok(BandwidthProofIngest::Duplicate) => ProofOutcome::Duplicate,
+                Ok(BandwidthProofIngest::ForeignRelay) => ProofOutcome::ForeignRelay,
+                Err(error) => ProofOutcome::Capacity(error),
             }
         };
-
         if let Some(logger) = compliance.as_ref() {
-            let reason = match outcome {
+            let reason = match &outcome {
                 ProofOutcome::Accepted { .. } => None,
                 ProofOutcome::Duplicate => Some("duplicate_measurement"),
                 ProofOutcome::ForeignRelay => Some("foreign_relay"),
+                ProofOutcome::Capacity(_) => Some("incentive_capacity"),
             };
             if let Err(error) = logger.log_bandwidth_proof(
                 remote,
@@ -3259,25 +6579,22 @@ impl RelayRuntime {
                 proof.confidence.confidence_per_mille,
                 proof.issued_at_unix,
                 &verifier_label,
-                matches!(outcome, ProofOutcome::Accepted { .. }),
+                matches!(&outcome, ProofOutcome::Accepted { .. }),
                 reason,
             ) {
                 warn!(%error, "failed to write compliance log entry");
             }
         }
-
         match outcome {
             ProofOutcome::Accepted { summary } => {
                 debug!(
                     epoch = proof.epoch,
                     verified_bytes = proof.verified_bytes,
-                    measurement = %measurement_hex,
                     "accepted bandwidth proof"
                 );
-
                 if let (Some(summary), Some(logger)) = (summary, incentives) {
                     let metrics =
-                        snapshot_from_summary(relay_id, &summary, SnapshotKind::Measurement);
+                        snapshot_from_summary(relay_id, summary, SnapshotKind::Measurement);
                     if let Err(error) = logger.write_snapshot(&metrics) {
                         warn!(
                             epoch = proof.epoch,
@@ -3286,7 +6603,6 @@ impl RelayRuntime {
                         );
                     }
                 }
-
                 let now = SystemTime::now();
                 privacy.record_verified_bytes(now, proof.verified_bytes);
                 privacy_events.record_verified_bytes(mode.into(), now, proof.verified_bytes);
@@ -3294,24 +6610,25 @@ impl RelayRuntime {
             ProofOutcome::Duplicate => {
                 debug!(
                     epoch = proof.epoch,
-                    measurement = %measurement_hex,
                     "ignored bandwidth proof (duplicate measurement_id)"
                 );
             }
             ProofOutcome::ForeignRelay => {
-                let relay_hex = hex::encode(proof.relay_id);
                 debug!(
                     epoch = proof.epoch,
-                    measurement = %measurement_hex,
-                    relay = %relay_hex,
                     "ignored bandwidth proof (foreign relay)"
                 );
             }
+            ProofOutcome::Capacity(error) => {
+                warn!(
+                    epoch = proof.epoch,
+                    %error,
+                    "ignored bandwidth proof at incentive memory capacity"
+                );
+            }
         }
-
         Ok(())
     }
-
     async fn track_runtime_uptime(
         performance: Arc<Mutex<RelayPerformanceAccumulator>>,
         epoch_window_secs: u64,
@@ -3322,257 +6639,273 @@ impl RelayRuntime {
             warn!("incentive epoch window is zero; uptime tracking disabled");
             return;
         }
-
         let mut last_tick = Instant::now();
         loop {
             sleep(Duration::from_secs(epoch_window_secs)).await;
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(last_tick);
             last_tick = now;
-
             let uptime_secs = elapsed.as_secs().min(epoch_window_secs);
             if uptime_secs == 0 {
                 continue;
             }
-
             let epoch = current_epoch(epoch_window_secs);
             let mut guard = performance.lock().await;
-            guard.record_uptime(epoch, uptime_secs, epoch_window_secs);
-
+            if let Err(error) = guard.try_record_uptime(epoch, uptime_secs, epoch_window_secs) {
+                warn!(epoch, %error, "unable to retain incentive uptime sample");
+                continue;
+            }
             if let Some(logger) = incentives.as_ref() {
-                if let Some(summary) = guard
-                    .summaries()
-                    .into_iter()
-                    .find(|snapshot| snapshot.epoch == epoch)
-                {
-                    drop(guard);
-                    let metrics = snapshot_from_summary(relay_id, &summary, SnapshotKind::Uptime);
+                let summary = match guard.summary(epoch) {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        warn!(epoch, %error, "failed to snapshot bounded incentive uptime epoch");
+                        None
+                    }
+                };
+                drop(guard);
+                if let Some(summary) = summary {
+                    let metrics = snapshot_from_summary(relay_id, summary, SnapshotKind::Uptime);
                     if let Err(error) = logger.write_snapshot(&metrics) {
                         warn!(epoch, ?error, "failed to persist uptime snapshot");
                     }
-                } else {
-                    drop(guard);
                 }
             }
         }
     }
-
     async fn perform_handshake(
         connection: &Connection,
         context: &CircuitContext,
-        remote: SocketAddr,
+        _remote: SocketAddr,
     ) -> Result<HandshakeOutcome, HandshakeError> {
+        // Production construction always installs authenticated transport
+        // trust. Recheck its certificate/directory lifetime before reading a
+        // bearer credential or doing any client-controlled handshake work.
+        ensure_transport_trust_current(
+            context.transport_trust.as_deref(),
+            unix_time_ms(SystemTime::now()),
+        )?;
         let (mut send, mut recv) =
             match timeout(HANDSHAKE_STREAM_TIMEOUT, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
                 Ok(Err(error)) => return Err(HandshakeError::Connection(error)),
                 Err(_) => return Err(HandshakeError::Timeout("handshake stream")),
             };
-        let vpn_session = context
+        let helper_ticket_issuer_public_key = context
             .vpn
             .as_ref()
-            .map(|overlay| overlay.start_session(Arc::clone(&context.metrics)));
-        let helper_ticket_secret = context
-            .vpn
-            .as_ref()
-            .and_then(|overlay| overlay.config().helper_ticket_secret_bytes());
+            .and_then(|overlay| overlay.helper_ticket_issuer_public_key());
         let mut byte_guard = HandshakeByteGuard::new(&context.metrics);
         let mut puzzle_verify_micros: Option<u64> = None;
-
-        let pow_params = context.dos.current_pow_parameters();
         let puzzle_params = context.dos.current_puzzle_parameters();
-        let pow_required = context.dos.is_pow_required();
-        let puzzle_enforced = pow_params.difficulty() > 0 || puzzle_params.is_some();
         let has_token_policy = context.dos.has_token_policy();
-
-        let mut cached_client_frame: Option<Vec<u8>> = None;
-        let mut puzzle_ticket_frame: Option<Vec<u8>> = None;
         let mut pending_puzzle_ticket: Option<PowTicket> = None;
-        let mut pending_pow_ticket: Option<PowTicket> = None;
+        let mut pending_signed_puzzle_ticket: Option<SignedTicket> = None;
         let mut admission_token: Option<AdmissionToken> = None;
         let mut vpn_helper_ticket: Option<VpnHelperTicketV1> = None;
-
-        if helper_ticket_secret.is_some() || has_token_policy || (pow_required && puzzle_enforced) {
-            let first_frame = match timeout(
-                HANDSHAKE_PAYLOAD_TIMEOUT,
-                Self::read_handshake_frame(&mut recv),
-            )
-            .await
-            {
-                Ok(Ok(frame)) => frame,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HandshakeError::Timeout("pow token/ticket")),
-            };
-            byte_guard.add(first_frame.len() + 2);
-
-            if let Some(secret) = helper_ticket_secret.as_ref() {
-                if VpnHelperTicketV1::looks_like(&first_frame) {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .expect("system clock should be after unix epoch")
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64;
-                    vpn_helper_ticket =
-                        Some(VpnHelperTicketV1::parse(&first_frame, secret, now_ms)?);
-                } else if has_token_policy && token::frame_looks_like_token(&first_frame) {
-                    let token = AdmissionToken::decode(&first_frame)
-                        .map_err(HandshakeError::TokenDecode)?;
-                    admission_token = Some(token);
-                } else if pow_required && puzzle_enforced {
-                    puzzle_ticket_frame = Some(first_frame);
-                } else {
-                    cached_client_frame = Some(first_frame);
-                }
-            } else if has_token_policy && token::frame_looks_like_token(&first_frame) {
-                let token =
-                    AdmissionToken::decode(&first_frame).map_err(HandshakeError::TokenDecode)?;
-                admission_token = Some(token);
-            } else if pow_required && puzzle_enforced {
-                puzzle_ticket_frame = Some(first_frame);
-            } else {
-                cached_client_frame = Some(first_frame);
-            }
-        }
-
-        if pow_required
-            && puzzle_enforced
-            && puzzle_ticket_frame.is_none()
-            && admission_token.is_none()
-            && vpn_helper_ticket.is_none()
+        let mut vpn_helper_ticket_replay: Option<VpnHelperTicketReplayReservation> = None;
+        let mut vpn_helper_ticket_frame: Option<SensitiveBytes> = None;
+        let first_frame = match timeout(
+            HANDSHAKE_PAYLOAD_TIMEOUT,
+            Self::read_handshake_frame(&mut recv),
+        )
+        .await
         {
-            return Err(HandshakeError::MissingChallenge);
-        }
-
-        if let Some(frame) = puzzle_ticket_frame {
-            let ticket = PowTicket::parse(&frame).map_err(HandshakeError::Pow)?;
-            if puzzle_params.is_some() {
-                pending_puzzle_ticket = Some(ticket);
-            } else {
-                pending_pow_ticket = Some(ticket);
-            }
-        }
-
-        let client_frame = match cached_client_frame {
-            Some(frame) => frame,
-            None => match timeout(
-                HANDSHAKE_PAYLOAD_TIMEOUT,
-                Self::read_handshake_frame(&mut recv),
-            )
-            .await
-            {
-                Ok(Ok(frame)) => {
-                    byte_guard.add(frame.len() + 2);
-                    frame
-                }
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HandshakeError::Timeout("client hello")),
-            },
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(HandshakeError::Timeout("pow token/ticket")),
         };
-
-        let client_hello =
-            ClientHello::parse(&client_frame).map_err(HandshakeError::ClientHello)?;
-        ensure_nonzero("client nonce must not be all zeros", client_hello.nonce())?;
-        ensure_nonzero(
-            "client ephemeral public key must not be all zeros",
-            client_hello.ephemeral_public(),
-        )?;
-        ensure_nonzero(
-            "client KEM public key must not be all zeros",
-            client_hello.kem_public(),
-        )?;
-
-        let client_caps = parse_client_advertisement(client_hello.raw_capabilities())
-            .map_err(HandshakeError::Capability)?;
-        let mut negotiated = negotiate_capabilities(&client_caps, context.server_caps.as_ref())
-            .map_err(HandshakeError::Capability)?;
-        validate_client_selection(&negotiated, client_hello.kem_id(), client_hello.sig_id())?;
-
+        // The first frame is a bearer credential. Give it a zeroizing owner
+        // before classification so malformed credentials are scrubbed on every
+        // early return.
+        let first_frame = SensitiveBytes::from_vec(first_frame);
+        byte_guard.add(first_frame.len() + 2);
+        if let Some(issuer_public_key) = helper_ticket_issuer_public_key
+            && VpnHelperTicketV1::looks_like(&first_frame)
+        {
+            let now_ms = unix_time_ms(SystemTime::now());
+            let helper_ticket = VpnHelperTicketV1::parse(&first_frame, issuer_public_key, now_ms)?;
+            if helper_ticket.relay_id != context.relay_id {
+                return Err(HandshakeError::HelperTicket(
+                    VpnHelperTicketError::InvalidRelay,
+                ));
+            }
+            let trust = context.transport_trust.as_deref().ok_or_else(|| {
+                HandshakeError::Noise(NoiseHandshakeError::Validation(
+                    "VPN helper ticket received without immutable relay transport trust".to_owned(),
+                ))
+            })?;
+            ensure_vpn_helper_ticket_within_trust(&helper_ticket, trust)
+                .map_err(HandshakeError::Noise)?;
+            let replay_state = context
+                .vpn_helper_ticket_replays
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| {
+                    HandshakeError::ReplayStore(
+                        "VPN helper-ticket replay ledger is unavailable".to_owned(),
+                    )
+                })?;
+            vpn_helper_ticket_replay = Some(VpnHelperTicketReplayReservation::reserve(
+                replay_state,
+                &helper_ticket,
+                now_ms,
+            )?);
+            vpn_helper_ticket = Some(helper_ticket);
+            vpn_helper_ticket_frame = Some(first_frame);
+        } else if has_token_policy && token::frame_looks_like_token(&first_frame) {
+            admission_token =
+                Some(AdmissionToken::decode(&first_frame).map_err(HandshakeError::TokenDecode)?);
+        } else if context.dos.signed_ticket_public_key().is_some() {
+            pending_signed_puzzle_ticket =
+                Some(SignedTicket::decode(&first_frame).map_err(HandshakeError::Pow)?);
+        } else {
+            pending_puzzle_ticket =
+                Some(PowTicket::parse(&first_frame).map_err(HandshakeError::Pow)?);
+        }
+        let client_frame = match timeout(
+            HANDSHAKE_PAYLOAD_TIMEOUT,
+            Self::read_handshake_frame(&mut recv),
+        )
+        .await
+        {
+            Ok(Ok(frame)) => {
+                byte_guard.add(frame.len() + 2);
+                frame
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(HandshakeError::Timeout("client hello")),
+        };
+        let RelayClientHelloPreflight {
+            metadata: client_hello,
+            mut negotiated,
+        } = preflight_client_hello(&client_frame, context.server_caps.as_ref())?;
+        let transcript_binding = pow::derive_admission_transcript(&client_frame);
         let mut response_caps = negotiated.clone();
         response_caps.grease.extend(context.grease.iter().cloned());
-        let grease_entries = std::mem::take(&mut response_caps.grease);
+        let mut grease_entries = std::mem::take(&mut response_caps.grease);
+        grease_entries.sort_by_key(|entry| entry.ty);
         let relay_caps_bytes =
-            encode_relay_advertisement(&response_caps, context.server_caps.role_bits);
+            encode_relay_advertisement(&response_caps, context.server_caps.role_bits)?;
         let relay_caps_bytes =
             update_suite_list(&relay_caps_bytes, context.handshake_suites.as_slice(), true)
                 .map_err(HandshakeError::Noise)?;
-        let relay_caps_bytes = append_grease_tlvs(relay_caps_bytes, &grease_entries);
-
-        let mut rng = StdRng::from_os_rng();
-        let runtime_params = NoiseRuntimeParams {
-            descriptor_commit: context.descriptor_commit.as_slice(),
-            client_capabilities: client_hello.raw_capabilities(),
-            relay_capabilities: &relay_caps_bytes,
-            kem_id: negotiated.kem.id.code(),
-            sig_id: client_hello.sig_id(),
-            resume_hash: client_hello.resume_hash(),
-        };
-
-        let (relay_hello, relay_state) = match process_client_hello(
-            &client_frame,
-            &runtime_params,
-            context.identity_key.as_ref(),
-            &mut rng,
+        let relay_caps_bytes = append_grease_tlvs(relay_caps_bytes, &grease_entries)?;
+        let admission = if let (Some(signed_ticket), Some(public_key)) = (
+            pending_signed_puzzle_ticket.take(),
+            context.dos.signed_ticket_public_key(),
         ) {
-            Ok(result) => result,
-            Err(NoiseHandshakeError::Downgrade {
-                warnings,
-                telemetry,
-            }) => {
-                return Err(HandshakeError::Downgrade {
-                    warnings,
-                    telemetry,
-                });
-            }
-            Err(error) => return Err(HandshakeError::Noise(error)),
-        };
-
-        if let (Some(params), Some(ticket)) =
-            (puzzle_params.as_ref(), pending_puzzle_ticket.as_ref())
-        {
-            let transcript_binding = client_hello
-                .resume_hash()
-                .map(|_| relay_state.transcript_hash().as_slice());
             let verify_start = Instant::now();
-            verify_puzzle_ticket_binding(
-                ticket,
-                params,
-                context.descriptor_commit.as_slice(),
-                context.relay_id.as_slice(),
-                transcript_binding,
-            )
-            .map_err(HandshakeError::Puzzle)?;
+            let descriptor_commit = Arc::clone(&context.descriptor_commit);
+            let relay_id = context.relay_id;
+            let replay_state = Arc::clone(&context.ticket_replays);
+            let result = run_blocking_admission_work(move || {
+                verify_signed_puzzle_ticket_binding(
+                    &signed_ticket,
+                    public_key.as_slice(),
+                    &puzzle_params,
+                    descriptor_commit.as_slice(),
+                    relay_id.as_slice(),
+                    &transcript_binding,
+                    replay_state.as_ref(),
+                )
+            })
+            .await;
             let elapsed = verify_start.elapsed();
             context.metrics.record_puzzle_verify(elapsed);
             let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
             puzzle_verify_micros = Some(micros);
-        }
-
-        if let Some(ticket) = pending_pow_ticket.as_ref() {
-            let transcript_binding = client_hello
-                .resume_hash()
-                .map(|_| relay_state.transcript_hash().as_slice());
-            verify_pow_ticket_binding(
-                ticket,
-                &pow_params,
-                context.descriptor_commit.as_slice(),
-                context.relay_id.as_slice(),
-                transcript_binding,
-            )
-            .map_err(HandshakeError::Pow)?;
-        }
-
-        if let Some(token) = admission_token.as_ref() {
-            context
-                .dos
-                .verify_token(
-                    token,
-                    &context.relay_id,
-                    relay_state.transcript_hash(),
-                    SystemTime::now(),
+            result
+        } else if let Some(ticket) = pending_puzzle_ticket.take() {
+            let verify_start = Instant::now();
+            let descriptor_commit = Arc::clone(&context.descriptor_commit);
+            let relay_id = context.relay_id;
+            let replay_state = Arc::clone(&context.ticket_replays);
+            let result = run_blocking_admission_work(move || {
+                verify_puzzle_ticket_binding(
+                    &ticket,
+                    &puzzle_params,
+                    descriptor_commit.as_slice(),
+                    relay_id.as_slice(),
+                    &transcript_binding,
+                    replay_state.as_ref(),
                 )
-                .map_err(HandshakeError::Token)?;
-        }
-
+            })
+            .await;
+            let elapsed = verify_start.elapsed();
+            context.metrics.record_puzzle_verify(elapsed);
+            let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+            puzzle_verify_micros = Some(micros);
+            result
+        } else if let Some(token) = admission_token.take() {
+            let dos = Arc::clone(&context.dos);
+            let relay_id = context.relay_id;
+            run_blocking_admission_work(move || {
+                dos.verify_token(&token, &relay_id, &transcript_binding, SystemTime::now())
+                    .map_err(HandshakeError::Token)
+            })
+            .await
+        } else {
+            Ok(())
+        };
+        // Admission must complete before the handshake engine validates or
+        // encapsulates any client ML-KEM material.
+        let helper_resume_binding = match vpn_helper_ticket_frame.as_deref() {
+            Some(frame) => {
+                let trust = context.transport_trust.as_deref().ok_or_else(|| {
+                    HandshakeError::Noise(NoiseHandshakeError::Validation(
+                        "VPN helper ticket received without immutable relay transport trust"
+                            .to_owned(),
+                    ))
+                })?;
+                Some(vpn_helper_handshake_binding(
+                    frame,
+                    &context.relay_id,
+                    context.descriptor_commit.as_slice(),
+                    trust,
+                ))
+            }
+            None => None,
+        };
+        let transport_tls_server_name = context
+            .transport_trust
+            .as_deref()
+            .map_or(DEFAULT_TLS_SERVER_NAME, |trust| {
+                trust.tls_server_name.as_str()
+            });
+        let (relay_hello, session) = continue_after_admission(admission, || {
+            let mut rng = StdRng::try_from_rng(&mut rand::rngs::SysRng)
+                .expect("OS randomness is unavailable");
+            let runtime_params = NoiseRuntimeParams {
+                descriptor_commit: context.descriptor_commit.as_slice(),
+                client_capabilities: client_hello.client_capabilities(),
+                relay_capabilities: &relay_caps_bytes,
+                kem_id: negotiated.kem.id.code(),
+                sig_id: client_hello.sig_id(),
+                transport_alpn: SORANET_QUIC_ALPN,
+                tls_server_name: transport_tls_server_name,
+                resume_hash: helper_resume_binding.as_ref().map_or_else(
+                    || client_hello.resume_hash(),
+                    |binding| Some(binding.as_slice()),
+                ),
+            };
+            match process_client_hello(
+                &client_frame,
+                &runtime_params,
+                context.relay_authentication_signer.as_ref(),
+                &mut rng,
+            ) {
+                Ok(result) => Ok(result),
+                Err(NoiseHandshakeError::Downgrade {
+                    warnings,
+                    telemetry,
+                }) => Err(HandshakeError::Downgrade {
+                    warnings,
+                    telemetry,
+                }),
+                Err(error) => Err(HandshakeError::Noise(error)),
+            }
+        })?;
         match timeout(
             HANDSHAKE_PAYLOAD_TIMEOUT,
             Self::write_handshake_frame(&mut send, &relay_hello),
@@ -3585,40 +6918,21 @@ impl RelayRuntime {
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(HandshakeError::Timeout("relay hello")),
         }
-
         send.finish().map_err(HandshakeError::Finish)?;
-
-        let session = if relay_state.requires_client_finish() {
-            let client_finish = match timeout(
-                HANDSHAKE_PAYLOAD_TIMEOUT,
-                Self::read_handshake_frame(&mut recv),
-            )
-            .await
-            {
-                Ok(Ok(frame)) => {
-                    byte_guard.add(frame.len() + 2);
-                    frame
-                }
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HandshakeError::Timeout("client finish")),
-            };
-            relay_finalize_handshake(relay_state, &client_finish, context.identity_key.as_ref())
-                .map_err(HandshakeError::Noise)?
-        } else {
-            relay_finalize_handshake(relay_state, &[], context.identity_key.as_ref())
-                .map_err(HandshakeError::Noise)?
-        };
-
         negotiated.grease.extend(context.grease.iter().cloned());
-
         let handshake_bytes = byte_guard.finish();
-        let vpn_session = match (vpn_session, context.vpn.as_ref()) {
-            (Some(session_handle), Some(overlay)) => {
-                let session_id = vpn_helper_ticket
-                    .map(|ticket| ticket.session_id)
-                    .unwrap_or_else(|| derive_vpn_session_id(remote, session.transcript_hash));
-                Some(overlay.bind_session(session_handle, session_id))
-            }
+        let vpn_session = match (vpn_helper_ticket.as_ref(), context.vpn.as_ref()) {
+            (Some(helper_ticket), Some(overlay)) => Some(
+                overlay
+                    .bind_helper_session(
+                        overlay.start_session(Arc::clone(&context.metrics)),
+                        helper_ticket,
+                        Arc::clone(&context.identity_key),
+                    )
+                    .map_err(|error| {
+                        HandshakeError::Noise(NoiseHandshakeError::Validation(error))
+                    })?,
+            ),
             _ => None,
         };
         Ok(HandshakeOutcome {
@@ -3628,9 +6942,9 @@ impl RelayRuntime {
             puzzle_verify_micros,
             vpn_session,
             vpn_helper_ticket,
+            vpn_helper_ticket_replay,
         })
     }
-
     async fn read_handshake_frame(recv: &mut RecvStream) -> Result<Vec<u8>, HandshakeError> {
         let mut len_buf = [0u8; 2];
         recv.read_exact(&mut len_buf)
@@ -3646,24 +6960,245 @@ impl RelayRuntime {
             .map_err(HandshakeError::Read)?;
         Ok(payload)
     }
-
     async fn write_handshake_frame(
         send: &mut SendStream,
         payload: &[u8],
     ) -> Result<(), HandshakeError> {
-        if payload.len() > MAX_HANDSHAKE_FRAME_LEN {
-            return Err(HandshakeError::FrameTooLarge(payload.len()));
-        }
-        let len = u16::try_from(payload.len()).expect("handshake payload fits in u16");
-        send.write_all(&len.to_be_bytes())
-            .await
-            .map_err(HandshakeError::Write)?;
+        let len = handshake_frame_len_prefix(payload.len())?;
+        send.write_all(&len).await.map_err(HandshakeError::Write)?;
         send.write_all(payload)
             .await
             .map_err(HandshakeError::Write)?;
         Ok(())
     }
-
+    async fn read_admin_request<R>(reader: &mut R, deadline: Duration) -> io::Result<String>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let bytes = timeout(deadline, async {
+            let mut request = Vec::with_capacity(1024);
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let remaining = ADMIN_MAX_HEADER_BYTES_V1.saturating_sub(request.len());
+                if remaining == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "admin request headers exceed the first-release limit",
+                    ));
+                }
+                let read_capacity = remaining.min(buffer.len());
+                let read = reader.read(&mut buffer[..read_capacity]).await?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "admin request ended before its headers were complete",
+                    ));
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|offset| offset + 4)
+                {
+                    request.truncate(header_end);
+                    break;
+                }
+            }
+            Ok::<_, io::Error>(request)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "admin request timed out"))??;
+        String::from_utf8(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "admin request headers must be valid UTF-8",
+            )
+        })
+    }
+    fn try_admin_connection_permit(permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(permits).try_acquire_owned().ok()
+    }
+    fn admin_http_response(
+        status: &str,
+        content_type: &str,
+        body: &str,
+        extra_headers: &str,
+    ) -> String {
+        format!(
+            concat!(
+                "HTTP/1.1 {status}\r\n",
+                "content-type: {content_type}\r\n",
+                "content-length: {length}\r\n",
+                "cache-control: no-store\r\n",
+                "{extra_headers}",
+                "connection: close\r\n",
+                "\r\n",
+                "{body}"
+            ),
+            status = status,
+            content_type = content_type,
+            length = body.len(),
+            extra_headers = extra_headers,
+            body = body,
+        )
+    }
+    fn parse_admin_request(request: &str) -> Option<ParsedAdminRequest<'_>> {
+        let headers = request.strip_suffix("\r\n\r\n")?;
+        let (request_line, header_block) = headers.split_once("\r\n").unwrap_or((headers, ""));
+        if request_line.is_empty()
+            || !request_line.is_ascii()
+            || request_line.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return None;
+        }
+        // Split only on literal SP. Tabs, repeated spaces, leading/trailing
+        // whitespace, and extra fields are rejected instead of normalized.
+        let mut request_fields = request_line.split(' ');
+        let method = request_fields.next()?;
+        let path = request_fields.next()?;
+        let version = request_fields.next()?;
+        if request_fields.next().is_some()
+            || method.is_empty()
+            || !method.bytes().all(|byte| byte.is_ascii_alphabetic())
+            || !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains('#')
+            || !path.bytes().all(|byte| byte.is_ascii_graphic())
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        {
+            return None;
+        }
+        let mut token = None;
+        let mut host_seen = false;
+        for line in header_block.split("\r\n") {
+            if header_block.is_empty() {
+                break;
+            }
+            if line.is_empty()
+                || line.starts_with(' ')
+                || line.starts_with('\t')
+                || line.contains('\r')
+                || line.contains('\n')
+                || !line.is_ascii()
+            {
+                return None;
+            }
+            let (name, value) = line.split_once(':')?;
+            if name.is_empty()
+                || !name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                })
+            {
+                return None;
+            }
+            // Permit the conventional single SP after `:`, but reject tabs,
+            // repeated/trailing whitespace, and all other control bytes.
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if value.starts_with(' ')
+                || value.ends_with(' ')
+                || value
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() || byte == 0x7f)
+            {
+                return None;
+            }
+            if name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+            {
+                // The first-release admin protocol is bodyless. Reject framing headers rather
+                // than letting a local reverse proxy and this parser disagree about boundaries.
+                return None;
+            }
+            if name.eq_ignore_ascii_case("host") {
+                if host_seen
+                    || value.is_empty()
+                    || !value.bytes().all(|byte| byte.is_ascii_graphic())
+                {
+                    return None;
+                }
+                host_seen = true;
+            }
+            if !name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            if token.is_some() {
+                return None;
+            }
+            let (scheme, candidate) = value.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer")
+                || !(32..=256).contains(&candidate.len())
+                || !candidate.bytes().all(|byte| byte.is_ascii_graphic())
+                || candidate.contains(' ')
+            {
+                return None;
+            }
+            token = Some(candidate);
+        }
+        if version == "HTTP/1.1" && !host_seen {
+            return None;
+        }
+        Some(ParsedAdminRequest {
+            method,
+            path,
+            bearer_token: token,
+        })
+    }
+    async fn render_admin_request(
+        request: &str,
+        authorization: &AdminAuthorization,
+        context: AdminRenderContext<'_>,
+        relay_id: RelayId,
+        mode: RelayMode,
+    ) -> String {
+        let Some(parsed) = Self::parse_admin_request(request) else {
+            return Self::admin_http_response(
+                "400 Bad Request",
+                PLAIN_TEXT_CONTENT_TYPE,
+                "malformed request\n",
+                "",
+            );
+        };
+        if parsed.method != "GET" {
+            return Self::admin_http_response(
+                "405 Method Not Allowed",
+                PLAIN_TEXT_CONTENT_TYPE,
+                "method not allowed\n",
+                "allow: GET\r\n",
+            );
+        }
+        let authorized = parsed
+            .bearer_token
+            .is_some_and(|candidate| authorization.matches(candidate));
+        if !authorized {
+            return Self::admin_http_response(
+                "401 Unauthorized",
+                PLAIN_TEXT_CONTENT_TYPE,
+                "authentication required\n",
+                "www-authenticate: Bearer realm=\"soranet-relay-admin\"\r\n",
+            );
+        }
+        if parsed.path == "/healthz" {
+            return Self::admin_http_response("200 OK", PLAIN_TEXT_CONTENT_TYPE, "ok\n", "");
+        }
+        Self::render_admin_response(parsed.path, context, relay_id, mode).await
+    }
     async fn render_admin_response(
         path: &str,
         context: AdminRenderContext<'_>,
@@ -3672,44 +7207,50 @@ impl RelayRuntime {
     ) -> String {
         if path == "/privacy/events" {
             let body = context.privacy_events.drain_ndjson();
-            return format!(
-                concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "content-type: {content_type}\r\n",
-                    "content-length: {length}\r\n",
-                    "connection: close\r\n",
-                    "\r\n",
-                    "{body}"
-                ),
-                content_type = NDJSON_CONTENT_TYPE,
-                length = body.len(),
-                body = body,
-            );
+            return Self::admin_http_response("200 OK", NDJSON_CONTENT_TYPE, &body, "");
         }
         if path == "/policy/proxy-toggle" {
             let body = context.proxy_policy_events.drain_ndjson();
-            return format!(
-                concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "content-type: {content_type}\r\n",
-                    "content-length: {length}\r\n",
-                    "connection: close\r\n",
-                    "\r\n",
-                    "{body}"
-                ),
-                content_type = NDJSON_CONTENT_TYPE,
-                length = body.len(),
-                body = body,
+            return Self::admin_http_response("200 OK", NDJSON_CONTENT_TYPE, &body, "");
+        }
+        if path != "/metrics" {
+            return Self::admin_http_response(
+                "404 Not Found",
+                PLAIN_TEXT_CONTENT_TYPE,
+                "not found\n",
+                "",
             );
         }
-
         let proxy_queue_depth = context.proxy_policy_events.queue_depth() as u64;
         let mut body = context.metrics.render_prometheus(mode, proxy_queue_depth);
         let incentive_summary = {
             let guard = context.performance.lock().await;
-            guard.summaries()
+            guard.try_summaries()
         };
-        let incentives = render_incentive_prometheus(relay_id, &incentive_summary, mode);
+        let incentive_summary = match incentive_summary {
+            Ok(summary) => summary,
+            Err(error) => {
+                warn!(%error, "unable to render bounded incentive metrics snapshot");
+                return Self::admin_http_response(
+                    "503 Service Unavailable",
+                    PLAIN_TEXT_CONTENT_TYPE,
+                    "metrics capacity unavailable\n",
+                    "",
+                );
+            }
+        };
+        let incentives = match render_incentive_prometheus(relay_id, &incentive_summary, mode) {
+            Ok(incentives) => incentives,
+            Err(_) => {
+                warn!("unable to render incentive metrics within its bounded response corridor");
+                return Self::admin_http_response(
+                    "503 Service Unavailable",
+                    PLAIN_TEXT_CONTENT_TYPE,
+                    "metrics capacity unavailable\n",
+                    "",
+                );
+            }
+        };
         let privacy_metrics = context.privacy.render_prometheus(mode, SystemTime::now());
         if !body.ends_with('\n') && !incentives.is_empty() {
             body.push('\n');
@@ -3719,28 +7260,16 @@ impl RelayRuntime {
             body.push('\n');
         }
         body.push_str(&privacy_metrics);
-        format!(
-            concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "content-type: {content_type}\r\n",
-                "content-length: {length}\r\n",
-                "connection: close\r\n",
-                "\r\n",
-                "{body}"
-            ),
-            content_type = PROMETHEUS_CONTENT_TYPE,
-            length = body.len(),
-            body = body,
-        )
+        Self::admin_http_response("200 OK", PROMETHEUS_CONTENT_TYPE, &body, "")
     }
-
-    async fn serve_metrics(
-        resources: MetricsResources,
+    async fn serve_admin(
+        resources: AdminResources,
         relay_id: RelayId,
         addr: SocketAddr,
         mode: RelayMode,
+        authorization: Arc<AdminAuthorization>,
     ) -> Result<(), RelayError> {
-        let MetricsResources {
+        let AdminResources {
             metrics,
             privacy,
             privacy_events,
@@ -3749,30 +7278,55 @@ impl RelayRuntime {
         } = resources;
         let listener = TcpListener::bind(addr).await?;
         let actual = listener.local_addr()?;
-        info!(listen = %actual, "metrics server listening");
-
+        let connection_permits = Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNECTIONS_V1));
+        info!(listen = %actual, "authenticated admin server listening");
         loop {
-            let (mut stream, peer) = listener.accept().await?;
+            let (mut stream, _peer) = listener.accept().await?;
+            let Some(connection_permit) = Self::try_admin_connection_permit(&connection_permits)
+            else {
+                debug!("rejecting admin connection at capacity");
+                continue;
+            };
             let metrics = Arc::clone(&metrics);
             let privacy = Arc::clone(&privacy);
             let privacy_events = Arc::clone(&privacy_events);
             let proxy_policy_events = Arc::clone(&proxy_policy_events);
             let performance = Arc::clone(&performance);
+            let authorization = authorization.clone();
             tokio::spawn(async move {
-                debug!(peer = %peer, "serving metrics request");
-                let mut request_buf = [0u8; 1024];
-                let read = match stream.read(&mut request_buf).await {
-                    Ok(bytes) => bytes,
+                let _connection_permit = connection_permit;
+                debug!("serving admin request");
+                let request = match RelayRuntime::read_admin_request(
+                    &mut stream,
+                    ADMIN_REQUEST_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(request) => request,
                     Err(error) => {
                         debug!(%error, "failed to read admin request");
+                        let (status, body) = match error.kind() {
+                            io::ErrorKind::TimedOut => ("408 Request Timeout", "request timeout\n"),
+                            io::ErrorKind::InvalidData => (
+                                "431 Request Header Fields Too Large",
+                                "invalid request headers\n",
+                            ),
+                            _ => ("400 Bad Request", "incomplete request\n"),
+                        };
+                        let response = RelayRuntime::admin_http_response(
+                            status,
+                            PLAIN_TEXT_CONTENT_TYPE,
+                            body,
+                            "",
+                        );
+                        let _ = timeout(
+                            ADMIN_RESPONSE_TIMEOUT,
+                            stream.write_all(response.as_bytes()),
+                        )
+                        .await;
                         return;
                     }
                 };
-                let request = std::str::from_utf8(&request_buf[..read]).unwrap_or_default();
-                let mut lines = request.lines();
-                let request_line = lines.next().unwrap_or_default();
-                let path = request_line.split_whitespace().nth(1).unwrap_or("/metrics");
-
                 let context = AdminRenderContext {
                     metrics: metrics.as_ref(),
                     privacy: privacy.as_ref(),
@@ -3780,28 +7334,160 @@ impl RelayRuntime {
                     proxy_policy_events: proxy_policy_events.as_ref(),
                     performance: performance.as_ref(),
                 };
-
-                let response =
-                    RelayRuntime::render_admin_response(path, context, relay_id, mode).await;
-
-                if let Err(error) = stream.write_all(response.as_bytes()).await {
-                    debug!(%error, "failed to send metrics response");
+                let response = RelayRuntime::render_admin_request(
+                    &request,
+                    &authorization,
+                    context,
+                    relay_id,
+                    mode,
+                )
+                .await;
+                match timeout(
+                    ADMIN_RESPONSE_TIMEOUT,
+                    stream.write_all(response.as_bytes()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => debug!(%error, "failed to send admin response"),
+                    Err(_) => debug!("timed out sending admin response"),
                 }
-                let _ = stream.shutdown().await;
+                let _ = timeout(ADMIN_RESPONSE_TIMEOUT, stream.shutdown()).await;
             });
         }
     }
-
-    fn load_server_config_from_files(
-        cert_path: &std::path::Path,
-        key_path: &std::path::Path,
-    ) -> Result<quinn::ServerConfig, RelayError> {
+    fn prepare_server_transport(
+        config: &RelayConfig,
+        certificate_bundle: Option<&RelayCertificateBundleV2>,
+        directory_valid_until_unix: Option<i64>,
+        allow_test_self_signed: bool,
+    ) -> Result<(quinn::ServerConfig, Option<RelayTransportTrust>), RelayError> {
+        let Some(cert_path) = config.certificate_path() else {
+            #[cfg(test)]
+            if allow_test_self_signed {
+                return Ok((
+                    Self::self_signed_server_config(DEFAULT_TLS_SERVER_NAME)?,
+                    None,
+                ));
+            }
+            return Err(RelayError::Tls(
+                "production relay transport requires tls.certificate_path and tls.private_key_path"
+                    .to_owned(),
+            ));
+        };
+        #[cfg(not(test))]
+        let _ = allow_test_self_signed;
+        let key_path = config.private_key_path().ok_or_else(|| {
+            RelayError::Tls(
+                "TLS private key path missing after configuration validation".to_owned(),
+            )
+        })?;
         let certs = Self::load_certificates(cert_path)?;
+        let bundle = certificate_bundle.ok_or_else(|| {
+            RelayError::Tls(
+                "relay transport requires an authenticated relay certificate".to_owned(),
+            )
+        })?;
+        let vpn_enabled = config.vpn_config().is_some_and(|vpn| vpn.enabled);
+        let endpoint = if vpn_enabled {
+            if !bundle.certificate.roles.exit {
+                return Err(RelayError::Tls(
+                    "VPN relay certificate must authorize the exit role".to_owned(),
+                ));
+            }
+            select_vpn_endpoint(&bundle.certificate.endpoints).map_err(|error| {
+                RelayError::Tls(format!("VPN endpoint selection failed: {error}"))
+            })?
+        } else {
+            bundle
+                .certificate
+                .endpoints
+                .iter()
+                .min_by(|left, right| {
+                    (
+                        left.priority,
+                        left.quic_multiaddr.as_str(),
+                        left.tls_server_name.as_str(),
+                        left.tls_spki_sha256,
+                    )
+                        .cmp(&(
+                            right.priority,
+                            right.quic_multiaddr.as_str(),
+                            right.tls_server_name.as_str(),
+                            right.tls_spki_sha256,
+                        ))
+                })
+                .ok_or_else(|| {
+                    RelayError::Tls(
+                        "relay certificate must advertise at least one signed QUIC endpoint"
+                            .to_owned(),
+                    )
+                })?
+        };
+        let leaf = certs
+            .first()
+            .ok_or_else(|| RelayError::Tls("TLS certificate chain is empty".to_owned()))?;
+        let leaf_spki = leaf_certificate_spki_sha256(leaf.as_ref())
+            .map_err(|error| RelayError::Tls(format!("invalid TLS leaf certificate: {error}")))?;
+        if leaf_spki != endpoint.tls_spki_sha256 {
+            return Err(RelayError::Tls(
+                "TLS leaf SPKI does not match the selected signed relay endpoint pin".to_owned(),
+            ));
+        }
+        let certificate_bytes = bundle.try_to_cbor().map_err(|error| {
+            RelayError::Tls(format!(
+                "failed to encode verified relay certificate: {error}"
+            ))
+        })?;
+        let relay_certificate_sha256: [u8; 32] = Sha256::digest(certificate_bytes).into();
+        let relay_mldsa65_public_key: [u8; VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1] = bundle
+            .certificate
+            .identity_mldsa65
+            .as_slice()
+            .try_into()
+            .map_err(|_| {
+                RelayError::Tls(
+                    "authenticated relay certificate has an invalid ML-DSA-65 identity width"
+                        .to_owned(),
+                )
+            })?;
+        let directory_snapshot_digest = config
+            .guard_directory_config()
+            .ok_or_else(|| {
+                RelayError::Tls(
+                    "relay transport requires an authenticated guard directory".to_owned(),
+                )
+            })?
+            .expected_snapshot_digest()?;
+        let valid_until_unix = directory_valid_until_unix
+            .ok_or_else(|| {
+                RelayError::Tls(
+                    "relay transport requires authenticated directory validity".to_owned(),
+                )
+            })?
+            .min(bundle.certificate.valid_until);
+        let valid_until_ms = u64::try_from(valid_until_unix)
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1_000))
+            .ok_or_else(|| {
+                RelayError::Tls(
+                    "authenticated directory validity exceeds Unix milliseconds".to_owned(),
+                )
+            })?;
+        let trust = Some(RelayTransportTrust {
+            quic_multiaddr: endpoint.quic_multiaddr.clone(),
+            tls_server_name: endpoint.tls_server_name.clone(),
+            relay_mldsa65_public_key,
+            tls_spki_sha256: leaf_spki,
+            relay_certificate_sha256,
+            directory_snapshot_digest,
+            valid_until_ms,
+        });
         let key = Self::load_private_key(key_path)?;
-        quinn::ServerConfig::with_single_cert(certs, key)
-            .map_err(|error| RelayError::Tls(error.to_string()))
+        let server_config = Self::server_config(certs, key)?;
+        Ok((server_config, trust))
     }
-
+    #[cfg(test)]
     fn self_signed_server_config(subject: &str) -> Result<quinn::ServerConfig, RelayError> {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![subject.to_owned()])
@@ -3809,18 +7495,87 @@ impl RelayRuntime {
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::try_from(signing_key.serialize_der())
             .map_err(|error| RelayError::Tls(error.to_string()))?;
-        quinn::ServerConfig::with_single_cert(vec![cert_der], key_der)
-            .map_err(|error| RelayError::Tls(error.to_string()))
+        Self::server_config(vec![cert_der], key_der)
     }
-
+    fn server_config(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<quinn::ServerConfig, RelayError> {
+        let tls = Self::tls_server_config(certs, key)?;
+        let crypto = QuinnRustlsServerConfig::try_from(Arc::new(tls))
+            .map_err(|error| RelayError::Tls(error.to_string()))?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        config
+            .transport_config(Self::quic_transport_config())
+            .max_incoming(QUIC_MAX_INCOMING_V1)
+            .incoming_buffer_size(QUIC_INCOMING_BUFFER_BYTES_V1)
+            .incoming_buffer_size_total(QUIC_TOTAL_INCOMING_BUFFER_BYTES_V1)
+            // The relay's abuse accounting is keyed to the validated peer
+            // address. Disabling migration prevents that identity from
+            // changing after admission.
+            .migration(false);
+        Ok(config)
+    }
+    fn quic_transport_config() -> Arc<TransportConfig> {
+        let mut transport = TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(VarInt::from_u32(QUIC_MAX_BIDI_STREAMS_V1))
+            .max_concurrent_uni_streams(VarInt::from_u32(QUIC_MAX_UNI_STREAMS_V1))
+            .max_idle_timeout(Some(
+                VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MILLIS_V1).into(),
+            ))
+            .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW_BYTES_V1))
+            .receive_window(VarInt::from_u32(QUIC_CONNECTION_RECEIVE_WINDOW_BYTES_V1))
+            .send_window(QUIC_SEND_WINDOW_BYTES_V1)
+            .crypto_buffer_size(QUIC_CRYPTO_BUFFER_BYTES_V1)
+            // The reachable best-effort path only sends cover DATAGRAMs. Do
+            // not advertise unused receive support. Locked Quinn 0.11.12 /
+            // quinn-proto 0.11.18 fixes entry accounting, but shipping QUIC
+            // remains unavailable pending complete transport qualification.
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES_V1)
+            // The spin bit leaks an otherwise unnecessary RTT signal.
+            .allow_spin(false);
+        Arc::new(transport)
+    }
+    fn tls_server_config(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<rustls::ServerConfig, RelayError> {
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| RelayError::Tls(error.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|error| RelayError::Tls(error.to_string()))?;
+        // The signed hybrid handshake and the SNR1 record layer run after QUIC setup.
+        // Replayable TLS 0-RTT data must never reach either protocol.
+        tls.max_early_data_size = 0;
+        tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
+        Ok(tls)
+    }
     fn load_certificates(
         path: &std::path::Path,
     ) -> Result<Vec<CertificateDer<'static>>, RelayError> {
-        let data = std::fs::read(path)?;
+        let data = read_bounded_direct_regular_file(
+            path,
+            TLS_CERTIFICATE_CHAIN_MAX_BYTES_V1,
+            "relay TLS certificate chain",
+        )?;
         let mut certs = Vec::new();
         for entry in CertificateDer::pem_slice_iter(&data) {
-            let cert = entry.map_err(|error| RelayError::Tls(error.to_string()))?;
-            certs.push(cert.into_owned());
+            if certs.len() == TLS_CERTIFICATE_CHAIN_MAX_ENTRIES_V1 {
+                return Err(RelayError::Tls(format!(
+                    "relay TLS certificate chain exceeds the first-release {TLS_CERTIFICATE_CHAIN_MAX_ENTRIES_V1}-certificate limit"
+                )));
+            }
+            certs
+                .try_reserve_exact(1)
+                .map_err(|_| RelayError::Tls("failed to reserve bounded TLS chain".to_owned()))?;
+            let certificate = entry.map_err(|error| RelayError::Tls(error.to_string()))?;
+            certs.push(certificate);
         }
         if certs.is_empty() {
             return Err(RelayError::Tls(
@@ -3829,133 +7584,37 @@ impl RelayRuntime {
         }
         Ok(certs)
     }
-
     fn load_private_key(path: &std::path::Path) -> Result<PrivateKeyDer<'static>, RelayError> {
-        let data = std::fs::read(path)?;
+        let mut data = read_bounded_private_regular_file(
+            path,
+            TLS_PRIVATE_KEY_MAX_BYTES_V1,
+            "relay TLS private key",
+        )?;
         let key = PrivateKeyDer::from_pem_slice(&data)
-            .map_err(|error| RelayError::Tls(error.to_string()))?;
-        Ok(key.clone_key())
+            .map_err(|error| RelayError::Tls(error.to_string()));
+        data.clear();
+        key
     }
 }
+#[cfg(test)]
+mod deployment_hardening_tests {
+    use super::*;
 
-#[derive(Debug, Error)]
-enum ExitStreamError {
-    #[error("route open frame truncated (received {received} bytes)")]
-    Truncated { received: usize },
-    #[error("failed to read route open frame: {0}")]
-    Read(quinn::ReadError),
-    #[error(transparent)]
-    Decode(#[from] RouteOpenFrameError),
-    #[error("{stream} exit routing disabled in configuration")]
-    StreamDisabled { stream: &'static str },
-    #[error("{stream} channel {channel} not provisioned")]
-    RouteNotProvisioned {
-        stream: &'static str,
-        channel: String,
-    },
-    #[error(transparent)]
-    RouteLookup(#[from] RouteCatalogError),
-    #[error("{stream} channel {channel} requires authenticated viewers")]
-    RouteRequiresAuthentication {
-        stream: &'static str,
-        channel: String,
-    },
-    #[error("{stream} adapter connection timed out after {timeout:?}")]
-    AdapterTimeout {
-        stream: &'static str,
-        timeout: Duration,
-    },
-    #[error("{stream} adapter connection failed: {error}")]
-    AdapterConnect {
-        stream: &'static str,
-        #[source]
-        error: tungstenite::Error,
-    },
-    #[error("failed to encode {stream} handshake: {error}")]
-    HandshakeEncode {
-        stream: &'static str,
-        #[source]
-        error: norito::Error,
-    },
-    #[error("failed to send data to {stream} adapter: {error}")]
-    AdapterSend {
-        stream: &'static str,
-        #[source]
-        error: tungstenite::Error,
-    },
-    #[error("failed to receive data from {stream} adapter: {error}")]
-    AdapterReceive {
-        stream: &'static str,
-        #[source]
-        error: tungstenite::Error,
-    },
-    #[error("exit stream read error: {0}")]
-    RecvRead(quinn::ReadError),
-    #[error("exit stream write error: {0}")]
-    SendWrite(quinn::WriteError),
-    #[error("failed to finish exit stream: {0}")]
-    SendFinish(ClosedStream),
+    #[test]
+    fn configured_guard_pinning_proof_persistence_failure_is_fatal() {
+        let path = Path::new("/var/lib/soranet-relay/guard-pinning-proofs/relay.json");
+        let source = io::Error::new(io::ErrorKind::PermissionDenied, "read-only volume");
+        let error = require_guard_pinning_proof_persistence(path, Err(source))
+            .expect_err("configured proof persistence must fail startup");
+        let ConfigError::GuardDirectory(message) = error else {
+            panic!("pinning proof persistence must map to guard-directory configuration error");
+        };
+        assert!(message.contains(&path.display().to_string()));
+        assert!(message.contains("failed to persist configured guard pinning proof"));
+        assert!(message.contains("read-only volume"));
+    }
 }
-
-#[derive(Debug, Error)]
-enum IncentiveStreamError {
-    #[error("measurement frame length must be non-zero")]
-    EmptyFrame,
-    #[error(
-        "measurement frame length {length} exceeds maximum of {MAX_BANDWIDTH_PROOF_FRAME_LEN} bytes"
-    )]
-    FrameTooLarge { length: usize },
-    #[error("measurement frame ended prematurely (received {received} of {expected} bytes)")]
-    UnexpectedEof { expected: usize, received: usize },
-    #[error("failed to decode relay bandwidth proof: {0}")]
-    Decode(#[from] norito::codec::Error),
-    #[error("measurement frame contains {0} trailing bytes after decoding proof")]
-    TrailingBytes(usize),
-    #[error("measurement stream read error: {0}")]
-    Read(quinn::ReadError),
-}
-
-#[derive(Debug, Error)]
-enum HandshakeError {
-    #[error("timeout waiting for {0}")]
-    Timeout(&'static str),
-    #[error("connection error: {0}")]
-    Connection(#[from] quinn::ConnectionError),
-    #[error("read error: {0}")]
-    Read(quinn::ReadExactError),
-    #[error("write error: {0}")]
-    Write(quinn::WriteError),
-    #[error("failed to close handshake stream: {0}")]
-    Finish(ClosedStream),
-    #[error("handshake frame exceeded maximum length ({0} bytes)")]
-    FrameTooLarge(usize),
-    #[error("client hello parse failed: {0}")]
-    ClientHello(#[from] crate::handshake::ClientHelloError),
-    #[error("capability negotiation failed: {0}")]
-    Capability(#[from] CapabilityError),
-    #[error("invalid client handshake material: {0}")]
-    InvalidClient(&'static str),
-    #[error("handshake downgrade detected")]
-    Downgrade {
-        warnings: Vec<CapabilityWarning>,
-        telemetry: Option<Vec<u8>>,
-    },
-    #[error("noise handshake error: {0}")]
-    Noise(NoiseHandshakeError),
-    #[error("pow verification failed: {0}")]
-    Pow(#[from] pow::Error),
-    #[error("puzzle verification failed: {0}")]
-    Puzzle(#[from] puzzle::Error),
-    #[error("missing admission challenge")]
-    MissingChallenge,
-    #[error("token decode failed: {0}")]
-    TokenDecode(TokenDecodeError),
-    #[error("token verification failed: {0}")]
-    Token(#[from] TokenPolicyError),
-    #[error("vpn helper ticket verification failed: {0}")]
-    HelperTicket(#[from] VpnHelperTicketError),
-}
-
+include!("runtime/stream_errors.rs");
 fn role_bits(mode: RelayMode) -> u8 {
     match mode {
         RelayMode::Entry => 0x01,
@@ -3963,36 +7622,40 @@ fn role_bits(mode: RelayMode) -> u8 {
         RelayMode::Exit => 0x04,
     }
 }
-
-fn ensure_nonzero(field: &'static str, bytes: &[u8]) -> Result<(), HandshakeError> {
-    if bytes.iter().any(|&byte| byte != 0) {
-        Ok(())
-    } else {
-        Err(HandshakeError::InvalidClient(field))
-    }
+fn preflight_client_hello(
+    client_frame: &[u8],
+    server_caps: &ServerCapabilities,
+) -> Result<RelayClientHelloPreflight, HandshakeError> {
+    // This is deliberately the crypto engine's canonical NK2/NK3 parser. A
+    // second relay-local decoder previously diverged from the live wire types
+    // and rejected every current ClientHello before admission.
+    let metadata = inspect_client_hello(client_frame).map_err(HandshakeError::Noise)?;
+    let client_caps = parse_client_advertisement(metadata.client_capabilities())
+        .map_err(HandshakeError::Capability)?;
+    let negotiated =
+        negotiate_capabilities(&client_caps, server_caps).map_err(HandshakeError::Capability)?;
+    validate_client_selection(&negotiated, metadata.kem_id(), metadata.sig_id())?;
+    ensure_constant_rate_runtime_available(&negotiated)?;
+    Ok(RelayClientHelloPreflight {
+        metadata,
+        negotiated,
+    })
 }
 
-fn resolve_handshake_suites(
-    bundle: Option<&RelayCertificateBundleV2>,
-) -> Result<Vec<HandshakeSuite>, ConfigError> {
-    let suites = match bundle {
-        Some(bundle) => bundle.certificate.handshake_suites.clone(),
-        None => DEFAULT_HANDSHAKE_SUITES.to_vec(),
-    };
-    let mut unique = Vec::new();
-    for suite in suites {
-        if !unique.contains(&suite) {
-            unique.push(suite);
-        }
+fn ensure_constant_rate_runtime_available(
+    negotiated: &NegotiatedCapabilities,
+) -> Result<(), HandshakeError> {
+    if negotiated
+        .constant_rate
+        .is_some_and(|capability| capability.mode == ConstantRateMode::Strict)
+    {
+        // Locked Quinn 0.11.12 / quinn-proto 0.11.18 fixes per-entry accounting.
+        // The strict mux must remain unreachable until its scheduling,
+        // resource bounds and every payload consumer are qualified end to end.
+        return Err(HandshakeError::StrictConstantRateUnavailable);
     }
-    if unique.is_empty() {
-        return Err(ConfigError::Handshake(
-            "handshake suite list must not be empty".to_string(),
-        ));
-    }
-    Ok(unique)
+    Ok(())
 }
-
 fn validate_client_selection(
     negotiated: &NegotiatedCapabilities,
     kem_id: u8,
@@ -4015,1616 +7678,50 @@ fn validate_client_selection(
     }
     Ok(())
 }
-
-fn append_grease_tlvs(mut base: Vec<u8>, grease: &[GreaseEntry]) -> Vec<u8> {
+fn handshake_frame_len_prefix(payload_len: usize) -> Result<[u8; 2], HandshakeError> {
+    if payload_len > MAX_HANDSHAKE_FRAME_LEN {
+        return Err(HandshakeError::FrameTooLarge(payload_len));
+    }
+    let len = u16::try_from(payload_len).map_err(|_| HandshakeError::FrameTooLarge(payload_len))?;
+    Ok(len.to_be_bytes())
+}
+fn append_grease_tlvs(
+    mut base: Vec<u8>,
+    grease: &[GreaseEntry],
+) -> Result<Vec<u8>, CapabilityError> {
+    let mut encoded_len = base.len();
+    if encoded_len > capability::MAX_CAP_VECTOR_LEN {
+        return Err(CapabilityError::CapabilityVectorTooLarge);
+    }
+    for entry in grease {
+        let len = u16::try_from(entry.value.len()).map_err(|_| {
+            CapabilityError::CapabilityValueTooLarge {
+                ty: entry.ty,
+                length: entry.value.len(),
+            }
+        })?;
+        encoded_len = encoded_len
+            .checked_add(4)
+            .and_then(|total| total.checked_add(usize::from(len)))
+            .ok_or(CapabilityError::CapabilityVectorTooLarge)?;
+        if encoded_len > capability::MAX_CAP_VECTOR_LEN {
+            return Err(CapabilityError::CapabilityVectorTooLarge);
+        }
+    }
+    base.try_reserve(encoded_len.saturating_sub(base.len()))
+        .map_err(|_| CapabilityError::CapabilityVectorTooLarge)?;
     for entry in grease {
         base.extend_from_slice(&entry.ty.to_be_bytes());
-        base.extend_from_slice(&(entry.value.len() as u16).to_be_bytes());
+        let len = u16::try_from(entry.value.len()).map_err(|_| {
+            CapabilityError::CapabilityValueTooLarge {
+                ty: entry.ty,
+                length: entry.value.len(),
+            }
+        })?;
+        base.extend_from_slice(&len.to_be_bytes());
         base.extend_from_slice(&entry.value);
     }
-    base
+    Ok(base)
 }
-
-fn downgrade_detail_from_warnings(warnings: &[CapabilityWarning]) -> Option<String> {
-    let slug_source = warnings
-        .iter()
-        .find_map(|warning| {
-            let trimmed = warning.message.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        })
-        .unwrap_or("downgrade");
-    Some(normalize_downgrade_reason(slug_source))
-}
-
-fn record_handshake_suite_downgrade(metrics: &Metrics, suite: HandshakeSuite) {
-    if matches!(suite, HandshakeSuite::Nk3PqForwardSecure) {
-        metrics.record_downgrade("handshake_suite_nk3");
-    }
-}
-
-fn pow_failure_reason(error: &pow::Error) -> SoranetPowFailureReasonV1 {
-    match error {
-        pow::Error::UnsupportedVersion(_) => SoranetPowFailureReasonV1::UnsupportedVersion,
-        pow::Error::DifficultyMismatch { .. } => SoranetPowFailureReasonV1::DifficultyMismatch,
-        pow::Error::Expired(_, _) => SoranetPowFailureReasonV1::Expired,
-        pow::Error::FutureSkewExceeded(_) => SoranetPowFailureReasonV1::FutureSkewExceeded,
-        pow::Error::ExpiryWindowTooSmall(_) => SoranetPowFailureReasonV1::TtlTooShort,
-        pow::Error::InvalidSolution => SoranetPowFailureReasonV1::InvalidSolution,
-        pow::Error::RelayMismatch | pow::Error::TranscriptMismatch => {
-            SoranetPowFailureReasonV1::RelayMismatch
-        }
-        pow::Error::Replay => SoranetPowFailureReasonV1::Replay,
-        pow::Error::RevocationStore(_) => SoranetPowFailureReasonV1::StoreError,
-        pow::Error::InvalidSignature | pow::Error::Signing(_) => {
-            SoranetPowFailureReasonV1::SignatureInvalid
-        }
-        pow::Error::PostQuantum(_) => SoranetPowFailureReasonV1::PostQuantumError,
-        pow::Error::Clock(_) => SoranetPowFailureReasonV1::ClockError,
-        pow::Error::Malformed(_) => SoranetPowFailureReasonV1::UnsupportedVersion,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        io::ErrorKind,
-        net::TcpListener as StdTcpListener,
-        num::NonZeroU32,
-        sync::Arc,
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
-
-    use ed25519_dalek::SigningKey;
-    use iroha_crypto::{
-        Signature,
-        soranet::{
-            certificate::{
-                CapabilityToggle, KemRotationModeV1, KemRotationPolicyV1, RelayCapabilityFlagsV1,
-                RelayCertificateBundleV2, RelayCertificateV2, RelayEndpointV2, RelayRolesV2,
-            },
-            handshake::HandshakeSuite,
-            pow,
-            puzzle::{self, ChallengeBinding as PuzzleBinding, Parameters as PuzzleParameters},
-        },
-    };
-    use iroha_data_model::{
-        account::AccountId,
-        metadata::Metadata,
-        soranet::{
-            incentives::{BandwidthConfidenceV1, RelayBandwidthProofV1},
-            privacy_metrics::{
-                SoranetPowFailureReasonV1, SoranetPrivacyModeV1, SoranetPrivacyThrottleScopeV1,
-            },
-            vpn::{VPN_CELL_LEN, VpnCellFlagsV1, VpnCellV1},
-        },
-    };
-    use norito::{codec::Encode, decode_from_bytes, to_bytes};
-    use rand::{SeedableRng, rngs::StdRng};
-    use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
-    use tempfile::NamedTempFile;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt, duplex},
-        net::TcpStream,
-        time::sleep,
-    };
-
-    use super::*;
-    use crate::{
-        capability::{
-            GreaseEntry, KemAdvertisement, KemId, NegotiatedCapabilities, SignatureAdvertisement,
-            SignatureId,
-        },
-        config::VpnConfig,
-        constant_rate,
-        privacy::{PrivacyAggregator, PrivacyConfig, ProxyPolicyEventBuffer},
-        scheduler::CellClass,
-    };
-
-    const TEST_RELAY_ID: RelayId = [0xAB; 32];
-
-    #[test]
-    fn route_open_metrics_use_adapter_once() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xAA; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay);
-
-        record_route_open_ingress_metrics(Some(&adapter), Some(&handle));
-        let snapshot = metrics.snapshot();
-        let bytes = RouteOpenFrame::length() as u64;
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_ingress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(1, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(bytes, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
-
-        record_route_open_egress_metrics(Some(&adapter), Some(&handle));
-        let snapshot = metrics.snapshot();
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_egress_frames);
-        assert_eq!(0, snapshot.vpn_egress_bytes);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(2, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(1, snapshot.vpn_control_egress_frames);
-        assert_eq!(bytes * 2, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_egress_bytes);
-    }
-
-    #[test]
-    fn route_open_metrics_fallback_to_session() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xBB; 16]);
-
-        record_route_open_ingress_metrics(None, Some(&handle));
-        let snapshot = metrics.snapshot();
-        let bytes = RouteOpenFrame::length() as u64;
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_ingress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(1, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(bytes, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
-
-        record_route_open_egress_metrics(None, Some(&handle));
-        let snapshot = metrics.snapshot();
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_egress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(2, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(1, snapshot.vpn_control_egress_frames);
-        assert_eq!(bytes * 2, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_egress_bytes);
-    }
-
-    #[test]
-    fn handshake_byte_guard_does_not_touch_vpn_bytes() {
-        let metrics = Arc::new(Metrics::new());
-        let overlay = VpnOverlay::from_config(Default::default());
-        let _session = overlay.start_session(Arc::clone(&metrics));
-        let mut guard = HandshakeByteGuard::new(metrics.as_ref());
-
-        guard.add(128);
-        guard.finish();
-
-        let snapshot = metrics.snapshot();
-        assert_eq!(128, snapshot.handshake_bytes);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(0, snapshot.vpn_ingress_bytes);
-    }
-
-    #[tokio::test]
-    async fn vpn_backend_bootstrap_encodes_session_address_plan() {
-        let bootstrap = build_vpn_backend_bootstrap([0x5A; 16]);
-        let (mut writer, mut reader) = duplex(4096);
-        write_vpn_backend_bootstrap(&mut writer, &bootstrap)
-            .await
-            .expect("bootstrap write");
-
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic).await.expect("magic");
-        assert_eq!(&magic, VPN_BACKEND_BOOTSTRAP_MAGIC);
-
-        let mut len = [0u8; 2];
-        reader.read_exact(&mut len).await.expect("len");
-        let len = usize::from(u16::from_be_bytes(len));
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await.expect("payload");
-        let decoded: VpnBackendBootstrap =
-            serde_json::from_slice(&payload).expect("bootstrap json");
-        assert_eq!(decoded, bootstrap);
-        assert_eq!(decoded.server_tunnel_addresses.len(), 2);
-        assert_eq!(decoded.session_routes.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn vpn_backend_status_reports_rejection_message() {
-        let (mut writer, mut reader) = duplex(256);
-        writer.write_all(&[0u8]).await.expect("status");
-        writer.write_all(&4u16.to_be_bytes()).await.expect("len");
-        writer.write_all(b"fail").await.expect("payload");
-        let error = read_vpn_backend_status(&mut reader)
-            .await
-            .expect_err("status must reject");
-        assert!(error.to_string().contains("fail"));
-    }
-
-    #[tokio::test]
-    async fn vpn_backend_bridge_forwards_backend_payloads_into_vpn_frames() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig {
-            enabled: true,
-            ..VpnConfig::default()
-        }));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xA1; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay.as_ref().clone());
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            [0xA1; 16],
-            vpn_flow_label_from_session_id([0xA1; 16]),
-        );
-        let (vpn_runtime, mut vpn_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
-        let (backend_runtime, mut backend_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
-        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
-
-        let bridge_task = tokio::spawn(async move {
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                bridge,
-                &adapter,
-                &mut backend_read,
-                &mut backend_write,
-                VpnCellV1::max_payload_len(),
-            )
-            .await
-            .expect("bridge should forward backend payload");
-        });
-
-        backend_peer
-            .write_all(&payload)
-            .await
-            .expect("write backend payload");
-        backend_peer
-            .shutdown()
-            .await
-            .expect("shutdown backend peer");
-
-        let parsed = crate::vpn::read_frame(overlay.as_ref(), &mut vpn_peer)
-            .await
-            .expect("vpn frame");
-        assert_eq!(payload, parsed.payload);
-
-        bridge_task.await.expect("bridge task joined");
-    }
-
-    #[tokio::test]
-    async fn vpn_backend_bridge_forwards_vpn_payloads_into_backend_stream() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig {
-            enabled: true,
-            ..VpnConfig::default()
-        }));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xB2; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay.as_ref().clone());
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            [0xB2; 16],
-            vpn_flow_label_from_session_id([0xB2; 16]),
-        );
-        let (vpn_runtime, mut vpn_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
-        let (backend_runtime, mut backend_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
-        let payload = vec![0xFA, 0xCE, 0xB0, 0x0C];
-
-        let bridge_task = tokio::spawn(async move {
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                bridge,
-                &adapter,
-                &mut backend_read,
-                &mut backend_write,
-                VpnCellV1::max_payload_len(),
-            )
-            .await
-            .expect("bridge should forward vpn payload");
-        });
-
-        let cell = overlay
-            .data_cell(
-                [0xB2; 16],
-                vpn_flow_label_from_session_id([0xB2; 16]),
-                0,
-                0,
-                VpnCellFlagsV1::new(false, false, false, false),
-                payload.clone(),
-            )
-            .expect("vpn cell");
-        let frame = overlay.pad_cell(cell).expect("vpn frame");
-        crate::vpn::write_frame(&mut vpn_peer, &frame)
-            .await
-            .expect("write vpn frame");
-        vpn_peer.shutdown().await.expect("shutdown vpn peer");
-
-        let mut actual = vec![0u8; payload.len()];
-        backend_peer
-            .read_exact(&mut actual)
-            .await
-            .expect("read backend payload");
-        assert_eq!(payload, actual);
-
-        bridge_task.await.expect("bridge task joined");
-    }
-
-    #[test]
-    fn downgrade_detail_prefers_first_non_empty_warning() {
-        let warnings = vec![
-            CapabilityWarning {
-                capability_type: 0x0203,
-                message: "   ".to_string(),
-            },
-            CapabilityWarning {
-                capability_type: 0x0102,
-                message: "Client omitted suite_list capability despite relay marking it required"
-                    .to_string(),
-            },
-        ];
-        let slug = downgrade_detail_from_warnings(&warnings);
-        assert_eq!(
-            slug.as_deref(),
-            Some("client_suite_list_missing"),
-            "expected to sanitize suite_list warning"
-        );
-    }
-
-    #[test]
-    fn downgrade_detail_sanitizes_constant_rate_warning() {
-        let warnings = vec![CapabilityWarning {
-            capability_type: 0x0203,
-            message: "Constant-rate capability missing on hop".to_string(),
-        }];
-        let slug = downgrade_detail_from_warnings(&warnings);
-        assert_eq!(
-            slug.as_deref(),
-            Some("constant_rate_capability_missing_on_hop"),
-            "constant-rate warnings should produce deterministic slug"
-        );
-    }
-
-    #[test]
-    fn handshake_suite_downgrade_records_only_nk3() {
-        let metrics = Metrics::new();
-        record_handshake_suite_downgrade(&metrics, HandshakeSuite::Nk2Hybrid);
-        record_handshake_suite_downgrade(&metrics, HandshakeSuite::Nk3PqForwardSecure);
-
-        let snapshot = metrics.snapshot();
-        assert_eq!(
-            snapshot
-                .downgrade_counts
-                .get("handshake_suite_nk3")
-                .copied(),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn constant_rate_lane_manager_auto_disables_and_restores() {
-        let spec = constant_rate::profile_by_name("core").expect("core profile");
-        let registry = Arc::new(CircuitRegistry::default());
-        let manager = ConstantRateLaneManager::new(spec, Arc::clone(&registry));
-        let metrics = Metrics::new();
-        metrics.set_constant_rate_profile(
-            spec.name,
-            u64::from(spec.neighbor_cap),
-            spec.tick_millis,
-            u64::from(spec.dummy_lane_floor),
-        );
-
-        // 7/8 neighbors => 87.5% saturation, exceeding the 85% disable threshold.
-        manager.apply_active_sample(7, &metrics);
-        assert_eq!(manager.current_cap(), spec.dummy_lane_floor);
-
-        // Drop to 3/8 neighbors (37.5%), which is below the 75% restore threshold.
-        manager.apply_active_sample(3, &metrics);
-        assert_eq!(manager.current_cap(), spec.neighbor_cap);
-
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.constant_rate_queue_depth, 3);
-        assert_eq!(snapshot.constant_rate_active_neighbors, 3);
-        assert_eq!(snapshot.constant_rate_dummy_lanes, 1);
-        assert!(
-            (snapshot.constant_rate_dummy_ratio - (1.0 / f64::from(spec.neighbor_cap))).abs()
-                < f64::EPSILON,
-            "expected dummy ratio to track remaining cover lanes"
-        );
-        assert!(
-            (snapshot.constant_rate_slot_rate_hz - (1000.0 / spec.tick_millis)).abs()
-                < f64::EPSILON,
-            "slot rate gauge must reflect the profile tick"
-        );
-        assert_eq!(
-            snapshot.constant_rate_ceiling_hits, 1,
-            "saturation event should increment the ceiling counter"
-        );
-        assert!(
-            !snapshot.constant_rate_degraded,
-            "restoring the neighbor cap should reset the degraded gauge"
-        );
-        assert!(
-            snapshot.constant_rate_saturation_percent <= 38,
-            "expected saturation gauge to reflect reduced utilization"
-        );
-    }
-
-    #[test]
-    fn constant_rate_engine_tracks_dummy_ratio_and_queue_depth() {
-        let spec = constant_rate::profile_by_name("null").expect("null profile");
-        let mut engine = ConstantRateEngine::new(spec);
-
-        let first = engine.next_cell();
-        assert!(first.cell.is_dummy);
-        assert_eq!(first.queues.total(), 0);
-        assert_eq!(first.dummy_ratio, 1.0);
-
-        assert!(engine.enqueue(Cell::new(CellClass::Interactive, vec![0xAA, 0xBB])));
-        assert!(engine.enqueue(Cell::new(CellClass::Bulk, vec![0xCC])));
-
-        let second = engine.next_cell();
-        assert!(
-            !second.cell.is_dummy,
-            "queued payload should be sent ahead of dummy cells"
-        );
-        assert_eq!(
-            second.queues,
-            QueueDepths {
-                control: 0,
-                interactive: 1,
-                bulk: 1
-            }
-        );
-        assert!(
-            second.dummy_ratio < 1.0,
-            "dummy ratio should drop after sending a real cell"
-        );
-    }
-
-    #[test]
-    fn constant_rate_engine_drops_low_priority_on_congestion_signal() {
-        let spec = constant_rate::profile_by_name("home").expect("home profile");
-        let mut engine = ConstantRateEngine::new(spec);
-
-        assert!(engine.enqueue(Cell::new(CellClass::Control, vec![0x01])));
-        assert!(engine.enqueue(Cell::new(CellClass::Interactive, vec![0x02])));
-        assert!(engine.enqueue(Cell::new(CellClass::Bulk, vec![0x03])));
-
-        let action = engine
-            .apply_congestion_hint(CELL_SIZE_BYTES.saturating_sub(1))
-            .expect("buffer pressure should emit a congestion action");
-        assert_eq!(action.dropped_class, Some(CellClass::Bulk));
-
-        // If congestion clears, the signal should return None and avoid spurious drops.
-        assert!(engine.apply_congestion_hint(CELL_SIZE_BYTES).is_none());
-    }
-
-    #[test]
-    fn verify_puzzle_ticket_respects_resume_hash_binding() {
-        let params = PuzzleParameters::new(
-            NonZeroU32::new(1_024).expect("non-zero memory"),
-            NonZeroU32::new(1).expect("non-zero iterations"),
-            NonZeroU32::new(1).expect("non-zero lanes"),
-            8,
-            Duration::from_secs(180),
-            Duration::from_secs(45),
-        );
-        let descriptor = vec![0xD4; 32];
-        let relay_id = vec![0xC3; 32];
-        let resume_hash = [0x9Au8; 32];
-        let mut rng = StdRng::from_seed([0x5Au8; 32]);
-
-        let binding = PuzzleBinding::new(&descriptor, &relay_id, Some(&resume_hash));
-        let ticket = puzzle::mint_ticket(&params, &binding, Duration::from_secs(120), &mut rng)
-            .expect("mint ticket with resume hash");
-        verify_puzzle_ticket_binding(&ticket, &params, &descriptor, &relay_id, Some(&resume_hash))
-            .expect("ticket should verify with matching resume hash");
-
-        let mismatched = [0x44u8; 32];
-        let err = verify_puzzle_ticket_binding(
-            &ticket,
-            &params,
-            &descriptor,
-            &relay_id,
-            Some(&mismatched),
-        )
-        .expect_err("mismatched resume hash must fail verification");
-        match err {
-            puzzle::Error::InvalidSolution => {}
-            other => panic!("unexpected puzzle verification error: {other:?}"),
-        }
-
-        // Ensure tickets without a resume hash continue to verify.
-        let base_binding = PuzzleBinding::new(&descriptor, &relay_id, None);
-        let base_ticket =
-            puzzle::mint_ticket(&params, &base_binding, Duration::from_secs(180), &mut rng)
-                .expect("mint ticket without resume hash");
-        verify_puzzle_ticket_binding(&base_ticket, &params, &descriptor, &relay_id, None)
-            .expect("ticket without resume hash should verify");
-    }
-
-    #[test]
-    fn verify_puzzle_ticket_rejects_wrong_relay_binding() {
-        let params = PuzzleParameters::new(
-            NonZeroU32::new(4_096).expect("non-zero memory"),
-            NonZeroU32::new(1).expect("non-zero iterations"),
-            NonZeroU32::new(1).expect("non-zero lanes"),
-            5,
-            Duration::from_secs(120),
-            Duration::from_secs(30),
-        );
-        let descriptor = vec![0x51; 32];
-        let relay_id = vec![0x42; 32];
-        let resume_hash = [0x24u8; 32];
-        let mut rng = StdRng::from_seed([0x91u8; 32]);
-
-        let binding = PuzzleBinding::new(&descriptor, &relay_id, Some(&resume_hash));
-        let ticket = puzzle::mint_ticket(&params, &binding, Duration::from_secs(50), &mut rng)
-            .expect("mint ticket with relay binding");
-        let mismatched_relay = vec![0x99; 32];
-
-        let err = verify_puzzle_ticket_binding(
-            &ticket,
-            &params,
-            &descriptor,
-            &mismatched_relay,
-            Some(&resume_hash),
-        )
-        .expect_err("relay mismatch must fail verification");
-        match err {
-            puzzle::Error::InvalidSolution => {}
-            other => panic!("unexpected puzzle verification error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn verify_pow_ticket_rejects_wrong_relay_binding() {
-        let params = PowParameters::new(16, Duration::from_secs(180), Duration::from_secs(45));
-        let descriptor = [0xAA; 32];
-        let relay_a = [0x01; 32];
-        let relay_b = [0x02; 32];
-        let mut rng = StdRng::from_seed([0x22; 32]);
-
-        let binding = pow::ChallengeBinding::new(&descriptor, &relay_a, None);
-        let ticket = pow::mint_ticket(&params, &binding, Duration::from_secs(60), &mut rng)
-            .expect("mint pow ticket");
-
-        verify_pow_ticket_binding(&ticket, &params, &descriptor, &relay_a, None)
-            .expect("ticket should verify with matching relay");
-
-        let err = verify_pow_ticket_binding(&ticket, &params, &descriptor, &relay_b, None)
-            .expect_err("relay mismatch must fail verification");
-        match err {
-            pow::Error::InvalidSolution => {}
-            other => panic!("unexpected pow verification error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn verify_pow_ticket_respects_transcript_binding() {
-        let params = PowParameters::new(16, Duration::from_secs(120), Duration::from_secs(30));
-        let descriptor = [0x0C; 32];
-        let relay_id = [0x0D; 32];
-        let transcript = [0xFE; 32];
-        let mut rng = StdRng::from_seed([0x33; 32]);
-
-        let binding = pow::ChallengeBinding::new(&descriptor, &relay_id, Some(&transcript));
-        let ticket = pow::mint_ticket(&params, &binding, Duration::from_secs(40), &mut rng)
-            .expect("mint pow ticket with transcript");
-
-        verify_pow_ticket_binding(&ticket, &params, &descriptor, &relay_id, Some(&transcript))
-            .expect("ticket should verify with matching transcript");
-
-        let err = verify_pow_ticket_binding(&ticket, &params, &descriptor, &relay_id, None)
-            .expect_err("missing transcript must fail verification");
-        match err {
-            pow::Error::InvalidSolution => {}
-            other => panic!("unexpected pow verification error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn pow_failure_reason_labels_signature_and_absent_key_cases() {
-        let signature = pow::Error::InvalidSignature;
-        assert_eq!(
-            pow_failure_reason(&signature),
-            SoranetPowFailureReasonV1::SignatureInvalid
-        );
-
-        let malformed = pow::Error::Malformed("signed ticket payload".to_string());
-        assert_eq!(
-            pow_failure_reason(&malformed),
-            SoranetPowFailureReasonV1::UnsupportedVersion
-        );
-    }
-
-    #[test]
-    fn norito_stream_open_roundtrip() {
-        let open = NoritoStreamOpen {
-            channel_id: [0xA1; 32],
-            route_id: [0xB2; 32],
-            stream_id: [0xC3; 32],
-            authenticated: true,
-            padding_budget_ms: Some(37),
-            access_kind: SoranetAccessKind::Authenticated,
-            exit_token: vec![0x45, 0x67, 0x89],
-        };
-        let bytes = to_bytes(&open).expect("encode handshake");
-        let decoded: NoritoStreamOpen = decode_from_bytes(&bytes).expect("decode handshake");
-        assert_eq!(decoded.channel_id, open.channel_id);
-        assert_eq!(decoded.route_id, open.route_id);
-        assert_eq!(decoded.stream_id, open.stream_id);
-        assert_eq!(decoded.exit_token, open.exit_token);
-        assert_eq!(decoded.authenticated, open.authenticated);
-        assert_eq!(decoded.padding_budget_ms, open.padding_budget_ms);
-        assert_eq!(decoded.access_kind, open.access_kind);
-    }
-
-    #[test]
-    fn kaigi_stream_open_roundtrip() {
-        let open = KaigiStreamOpen {
-            channel_id: [0xAA; 32],
-            route_id: [0xBB; 32],
-            stream_id: [0xCC; 32],
-            room_id: [0xDD; 32],
-            authenticated: false,
-            access_kind: SoranetAccessKind::ReadOnly,
-            exit_token: vec![0x10, 0x20, 0x30],
-            exit_multiaddr: "/dns/kaigi.example/tcp/9443/ws".into(),
-        };
-        let bytes = to_bytes(&open).expect("encode kaigi handshake");
-        let decoded: KaigiStreamOpen = decode_from_bytes(&bytes).expect("decode kaigi handshake");
-        assert_eq!(decoded.channel_id, open.channel_id);
-        assert_eq!(decoded.route_id, open.route_id);
-        assert_eq!(decoded.stream_id, open.stream_id);
-        assert_eq!(decoded.room_id, open.room_id);
-        assert_eq!(decoded.exit_token, open.exit_token);
-        assert_eq!(decoded.exit_multiaddr, open.exit_multiaddr);
-        assert_eq!(decoded.access_kind, open.access_kind);
-        assert_eq!(decoded.authenticated, open.authenticated);
-    }
-
-    #[test]
-    fn norito_padding_delay_matches_expected_formula() {
-        let channel_id = [0x11; 32];
-        let period = Duration::from_millis(100);
-        let now = UNIX_EPOCH + Duration::from_millis(45);
-        let delay = RelayRuntime::norito_padding_delay(&channel_id, period, now);
-
-        let period_millis = period.as_millis();
-        let mut seed_bytes = [0u8; 8];
-        seed_bytes.copy_from_slice(&channel_id[..8]);
-        let seed = u64::from_le_bytes(seed_bytes);
-        let offset = u128::from(seed) % period_millis;
-        let now_mod = now
-            .duration_since(UNIX_EPOCH)
-            .expect("time since epoch")
-            .as_millis()
-            % period_millis;
-        let expected = (period_millis + offset - now_mod) % period_millis;
-        assert_eq!(delay.as_millis(), expected);
-    }
-
-    #[test]
-    fn norito_padding_delay_zero_when_on_schedule() {
-        let channel_id = [0x42; 32];
-        let period = Duration::from_millis(80);
-        let period_millis = period.as_millis() as u64;
-        let mut seed_bytes = [0u8; 8];
-        seed_bytes.copy_from_slice(&channel_id[..8]);
-        let seed = u64::from_le_bytes(seed_bytes);
-        let offset = seed % period_millis;
-        let now = UNIX_EPOCH + Duration::from_millis(2 * period_millis + offset);
-
-        let delay = RelayRuntime::norito_padding_delay(&channel_id, period, now);
-        assert_eq!(delay.as_millis(), 0);
-    }
-
-    #[test]
-    fn kaigi_multiaddr_to_websocket_converts_basic_multiaddr() {
-        let url = RelayRuntime::kaigi_multiaddr_to_websocket("/dns/kaigi.test/tcp/9443/ws")
-            .expect("convert dns multiaddr");
-        assert_eq!(url, "ws://kaigi.test:9443/");
-
-        let ipv6_url = RelayRuntime::kaigi_multiaddr_to_websocket("/ip6/2001:db8::1/tcp/8443/wss")
-            .expect("convert ipv6 multiaddr");
-        assert_eq!(ipv6_url, "wss://[2001:db8::1]:8443/");
-    }
-
-    #[test]
-    fn kaigi_multiaddr_to_websocket_rejects_invalid_multiaddr() {
-        assert!(RelayRuntime::kaigi_multiaddr_to_websocket("/udp/host/9999").is_none());
-        assert!(RelayRuntime::kaigi_multiaddr_to_websocket("").is_none());
-    }
-
-    fn load_config(json: &str) -> RelayConfig {
-        let file = NamedTempFile::new().expect("create temp file");
-        std::fs::write(file.path(), json).expect("write config");
-        RelayConfig::load(file.path()).expect("load config")
-    }
-
-    fn sample_account(seed: u8) -> AccountId {
-        let (public_key, _) = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519).into_parts();
-        AccountId::new(public_key)
-    }
-
-    fn sample_bandwidth_proof(
-        epoch: u32,
-        measurement_seed: u8,
-        verified_bytes: u128,
-    ) -> RelayBandwidthProofV1 {
-        let mut measurement_id = [0u8; 32];
-        measurement_id.fill(measurement_seed);
-        RelayBandwidthProofV1 {
-            relay_id: TEST_RELAY_ID,
-            measurement_id,
-            epoch,
-            verified_bytes,
-            verifier_id: sample_account(measurement_seed),
-            issued_at_unix: 1,
-            confidence: BandwidthConfidenceV1 {
-                sample_count: 16,
-                jitter_p95_ms: 4,
-                confidence_per_mille: 900,
-            },
-            signature: Signature::from_bytes(&[0x55; 64]),
-            metadata: Metadata::default(),
-        }
-    }
-
-    struct CertificateTestFixture {
-        descriptor_commit: [u8; 32],
-        bundle: RelayCertificateBundleV2,
-        identity_seed_hex: String,
-        bundle_file: NamedTempFile,
-        manifest_file: NamedTempFile,
-        issuer_ed25519_hex: String,
-        issuer_mldsa_hex: String,
-    }
-
-    const TEST_ML_KEM_PUBLIC_LEN: usize = 1_184;
-    const TEST_ML_KEM_SECRET_LEN: usize = 2_400;
-
-    impl CertificateTestFixture {
-        fn new() -> Self {
-            let descriptor_commit = [0xAB; 32];
-            let identity_seed = [0x11; 32];
-            let identity_seed_hex = hex::encode(identity_seed);
-            let identity_signing = SigningKey::from_bytes(&identity_seed);
-            let identity_public = identity_signing.verifying_key();
-            let identity_public_bytes = identity_public.to_bytes();
-
-            let relay_mldsa_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-                .expect("ML-DSA keypair generation should succeed");
-
-            let kem_policy = KemRotationPolicyV1 {
-                mode: KemRotationModeV1::Static,
-                preferred_suite: 0x01,
-                fallback_suite: None,
-                rotation_interval_hours: 0,
-                grace_period_hours: 0,
-            };
-
-            let ml_kem_private = vec![0x33; TEST_ML_KEM_SECRET_LEN];
-            let ml_kem_public = vec![0x44; TEST_ML_KEM_PUBLIC_LEN];
-
-            let certificate = RelayCertificateV2 {
-                relay_id: identity_public_bytes,
-                identity_ed25519: identity_public_bytes,
-                identity_mldsa65: relay_mldsa_keys.public_key.clone(),
-                descriptor_commit,
-                roles: RelayRolesV2 {
-                    entry: true,
-                    middle: true,
-                    exit: false,
-                },
-                guard_weight: 25,
-                bandwidth_bytes_per_sec: 1_000_000,
-                reputation_weight: 50,
-                endpoints: vec![RelayEndpointV2 {
-                    url: "https://relay.test".to_string(),
-                    priority: 0,
-                    tags: vec!["norito".to_string()],
-                }],
-                capability_flags: RelayCapabilityFlagsV1::new(
-                    CapabilityToggle::Enabled,
-                    CapabilityToggle::Disabled,
-                    CapabilityToggle::Enabled,
-                    CapabilityToggle::Disabled,
-                ),
-                kem_policy,
-                handshake_suites: vec![
-                    HandshakeSuite::Nk3PqForwardSecure,
-                    HandshakeSuite::Nk2Hybrid,
-                ],
-                published_at: 1,
-                valid_after: 1,
-                valid_until: 3_600,
-                directory_hash: [0x66; 32],
-                issuer_fingerprint: [0x77; 32],
-                pq_kem_public: ml_kem_public.clone(),
-            };
-
-            let issuer_seed = [0x99; 32];
-            let issuer_signing = SigningKey::from_bytes(&issuer_seed);
-            let issuer_mldsa_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-                .expect("ML-DSA keypair generation should succeed");
-
-            let bundle = certificate
-                .issue(&issuer_signing, issuer_mldsa_keys.secret_key())
-                .expect("issue certificate");
-
-            let bundle_file = NamedTempFile::new().expect("bundle file");
-            std::fs::write(bundle_file.path(), bundle.to_cbor()).expect("write bundle");
-
-            let manifest_file = NamedTempFile::new().expect("manifest file");
-            let manifest_identity_hex = identity_seed_hex.clone();
-            std::fs::write(
-                manifest_file.path(),
-                format!(
-                    r#"{{
-                        "version": 1,
-                        "identity": {{
-                            "ed25519_private_key_hex": "{}",
-                            "ml_kem_private_key_hex": "{}",
-                            "ml_kem_public_hex": "{}"
-                        }}
-                    }}"#,
-                    manifest_identity_hex,
-                    hex::encode(&ml_kem_private),
-                    hex::encode(&ml_kem_public)
-                ),
-            )
-            .expect("write manifest");
-
-            let issuer_ed25519_hex = hex::encode(issuer_signing.verifying_key().to_bytes());
-            let issuer_mldsa_hex = hex::encode(issuer_mldsa_keys.public_key());
-
-            Self {
-                descriptor_commit,
-                bundle,
-                identity_seed_hex,
-                bundle_file,
-                manifest_file,
-                issuer_ed25519_hex,
-                issuer_mldsa_hex,
-            }
-        }
-    }
-
-    #[test]
-    fn generates_self_signed_config() {
-        let config = RelayRuntime::self_signed_server_config("relay.test");
-        assert!(config.is_ok());
-    }
-
-    #[test]
-    fn runtime_uses_fallback_identity_when_missing() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0"
-            }
-        "#;
-        let config = load_config(json);
-        let runtime = RelayRuntime::new(config).expect("runtime");
-        let context = runtime.circuit_context();
-
-        let expected_private = PrivateKey::from_bytes(Algorithm::Ed25519, &FALLBACK_IDENTITY_SEED)
-            .expect("fallback key to parse");
-        let expected_pair =
-            KeyPair::from_private_key(expected_private).expect("fallback keypair derive");
-
-        assert_eq!(
-            context.identity_key.public_key(),
-            expected_pair.public_key()
-        );
-    }
-
-    #[test]
-    fn runtime_loads_descriptor_commit_from_certificate() {
-        let fixture = CertificateTestFixture::new();
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "identity_private_key_hex": "{identity_hex}",
-                    "descriptor_manifest_path": "{manifest}",
-                    "certificate": {{
-                        "bundle_path": "{bundle}",
-                        "issuer_ed25519_hex": "{issuer_ed}",
-                        "issuer_mldsa_hex": "{issuer_mldsa}",
-                        "validation_phase": "phase3_require_dual"
-                    }}
-                }}
-            }}"#,
-            identity_hex = fixture.identity_seed_hex,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
-            issuer_ed = fixture.issuer_ed25519_hex,
-            issuer_mldsa = fixture.issuer_mldsa_hex,
-        );
-        let config = load_config(&json);
-        let runtime = RelayRuntime::new(config).expect("runtime");
-        assert_eq!(runtime.descriptor_commit(), fixture.descriptor_commit);
-        let stored_bundle = runtime
-            .certificate_bundle()
-            .expect("certificate bundle available");
-        assert_eq!(
-            stored_bundle.certificate.descriptor_commit,
-            fixture.descriptor_commit
-        );
-    }
-
-    #[test]
-    fn resolve_handshake_suites_defaults_without_certificate() {
-        let suites = resolve_handshake_suites(None).expect("suites");
-        assert_eq!(
-            suites,
-            vec![
-                HandshakeSuite::Nk2Hybrid,
-                HandshakeSuite::Nk3PqForwardSecure
-            ]
-        );
-    }
-
-    #[test]
-    fn resolve_handshake_suites_uses_certificate_order() {
-        let fixture = CertificateTestFixture::new();
-        let suites = resolve_handshake_suites(Some(&fixture.bundle)).expect("suites");
-        assert_eq!(suites, fixture.bundle.certificate.handshake_suites);
-    }
-
-    #[test]
-    fn runtime_rejects_descriptor_commit_mismatch() {
-        let fixture = CertificateTestFixture::new();
-        let mismatch_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "identity_private_key_hex": "{identity_hex}",
-                    "descriptor_manifest_path": "{manifest}",
-                    "descriptor_commit_hex": "{mismatch}",
-                    "certificate": {{
-                        "bundle_path": "{bundle}",
-                        "issuer_ed25519_hex": "{issuer_ed}",
-                        "issuer_mldsa_hex": "{issuer_mldsa}",
-                        "validation_phase": "phase3_require_dual"
-                    }}
-                }}
-            }}"#,
-            identity_hex = fixture.identity_seed_hex,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
-            issuer_ed = fixture.issuer_ed25519_hex,
-            issuer_mldsa = fixture.issuer_mldsa_hex,
-            mismatch = mismatch_hex,
-        );
-        let config = load_config(&json);
-        match RelayRuntime::new(config) {
-            Err(RelayError::Config(ConfigError::Handshake(message))) => {
-                assert!(
-                    message.contains("descriptor_commit_hex"),
-                    "unexpected error message: {message}"
-                );
-            }
-            Err(other) => panic!("expected handshake config error, got {other:?}"),
-            Ok(_) => panic!("expected mismatch to error"),
-        }
-    }
-
-    #[test]
-    fn runtime_requires_mldsa_key_for_phase3() {
-        let fixture = CertificateTestFixture::new();
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "identity_private_key_hex": "{identity_hex}",
-                    "descriptor_manifest_path": "{manifest}",
-                    "certificate": {{
-                        "bundle_path": "{bundle}",
-                        "issuer_ed25519_hex": "{issuer_ed}",
-                        "validation_phase": "phase3_require_dual"
-                    }}
-                }}
-            }}"#,
-            identity_hex = fixture.identity_seed_hex,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
-            issuer_ed = fixture.issuer_ed25519_hex,
-        );
-        let config = load_config(&json);
-        match RelayRuntime::new(config) {
-            Err(RelayError::Config(ConfigError::Handshake(message))) => {
-                assert!(
-                    message.contains("issuer_mldsa_hex"),
-                    "unexpected error message: {message}"
-                );
-            }
-            Err(other) => panic!("expected handshake config error, got {other:?}"),
-            Ok(_) => panic!("expected certificate verification to fail"),
-        }
-    }
-
-    fn negotiated_caps_fixture() -> NegotiatedCapabilities {
-        NegotiatedCapabilities {
-            kem: KemAdvertisement {
-                id: KemId::MlKem768,
-                required: true,
-            },
-            signatures: vec![SignatureAdvertisement {
-                id: SignatureId::Dilithium3,
-                required: true,
-            }],
-            padding: 1024,
-            descriptor_commit: None,
-            grease: Vec::new(),
-            constant_rate: None,
-        }
-    }
-
-    #[test]
-    fn validate_client_selection_rejects_kem_mismatch() {
-        let negotiated = negotiated_caps_fixture();
-        let err = validate_client_selection(
-            &negotiated,
-            KemId::MlKem1024.code(),
-            SignatureId::Dilithium3.code(),
-        )
-        .expect_err("kem mismatch should fail");
-        match err {
-            HandshakeError::InvalidClient(field) => {
-                assert_eq!(field, "client kem_id does not match negotiated capability");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_client_selection_rejects_signature_mismatch() {
-        let negotiated = negotiated_caps_fixture();
-        let err = validate_client_selection(
-            &negotiated,
-            KemId::MlKem768.code(),
-            SignatureId::Falcon512.code(),
-        )
-        .expect_err("signature mismatch should fail");
-        match err {
-            HandshakeError::InvalidClient(field) => {
-                assert_eq!(field, "client sig_id does not match negotiated capability");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_client_selection_accepts_matching_ids() {
-        let negotiated = negotiated_caps_fixture();
-        validate_client_selection(
-            &negotiated,
-            KemId::MlKem768.code(),
-            SignatureId::Dilithium3.code(),
-        )
-        .expect("matching ids accepted");
-    }
-
-    #[test]
-    fn append_grease_tlvs_preserves_order() {
-        let base = vec![0xAA, 0xBB];
-        let grease = vec![
-            GreaseEntry {
-                ty: 0x7f10,
-                value: vec![0x01],
-            },
-            GreaseEntry {
-                ty: 0x7f11,
-                value: vec![0x02, 0x03],
-            },
-        ];
-        let appended = append_grease_tlvs(base.clone(), &grease);
-        let expected = [
-            0xAA, 0xBB, 0x7f, 0x10, 0x00, 0x01, 0x01, 0x7f, 0x11, 0x00, 0x02, 0x02, 0x03,
-        ];
-        assert_eq!(appended, expected);
-    }
-
-    #[test]
-    fn runtime_honours_configured_identity_key() {
-        let seed_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "identity_private_key_hex": "{seed_hex}"
-                }}
-            }}"#
-        );
-        let config = load_config(&json);
-        let runtime = RelayRuntime::new(config).expect("runtime");
-        let context = runtime.circuit_context();
-
-        let seed_bytes = hex::decode(seed_hex).expect("valid hex");
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&seed_bytes);
-        let expected_private =
-            PrivateKey::from_bytes(Algorithm::Ed25519, &seed).expect("configured key parse");
-        let expected_pair =
-            KeyPair::from_private_key(expected_private).expect("configured keypair derive");
-
-        assert_eq!(
-            context.identity_key.public_key(),
-            expected_pair.public_key()
-        );
-    }
-
-    #[test]
-    fn runtime_enables_pow_when_required() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": {
-                    "required": true,
-                    "difficulty": 6,
-                    "max_future_skew_secs": 120,
-                    "min_ticket_ttl_secs": 10
-                }
-            }
-        "#;
-        let config = load_config(json);
-        let runtime = RelayRuntime::new(config).expect("runtime");
-        let context = runtime.circuit_context();
-
-        assert!(context.dos.is_pow_required());
-        assert_eq!(context.dos.current_pow_parameters().difficulty(), 6);
-    }
-
-    #[test]
-    fn runtime_loads_identity_from_manifest() {
-        let seed_hex = "c1d1c2f493ad2db3fbc5ff0bfb8bb4e0f2c5c2d9e9caa8ffd5d38a1808fa4c55";
-        let manifest = NamedTempFile::new().expect("create manifest file");
-        std::fs::write(
-            manifest.path(),
-            format!(
-                r#"{{
-                    "version": 1,
-                    "identity": {{
-                        "ed25519_private_key_hex": "{seed_hex}"
-                    }}
-                }}"#
-            ),
-        )
-        .expect("write manifest");
-
-        let manifest_path = manifest.path().to_str().expect("path to utf-8");
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
-                }}
-            }}"#
-        );
-        let config = load_config(&json);
-        let runtime = RelayRuntime::new(config).expect("runtime");
-        let context = runtime.circuit_context();
-
-        let seed_bytes = hex::decode(seed_hex).expect("valid hex");
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&seed_bytes);
-        let expected_private =
-            PrivateKey::from_bytes(Algorithm::Ed25519, &seed).expect("manifest key parse");
-        let expected_pair =
-            KeyPair::from_private_key(expected_private).expect("manifest keypair derive");
-
-        assert_eq!(
-            context.identity_key.public_key(),
-            expected_pair.public_key()
-        );
-    }
-
-    #[test]
-    fn runtime_fails_when_manifest_missing_key() {
-        let manifest = NamedTempFile::new().expect("create manifest file");
-        std::fs::write(
-            manifest.path(),
-            r#"{ "version": 1, "identity": { "note": "no private key yet" } }"#,
-        )
-        .expect("write manifest");
-
-        let manifest_path = manifest.path().to_str().expect("path to utf-8");
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
-                }}
-            }}"#
-        );
-        let config = load_config(&json);
-        match RelayRuntime::new(config) {
-            Err(RelayError::Config(ConfigError::DescriptorManifest { message, .. })) => {
-                assert!(
-                    message.contains("missing"),
-                    "unexpected manifest error message: {message}"
-                );
-            }
-            Err(other) => panic!("expected manifest error, got {other:?}"),
-            Ok(_) => panic!("expected manifest error, got Ok(_)"),
-        }
-    }
-
-    #[tokio::test]
-    async fn bandwidth_proof_populates_accumulator() {
-        let accumulator = Arc::new(Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID)));
-        let proof = sample_bandwidth_proof(7, 0x34, 1_024);
-        let encoded = proof.encode();
-        let config = PrivacyConfig {
-            min_handshakes: 0,
-            flush_delay_buckets: 1,
-            force_flush_buckets: 1,
-            ..PrivacyConfig::default()
-        };
-        let privacy = Arc::new(PrivacyAggregator::new(config));
-        let privacy_events = Arc::new(PrivacyEventBuffer::new(64));
-        let mode = RelayMode::Entry;
-        let remote: SocketAddr = "127.0.0.1:0".parse().expect("socket addr");
-
-        RelayRuntime::handle_bandwidth_proof(
-            &encoded,
-            &accumulator,
-            TEST_RELAY_ID,
-            None,
-            Arc::clone(&privacy),
-            Arc::clone(&privacy_events),
-            mode,
-            None,
-            remote,
-        )
-        .await
-        .expect("proof accepted");
-
-        {
-            let guard = accumulator.lock().await;
-            let summaries = guard.summaries();
-            assert_eq!(summaries.len(), 1);
-            let summary = &summaries[0];
-            assert_eq!(summary.epoch, proof.epoch);
-            assert_eq!(summary.verified_bandwidth_bytes, proof.verified_bytes);
-            assert_eq!(summary.measurement_ids, vec![proof.measurement_id]);
-        }
-
-        // Duplicate proof must be ignored.
-        RelayRuntime::handle_bandwidth_proof(
-            &encoded,
-            &accumulator,
-            TEST_RELAY_ID,
-            None,
-            Arc::clone(&privacy),
-            Arc::clone(&privacy_events),
-            mode,
-            None,
-            remote,
-        )
-        .await
-        .expect("duplicate handled");
-        let guard = accumulator.lock().await;
-        let summaries = guard.summaries();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].measurement_ids.len(), 1);
-
-        let rendered = privacy.render_prometheus(
-            RelayMode::Entry,
-            SystemTime::now() + Duration::from_secs(600),
-        );
-        assert!(
-            rendered.contains("soranet_privacy_verified_bytes_total"),
-            "privacy metrics missing bandwidth line: {rendered}"
-        );
-    }
-
-    #[test]
-    fn incentive_metrics_expose_relay_label() {
-        let summary = EpochSummary {
-            epoch: 3,
-            uptime_seconds: 90,
-            scheduled_uptime_seconds: 120,
-            verified_bandwidth_bytes: 2_048,
-            confidence_floor_per_mille: 875,
-            measurement_ids: vec![[0x99; 32]],
-        };
-
-        let metrics = render_incentive_prometheus(TEST_RELAY_ID, &[summary], RelayMode::Entry);
-        let relay_hex = hex::encode(TEST_RELAY_ID);
-        assert!(
-            metrics.contains(&format!("relay=\"{relay_hex}\"")),
-            "metrics should include relay label: {metrics}"
-        );
-        assert!(
-            metrics.contains("soranet_relay_bandwidth_verified_bytes_total"),
-            "bandwidth metric missing: {metrics}"
-        );
-    }
-
-    #[test]
-    fn ensure_nonzero_accepts_non_zero_bytes() {
-        let bytes = [0u8, 1, 0, 2];
-        assert!(ensure_nonzero("test", &bytes).is_ok());
-    }
-
-    #[test]
-    fn ensure_nonzero_rejects_all_zero_bytes() {
-        let bytes = [0u8; 4];
-        let err = ensure_nonzero("all zero rejected", &bytes).expect_err("should fail");
-        assert!(matches!(
-            err,
-            HandshakeError::InvalidClient("all zero rejected")
-        ));
-    }
-
-    #[tokio::test]
-    async fn admin_endpoint_serves_privacy_events() {
-        let metrics = Arc::new(Metrics::new());
-        let privacy = Arc::new(PrivacyAggregator::new(PrivacyConfig::default()));
-        let privacy_events = Arc::new(PrivacyEventBuffer::new(8));
-        let proxy_policy_events = Arc::new(ProxyPolicyEventBuffer::new(8));
-        let performance = Arc::new(Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID)));
-        let mode = RelayMode::Middle;
-        let privacy_mode: SoranetPrivacyModeV1 = mode.into();
-        let event_time = SystemTime::now();
-
-        privacy_events.record_handshake_success(privacy_mode, event_time, Some(37), Some(5));
-        privacy_events.record_throttle(
-            privacy_mode,
-            event_time,
-            SoranetPrivacyThrottleScopeV1::DescriptorQuota,
-        );
-        proxy_policy_events.record_downgrade(privacy_mode, event_time, Some("downgrade"));
-
-        let listener = match StdTcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                eprintln!("skipping admin_endpoint_serves_privacy_events: {error}");
-                return;
-            }
-            Err(error) => panic!("failed to bind test listener: {error}"),
-        };
-        let addr = listener
-            .local_addr()
-            .expect("retrieve listener addr for admin endpoint");
-        drop(listener);
-
-        let server = {
-            let resources = MetricsResources {
-                metrics: Arc::clone(&metrics),
-                privacy: Arc::clone(&privacy),
-                privacy_events: Arc::clone(&privacy_events),
-                proxy_policy_events: Arc::clone(&proxy_policy_events),
-                performance: Arc::clone(&performance),
-            };
-            tokio::spawn(async move {
-                let _ = RelayRuntime::serve_metrics(resources, TEST_RELAY_ID, addr, mode).await;
-            })
-        };
-
-        sleep(Duration::from_millis(25)).await;
-
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .expect("connect to admin endpoint");
-        stream
-            .write_all(
-                b"GET /privacy/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .expect("write HTTP request");
-
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .expect("read HTTP response");
-        let text = String::from_utf8(response).expect("response must be UTF-8");
-        assert!(
-            text.starts_with("HTTP/1.1 200 OK"),
-            "expected 200 OK, got: {text}"
-        );
-        assert!(
-            text.to_ascii_lowercase()
-                .contains("content-type: application/x-ndjson"),
-            "missing NDJSON content-type: {text}"
-        );
-        let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
-        assert!(
-            body.contains("HandshakeSuccess"),
-            "handshake event missing from body: {body}"
-        );
-        assert!(
-            body.contains("Throttle"),
-            "throttle event missing from body: {body}"
-        );
-        assert!(
-            privacy_events.drain_ndjson().is_empty(),
-            "buffer should drain after serving HTTP response"
-        );
-
-        stream.shutdown().await.expect("shutdown admin stream");
-
-        let mut downgrade_stream = TcpStream::connect(addr)
-            .await
-            .expect("connect to proxy policy endpoint");
-        downgrade_stream
-            .write_all(
-                b"GET /policy/proxy-toggle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .expect("write downgrade HTTP request");
-
-        let mut downgrade_response = Vec::new();
-        downgrade_stream
-            .read_to_end(&mut downgrade_response)
-            .await
-            .expect("read downgrade response");
-        let downgrade_text =
-            String::from_utf8(downgrade_response).expect("downgrade response must be UTF-8");
-        assert!(
-            downgrade_text.starts_with("HTTP/1.1 200 OK"),
-            "expected downgrade endpoint to return 200 OK: {downgrade_text}"
-        );
-        assert!(
-            downgrade_text
-                .to_ascii_lowercase()
-                .contains("content-type: application/x-ndjson"),
-            "downgrade endpoint missing NDJSON content-type: {downgrade_text}"
-        );
-        assert!(
-            downgrade_text.contains("\"reason\":\"downgrade\""),
-            "downgrade payload missing downgrade event: {downgrade_text}"
-        );
-        assert!(
-            downgrade_text.contains("\"detail\":\"downgrade\""),
-            "downgrade payload missing slug: {downgrade_text}"
-        );
-        downgrade_stream
-            .shutdown()
-            .await
-            .expect("shutdown proxy policy stream");
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn privacy_events_endpoint_drains_buffer() {
-        let metrics = Metrics::new();
-        let privacy = PrivacyAggregator::new(PrivacyConfig::default());
-        let privacy_events = PrivacyEventBuffer::new(8);
-        let proxy_policy_events = ProxyPolicyEventBuffer::new(8);
-        let performance = Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID));
-        let mode = RelayMode::Entry;
-        let privacy_mode: SoranetPrivacyModeV1 = mode.into();
-        let sample_time = SystemTime::now();
-
-        privacy_events.record_handshake_success(privacy_mode, sample_time, Some(42), Some(7));
-        privacy_events.record_throttle(
-            privacy_mode,
-            sample_time,
-            SoranetPrivacyThrottleScopeV1::Congestion,
-        );
-
-        let context = AdminRenderContext {
-            metrics: &metrics,
-            privacy: &privacy,
-            privacy_events: &privacy_events,
-            proxy_policy_events: &proxy_policy_events,
-            performance: &performance,
-        };
-        let response =
-            RelayRuntime::render_admin_response("/privacy/events", context, TEST_RELAY_ID, mode)
-                .await;
-        let parts: Vec<&str> = response.split("\r\n\r\n").collect();
-        assert_eq!(parts.len(), 2, "expected HTTP header/body split");
-        let headers = parts[0];
-        let body = parts[1];
-        assert!(
-            headers.contains(NDJSON_CONTENT_TYPE),
-            "response should advertize ndjson content-type: {headers}"
-        );
-        assert!(
-            !body.trim().is_empty(),
-            "expected privacy events body to contain entries"
-        );
-        let expected_length = format!("content-length: {}", body.len());
-        assert!(
-            headers.to_ascii_lowercase().contains(&expected_length),
-            "content-length header should match body size: {headers}"
-        );
-
-        let drained_context = AdminRenderContext {
-            metrics: &metrics,
-            privacy: &privacy,
-            privacy_events: &privacy_events,
-            proxy_policy_events: &proxy_policy_events,
-            performance: &performance,
-        };
-        let drained = RelayRuntime::render_admin_response(
-            "/privacy/events",
-            drained_context,
-            TEST_RELAY_ID,
-            mode,
-        )
-        .await;
-        let drained_parts: Vec<&str> = drained.split("\r\n\r\n").collect();
-        assert_eq!(drained_parts.len(), 2, "expected HTTP header/body split");
-        assert!(
-            drained_parts[1].is_empty(),
-            "privacy event buffer should be empty after drain"
-        );
-        assert!(
-            drained_parts[0]
-                .to_ascii_lowercase()
-                .contains("content-length: 0"),
-            "empty response should advertise zero content length"
-        );
-    }
-
-    #[test]
-    fn downgrade_events_hit_metrics_and_proxy_queue() {
-        let metrics = Metrics::new();
-        let proxy_policy_events = ProxyPolicyEventBuffer::new(4);
-        let mode = RelayMode::Entry;
-        let privacy_mode: SoranetPrivacyModeV1 = mode.into();
-        let warnings = vec![CapabilityWarning {
-            capability_type: 0x0101,
-            message: "No overlapping handshake suite between client and relay".to_string(),
-        }];
-        let detail = downgrade_detail_from_warnings(&warnings).expect("detail slug");
-        for warning in &warnings {
-            metrics.record_downgrade(&warning.message);
-        }
-
-        let event_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        proxy_policy_events.record_downgrade(privacy_mode, event_time, Some(&detail));
-
-        let rendered = metrics.render_prometheus(mode, proxy_policy_events.queue_depth() as u64);
-        let label_block =
-            "mode=\"entry\",constant_rate_profile=\"unknown\",constant_rate_neighbors=\"0\"";
-        assert!(
-            rendered.contains(&format!(
-                "sn16_handshake_downgrade_total{{{label_block},reason=\"{detail}\"}} 1"
-            )),
-            "downgrade counter missing or mislabeled: {rendered}"
-        );
-        assert!(
-            rendered.contains(&format!(
-                "soranet_proxy_policy_queue_depth{{{label_block}}} 1"
-            )),
-            "proxy queue depth gauge missing: {rendered}"
-        );
-
-        let ndjson = proxy_policy_events.drain_ndjson();
-        assert!(
-            ndjson.contains("\"reason\":\"downgrade\""),
-            "proxy policy NDJSON must tag downgrade reason slug: {ndjson}"
-        );
-        assert!(
-            ndjson.contains(&format!("\"detail\":\"{detail}\"")),
-            "proxy policy NDJSON should carry the slugged detail: {ndjson}"
-        );
-    }
-}
+include!("runtime/handshake_diagnostics.rs");
+include!("runtime/tests.rs");

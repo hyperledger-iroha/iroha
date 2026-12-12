@@ -1,0 +1,11 @@
+
+            seiyaku Demo { permission Run;
+                kotoage fn run(int count) authorize(Run) -> int { return count; }
+
+                #[test]
+                fn drive_run() {
+                    let target = "run";
+                    let _next = test::invoke_kotoage(kotoage: target, arguments: {count: 7});
+                }
+            }
+            

@@ -1,8 +1,13 @@
-//! Gas schedule exposure helpers for host/runtime enforcement.
-
+//! Canonical runtime limits and gas schedule exposure for hosts and relation owners.
+use crate::gas;
 use iroha_crypto::Hash;
 
-use crate::gas;
+/// Maximum nested protected return PCs in one ABI V1 contract invocation.
+///
+/// The root invocation uses its separate outer return sentinel and consumes no
+/// slot. The interpreter, funded stack owner and execution relation share this
+/// bound; callers cannot select a larger depth.
+pub const MAX_CONTRACT_CALL_DEPTH: usize = 1024;
 
 /// Single opcode entry in the canonical gas schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +17,6 @@ pub struct GasScheduleEntry {
     /// Gas cost charged for the opcode in its canonical form.
     pub cost: u64,
 }
-
 /// Return the canonical gas schedule entries in opcode order.
 #[must_use]
 pub fn gas_schedule_entries() -> Vec<GasScheduleEntry> {
@@ -24,17 +28,14 @@ pub fn gas_schedule_entries() -> Vec<GasScheduleEntry> {
         })
         .collect()
 }
-
 /// Deterministic digest of the canonical gas schedule.
 #[must_use]
 pub fn schedule_hash() -> Hash {
     gas::schedule_hash()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn gas_schedule_entries_match_opcodes() {
         let entries = gas_schedule_entries();
@@ -46,7 +47,6 @@ mod tests {
             assert_eq!(entry.cost, expected);
         }
     }
-
     #[test]
     fn schedule_hash_matches_gas_hash() {
         assert_eq!(schedule_hash(), gas::schedule_hash());

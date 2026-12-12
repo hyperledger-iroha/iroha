@@ -1,8 +1,44 @@
 //! Native bindings exposed to the JavaScript SDK.
-#![allow(clippy::missing_errors_doc)]
-
+#![allow(
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    clippy::implicit_clone,
+    clippy::missing_errors_doc,
+    clippy::needless_pass_by_value,
+    clippy::option_if_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::too_many_lines,
+    clippy::unnecessary_wraps
+)]
+mod authenticated_block_proofs;
+mod privacy_x509_transaction;
+mod transaction_attachment_context;
+mod transaction_codec;
+pub use transaction_attachment_context::{
+    JsTransactionAttachmentContextV1, inspect_transaction_attachment_context_v1,
+};
+use transaction_codec::Options as TransactionCodecOptions;
+pub use transaction_codec::{
+    encode_signed_transaction_json, encode_transaction_payload_json, sign_transaction_payload,
+};
+mod kaigi_authorization_v1;
+mod kaigi_proof_v1;
+mod kaigi_usage_v1;
+pub use kaigi_authorization_v1::{JsKaigiAuthorizationProofV1, build_kaigi_authorization_proof_v1};
+pub use kaigi_usage_v1::{JsKaigiUsageProofV1, build_kaigi_usage_proof_v1};
+mod private_settlement_response;
+mod private_settlement_session;
+mod secure_private_fs;
+mod settlement_lifecycle;
+pub use settlement_lifecycle::{
+    JsAccountFaucetPreparedVerification, JsRepoIntentHashes, account_faucet_binding_json,
+    canonical_settle_atomic_instruction_json, decode_transaction_payload_json,
+    instruction_json_from_wire_pair, repo_intent_hashes_json, settle_atomic_intent_hash_json,
+    transaction_payload_signing_hash, verify_account_faucet_prepared_transaction_json,
+};
+mod sorafs_orderbook_submission;
 macro_rules! norito_json {
-    ({ $($key:literal : $value:expr),* $(,)? }) => {{
+    ({ $($key:literal : $value:expr),+ $(,)? }) => {{
         let mut object = norito::json::Map::new();
         $(
             object.insert(
@@ -14,151 +50,121 @@ macro_rules! norito_json {
         norito::json::Value::Object(object)
     }};
 }
-
-use std::{
-    collections::{BTreeMap, HashSet},
-    convert::{TryFrom, TryInto},
-    fmt, fs, mem,
-    num::{NonZeroU32, NonZeroU64},
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
-    ptr,
-    str::FromStr,
-    time::{Duration, SystemTime},
-};
-
+#[cfg(test)]
+mod confidential_proof_boundary_tests;
+mod confidential_wallet;
+#[cfg(test)]
+mod shared_codec_tests;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use blake3::hash as blake3_hash;
-use halo2_proofs::{
-    halo2curves::{
-        ff::PrimeField as _,
-        pasta::{EqAffine as Halo2Curve, Fp as Halo2Scalar},
-    },
-    plonk::{create_proof, keygen_pk, keygen_vk},
-    poly::commitment::ParamsProver,
-    poly::ipa::{
-        commitment::{IPACommitmentScheme, ParamsIPA},
-        multiopen::ProverIPA,
-    },
-    transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer},
+use iroha_core_privacy::privacy_profiles::{
+    compiled_privacy_profile_catalog_v1, validate_local_privacy_compiled_profile_catalog_archive_v1,
 };
-use iroha::da::{
-    DaProofConfig as IrohaDaProofConfig,
-    generate_da_proof_summary as iroha_generate_da_proof_summary,
-};
-use iroha_core::soracloud_runtime::{
-    HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS, HF_GENERATED_AGENT_LEASE_TICKS,
-    build_soracloud_hf_generated_agent_manifest, build_soracloud_hf_generated_service_bundle,
-};
-use iroha_core::zk::{
-    confidential_v2::{
-        self, ConfidentialTransferInputV2, ConfidentialTransferOutputV2,
-        ConfidentialUnshieldInputV2, ConfidentialUnshieldOutputV3,
-    },
-    hash_vk as hash_verifying_key_box,
-    test_utils::halo2_fixture_envelope,
+use iroha_core_zk::confidential_v2::{
+    self, ConfidentialTransferInputV2, ConfidentialTransferOutputV2, ConfidentialUnshieldInputV2,
+    ConfidentialUnshieldOutputV3,
 };
 use iroha_crypto::{
     Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair, PrivateKey, PublicKey, Signature,
+    confidential_memo::generate_confidential_memo_keypair_v1 as generate_confidential_memo_native_keypair_v1,
     derive_keyset_from_slice,
     sm::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, encode_sm2_public_key_payload},
 };
-#[cfg(test)]
-use iroha_data_model::da::types::DaRentQuote;
 use iroha_data_model::{
-    ChainId,
+    HasMetadata, NetworkId,
     account::{
-        Account, AccountId, NewAccount,
+        AccountAlgorithmError, AccountId, AuthorityWitnessRef,
         address::{AccountAddress, AccountAddressError, ChainDiscriminantGuard},
     },
-    asset::{
-        AssetDefinitionAlias,
-        definition::{AssetDefinition, NewAssetDefinition},
-        id::{AssetDefinitionId, AssetId},
-    },
-    block::{
-        BlockHeader,
-        consensus::{LaneBlockCommitment, PERMISSIONED_TAG},
-    },
-    consensus::{CertPhase, Qc, QcAggregate},
+    asset::id::{AssetDefinitionId, AssetId},
+    block::BlockHeader,
+    confidential::{ConfidentialMemoEnvelopeV1, ConfidentialMemoSuiteV1},
     da::manifest::DaManifestV1,
-    domain::{Domain, DomainId, NewDomain},
+    domain::Domain,
     events::time::{ExecutionTime, Schedule as TimeSchedule, TimeEventFilter},
+    governance::types::{
+        ProposalKind, ValidationFeePayoutLifecycleProposal, ValidationFeePolicyProposal,
+    },
+    isi::{InstructionBox, Register, Transfer},
+    nexus::{
+        AxtDescriptor, AxtDescriptorBuilder, AxtTouchFragment, TouchManifest,
+        compute_descriptor_binding, validate_descriptor,
+    },
+    privacy::{
+        PRIVACY_BRIDGE_ABI_VERSION_V1, PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1,
+        PrivacyCompiledProfileCatalogV1, PrivacyExact12CapabilityManifestV1,
+        PrivacyRuntimeProtocolIdV1, validate_privacy_capability_archive_v1,
+    },
+    proof::ProofAttachment,
+    smart_contract::ContractAddress,
+    sorafs::orderbook_submission::{
+        parse_sorafs_orderbook_cancel_reason_v1, parse_sorafs_orderbook_decimal_u64_v1,
+        parse_sorafs_orderbook_fee_bps_v1, parse_sorafs_orderbook_payload_kind_v1,
+        parse_sorafs_orderbook_side_v1, parse_sorafs_orderbook_tier_v1,
+        parse_sorafs_orderbook_xor_quantity_v1, validate_sorafs_orderbook_owner_account_v1,
+    },
+    transaction::{
+        Executable, ExecutableBatchItem, FeePaymentIntent, IvmProved, TransactionPayload,
+        executable::{ContractArgumentRecord, ContractInvocation},
+        signed::{SignedTransaction, TransactionBuilder},
+    },
+    trigger::action::{Action, Repeats},
+    validation_fee::{ValidationFeePolicyV1, ValidationFeeTreasuryPayoutBindingV1},
+};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::topology::DataSpaceId;
+use iroha_storage_client::da::{
+    DaProofConfig as IrohaDaProofConfig,
+    generate_da_proof_summary as iroha_generate_da_proof_summary,
+};
+use std::{
+    collections::HashSet,
+    convert::{TryFrom, TryInto},
+    fmt, fs,
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+    ptr,
+    str::FromStr,
+    time::Duration,
+};
+// These types only construct fixtures in the in-file test module.
+// Keeping them cfg-scoped avoids carrying test topology into production builds.
+// Production receives the evidence through decoded instructions instead;
+// direct construction remains deliberately confined to tests.
+#[cfg(test)]
+use iroha_data_model::{
+    account::NewAccount,
+    asset::{AssetTransferControlWindow, AssetTransferLimit},
+    escrow::EscrowId,
+    governance::types::{AbiVersion, ContractAbiHash, ContractCodeHash},
     isi::{
-        Burn, BurnBox, CreateKaigi, CustomInstruction, EndKaigi, ExecuteTrigger, Grant, GrantBox,
-        Instruction as InstructionTrait, InstructionBox, JoinKaigi, LeaveKaigi, Mint, MintBox,
-        RecordKaigiUsage, Register, RegisterBox, RegisterKaigiRelay, RegisterPeerWithPop,
-        RemoveKeyValue, ReportKaigiRelayHealth, SetAssetDefinitionAlias, SetKaigiRelayManifest,
-        SetKeyValue, Transfer, TransferBox, Unregister, UnregisterBox,
-        governance::{
-            CastPlainBallot, CastZkBallot, CouncilDerivationKind, EnactReferendum,
-            FinalizeReferendum, PersistCouncilForEpoch, ProposeDeployContract, RegisterCitizen,
-            VotingMode,
-        },
+        EndKaigi, Instruction as InstructionTrait, ReportKaigiRelayHealth, SetKeyValue,
+        TransferAssetBatch,
+        asset_transfer_control::{SetAssetTransferBlacklist, SetAssetTransferControl},
+        escrow::CancelAssetLock,
         ministry::SubmitAgendaProposal,
-        rwa::{
-            ForceTransferRwa, FreezeRwa, HoldRwa, MergeRwas, RedeemRwa, RegisterRwa, ReleaseRwa,
-            RwaInstructionBox, SetRwaControls, TransferRwa, UnfreezeRwa,
-        },
-        smart_contract_code::{
-            ActivateContractInstance, DeactivateContractInstance, RegisterSmartContractBytes,
-            RegisterSmartContractCode, RemoveSmartContractBytes,
-        },
-        social::{CancelTwitterEscrow, ClaimTwitterFollowReward, SendToTwitter},
-        zk::{
-            CancelConfidentialPolicyTransition, CreateElection, FinalizeElection, RegisterZkAsset,
-            ScheduleConfidentialPolicyTransition, Shield, SubmitBallot, Unshield, ZkTransfer,
-        },
+        settlement::{FxCorridorOracleEvidence, SettleFxCorridor, SettlementInstructionBox},
     },
     kaigi::{
-        KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiRelayHealthStatus,
-        KaigiRelayRegistration, NewKaigi,
+        KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiRelayHealthStatus,
+        scalar::KaigiAuthorizationScalarV1,
     },
-    metadata::Metadata,
-    ministry::AgendaProposalV1,
-    name::Name,
-    nexus::{
-        AxtDescriptor, AxtDescriptorBuilder, AxtTouchFragment, DataSpaceId, LaneId,
-        LaneRelayEnvelope, TouchManifest, compute_descriptor_binding, compute_settlement_hash,
-        validate_descriptor,
-    },
-    nft::{NewNft, Nft, NftId},
-    oracle::KeyedHash,
-    peer::{Peer, PeerId},
-    permission::Permission,
-    role::{NewRole, Role, RoleId},
-    rwa::{NewRwa, RwaControlPolicy, RwaId, RwaParentRef},
-    smart_contract::manifest::{ContractManifest, ManifestProvenance},
-    soracloud::{
-        SecretEnvelopeV1, encode_agent_deploy_provenance_payload,
-        encode_bundle_with_materials_provenance_payload,
-        encode_hf_shared_lease_join_provenance_payload,
-    },
-    sorafs::pin_registry::StorageClass,
-    transaction::{
-        Executable, PrivateCreateKaigi, PrivateEndKaigi, PrivateJoinKaigi, PrivateKaigiAction,
-        PrivateKaigiArtifacts, PrivateKaigiFeeSpend, PrivateKaigiTemplate, PrivateKaigiTransaction,
-        TransactionSubmissionReceipt,
-        signed::{SignedTransaction, TransactionBuilder, TransactionEntrypoint},
-    },
-    trigger::{
-        Trigger, TriggerId,
-        action::{Action, Repeats},
-    },
+    rwa::{NewRwa, RwaParentRef},
+    trigger::Trigger,
 };
+#[cfg(test)]
+use iroha_primitives::numeric::Numeric;
 use iroha_primitives::{
     json::Json,
-    numeric::Numeric,
+    numeric::Quantity,
     soradns::{
         GatewayHostBindings, GatewayHostProfile, derive_gateway_hosts,
         derive_gateway_hosts_with_profile,
     },
 };
-use kaigi_zk::{
-    KAIGI_ROSTER_BACKEND, KAIGI_ROSTER_CIRCUIT_K, KaigiRosterJoinCircuit, compute_commitment,
-    compute_commitment_bytes, compute_nullifier, compute_nullifier_bytes, empty_roster_root_hash,
-    roster_root_limbs,
-};
+use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy, WriteModeHint};
+use kotodama_lang::{metadata::ProgramMetadata, syscalls};
 use napi::{
     ValueType,
     bindgen_prelude::{
@@ -167,17 +173,16 @@ use napi::{
     sys,
 };
 use napi_derive::napi;
+#[cfg(test)]
+use norito::core as norito_core;
 use norito::{
-    codec::{DecodeAll, Encode},
-    core::{self, DecodeFromSlice},
     decode_from_bytes,
-    json::{self, JsonDeserialize, Map, Value},
+    json::{self, Map, Value},
 };
-use rand_core_06::OsRng;
 use sorafs_car::{
     CarBuildPlan, CarChunk, ChunkFetchSpec, ChunkStore, ChunkStoreError, FilePlan, InMemoryPayload,
     PorProof,
-    fetch_plan::chunk_fetch_specs_from_json,
+    fetch_plan::chunk_fetch_plan_from_json,
     gateway::{GatewayFetchConfig, GatewayProviderInput},
     local_fetch::{
         self, LocalFetchError, LocalFetchOptions, LocalProviderInput, ProviderMetadataInput,
@@ -189,32 +194,47 @@ use sorafs_car::{
     },
 };
 use sorafs_manifest::{
-    alias_cache::{AliasCachePolicy, AliasProofState, decode_alias_proof, unix_now_secs},
+    FixtureBundlePayloadKindV1, FixtureBundlePayloadV1, OrderCancelReasonV1, OrderSideV1,
+    OrderTierV1, OrderbookOrderCancelFieldsV1, OrderbookOrderRequestFieldsV1,
+    OrderbookSettlementReceiptFieldsV1, OrderbookValidationPayloadKindV1, XorQuantity,
+    alias_cache::{
+        AliasCachePolicy, AliasProofEvaluation, AliasProofState,
+        decode_alias_proof_untrusted_signers, unix_now_secs,
+    },
+    build_signed_orderbook_order_cancel_bytes_ed25519_v1,
+    build_signed_orderbook_order_request_bytes_ed25519_v1,
+    build_signed_orderbook_settlement_receipt_bytes_ed25519_v1,
     capacity::ReplicationOrderV1,
+    derive_orderbook_order_id_v1,
     pin_registry::{
         AliasBindingV1, AliasProofBundleV1, alias_merkle_root, alias_proof_signature_digest,
     },
+    reference_ffi::{
+        SORAFS_REFERENCE_FFI_MAX_BUNDLE_PAYLOADS_V1,
+        SORAFS_REFERENCE_FFI_MAX_BUNDLE_TOTAL_BYTES_V1, SORAFS_REFERENCE_FFI_MAX_INPUT_BYTES_V1,
+        SORAFS_REFERENCE_FFI_MAX_LABEL_BYTES_V1, SORAFS_REFERENCE_GOVERNANCE_DAG_CID_BYTES_V1,
+        SORAFS_REFERENCE_GOVERNANCE_DAG_MAX_BLOCKS_V1,
+    },
+    sign_orderbook_payload_bytes_ed25519_v1, validate_appeal_finance_cancel_asset_lock_bytes,
+    validate_fixture_bundle_payloads, validate_governance_dag_block_bytes,
+    validate_governance_dag_head_chain_bytes, validate_governance_log_node_bytes,
+    validate_orderbook_payload_bytes, validate_pdp_challenge_bytes,
+    validate_pdp_challenge_proof_bytes, validate_pdp_commitment_bytes,
+    validate_pdp_commitment_challenge_bytes, validate_pdp_commitment_challenge_proof_bytes,
+    validate_pdp_proof_bytes,
 };
 use sorafs_orchestrator::{
-    AnonymityPolicy, FetchSession, GatewayOrchestratorError, OrchestratorConfig, OrchestratorError,
-    RolloutPhase, TransportPolicy, WriteModeHint, fetch_via_gateway,
+    FetchSession, GatewayOrchestratorError, OrchestratorConfig, OrchestratorError,
+    fetch_via_gateway,
     proxy::{
         LocalQuicProxyConfig, ProxyCarBridgeConfig, ProxyKaigiBridgeConfig, ProxyMode,
         ProxyNoritoBridgeConfig,
     },
-    taikai_cache::{
-        EvictionStats, QosConfig, QosStats, ReliabilityTuning, TaikaiCacheConfig,
-        TaikaiCacheStatsSnapshot, TaikaiPullQueueStats, TierStats,
-    },
 };
 use tokio::runtime::Runtime;
-
 const SM2_PRIVATE_KEY_LENGTH: usize = 32;
 const SM2_PUBLIC_KEY_LENGTH: usize = 65;
 const SM2_SIGNATURE_LENGTH: usize = Sm2Signature::LENGTH;
-const KAIGI_ROSTER_PUBLIC_INPUTS_DESC: &[u8] = br#"{"schema":"kaigi_roster_current","inputs":["commitment","nullifier","roster_root_limb0","roster_root_limb1","roster_root_limb2","roster_root_limb3"]}"#;
-const ZK1_ENVELOPE_PREFIX: &[u8] = b"ZK1\0";
-
 const SORAFS_ALIAS_POSITIVE_TTL_SECS: u64 = 10 * 60;
 const SORAFS_ALIAS_REFRESH_WINDOW_SECS: u64 = 2 * 60;
 const SORAFS_ALIAS_HARD_EXPIRY_SECS: u64 = 15 * 60;
@@ -223,27 +243,406 @@ const SORAFS_ALIAS_REVOCATION_TTL_SECS: u64 = 5 * 60;
 const SORAFS_ALIAS_ROTATION_MAX_AGE_SECS: u64 = 6 * 60 * 60;
 const SORAFS_ALIAS_SUCCESSOR_GRACE_SECS: u64 = 5 * 60;
 const SORAFS_ALIAS_GOVERNANCE_GRACE_SECS: u64 = 0;
-const JS_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-
-const SUPPORTED_CRYPTO_ALGORITHMS: &[Algorithm] = &[
-    Algorithm::Ed25519,
-    Algorithm::Secp256k1,
-    Algorithm::BlsNormal,
-    Algorithm::BlsSmall,
-    Algorithm::MlDsa,
-    Algorithm::Gost3410_2012_256ParamSetA,
-    Algorithm::Gost3410_2012_256ParamSetB,
-    Algorithm::Gost3410_2012_256ParamSetC,
-    Algorithm::Gost3410_2012_512ParamSetA,
-    Algorithm::Gost3410_2012_512ParamSetB,
-    Algorithm::Sm2,
-];
-
-fn ensure_packed_struct_disabled() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {});
+const JS_MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+const JS_MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+/// Report the stable C bridge ABI expected by the JavaScript privacy host.
+///
+/// Keeping this as an exported N-API function lets JavaScript fail closed when
+/// a stale native module happens to expose similarly named privacy functions.
+#[napi(js_name = "connectNoritoBridgeAbiVersion")]
+pub fn connect_norito_bridge_abi_version() -> u32 {
+    PRIVACY_BRIDGE_ABI_VERSION_V1
+}
+fn validation_fee_fixed_hash(value: &Uint8Array, label: &str) -> napi::Result<[u8; 32]> {
+    let bytes: [u8; 32] = value.as_ref().try_into().map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label} must contain exactly 32 bytes"),
+        )
+    })?;
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label} must be a non-zero 32-byte digest"),
+        ));
+    }
+    Ok(bytes)
+}
+fn validation_fee_iroha_hash(value: &Uint8Array, label: &str) -> napi::Result<[u8; 32]> {
+    let bytes = validation_fee_fixed_hash(value, label)?;
+    if bytes[31] & 1 == 0 {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label} must carry the canonical Iroha hash marker"),
+        ));
+    }
+    Ok(bytes)
+}
+fn validation_fee_checkpoint(
+    bytes: &[u8],
+) -> napi::Result<iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint> {
+    use iroha_data_model::sumeragi_finality::{
+        SumeragiFinalityCheckpoint, SumeragiFinalityVerifier,
+    };
+    let checkpoint = SumeragiFinalityCheckpoint::decode_canonical(bytes).map_err(|error| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("trustedCheckpointNorito is not a canonical native checkpoint: {error}"),
+        )
+    })?;
+    // Import is an explicit independent trust-root choice. Internal native consistency is still
+    // checked before its height can drive a request; the response additionally pins network_id.
+    SumeragiFinalityVerifier::from_trusted_checkpoint(
+        &checkpoint,
+        &checkpoint.network_id(),
+        checkpoint.chain_id(),
+    )
+    .map_err(|error| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("trustedCheckpointNorito failed native validation: {error}"),
+        )
+    })?;
+    Ok(checkpoint)
 }
 
+/// Encode the canonical Norito request derived from one independently selected full checkpoint.
+#[napi(js_name = "validationFeeCurrentPolicyProofRequestV1")]
+pub fn validation_fee_current_policy_proof_request_v1(
+    trusted_checkpoint_norito: Uint8Array,
+) -> napi::Result<Buffer> {
+    let checkpoint = validation_fee_checkpoint(trusted_checkpoint_norito.as_ref())?;
+    let request = iroha::client::ValidationFeeCurrentPolicyProofRequestV1 {
+        version: iroha::client::VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+        trusted_checkpoint_height: checkpoint.height(),
+    };
+    norito::encode_canonical(&request)
+        .map(Buffer::from)
+        .map_err(|error| {
+            napi::Error::new(
+                napi::Status::GenericFailure,
+                format!("failed to encode validation-fee proof request: {error}"),
+            )
+        })
+}
+
+/// Locally verified policy and exact native checkpoint promoted by that same verification.
+#[napi(object)]
+pub struct ValidationFeeVerifiedPageV1 {
+    /// Policy projection rendered with the caller's required account network prefix.
+    pub projection_json: String,
+    /// Complete canonical checkpoint for durable retention and the next proof-page request.
+    pub promoted_checkpoint_norito: Buffer,
+}
+
+/// Locally verify one validation-fee proof page under immutable deployment bindings.
+/// The full checkpoint must be independently selected; the response cannot choose its own root.
+/// Account projections use the caller's required network prefix for this operation.
+#[napi(js_name = "validationFeeVerifyCurrentPolicyProofV1")]
+pub fn validation_fee_verify_current_policy_proof_v1(
+    proof_norito: Uint8Array,
+    network_id: Uint8Array,
+    policy_chain_genesis_hash: Uint8Array,
+    trusted_checkpoint_norito: Uint8Array,
+    network_prefix: f64,
+) -> napi::Result<ValidationFeeVerifiedPageV1> {
+    const MAX_PROOF_BYTES: usize = iroha::client::VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES;
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    let _chain_guard = ChainDiscriminantGuard::enter(prefix);
+    if proof_norito.is_empty() || proof_norito.len() > MAX_PROOF_BYTES {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("proofNorito must contain 1..{MAX_PROOF_BYTES} bytes"),
+        ));
+    }
+    let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+        Hash::prehashed(validation_fee_iroha_hash(&network_id, "networkId")?),
+    ));
+    let policy_chain_genesis_hash =
+        validation_fee_iroha_hash(&policy_chain_genesis_hash, "policyChainGenesisHash")?;
+    let checkpoint = validation_fee_checkpoint(trusted_checkpoint_norito.as_ref())?;
+    let proof: iroha::client::ValidationFeeCurrentPolicyProofV1 =
+        norito::decode_canonical_with_limits(
+            proof_norito.as_ref(),
+            norito::canonical_decode_limits(proof_norito.len()),
+        )
+        .map_err(|error| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("proofNorito is not a canonical validation-fee proof: {error}"),
+            )
+        })?;
+    let (projection, promoted) = proof
+        .verify_with_immutable_binding(network_id, policy_chain_genesis_hash, &checkpoint)
+        .map_err(napi::Error::from_reason)?;
+    Ok(ValidationFeeVerifiedPageV1 {
+        projection_json: json::to_json(&projection).map_err(norito_to_napi)?,
+        promoted_checkpoint_norito: promoted
+            .encode_canonical()
+            .map(Buffer::from)
+            .map_err(|error| napi::Error::from_reason(error.to_string()))?,
+    })
+}
+const SUPPORTED_CRYPTO_ALGORITHMS: &[Algorithm] = Algorithm::ALL;
+const MAX_KOTODAMA_SOURCE_NAME_BYTES: usize = 4096;
+/// Bounded canonical Kotodama compiler request accepted by the Node binding.
+#[napi(object)]
+pub struct JsKotodamaCompileRequest {
+    /// Complete compiled contracts owned by the root source set.
+    pub artifacts: Vec<JsKotodamaContractArtifact>,
+    /// Complete deployable Kotodama source.
+    pub source: String,
+    /// Optional logical source path preserved in diagnostics and sidecars.
+    pub source_name: Option<String>,
+    /// Explicit companion sources, resolved without filesystem access.
+    pub sources: Option<Vec<JsKotodamaSourceFile>>,
+    /// Explicit root dependency aliases bound to locked package identities.
+    pub imports: Option<Vec<JsKotodamaSourceImport>>,
+    /// Complete immutable locked dependency graph, with no network resolution.
+    pub packages: Option<Vec<JsKotodamaSourcePackage>>,
+    /// Whether to compile with the canonical ZK contract policy.
+    pub zk: bool,
+}
+/// One bounded source file supplied to the canonical compiler.
+#[napi(object)]
+pub struct JsKotodamaSourceFile {
+    /// Portable source-set-relative logical path.
+    pub source_name: String,
+    /// Complete UTF-8 source text.
+    pub source: String,
+}
+/// One complete compiled interface, owned by a source package and admitted before use.
+#[napi(object)]
+pub struct JsKotodamaContractArtifact {
+    /// Portable owner-relative `.to` path.
+    pub source_name: String,
+    /// Exact complete deployable artifact bytes.
+    pub artifact: Vec<u8>,
+}
+fn kotodama_contract_artifact(
+    artifact: &JsKotodamaContractArtifact,
+) -> kotodama_lang::linker::SourceContractArtifact {
+    kotodama_lang::linker::SourceContractArtifact {
+        source_name: artifact.source_name.clone(),
+        artifact: artifact.artifact.clone(),
+    }
+}
+/// One dependency alias bound to an immutable package identity.
+#[napi(object)]
+pub struct JsKotodamaSourceImport {
+    /// Alias used by source declarations.
+    pub alias: String,
+    /// Locked package identity.
+    pub package: String,
+}
+/// Immutable sources and dependency bindings for one locked package.
+#[napi(object)]
+pub struct JsKotodamaSourcePackage {
+    /// Complete compiled contracts authenticated with this exact package.
+    pub artifacts: Vec<JsKotodamaContractArtifact>,
+    /// Canonical package identity.
+    pub identity: String,
+    /// Explicit library entry modules.
+    pub modules: Vec<JsKotodamaSourceFile>,
+    /// Companion fragments and locally imported modules.
+    pub sources: Option<Vec<JsKotodamaSourceFile>>,
+    /// Public function identities exported by the package.
+    pub exports: Vec<String>,
+    /// Locked dependency aliases visible within this package.
+    pub imports: Option<Vec<JsKotodamaSourceImport>>,
+}
+fn kotodama_source_file(source: &JsKotodamaSourceFile) -> kotodama_lang::linker::SourceModuleUnit {
+    kotodama_lang::linker::SourceModuleUnit {
+        source_name: source.source_name.clone(),
+        source: source.source.clone(),
+    }
+}
+fn kotodama_source_import(
+    binding: &JsKotodamaSourceImport,
+) -> kotodama_lang::linker::ImportBinding {
+    kotodama_lang::linker::ImportBinding {
+        alias: binding.alias.clone(),
+        package: binding.package.clone(),
+    }
+}
+/// Compile Kotodama with the canonical Rust compiler without blocking the Node event loop.
+#[allow(
+    clippy::trailing_empty_array,
+    reason = "the N-API macro conditionally emits its fixed ABI descriptor shape; changing the exported signature would break the JavaScript API"
+)]
+#[napi(js_name = "compileKotodama")]
+pub async fn compile_kotodama(
+    request: JsKotodamaCompileRequest,
+) -> napi::Result<JsKotodamaCompileResult> {
+    tokio::task::spawn_blocking(move || compile_kotodama_request(&request))
+        .await
+        .map_err(|err| napi::Error::from_reason(format!("Kotodama compiler task failed: {err}")))?
+        .map_err(napi::Error::from_reason)
+}
+fn validate_kotodama_source_name(source_name: Option<&str>) -> Result<(), String> {
+    let Some(source_name) = source_name else {
+        return Ok(());
+    };
+    if source_name.is_empty() {
+        return Err("Kotodama sourceName must not be empty".to_owned());
+    }
+    if source_name.len() > MAX_KOTODAMA_SOURCE_NAME_BYTES {
+        return Err(format!(
+            "Kotodama sourceName exceeds the {MAX_KOTODAMA_SOURCE_NAME_BYTES}-byte limit"
+        ));
+    }
+    if source_name.chars().any(char::is_control) {
+        return Err("Kotodama sourceName must not contain control characters".to_owned());
+    }
+    Ok(())
+}
+fn compile_kotodama_request(
+    request: &JsKotodamaCompileRequest,
+) -> Result<JsKotodamaCompileResult, String> {
+    validate_kotodama_source_name(request.source_name.as_deref())?;
+    let session =
+        kotodama_lang::session::CompilerSession::new(kotodama_lang::compiler::CompilerOptions {
+            force_zk: request.zk,
+            ..kotodama_lang::compiler::CompilerOptions::default()
+        });
+    let compiled = if !request.artifacts.is_empty()
+        || request.sources.is_some()
+        || request.imports.is_some()
+        || request.packages.is_some()
+    {
+        let sources = request.sources.as_deref().unwrap_or_default();
+        let packages = request.packages.as_deref().unwrap_or_default();
+        for package in packages {
+            if package
+                .exports
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != package.exports.len()
+            {
+                return Err("locked package contains duplicate exports".into());
+            }
+        }
+        let source_name = request
+            .source_name
+            .as_deref()
+            .ok_or_else(|| "sourceName is required when sources are supplied".to_owned())?;
+        let graph = kotodama_lang::linker::SourceLinkRequest {
+            artifacts: request
+                .artifacts
+                .iter()
+                .map(kotodama_contract_artifact)
+                .collect(),
+            root: kotodama_lang::linker::SourceModuleUnit {
+                source_name: source_name.into(),
+                source: request.source.clone(),
+            },
+            sources: sources
+                .iter()
+                .map(|source| kotodama_lang::linker::SourceModuleUnit {
+                    source_name: source.source_name.clone(),
+                    source: source.source.clone(),
+                })
+                .collect(),
+            imports: request
+                .imports
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(kotodama_source_import)
+                .collect(),
+            packages: packages
+                .iter()
+                .map(|package| kotodama_lang::linker::SourcePackageUnit {
+                    artifacts: package
+                        .artifacts
+                        .iter()
+                        .map(kotodama_contract_artifact)
+                        .collect(),
+                    identity: package.identity.clone(),
+                    modules: package.modules.iter().map(kotodama_source_file).collect(),
+                    sources: package
+                        .sources
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(kotodama_source_file)
+                        .collect(),
+                    exports: package.exports.iter().cloned().collect(),
+                    imports: package
+                        .imports
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(kotodama_source_import)
+                        .collect(),
+                })
+                .collect(),
+        };
+        kotodama_lang::driver::BuildDriver::new(session, "iroha-js-host")
+            .compile_project(graph, source_name)
+            .map_err(|error| {
+                error.into_diagnostics().unwrap_or_else(|error| {
+                    kotodama_lang::diagnostic::DiagnosticBundle::single(
+                        kotodama_lang::diagnostic::Diagnostic::error(
+                            "K0000",
+                            kotodama_lang::diagnostic::DiagnosticPhase::Resolve,
+                            error.to_string(),
+                            None,
+                        ),
+                    )
+                })
+            })
+    } else {
+        session.build(kotodama_lang::session::CompileRequest {
+            source: &request.source,
+            source_name: request.source_name.as_deref(),
+        })
+    };
+    let output = match compiled {
+        Ok(output) => output,
+        Err(diagnostics) => {
+            let diagnostics_json = diagnostics
+                .render_json()
+                .map_err(|err| format!("encode Kotodama diagnostics: {err}"))?;
+            return Ok(JsKotodamaCompileResult {
+                ok: false,
+                output: None,
+                diagnostics_json: Some(diagnostics_json),
+            });
+        }
+    };
+    let source_map_json = output
+        .report
+        .render_source_map_json()
+        .map_err(|err| format!("encode Kotodama source map: {err}"))?;
+    let budget_report_json = output
+        .report
+        .render_budget_json()
+        .map_err(|err| format!("encode Kotodama budget report: {err}"))?;
+    let artifact = output.artifact;
+    let manifest = output.manifest;
+    let manifest_json = norito::json::to_json(&manifest)
+        .map_err(|err| format!("encode Kotodama manifest: {err}"))?;
+    let code_hash = manifest
+        .code_hash
+        .ok_or_else(|| "Kotodama manifest is missing code_hash".to_owned())?;
+    let abi_hash = manifest
+        .abi_hash
+        .ok_or_else(|| "Kotodama manifest is missing abi_hash".to_owned())?;
+    Ok(JsKotodamaCompileResult {
+        ok: true,
+        output: Some(JsKotodamaCompileOutput {
+            artifact_bytes: artifact.into(),
+            manifest_json,
+            code_hash: code_hash.to_string(),
+            abi_hash: abi_hash.to_string(),
+            source_map_json,
+            budget_report_json,
+        }),
+        diagnostics_json: None,
+    })
+}
 /// Ed25519 key pair returned to JavaScript.
 #[napi(object)]
 pub struct JsKeyPair {
@@ -256,7 +655,46 @@ pub struct JsKeyPair {
     /// Optional distinguishing identifier for algorithms that require it (SM2).
     pub distid: Option<String>,
 }
-
+/// Typed ML-KEM keypair used only by the first-release confidential memo API.
+#[napi(object)]
+pub struct JsConfidentialMemoKeypairV1 {
+    /// Exact confidential-memo suite label.
+    pub suite: String,
+    /// Canonical suite-sized ML-KEM public key.
+    pub public_key: Buffer,
+    /// Canonical suite-sized ML-KEM secret key retained by the local caller.
+    pub secret_key: Buffer,
+}
+/// Canonical Kotodama compilation result envelope returned by the Rust compiler.
+///
+/// Source errors are data, not rejected JavaScript promises. Both result fields
+/// are always present: the inactive field is an explicit JavaScript `null`;
+/// rejected promises are reserved for task or serialization failures.
+#[napi(object, use_nullable = true)]
+pub struct JsKotodamaCompileResult {
+    /// Whether canonical compilation succeeded.
+    pub ok: bool,
+    /// Successful deployable output.
+    pub output: Option<JsKotodamaCompileOutput>,
+    /// Canonical Norito JSON diagnostic array on compilation failure.
+    pub diagnostics_json: Option<String>,
+}
+/// Successful canonical Kotodama compilation output returned by the Rust compiler.
+#[napi(object)]
+pub struct JsKotodamaCompileOutput {
+    /// Complete deployable `.to` artifact.
+    pub artifact_bytes: Buffer,
+    /// Canonical Norito JSON representation of the embedded manifest.
+    pub manifest_json: String,
+    /// Domain-separated full-artifact code hash.
+    pub code_hash: String,
+    /// ABI policy hash.
+    pub abi_hash: String,
+    /// Canonical source-map sidecar, bound to `code_hash`.
+    pub source_map_json: String,
+    /// Canonical compiler-budget sidecar, bound to `code_hash`.
+    pub budget_report_json: String,
+}
 /// Confidential key hierarchy returned to JavaScript callers.
 #[napi(object)]
 pub struct JsConfidentialKeyset {
@@ -271,20 +709,6 @@ pub struct JsConfidentialKeyset {
     /// Full view key (fvk).
     pub fvk: Buffer,
 }
-
-/// Proof artefacts required for a privacy-mode Kaigi join.
-#[napi(object)]
-pub struct JsKaigiRosterJoinProof {
-    /// Commitment digest bound into the Kaigi roster.
-    pub commitment: Buffer,
-    /// Join nullifier digest used for replay protection.
-    pub nullifier: Buffer,
-    /// Roster root that the proof binds to.
-    pub roster_root: Buffer,
-    /// Norito-encoded `OpenVerifyEnvelope` payload.
-    pub proof: Buffer,
-}
-
 /// Canonical SM2 fixture describing deterministic signing outputs.
 #[napi(object)]
 pub struct JsSm2Fixture {
@@ -311,7 +735,6 @@ pub struct JsSm2Fixture {
     /// Canonical `s` component (uppercase hex).
     pub s: String,
 }
-
 /// Optional overrides for `SoraFS` alias cache policy (all values in seconds).
 #[napi(object)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -334,7 +757,6 @@ pub struct JsAliasPolicy {
     /// Grace window applied to governance-triggered alias rotations.
     pub governance_grace_secs: Option<i64>,
 }
-
 /// Evaluation output exposed to JavaScript callers.
 #[napi(object)]
 pub struct JsAliasEvaluation {
@@ -355,7 +777,6 @@ pub struct JsAliasEvaluation {
     /// Whether the bundle should be served to clients.
     pub servable: bool,
 }
-
 /// Result of parsing an account address string via the shared codec.
 #[napi(object)]
 pub struct JsAccountAddressParse {
@@ -364,7 +785,6 @@ pub struct JsAccountAddressParse {
     /// Network prefix inferred while parsing the encoded literal.
     pub network_prefix: Option<u16>,
 }
-
 /// Rendered textual encodings for an account address.
 #[napi(object)]
 pub struct JsAccountAddressRender {
@@ -373,7 +793,6 @@ pub struct JsAccountAddressRender {
     /// I105 encoding generated with the supplied network prefix.
     pub i105: String,
 }
-
 /// Deterministic gateway host bindings exposed to JavaScript callers.
 #[napi(object)]
 pub struct JsGatewayHosts {
@@ -390,7 +809,6 @@ pub struct JsGatewayHosts {
     /// Host patterns the runtime must authorise (canonical, wildcard, pretty).
     pub host_patterns: Vec<String>,
 }
-
 /// Fixture options for generating synthetic alias proof bundles.
 #[napi(object)]
 #[derive(Default)]
@@ -408,7 +826,6 @@ pub struct JsAliasProofFixtureOptions {
     /// Optional override for the expiry epoch value.
     pub expiry_epoch: Option<i64>,
 }
-
 /// Alias proof fixture payload returned to JavaScript.
 #[napi(object)]
 pub struct JsAliasProofFixture {
@@ -425,7 +842,6 @@ pub struct JsAliasProofFixture {
     /// Registry tree height encoded into the bundle.
     pub registry_height: i64,
 }
-
 /// Assignment entry returned when decoding a replication order.
 #[napi(object)]
 pub struct JsReplicationAssignment {
@@ -436,7 +852,6 @@ pub struct JsReplicationAssignment {
     /// Optional lane hint supplied by governance.
     pub lane: Option<String>,
 }
-
 /// SLA parameters returned when decoding a replication order.
 #[derive(Clone, Copy)]
 #[napi(object)]
@@ -448,7 +863,6 @@ pub struct JsReplicationSla {
     /// Minimum `PoR` success percentage scaled by 1000.
     pub min_por_success_percent_milli: u32,
 }
-
 /// Metadata entry embedded in a replication order.
 #[napi(object)]
 pub struct JsReplicationMetadataEntry {
@@ -457,7 +871,6 @@ pub struct JsReplicationMetadataEntry {
     /// Metadata value.
     pub value: String,
 }
-
 /// Result of decoding a Norito-encoded replication order.
 #[napi(object)]
 pub struct JsReplicationOrder {
@@ -465,6 +878,8 @@ pub struct JsReplicationOrder {
     pub schema_version: u8,
     /// Order identifier encoded as lowercase hex.
     pub order_id_hex: String,
+    /// Manifest CID encoded as lowercase hex.
+    pub manifest_cid_hex: String,
     /// Manifest CID encoded as UTF-8 when possible.
     pub manifest_cid_utf8: Option<String>,
     /// Manifest CID encoded as base64.
@@ -486,7 +901,32 @@ pub struct JsReplicationOrder {
     /// Metadata entries attached to the order.
     pub metadata: Vec<JsReplicationMetadataEntry>,
 }
-
+/// One governance DAG block in an ordered contiguous tail supplied to head validation.
+#[napi(object)]
+pub struct JsSorafsGovernanceDagBlockInput {
+    /// Canonical `GovernanceDagBlockV1` Norito bytes.
+    pub bytes: Buffer,
+    /// UTF-8 diagnostic label preserved in `ValidationOutcomeV1.inputs`.
+    pub label: String,
+}
+/// One typed canonical payload supplied to heterogeneous fixture-bundle validation.
+#[napi(object)]
+pub struct JsSorafsReferenceBundlePayload {
+    /// Canonical V1 payload selector such as `replication-order` or `por-proof`.
+    pub kind: String,
+    /// Canonical Norito payload bytes.
+    pub bytes: Buffer,
+    /// UTF-8 diagnostic label preserved in `ValidationOutcomeV1.inputs`.
+    pub label: String,
+}
+/// Return the immutable source revision embedded by the release build.
+#[napi]
+#[must_use]
+pub fn embedded_source_revision() -> String {
+    option_env!("IROHA_GIT_COMMIT_HASH")
+        .unwrap_or("unknown")
+        .to_owned()
+}
 /// Derive deterministic `SoraDNS` gateway hosts from an FQDN.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` for bindings
@@ -496,7 +936,6 @@ pub fn soradns_derive_gateway_hosts(fqdn: String) -> napi::Result<JsGatewayHosts
     })?;
     js_gateway_hosts_from_bindings(&bindings)
 }
-
 /// Derive deterministic `SoraDNS` gateway hosts using a custom pretty suffix.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` for bindings
@@ -510,7 +949,6 @@ pub fn soradns_derive_gateway_hosts_with_pretty_suffix(
         )?;
     js_gateway_hosts_from_bindings(&bindings)
 }
-
 fn js_gateway_hosts_from_bindings(bindings: &GatewayHostBindings) -> napi::Result<JsGatewayHosts> {
     let host_patterns = bindings
         .host_patterns()
@@ -526,7 +964,6 @@ fn js_gateway_hosts_from_bindings(bindings: &GatewayHostBindings) -> napi::Resul
         host_patterns,
     })
 }
-
 /// Parse an account address string in strict encoded form (canonical I105).
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` for bindings
@@ -534,23 +971,13 @@ pub fn account_address_parse_encoded(
     input: String,
     expected_prefix: Option<u16>,
 ) -> napi::Result<JsAccountAddressParse> {
-    let address =
-        AccountAddress::parse_encoded(&input, expected_prefix).map_err(account_address_err)?;
-    let canonical_hex = address.canonical_hex().map_err(account_address_err)?;
-    let hex_body = canonical_hex
-        .strip_prefix("0x")
-        .unwrap_or(canonical_hex.as_str());
-    let canonical =
-        hex::decode(hex_body).map_err(|err| napi::Error::from_reason(err.to_string()))?;
-    let network_prefix = Some(
-        expected_prefix.unwrap_or_else(iroha_data_model::account::address::chain_discriminant),
-    );
+    let parsed = iroha_js_codec::account_address_parse_encoded(&input, expected_prefix)
+        .map_err(codec_to_napi)?;
     Ok(JsAccountAddressParse {
-        canonical_bytes: Buffer::from(canonical),
-        network_prefix,
+        canonical_bytes: Buffer::from(parsed.canonical_bytes),
+        network_prefix: Some(parsed.network_prefix),
     })
 }
-
 /// Render canonical account address bytes into textual encodings.
 #[allow(clippy::needless_pass_by_value)] // napi binding prefers owned typed arrays
 #[napi]
@@ -558,51 +985,43 @@ pub fn account_address_render(
     bytes: Uint8Array,
     network_prefix: u16,
 ) -> napi::Result<JsAccountAddressRender> {
-    let address =
-        AccountAddress::from_canonical_bytes(bytes.as_ref()).map_err(account_address_err)?;
-    let canonical_hex = address.canonical_hex().map_err(account_address_err)?;
-    let i105 = address
-        .to_i105_for_discriminant(network_prefix)
-        .map_err(account_address_err)?;
+    let rendered = iroha_js_codec::account_address_render(bytes.as_ref(), network_prefix)
+        .map_err(codec_to_napi)?;
     Ok(JsAccountAddressRender {
-        canonical_hex,
-        i105,
+        canonical_hex: rendered.canonical_hex,
+        i105: rendered.i105,
     })
 }
-
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. A refusal carries the account-address error code
+/// as its message prefix, as the address parser's refusals do. This replaces
+/// validating a key by wrapping it in an account address
+/// (`specs/account_id_commitment.md` section 6.7).
+#[allow(clippy::needless_pass_by_value)] // napi binding prefers owned typed arrays
+#[napi]
+pub fn account_public_key_admit(curve_id: u32, key: Uint8Array) -> napi::Result<()> {
+    let curve_id = u8::try_from(curve_id).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("ERR_UNKNOWN_CURVE: curve identifier {curve_id} is outside 0..=255"),
+        )
+    })?;
+    iroha_js_codec::account_public_key_admit(curve_id, key.as_ref()).map_err(codec_to_napi)
+}
 fn parse_account_id(input: &str, label: &str) -> napi::Result<AccountId> {
-    let raw = input.trim();
-    let parsed = match i105_discriminant_hint(raw) {
-        Some(discriminant) => AccountAddress::parse_encoded(raw, Some(discriminant))
-            .and_then(|address| address.to_account_id())
-            .map_err(|err| err.to_string()),
-        None => AccountId::parse_encoded(raw)
-            .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-            .map_err(|err| err.to_string()),
-    };
-    parsed.map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid {label}: {err}"))
-    })
+    iroha_js_codec::parse_account_id(input, label).map_err(codec_to_napi)
 }
-
+#[cfg(test)]
 fn i105_discriminant_hint(input: &str) -> Option<u16> {
-    let raw = input.trim();
-    if raw.starts_with("sora") {
-        return Some(753);
-    }
-    if raw.starts_with("test") {
-        return Some(369);
-    }
-    if raw.starts_with("dev") {
-        return Some(0);
-    }
-    raw.strip_prefix('n')?.parse::<u16>().ok()
+    AccountAddress::i105_discriminant(input).ok()
 }
-
-fn scoped_chain_discriminant_for_literal(input: &str) -> Option<ChainDiscriminantGuard> {
-    i105_discriminant_hint(input).map(ChainDiscriminantGuard::enter)
+fn scoped_chain_discriminant_for_literal(input: &str) -> napi::Result<ChainDiscriminantGuard> {
+    let prefix =
+        AccountAddress::i105_discriminant(input).map_err(|error| account_address_err(&error))?;
+    Ok(ChainDiscriminantGuard::enter(prefix))
 }
-
 /// Build a canonical public `AssetId` literal from definition/account parts.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` inputs at the boundary
@@ -614,10 +1033,10 @@ pub fn encode_asset_id(asset_definition_id: String, account_id: String) -> napi:
                 format!("invalid asset definition id: {err}"),
             )
         })?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&account_id)?;
     let account = parse_account_id(&account_id, "account id")?;
     Ok(AssetId::new(definition, account).canonical_literal())
 }
-
 #[napi(js_name = "blake3Hash")]
 /// Compute the BLAKE3-256 digest for the provided payload.
 #[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)]
@@ -625,207 +1044,40 @@ pub fn blake3_hash_bytes(payload: Uint8Array) -> napi::Result<Buffer> {
     let digest = blake3_hash(payload.as_ref());
     Ok(Buffer::from(digest.as_bytes().to_vec()))
 }
-
-fn derive_kaigi_scalar_u64(seed: &[u8], label: &[u8]) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"iroha-js:kaigi:roster-join:v1");
-    hasher.update(label);
-    hasher.update(seed);
-    let digest = hasher.finalize();
-    let mut scalar = [0u8; 8];
-    scalar.copy_from_slice(&digest.as_bytes()[..8]);
-    let value = u64::from_le_bytes(scalar);
-    if value == 0 { 1 } else { value }
-}
-
-fn parse_kaigi_roster_root_hex(value: Option<String>) -> napi::Result<Hash> {
-    let Some(raw) = value.map(|entry| entry.trim().to_owned()) else {
-        return Ok(empty_roster_root_hash());
-    };
-    if raw.is_empty() {
-        return Ok(empty_roster_root_hash());
-    }
-    let trimmed = raw.strip_prefix("0x").unwrap_or(raw.as_str());
-    let decoded = hex::decode(trimmed).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("rosterRootHex must be valid hex: {err}"),
-        )
-    })?;
-    if decoded.len() != Hash::LENGTH {
+fn parse_fixed32(value: &Uint8Array, context: &str) -> napi::Result<[u8; 32]> {
+    let bytes = value.as_ref();
+    if bytes.len() != 32 {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
-            format!(
-                "rosterRootHex must be {} bytes, got {}",
-                Hash::LENGTH,
-                decoded.len()
-            ),
+            format!("{context} must be exactly 32 bytes"),
         ));
     }
-    let mut bytes = [0u8; Hash::LENGTH];
-    bytes.copy_from_slice(decoded.as_slice());
-    Ok(Hash::prehashed(bytes))
+    let mut out = [0u8; 32];
+    out.copy_from_slice(bytes);
+    Ok(out)
 }
-
-fn usize_to_u32_len(len: usize, context: &str) -> u32 {
-    u32::try_from(len).unwrap_or_else(|_| panic!("{context} length exceeds u32::MAX"))
-}
-
-fn zk1_append_tlv(buf: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]) {
-    buf.extend_from_slice(&tag);
-    buf.extend_from_slice(&usize_to_u32_len(payload.len(), "zk1 tlv payload").to_le_bytes());
-    buf.extend_from_slice(payload);
-}
-
-fn zk1_append_proof(buf: &mut Vec<u8>, proof: &[u8]) {
-    zk1_append_tlv(buf, *b"PROF", proof);
-}
-
-fn zk1_append_instances_cols(buf: &mut Vec<u8>, columns: &[&[Halo2Scalar]]) {
-    if columns.is_empty() {
-        return;
-    }
-    let rows = columns[0].len();
-    if columns.iter().any(|column| column.len() != rows) {
-        return;
-    }
-
-    let mut payload = Vec::with_capacity(8 + rows * columns.len() * mem::size_of::<Halo2Scalar>());
-    payload
-        .extend_from_slice(&usize_to_u32_len(columns.len(), "zk1 instance columns").to_le_bytes());
-    payload.extend_from_slice(&usize_to_u32_len(rows, "zk1 instance rows").to_le_bytes());
-    for row in 0..rows {
-        for column in columns {
-            payload.extend_from_slice(column[row].to_repr().as_ref());
-        }
-    }
-    zk1_append_tlv(buf, *b"I10P", payload.as_slice());
-}
-
-fn build_kaigi_roster_join_proof_bytes(
-    seed: &[u8],
-    roster_root: &Hash,
-) -> napi::Result<JsKaigiRosterJoinProof> {
-    let account_idx = derive_kaigi_scalar_u64(seed, b"account");
-    let domain_salt = derive_kaigi_scalar_u64(seed, b"domain");
-    let nullifier_seed = derive_kaigi_scalar_u64(seed, b"nullifier");
-
-    let account_scalar = Halo2Scalar::from(account_idx);
-    let domain_scalar = Halo2Scalar::from(domain_salt);
-    let nullifier_scalar = Halo2Scalar::from(nullifier_seed);
-    let root_scalars = roster_root_limbs(roster_root);
-
-    let params: ParamsIPA<Halo2Curve> = ParamsIPA::new(KAIGI_ROSTER_CIRCUIT_K);
-    let verifying_key = keygen_vk(&params, &KaigiRosterJoinCircuit::default()).map_err(|err| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            format!("failed to generate Kaigi roster verifying key: {err}"),
-        )
-    })?;
-
-    let circuit = KaigiRosterJoinCircuit::new(
-        account_scalar,
-        domain_scalar,
-        nullifier_scalar,
-        root_scalars,
-    );
-    let proving_key = keygen_pk(&params, verifying_key.clone(), &circuit).map_err(|err| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            format!("failed to generate Kaigi roster proving key: {err}"),
-        )
-    })?;
-
-    let commitment_scalar = compute_commitment(account_scalar, domain_scalar);
-    let nullifier_scalar_public = compute_nullifier(account_scalar, nullifier_scalar);
-    let mut instance_columns = vec![vec![commitment_scalar], vec![nullifier_scalar_public]];
-    instance_columns.extend(root_scalars.iter().map(|scalar| vec![*scalar]));
-    let instance_refs: Vec<&[Halo2Scalar]> = instance_columns.iter().map(Vec::as_slice).collect();
-    let proof_instances = vec![instance_refs.as_slice()];
-
-    let mut transcript = Blake2bWrite::<_, Halo2Curve, Challenge255<Halo2Curve>>::init(Vec::new());
-    create_proof::<
-        IPACommitmentScheme<Halo2Curve>,
-        ProverIPA<'_, Halo2Curve>,
-        Challenge255<Halo2Curve>,
-        _,
-        _,
-        _,
-    >(
-        &params,
-        &proving_key,
-        &[circuit],
-        &proof_instances,
-        OsRng,
-        &mut transcript,
-    )
-    .map_err(|err| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            format!("failed to create Kaigi roster proof: {err}"),
-        )
-    })?;
-    let proof_payload = transcript.finalize();
-
-    let mut zk1 = ZK1_ENVELOPE_PREFIX.to_vec();
-    zk1_append_proof(&mut zk1, proof_payload.as_slice());
-    zk1_append_instances_cols(&mut zk1, instance_refs.as_slice());
-
-    let envelope = iroha_data_model::zk::OpenVerifyEnvelope {
-        backend: iroha_data_model::zk::BackendTag::Halo2IpaPasta,
-        circuit_id: KAIGI_ROSTER_BACKEND.to_string(),
-        vk_hash: [0u8; 32],
-        public_inputs: KAIGI_ROSTER_PUBLIC_INPUTS_DESC.to_vec(),
-        proof_bytes: zk1,
-        aux: Vec::new(),
-    };
-    let encoded = norito::to_bytes(&envelope).map_err(|err| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            format!("failed to encode Kaigi roster proof envelope: {err}"),
-        )
-    })?;
-
-    Ok(JsKaigiRosterJoinProof {
-        commitment: Buffer::from(compute_commitment_bytes(account_idx, domain_salt).to_vec()),
-        nullifier: Buffer::from(compute_nullifier_bytes(account_idx, nullifier_seed).to_vec()),
-        roster_root: Buffer::from(<[u8; 32]>::from(*roster_root).to_vec()),
-        proof: Buffer::from(encoded),
-    })
-}
-
-/// Build a Halo2/IPA Kaigi roster-join proof for `ZkRosterV1` joins.
-#[napi(js_name = "buildKaigiRosterJoinProof")]
-#[allow(clippy::needless_pass_by_value)]
-pub fn build_kaigi_roster_join_proof(
-    seed: Uint8Array,
-    roster_root_hex: Option<String>,
-) -> napi::Result<JsKaigiRosterJoinProof> {
-    if seed.is_empty() {
+fn checked_keygen_seed(seed: Uint8Array) -> napi::Result<Vec<u8>> {
+    if seed.len() != 32 {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
-            "seed must be non-empty",
+            "key-generation seed must be exactly 32 bytes",
         ));
     }
-    let roster_root = parse_kaigi_roster_root_hex(roster_root_hex)?;
-    build_kaigi_roster_join_proof_bytes(seed.as_ref(), &roster_root)
+    Ok(seed.to_vec())
 }
-
 /// Generate an Ed25519 key pair using `iroha_crypto`.
+///
+/// When supplied, `seed` must be a secret 32-byte value with at least 256 bits
+/// of entropy. Omit it for operating-system-random production keys.
 #[napi]
-#[allow(clippy::unnecessary_wraps)]
 pub fn ed25519_keypair(seed: Option<Uint8Array>) -> napi::Result<JsKeyPair> {
-    let keypair = seed.map_or_else(
-        || KeyPair::random_with_algorithm(Algorithm::Ed25519),
-        |seed| {
-            let bytes = seed.to_vec();
-            KeyPair::from_seed(bytes, Algorithm::Ed25519)
-        },
-    );
-
-    let (_, public_bytes) = keypair.public_key().to_bytes();
+    let keypair = match seed {
+        Some(seed) => KeyPair::try_from_seed(checked_keygen_seed(seed)?, Algorithm::Ed25519),
+        None => KeyPair::try_random_with_algorithm(Algorithm::Ed25519),
+    }
+    .map_err(norito_to_napi)?;
+    let public_bytes = checked_public_key_payload(keypair.public_key())?;
     let (_, private_bytes) = keypair.private_key().to_bytes();
-
     Ok(JsKeyPair {
         algorithm: "ed25519".to_owned(),
         public_key: Buffer::from(public_bytes.to_vec()),
@@ -833,52 +1085,49 @@ pub fn ed25519_keypair(seed: Option<Uint8Array>) -> napi::Result<JsKeyPair> {
         distid: None,
     })
 }
-
-fn algorithm_alias_key(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
+/// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects the default signing algorithm.
 fn parse_crypto_algorithm(value: Option<&str>) -> napi::Result<Algorithm> {
-    let value = value.unwrap_or("ed25519").trim();
-    let key = algorithm_alias_key(value);
-    let algorithm = match key.as_str() {
-        "ed25519" | "ed" | "eddsa" => Algorithm::Ed25519,
-        "secp256k1" | "secp" | "secpk1" => Algorithm::Secp256k1,
-        "mldsa" | "mldsa65" | "mldsa44" | "mldsa87" => Algorithm::MlDsa,
-        "blsnormal" | "bls12381g1" => Algorithm::BlsNormal,
-        "blssmall" | "bls12381g2" => Algorithm::BlsSmall,
-        "gost256a" | "gost34102012256paramseta" => Algorithm::Gost3410_2012_256ParamSetA,
-        "gost256b" | "gost34102012256paramsetb" => Algorithm::Gost3410_2012_256ParamSetB,
-        "gost256c" | "gost34102012256paramsetc" => Algorithm::Gost3410_2012_256ParamSetC,
-        "gost512a" | "gost34102012512paramseta" => Algorithm::Gost3410_2012_512ParamSetA,
-        "gost512b" | "gost34102012512paramsetb" => Algorithm::Gost3410_2012_512ParamSetB,
-        "sm2" => Algorithm::Sm2,
-        _ => {
-            return Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("unsupported crypto algorithm: {value}"),
-            ));
-        }
+    let Some(value) = value else {
+        return Ok(Algorithm::default());
     };
-    Ok(algorithm)
+    value.parse::<Algorithm>().map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("unsupported crypto algorithm: {value}"),
+        )
+    })
 }
-
-fn js_keypair_from_keypair(keypair: KeyPair) -> JsKeyPair {
+/// A single-key authority already identifies its signing algorithm on the wire.
+fn transaction_signing_algorithm(
+    authority: &AccountId,
+    requested: Option<&str>,
+) -> napi::Result<Algorithm> {
+    if requested.is_none() {
+        match authority.single_key_algorithm() {
+            Ok(algorithm) => return Ok(algorithm),
+            Err(AccountAlgorithmError::NotSingleKey) => {}
+            Err(error) => return Err(norito_to_napi(error)),
+        }
+    }
+    parse_crypto_algorithm(requested)
+}
+fn checked_public_key_payload(public_key: &PublicKey) -> napi::Result<&[u8]> {
+    public_key
+        .try_to_bytes()
+        .map(|(_algorithm, payload)| payload)
+        .map_err(norito_to_napi)
+}
+fn js_keypair_from_keypair(keypair: KeyPair) -> napi::Result<JsKeyPair> {
     let algorithm = keypair.algorithm();
-    let (_, public_bytes) = keypair.public_key().to_bytes();
+    let public_bytes = checked_public_key_payload(keypair.public_key())?;
     let (_, private_bytes) = keypair.private_key().to_bytes();
-    JsKeyPair {
+    Ok(JsKeyPair {
         algorithm: algorithm.as_static_str().to_owned(),
         public_key: Buffer::from(public_bytes.to_vec()),
         private_key: Buffer::from(private_bytes),
         distid: None,
-    }
+    })
 }
-
 /// Return canonical algorithm labels available through the JavaScript native binding.
 #[napi(js_name = "supportedCryptoAlgorithms")]
 pub fn supported_crypto_algorithms_js() -> Vec<String> {
@@ -887,17 +1136,10 @@ pub fn supported_crypto_algorithms_js() -> Vec<String> {
         .map(|algorithm| algorithm.as_static_str().to_owned())
         .collect()
 }
-
-/// Normalize a user-facing algorithm label to the canonical Rust `iroha_crypto` label.
-#[napi(js_name = "normalizeCryptoAlgorithm")]
-#[allow(clippy::needless_pass_by_value)]
-pub fn normalize_crypto_algorithm_js(algorithm: Option<String>) -> napi::Result<String> {
-    Ok(parse_crypto_algorithm(algorithm.as_deref())?
-        .as_static_str()
-        .to_owned())
-}
-
 /// Generate or deterministically derive a key pair for any supported Iroha signing algorithm.
+///
+/// When supplied, `seed` must be a secret 32-byte value with at least 256 bits
+/// of entropy. Omit it for operating-system-random production keys.
 #[napi(js_name = "cryptoKeypair")]
 #[allow(clippy::needless_pass_by_value)]
 pub fn crypto_keypair(
@@ -905,13 +1147,13 @@ pub fn crypto_keypair(
     seed: Option<Uint8Array>,
 ) -> napi::Result<JsKeyPair> {
     let algorithm = parse_crypto_algorithm(algorithm.as_deref())?;
-    let keypair = seed.map_or_else(
-        || KeyPair::random_with_algorithm(algorithm),
-        |seed| KeyPair::from_seed(seed.to_vec(), algorithm),
-    );
-    Ok(js_keypair_from_keypair(keypair))
+    let keypair = match seed {
+        Some(seed) => KeyPair::try_from_seed(checked_keygen_seed(seed)?, algorithm),
+        None => KeyPair::try_random_with_algorithm(algorithm),
+    }
+    .map_err(norito_to_napi)?;
+    js_keypair_from_keypair(keypair)
 }
-
 /// Reconstruct a key pair from private-key bytes for any supported Iroha signing algorithm.
 #[napi(js_name = "cryptoKeypairFromPrivate")]
 #[allow(clippy::needless_pass_by_value)]
@@ -923,9 +1165,8 @@ pub fn crypto_keypair_from_private(
     let private_key =
         PrivateKey::from_bytes(algorithm, private_key.as_ref()).map_err(norito_to_napi)?;
     let keypair = KeyPair::from_private_key(private_key).map_err(norito_to_napi)?;
-    Ok(js_keypair_from_keypair(keypair))
+    js_keypair_from_keypair(keypair)
 }
-
 /// Derive public-key bytes from private-key bytes for any supported Iroha signing algorithm.
 #[napi(js_name = "cryptoPublicKeyFromPrivate")]
 #[allow(clippy::needless_pass_by_value)]
@@ -937,10 +1178,9 @@ pub fn crypto_public_key_from_private(
     let private_key =
         PrivateKey::from_bytes(algorithm, private_key.as_ref()).map_err(norito_to_napi)?;
     let public_key = PublicKey::from(private_key);
-    let (_, public_bytes) = public_key.to_bytes();
+    let public_bytes = checked_public_key_payload(&public_key)?;
     Ok(Buffer::from(public_bytes.to_vec()))
 }
-
 /// Sign a message with private-key bytes for any supported Iroha signing algorithm.
 #[napi(js_name = "cryptoSign")]
 #[allow(clippy::needless_pass_by_value)]
@@ -952,10 +1192,9 @@ pub fn crypto_sign(
     let algorithm = parse_crypto_algorithm(Some(&algorithm))?;
     let private_key =
         PrivateKey::from_bytes(algorithm, private_key.as_ref()).map_err(norito_to_napi)?;
-    let signature = Signature::new(&private_key, message.as_ref());
+    let signature = Signature::try_new(&private_key, message.as_ref()).map_err(norito_to_napi)?;
     Ok(Buffer::from(signature.payload().to_vec()))
 }
-
 /// Verify a signature against public-key bytes for any supported Iroha signing algorithm.
 #[napi(js_name = "cryptoVerify")]
 #[allow(clippy::needless_pass_by_value)]
@@ -968,10 +1207,11 @@ pub fn crypto_verify(
     let algorithm = parse_crypto_algorithm(Some(&algorithm))?;
     let public_key =
         PublicKey::from_bytes(algorithm, public_key.as_ref()).map_err(norito_to_napi)?;
-    let signature = Signature::from_bytes(signature.as_ref());
+    let Ok(signature) = iroha_crypto::parse_account_signature(algorithm, signature.as_ref()) else {
+        return Ok(false);
+    };
     Ok(signature.verify(&public_key, message.as_ref()).is_ok())
 }
-
 /// Encode public-key bytes as an Iroha multihash literal.
 #[napi(js_name = "cryptoPublicKeyMultihash")]
 #[allow(clippy::needless_pass_by_value)]
@@ -981,10 +1221,9 @@ pub fn crypto_public_key_multihash(
 ) -> napi::Result<String> {
     let algorithm = parse_crypto_algorithm(Some(&algorithm))?;
     PublicKey::from_bytes(algorithm, public_key.as_ref())
-        .map(|public_key| public_key.to_string())
+        .and_then(|public_key| public_key.try_to_multihash_string())
         .map_err(norito_to_napi)
 }
-
 /// Encode private-key bytes as an exposed Iroha multihash literal.
 #[napi(js_name = "cryptoPrivateKeyMultihash")]
 #[allow(clippy::needless_pass_by_value)]
@@ -995,9 +1234,10 @@ pub fn crypto_private_key_multihash(
     let algorithm = parse_crypto_algorithm(Some(&algorithm))?;
     let private_key =
         PrivateKey::from_bytes(algorithm, private_key.as_ref()).map_err(norito_to_napi)?;
-    Ok(ExposedPrivateKey(private_key).to_string())
+    ExposedPrivateKey(private_key)
+        .try_to_multihash_string()
+        .map_err(norito_to_napi)
 }
-
 /// Derive an Ed25519 public key from a private key seed or keypair payload.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs typed arrays require owned values at the boundary
@@ -1005,282 +1245,19 @@ pub fn ed25519_public_key_from_private(private_key: Uint8Array) -> napi::Result<
     let secret =
         PrivateKey::from_bytes(Algorithm::Ed25519, private_key.as_ref()).map_err(norito_to_napi)?;
     let keypair = KeyPair::from_private_key(secret).map_err(norito_to_napi)?;
-    let (_, public_bytes) = keypair.public_key().to_bytes();
+    let public_bytes = checked_public_key_payload(keypair.public_key())?;
     Ok(Buffer::from(public_bytes.to_vec()))
 }
-
-fn parse_soracloud_storage_class(value: &str) -> napi::Result<StorageClass> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "hot" => Ok(StorageClass::Hot),
-        "warm" => Ok(StorageClass::Warm),
-        "cold" => Ok(StorageClass::Cold),
-        _ => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "storage_class must be hot, warm, or cold",
-        )),
-    }
-}
-
-fn parse_positive_u64_literal(value: &str, label: &str) -> napi::Result<u64> {
-    let parsed = value.trim().parse::<u64>().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{label} must be a positive integer: {err}"),
-        )
-    })?;
-    if parsed == 0 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{label} must be greater than zero"),
-        ));
-    }
-    Ok(parsed)
-}
-
-fn parse_positive_u128_literal(value: &str, label: &str) -> napi::Result<u128> {
-    let parsed = value.trim().parse::<u128>().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{label} must be a positive integer: {err}"),
-        )
-    })?;
-    if parsed == 0 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{label} must be greater than zero"),
-        ));
-    }
-    Ok(parsed)
-}
-
-fn parse_ed25519_keypair_hex(private_key_hex: &str) -> napi::Result<KeyPair> {
-    let private_key_bytes = hex::decode(private_key_hex.trim()).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("private_key_hex must be hex-encoded Ed25519 key material: {err}"),
-        )
-    })?;
-    let private_key =
-        PrivateKey::from_bytes(Algorithm::Ed25519, &private_key_bytes).map_err(norito_to_napi)?;
-    KeyPair::from_private_key(private_key).map_err(norito_to_napi)
-}
-
-fn sign_soracloud_payload(keypair: &KeyPair, payload: &[u8]) -> ManifestProvenance {
-    ManifestProvenance {
-        signer: keypair.public_key().clone(),
-        signature: Signature::new(keypair.private_key(), payload),
-    }
-}
-
-fn soracloud_source_hash(repo_id: &str, resolved_revision: &str) -> napi::Result<Hash> {
-    let payload = norito::to_bytes(&(repo_id, resolved_revision)).map_err(norito_to_napi)?;
-    Ok(Hash::new(payload))
-}
-
-/// Build the fully signed request body accepted by `/v1/soracloud/hf/deploy`.
-#[allow(clippy::too_many_arguments)]
-#[napi]
-pub fn soracloud_build_hf_deploy_request_json(
-    repo_id: String,
-    revision: Option<String>,
-    model_name: String,
-    service_name: String,
-    apartment_name: Option<String>,
-    storage_class: String,
-    lease_term_ms: String,
-    lease_asset_definition_id: String,
-    base_fee_nanos: String,
-    private_key_hex: String,
-) -> napi::Result<String> {
-    let repo_id = repo_id.trim().to_owned();
-    let revision = revision
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    let resolved_revision = revision.clone().unwrap_or_else(|| "main".to_owned());
-    let model_name = model_name.trim().to_owned();
-    let service_name = service_name
-        .trim()
-        .parse::<Name>()
-        .map_err(|err| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("invalid service_name: {err}"),
-            )
-        })?
-        .to_string();
-    let apartment_name = apartment_name
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .parse::<Name>()
-                .map(|name| name.to_string())
-                .map_err(|err| {
-                    napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("invalid apartment_name: {err}"),
-                    )
-                })
-        })
-        .transpose()?;
-    if repo_id.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "repo_id must not be empty",
-        ));
-    }
-    if model_name.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "model_name must not be empty",
-        ));
-    }
-
-    let storage_class = parse_soracloud_storage_class(&storage_class)?;
-    let lease_term_ms = parse_positive_u64_literal(&lease_term_ms, "lease_term_ms")?;
-    let base_fee_nanos = parse_positive_u128_literal(&base_fee_nanos, "base_fee_nanos")?;
-    let lease_asset_definition_id = lease_asset_definition_id
-        .trim()
-        .parse::<AssetDefinitionId>()
-        .map_err(|err| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("invalid lease_asset_definition_id: {err}"),
-            )
-        })?;
-    let keypair = parse_ed25519_keypair_hex(&private_key_hex)?;
-
-    let deploy_payload = encode_hf_shared_lease_join_provenance_payload(
-        &repo_id,
-        &resolved_revision,
-        &model_name,
-        &service_name,
-        apartment_name.as_deref(),
-        storage_class,
-        lease_term_ms,
-        &lease_asset_definition_id,
-        base_fee_nanos,
-    )
-    .map_err(norito_to_napi)?;
-    let provenance = sign_soracloud_payload(&keypair, &deploy_payload);
-
-    let service_name_typed = service_name.parse::<Name>().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid service_name: {err}"),
-        )
-    })?;
-    let source_id = soracloud_source_hash(&repo_id, &resolved_revision)?;
-    let generated_bundle = build_soracloud_hf_generated_service_bundle(
-        service_name_typed,
-        &source_id.to_string(),
-        &repo_id,
-        &resolved_revision,
-        &model_name,
-    );
-    let configs: BTreeMap<String, Json> = BTreeMap::new();
-    let secrets: BTreeMap<String, SecretEnvelopeV1> = BTreeMap::new();
-    let service_provenance_payload =
-        encode_bundle_with_materials_provenance_payload(&generated_bundle, &configs, &secrets)
-            .map_err(norito_to_napi)?;
-    let generated_service_provenance =
-        sign_soracloud_payload(&keypair, &service_provenance_payload);
-
-    let generated_apartment_provenance = apartment_name
-        .as_deref()
-        .map(|apartment_name| {
-            let apartment_name = apartment_name.parse::<Name>().map_err(|err| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    format!("invalid apartment_name: {err}"),
-                )
-            })?;
-            let manifest =
-                build_soracloud_hf_generated_agent_manifest(apartment_name, &generated_bundle);
-            let payload = encode_agent_deploy_provenance_payload(
-                manifest,
-                HF_GENERATED_AGENT_LEASE_TICKS,
-                Some(HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS),
-            )
-            .map_err(norito_to_napi)?;
-            Ok::<ManifestProvenance, napi::Error>(sign_soracloud_payload(&keypair, &payload))
-        })
-        .transpose()?;
-
-    let mut payload = Map::new();
-    payload.insert(
-        "repo_id".to_owned(),
-        json::to_value(&repo_id).map_err(norito_to_napi)?,
-    );
-    if let Some(revision) = &revision {
-        payload.insert(
-            "revision".to_owned(),
-            json::to_value(revision).map_err(norito_to_napi)?,
-        );
-    }
-    payload.insert(
-        "model_name".to_owned(),
-        json::to_value(&model_name).map_err(norito_to_napi)?,
-    );
-    payload.insert(
-        "service_name".to_owned(),
-        json::to_value(&service_name).map_err(norito_to_napi)?,
-    );
-    if let Some(apartment_name) = &apartment_name {
-        payload.insert(
-            "apartment_name".to_owned(),
-            json::to_value(apartment_name).map_err(norito_to_napi)?,
-        );
-    }
-    payload.insert(
-        "storage_class".to_owned(),
-        json::to_value(&storage_class).map_err(norito_to_napi)?,
-    );
-    payload.insert(
-        "lease_term_ms".to_owned(),
-        json::to_value(&lease_term_ms).map_err(norito_to_napi)?,
-    );
-    payload.insert(
-        "lease_asset_definition_id".to_owned(),
-        json::to_value(&lease_asset_definition_id).map_err(norito_to_napi)?,
-    );
-    payload.insert(
-        "base_fee_nanos".to_owned(),
-        json::to_value(&base_fee_nanos).map_err(norito_to_napi)?,
-    );
-
-    let mut root = Map::new();
-    root.insert("payload".to_owned(), Value::Object(payload));
-    root.insert(
-        "provenance".to_owned(),
-        json::to_value(&provenance).map_err(norito_to_napi)?,
-    );
-    root.insert(
-        "generated_service_provenance".to_owned(),
-        json::to_value(&generated_service_provenance).map_err(norito_to_napi)?,
-    );
-    if let Some(generated_apartment_provenance) = &generated_apartment_provenance {
-        root.insert(
-            "generated_apartment_provenance".to_owned(),
-            json::to_value(generated_apartment_provenance).map_err(norito_to_napi)?,
-        );
-    }
-
-    json::to_json(&Value::Object(root)).map_err(norito_to_napi)
-}
-
 /// Return the default SM2 distinguishing identifier used when none is provided.
 #[napi]
 pub fn sm2_default_distid() -> String {
     Sm2PublicKey::default_distid()
 }
-
 /// Generate an SM2 key pair using `iroha_crypto` defaults.
 #[napi]
 pub fn sm2_keypair(distid: Option<String>) -> napi::Result<JsKeyPair> {
     let distid = sm2_distid_arg(distid);
-    let mut rng = OsRng;
-    let private = Sm2PrivateKey::random(distid.clone(), &mut rng).map_err(|err| {
+    let private = Sm2PrivateKey::try_random_from_os(distid.clone()).map_err(|err| {
         napi::Error::new(
             napi::Status::InvalidArg,
             format!("failed to generate SM2 key pair: {err}"),
@@ -1296,7 +1273,6 @@ pub fn sm2_keypair(distid: Option<String>) -> napi::Result<JsKeyPair> {
         distid: Some(distid),
     })
 }
-
 /// Derive an SM2 key pair deterministically from a seed.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1318,7 +1294,6 @@ pub fn sm2_keypair_from_seed(distid: Option<String>, seed: Uint8Array) -> napi::
         distid: Some(distid),
     })
 }
-
 /// Reconstruct an SM2 key pair from raw private-key bytes.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1337,7 +1312,6 @@ pub fn sm2_keypair_from_private(
         distid: Some(private.distid().to_owned()),
     })
 }
-
 /// Compute the canonical multihash string for an SM2 public key.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1360,10 +1334,9 @@ pub fn sm2_public_key_multihash(
     let encoded = encode_sm2_public_key_payload(&distid, payload)
         .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err.to_string()))?;
     PublicKey::from_bytes(Algorithm::Sm2, &encoded)
-        .map(|pk| pk.to_string())
+        .and_then(|pk| pk.try_to_multihash_string())
         .map_err(norito_to_napi)
 }
-
 /// Sign a message using an SM2 private key.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1373,10 +1346,9 @@ pub fn sm2_sign(
     distid: Option<String>,
 ) -> napi::Result<Buffer> {
     let private = parse_sm2_private_key(distid, private_key.as_ref())?;
-    let signature = private.sign(message.as_ref()).to_bytes();
+    let signature = try_sign_sm2_message(&private, message.as_ref())?;
     Ok(Buffer::from(signature.to_vec()))
 }
-
 /// Verify an SM2 signature against the provided message and public key.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1390,182 +1362,303 @@ pub fn sm2_verify(
     let signature = parse_sm2_signature(signature.as_ref())?;
     Ok(public.verify(message.as_ref(), &signature).is_ok())
 }
-
 /// Encode an instruction JSON payload to canonical Norito bytes.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` for `#[napi]` bindings
-pub fn norito_encode_instruction(json_payload: String) -> napi::Result<Buffer> {
-    ensure_packed_struct_disabled();
-    let instruction = instruction_from_json(&json_payload)?;
-    let encoded = core::to_bytes(&instruction).map_err(norito_to_napi)?;
-    Ok(Buffer::from(encoded))
+pub fn norito_encode_instruction(
+    json_payload: String,
+    network_prefix: f64,
+    layout: Option<String>,
+) -> napi::Result<Buffer> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    iroha_js_codec::encode_instruction_frame_with_layout(&json_payload, prefix, selected_layout)
+        .map(Buffer::from)
+        .map_err(codec_to_napi)
+}
+/// Encode strict instruction JSON as a bare archive in the explicitly selected layout.
+#[napi]
+pub fn norito_encode_instruction_box_archive(
+    json_payload: String,
+    network_prefix: f64,
+    layout: Option<String>,
+) -> napi::Result<Buffer> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    iroha_js_codec::encode_instruction_archive_with_layout(&json_payload, prefix, selected_layout)
+        .map(Buffer::from)
+        .map_err(codec_to_napi)
 }
 
+/// Decode one exact bare instruction archive using the explicitly selected layout.
+#[napi]
+pub fn norito_decode_instruction_box_archive(
+    bytes: Uint8Array,
+    network_prefix: f64,
+    layout: Option<String>,
+) -> napi::Result<String> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    iroha_js_codec::decode_instruction_archive_with_layout(bytes.as_ref(), prefix, selected_layout)
+        .map_err(codec_to_napi)
+}
+/// The exact first-release subscription program: one 8-bit `SCALL` and `HALT` under the frozen
+/// baseline header of the interface profile, declaring `max_cycles` (Torii's program).
+fn subscription_syscall_program_bytes(syscall: u32, max_cycles: NonZeroU64) -> Vec<u8> {
+    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
+    let opcode = u8::try_from(syscall).expect("subscription syscall opcode fits in u8");
+    let mut artifact = ProgramMetadata {
+        max_cycles: max_cycles.get(),
+        ..ProgramMetadata::default()
+    }
+    .encode_for_profile(subscription_program_profile(), 0);
+    artifact.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
+    artifact.extend_from_slice(&wide::encode_halt().to_le_bytes());
+    artifact
+}
+/// Subscription triggers are registered through the interface, whose profile runs the frozen
+/// baseline engine.
+fn subscription_program_profile() -> ivm_abi::IvmProfileId {
+    ivm_abi::IvmProfileId::of_policy(ivm_abi::SyscallPolicy::AbiV1)
+}
+/// Inspect and fail closed on one subscription trigger action returned inside
+/// a Torii unsigned mutation draft.
+///
+/// The returned summary is intentionally small: this function first verifies that the full action
+/// contains only the exact first-release billing or usage syscall program, repetition policy, event
+/// filter, retry policy, and metadata shape. JavaScript then binds the trusted summary to the
+/// reviewed account, subscription, trigger, and charge time before signing.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn inspect_subscription_trigger_action(
+    encoded_action: String,
+    network_prefix: f64,
+) -> napi::Result<String> {
+    use iroha_data_model::{
+        events::EventFilterBox,
+        subscription::{SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionTriggerRef},
+    };
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    let _chain_guard = ChainDiscriminantGuard::enter(prefix);
+    let action: Action =
+        json::from_value(json::Value::String(encoded_action)).map_err(norito_to_napi)?;
+    let Executable::Ivm(bytecode) = action.executable() else {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "subscription trigger executable must be exact IVM bytecode",
+        ));
+    };
+    let parsed =
+        ProgramMetadata::parse_for_profile(bytecode.as_ref(), subscription_program_profile())
+            .map_err(norito_to_napi)?;
+    let max_cycles = NonZeroU64::new(parsed.metadata.max_cycles).ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            "subscription trigger max_cycles must be non-zero",
+        )
+    })?;
+    let program_kind = if bytecode.as_ref()
+        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL, max_cycles)
+    {
+        "billing"
+    } else if bytecode.as_ref()
+        == subscription_syscall_program_bytes(
+            syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
+            max_cycles,
+        )
+    {
+        "usage"
+    } else {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "subscription trigger contains an unexpected IVM program",
+        ));
+    };
+    if action.retry_policy().is_some() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "subscription trigger retry_policy must be null",
+        ));
+    }
+    let mut summary = json::Map::new();
+    summary.insert(
+        "version".to_owned(),
+        json::Value::Number(json::Number::from(1_u64)),
+    );
+    summary.insert(
+        "kind".to_owned(),
+        json::Value::String(program_kind.to_owned()),
+    );
+    summary.insert(
+        "authority".to_owned(),
+        json::Value::String(account_id_to_canonical_i105(action.authority())?),
+    );
+    summary.insert(
+        "max_cycles".to_owned(),
+        json::Value::String(max_cycles.get().to_string()),
+    );
+    match program_kind {
+        "billing" => {
+            if action.repeats() != Repeats::Exactly(1) {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "billing subscription trigger must repeat exactly once",
+                ));
+            }
+            let EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule))) =
+                action.filter()
+            else {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "billing subscription trigger must use an exact one-shot time schedule",
+                ));
+            };
+            if schedule.period_ms.is_some() {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "billing subscription trigger schedule period must be null",
+                ));
+            }
+            if action.metadata().iter().len() != 1 {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "billing subscription trigger metadata must contain only subscription_ref",
+                ));
+            }
+            let reference = action
+                .metadata()
+                .get(SUBSCRIPTION_TRIGGER_REF_METADATA_KEY)
+                .ok_or_else(|| {
+                    napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "billing subscription trigger is missing subscription_ref metadata",
+                    )
+                })?;
+            let reference: SubscriptionTriggerRef =
+                reference.try_into_any_norito().map_err(norito_to_napi)?;
+            summary.insert(
+                "charge_at_ms".to_owned(),
+                json::Value::Number(json::Number::from(schedule.start_ms)),
+            );
+            summary.insert(
+                "subscription_id".to_owned(),
+                json::Value::String(reference.subscription_nft_id.to_string()),
+            );
+        }
+        "usage" => {
+            if action.repeats() != Repeats::Indefinitely {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "usage subscription trigger must repeat indefinitely",
+                ));
+            }
+            let EventFilterBox::ExecuteTrigger(filter) = action.filter() else {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "usage subscription trigger must use an execute-trigger filter",
+                ));
+            };
+            let trigger_id = filter.trigger_id().ok_or_else(|| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "usage subscription trigger filter must bind a trigger id",
+                )
+            })?;
+            let filter_authority = filter.authority().ok_or_else(|| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "usage subscription trigger filter must bind an authority",
+                )
+            })?;
+            if filter_authority != action.authority() {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "usage subscription trigger filter authority must match its action authority",
+                ));
+            }
+            if !action.metadata().is_empty() {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "usage subscription trigger metadata must be empty",
+                ));
+            }
+            summary.insert(
+                "trigger_id".to_owned(),
+                json::Value::String(trigger_id.to_string()),
+            );
+        }
+        _ => unreachable!("subscription program kind is classified above"),
+    }
+    json::to_json(&json::Value::Object(summary)).map_err(norito_to_napi)
+}
 /// Decode canonical Norito bytes for an instruction back into JSON form.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned typed arrays for `#[napi]` bindings
-pub fn norito_decode_instruction(bytes: Uint8Array) -> napi::Result<String> {
-    ensure_packed_struct_disabled();
-    let decode = catch_unwind(AssertUnwindSafe(|| {
-        let slice = bytes.as_ref();
-        let instruction = decode_instruction_aligned(slice).map_err(norito_to_napi)?;
-        let value = instruction_to_json_value(&instruction)?;
-        json::to_json(&value).map_err(norito_to_napi)
-    }));
-
-    match decode {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown panic");
-            Err(napi::Error::new(
-                napi::Status::GenericFailure,
-                format!("panic during Norito decode: {message}"),
-            ))
-        }
-    }
+pub fn norito_decode_instruction(
+    bytes: Uint8Array,
+    network_prefix: f64,
+    layout: Option<String>,
+) -> napi::Result<String> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    iroha_js_codec::decode_instruction_frame_with_layout(bytes.as_ref(), prefix, selected_layout)
+        .map_err(codec_to_napi)
 }
-
-/// Relay envelope fixture used in Nexus cross-lane verification tests.
-#[napi(object)]
-pub struct JsLaneRelaySample {
-    /// Norito-encoded relay envelope bytes.
-    pub valid: Buffer,
-    /// Same envelope with a tampered checksum byte.
-    pub tampered: Buffer,
-}
-
-/// Return a deterministic relay envelope fixture and a tampered copy for testing.
+/// Compute the canonical native fingerprint for one validation-fee policy proposal.
 #[napi]
-pub fn lane_relay_envelope_sample() -> napi::Result<JsLaneRelaySample> {
-    ensure_packed_struct_disabled();
-    let lane_id = LaneId::new(3);
-    let dataspace_id = DataSpaceId::new(2);
-    let settlement = LaneBlockCommitment {
-        block_height: 1,
-        lane_id,
-        dataspace_id,
-        tx_count: 1,
-        total_local_micro: 10,
-        total_xor_due_micro: 5,
-        total_xor_after_haircut_micro: 4,
-        total_xor_variance_micro: 1,
-        swap_metadata: None,
-        receipts: Vec::new(),
-    };
-    let mut header = BlockHeader::new(
-        NonZeroU64::new(1).expect("nonzero height"),
-        None,
-        None,
-        None,
-        1_700_000_000_000,
-        0,
-    );
-    let da_hash = HashOf::from_untyped_unchecked(Hash::new([0xAA; 4]));
-    header.set_da_commitments_hash(Some(da_hash));
-    let validator_set = vec![PeerId::from(KeyPair::random().public_key().clone())];
-    let qc = Qc {
-        phase: CertPhase::Commit,
-        subject_block_hash: header.hash(),
-        parent_state_root: Hash::new([0xBA; 4]),
-        post_state_root: Hash::new([0xBB; 4]),
-        height: header.height().get(),
-        view: 1,
-        epoch: 0,
-        mode_tag: PERMISSIONED_TAG.to_string(),
-        highest_qc: None,
-        validator_set_hash: HashOf::new(&validator_set),
-        validator_set_hash_version: 1,
-        validator_set,
-        aggregate: QcAggregate {
-            signers_bitmap: vec![0x01],
-            bls_aggregate_signature: vec![0xCC; 48],
-        },
-    };
-    let envelope = LaneRelayEnvelope::new(header, Some(qc), Some(da_hash), settlement, 64)
-        .map_err(norito_to_napi)?;
-    let valid =
-        Buffer::from(norito::to_bytes(&envelope).map_err(|err| norito_to_napi(format!("{err}")))?);
-
-    let mut tampered = valid.to_vec();
-    if let Some(last) = tampered.last_mut() {
-        *last ^= 0xFF;
-    }
-
-    Ok(JsLaneRelaySample {
-        valid,
-        tampered: Buffer::from(tampered),
+#[allow(clippy::needless_pass_by_value)]
+pub fn validation_fee_policy_proposal_fingerprint_v1(
+    proposal_operator: String,
+    policy_json: String,
+) -> napi::Result<Buffer> {
+    let _chain_guard = scoped_chain_discriminant_for_literal(&proposal_operator)?;
+    let proposal_operator = validation_fee_proposal_operator(&proposal_operator)?;
+    let policy_value: json::Value = json::from_json(&policy_json).map_err(norito_to_napi)?;
+    let policy = validation_fee_policy_from_json_value(policy_value)?;
+    validate_validation_fee_policy_proposal(&policy)?;
+    let fingerprint = ProposalKind::ValidationFeePolicy(ValidationFeePolicyProposal {
+        proposal_operator,
+        policy,
     })
+    .fingerprint();
+    Ok(Buffer::from(fingerprint.to_vec()))
 }
-
-/// Verify the Norito-encoded relay envelope bytes returned by `/v1/sumeragi/status`.
+/// Compute the canonical native fingerprint for one validation-fee payout lifecycle proposal.
 #[napi]
-#[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
-pub fn verify_lane_relay_envelope(envelope: Uint8Array) -> napi::Result<()> {
-    ensure_packed_struct_disabled();
-    let slice = envelope.to_vec();
-    let mut view = slice.as_slice();
-    let parsed = LaneRelayEnvelope::decode_all(&mut view).or_else(|err| {
-        decode_from_bytes::<LaneRelayEnvelope>(slice.as_ref())
-            .map_err(|_| norito_to_napi(format!("{err}")))
-    })?;
-    parsed.verify().map_err(norito_to_napi)
+#[allow(clippy::needless_pass_by_value)]
+pub fn validation_fee_payout_lifecycle_proposal_fingerprint_v1(
+    proposal_operator: String,
+    payout_binding_json: String,
+) -> napi::Result<Buffer> {
+    let _chain_guard = scoped_chain_discriminant_for_literal(&proposal_operator)?;
+    let proposal_operator = validation_fee_proposal_operator(&proposal_operator)?;
+    let payout_binding_value: json::Value =
+        json::from_json(&payout_binding_json).map_err(norito_to_napi)?;
+    let payout_binding =
+        validation_fee_payout_binding_from_json_value(payout_binding_value, "payout binding")?;
+    validate_validation_fee_payout_binding(&payout_binding)?;
+    let fingerprint =
+        ProposalKind::ValidationFeePayoutLifecycle(ValidationFeePayoutLifecycleProposal {
+            proposal_operator,
+            payout_binding,
+        })
+        .fingerprint();
+    Ok(Buffer::from(fingerprint.to_vec()))
 }
-
-/// Decode relay envelope bytes into a JSON string for inspection.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
-pub fn decode_lane_relay_envelope(envelope: Uint8Array) -> napi::Result<String> {
-    ensure_packed_struct_disabled();
-    let slice = envelope.to_vec();
-    let mut view = slice.as_slice();
-    let parsed = LaneRelayEnvelope::decode_all(&mut view).or_else(|err| {
-        decode_from_bytes::<LaneRelayEnvelope>(slice.as_ref())
-            .map_err(|_| norito_to_napi(format!("{err}")))
-    })?;
-    json::to_json_pretty(&parsed).map_err(norito_to_napi)
-}
-
-/// Verify a relay envelope provided as a JSON string.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // N-API strings are owned at the boundary
-pub fn verify_lane_relay_envelope_json(envelope_json: String) -> napi::Result<()> {
-    ensure_packed_struct_disabled();
-    let parsed: LaneRelayEnvelope = json::from_json(&envelope_json).map_err(norito_to_napi)?;
-    parsed.verify().map_err(norito_to_napi)
-}
-
-/// Compute the settlement hash for a JSON `LaneBlockCommitment`.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // N-API strings are owned at the boundary
-pub fn lane_settlement_hash(settlement_json: String) -> napi::Result<String> {
-    ensure_packed_struct_disabled();
-    let commitment: LaneBlockCommitment =
-        json::from_json(&settlement_json).map_err(norito_to_napi)?;
-    let hash = compute_settlement_hash(&commitment).map_err(norito_to_napi)?;
-    Ok(hex::encode_upper(hash.as_ref()))
-}
-
 /// Touch manifest output returned to JavaScript callers.
 #[napi(object)]
 pub struct JsTouchManifest {
     /// Manifest rendered as Norito JSON.
     pub manifest_json: String,
 }
-
-/// Canonicalise a touch manifest by sorting and deduplicating keys.
+/// Canonicalise a touch manifest by trimming keys, dropping blanks, then sorting and deduplicating.
 #[napi]
 pub fn axt_touch_manifest(read: Vec<String>, write: Vec<String>) -> napi::Result<JsTouchManifest> {
-    ensure_packed_struct_disabled();
     let manifest = TouchManifest::from_read_write(read, write);
     Ok(JsTouchManifest {
         manifest_json: json::to_json(&manifest).map_err(norito_to_napi)?,
     })
 }
-
 /// Canonicalised AXT descriptor and derived binding bytes.
 #[napi(object)]
 pub struct JsAxtDescriptorArtifacts {
@@ -1580,7 +1673,6 @@ pub struct JsAxtDescriptorArtifacts {
     /// Poseidon-derived binding bytes.
     pub binding: Buffer,
 }
-
 /// Touch declaration provided by JavaScript callers.
 #[napi(object)]
 pub struct JsAxtTouchSpec {
@@ -1591,15 +1683,12 @@ pub struct JsAxtTouchSpec {
     /// Declared write set (deduplicated and sorted internally).
     pub write: Option<Vec<String>>,
 }
-
 /// Build a canonical AXT descriptor and binding from JavaScript inputs.
 #[napi]
 pub fn axt_build_descriptor(
     dataspace_ids: Vec<u32>,
     touches: Vec<JsAxtTouchSpec>,
 ) -> napi::Result<JsAxtDescriptorArtifacts> {
-    ensure_packed_struct_disabled();
-
     let mut builder = AxtDescriptorBuilder::new();
     for dsid in dataspace_ids {
         builder = builder.dataspace(DataSpaceId::new(dsid.into()));
@@ -1615,16 +1704,13 @@ pub fn axt_build_descriptor(
             manifest.write,
         );
     }
-
     let descriptor = builder
         .build()
         .map_err(|err| norito_to_napi(format!("{err}")))?;
     validate_descriptor(&descriptor).map_err(|err| norito_to_napi(format!("{err}")))?;
-
     let descriptor_json = json::to_json(&descriptor).map_err(norito_to_napi)?;
     let descriptor_bytes =
         norito::to_bytes(&descriptor).map_err(|err| norito_to_napi(format!("{err}")))?;
-
     let binding_bytes = compute_descriptor_binding(&descriptor).map_err(norito_to_napi)?;
     let touch_manifest: Vec<AxtTouchFragment> = descriptor
         .touches
@@ -1637,7 +1723,6 @@ pub fn axt_build_descriptor(
             },
         })
         .collect();
-
     Ok(JsAxtDescriptorArtifacts {
         descriptor_json,
         descriptor_bytes: Buffer::from(descriptor_bytes),
@@ -1646,31 +1731,80 @@ pub fn axt_build_descriptor(
         binding: Buffer::from(binding_bytes.to_vec()),
     })
 }
-
 /// Compute an AXT binding from canonical Norito descriptor bytes.
 #[napi]
 pub fn axt_compute_binding(descriptor_bytes: Buffer) -> napi::Result<Buffer> {
-    ensure_packed_struct_disabled();
+    let _canonical_flags =
+        norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     let descriptor: AxtDescriptor = decode_from_bytes(descriptor_bytes.as_ref())
         .map_err(|err| norito_to_napi(format!("{err}")))?;
+    let canonical = norito::to_bytes(&descriptor).map_err(norito_to_napi)?;
+    if canonical.as_slice() != descriptor_bytes.as_ref() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "AXT descriptor bytes must use the canonical Norito V1 layout",
+        ));
+    }
     validate_descriptor(&descriptor).map_err(|err| norito_to_napi(format!("{err}")))?;
     let binding_bytes = compute_descriptor_binding(&descriptor).map_err(norito_to_napi)?;
     Ok(Buffer::from(binding_bytes.to_vec()))
 }
-
 #[allow(unsafe_code)]
-fn decode_instruction_aligned(bytes: &[u8]) -> Result<InstructionBox, core::Error> {
-    if let Ok(instruction) = decode_from_bytes::<InstructionBox>(bytes) {
-        return Ok(instruction);
-    }
-    let view = core::from_bytes_view(bytes)?;
-    let payload = view.as_bytes();
-    let (instruction, used) = <InstructionBox as DecodeFromSlice>::decode_from_slice(payload)?;
-    if used != payload.len() {
-        return Err(core::Error::LengthMismatch);
-    }
-    Ok(instruction)
+#[cfg(test)]
+fn decode_instruction_aligned(bytes: &[u8]) -> Result<InstructionBox, norito_core::Error> {
+    iroha_js_codec::decode_instruction_aligned(bytes)
 }
+/// Generate one local ML-KEM keypair for the exact-eight-slot confidential memo API.
+#[napi]
+pub fn generate_confidential_memo_keypair_v1(
+    suite: String,
+) -> napi::Result<JsConfidentialMemoKeypairV1> {
+    let suite = parse_confidential_memo_suite_v1(&suite)?;
+    let keypair =
+        generate_confidential_memo_native_keypair_v1(suite.into()).map_err(norito_to_napi)?;
+    Ok(JsConfidentialMemoKeypairV1 {
+        suite: confidential_memo_suite_label_v1(suite).to_owned(),
+        public_key: Buffer::from(keypair.public_key().to_vec()),
+        secret_key: Buffer::from(keypair.secret_key().to_vec()),
+    })
+}
+
+/// Seal a memo for one to eight typed ML-KEM public keys.
+#[napi]
+pub fn seal_confidential_memo_v1(
+    suite: String,
+    recipient_public_keys: Vec<Buffer>,
+    plaintext: Uint8Array,
+) -> napi::Result<Buffer> {
+    let suite = parse_confidential_memo_suite_v1(&suite)?;
+    let recipients = recipient_public_keys
+        .iter()
+        .map(|key| key.as_ref().to_vec())
+        .collect::<Vec<_>>();
+    let envelope = ConfidentialMemoEnvelopeV1::seal(suite, &recipients, plaintext.as_ref())
+        .map_err(norito_to_napi)?;
+    envelope
+        .encode_wire()
+        .map(Buffer::from)
+        .map_err(norito_to_napi)
+}
+
+/// Open one canonical exact-eight-slot memo with a local ML-KEM secret key.
+#[napi]
+pub fn open_confidential_memo_v1(
+    suite: String,
+    recipient_secret_key: Uint8Array,
+    envelope_wire: Uint8Array,
+) -> napi::Result<Buffer> {
+    let suite = parse_confidential_memo_suite_v1(&suite)?;
+    let envelope =
+        ConfidentialMemoEnvelopeV1::decode_wire(envelope_wire.as_ref()).map_err(norito_to_napi)?;
+    envelope
+        .open(suite, recipient_secret_key.as_ref())
+        .map(Buffer::from)
+        .map_err(norito_to_napi)
+}
+
 /// Derive the confidential key hierarchy from a 32-byte spend key.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
@@ -1691,7 +1825,6 @@ pub fn derive_confidential_keyset(spend_key: Uint8Array) -> napi::Result<JsConfi
         fvk: Buffer::from(keyset.full_view_key().to_vec()),
     })
 }
-
 /// Derive the confidential v2 owner tag from a 32-byte spend key.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1699,6 +1832,7 @@ pub fn derive_confidential_owner_tag_v2(
     spend_key: Uint8Array,
     diversifier_hex: Option<String>,
 ) -> napi::Result<Buffer> {
+    let diversifier_hex = zeroize::Zeroizing::new(diversifier_hex);
     let spend_key = spend_key.as_ref();
     if spend_key.len() != 32 {
         return Err(napi::Error::new(
@@ -1706,15 +1840,16 @@ pub fn derive_confidential_owner_tag_v2(
             "confidential spend key must be 32 bytes",
         ));
     }
-    let diversifier =
-        parse_optional_confidential_diversifier_hex("diversifier_hex", diversifier_hex.as_deref())?;
+    let diversifier = zeroize::Zeroizing::new(parse_required_confidential_diversifier_hex(
+        "diversifier_hex",
+        diversifier_hex.as_deref(),
+    )?);
     Ok(Buffer::from(
-        confidential_v2::derive_confidential_owner_tag_v2_with_diversifier(spend_key, diversifier)
+        confidential_v2::derive_confidential_owner_tag_v2_with_diversifier(spend_key, *diversifier)
             .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?
             .to_vec(),
     ))
 }
-
 /// Derive a canonical confidential v2 note diversifier from seed material.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1730,7 +1865,6 @@ pub fn derive_confidential_diversifier_v2(seed: Uint8Array) -> napi::Result<Buff
         confidential_v2::derive_confidential_diversifier_v2(seed).to_vec(),
     ))
 }
-
 /// Derive a diversified confidential v2 receive address from a spend key and seed.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1761,7 +1895,6 @@ pub fn derive_confidential_receive_address_v2(
         diversifier_hex: hex::encode(diversifier),
     })
 }
-
 /// Derive a confidential v2 note commitment from note material.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -1771,34 +1904,38 @@ pub fn derive_confidential_note_v2(
     rho_hex: String,
     owner_tag_hex: String,
 ) -> napi::Result<Buffer> {
+    let amount = zeroize::Zeroizing::new(amount);
+    let rho_hex = zeroize::Zeroizing::new(rho_hex);
+    let owner_tag_hex = zeroize::Zeroizing::new(owner_tag_hex);
     let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
         napi::Error::new(
             napi::Status::InvalidArg,
             format!("invalid asset definition id: {err}"),
         )
     })?;
-    let amount = parse_confidential_amount_u128("amount", &amount)?;
-    let rho = parse_fixed_32_hex("rho_hex", &rho_hex)?;
-    let owner_tag = parse_fixed_32_hex("owner_tag_hex", &owner_tag_hex)?;
+    let amount = zeroize::Zeroizing::new(parse_confidential_amount_u128("amount", &amount)?);
+    let rho = zeroize::Zeroizing::new(parse_fixed_32_hex("rho_hex", &rho_hex)?);
+    let owner_tag = zeroize::Zeroizing::new(parse_fixed_32_hex("owner_tag_hex", &owner_tag_hex)?);
     let commitment = confidential_v2::derive_confidential_note_v2(
         &asset_definition_id.to_string(),
-        amount,
-        rho,
-        owner_tag,
+        *amount,
+        *rho,
+        *owner_tag,
     )
     .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
     Ok(Buffer::from(commitment.to_vec()))
 }
-
 /// Derive a confidential v2 nullifier from spend key material.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
 pub fn derive_confidential_nullifier_v2(
-    chain_id: String,
+    network_id: Uint8Array,
     asset_definition_id: String,
     spend_key: Uint8Array,
     rho_hex: String,
 ) -> napi::Result<Buffer> {
+    let rho_hex = zeroize::Zeroizing::new(rho_hex);
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let spend_key = spend_key.as_ref();
     if spend_key.len() != 32 {
         return Err(napi::Error::new(
@@ -1812,217 +1949,17 @@ pub fn derive_confidential_nullifier_v2(
             format!("invalid asset definition id: {err}"),
         )
     })?;
-    let rho = parse_fixed_32_hex("rho_hex", &rho_hex)?;
-    Ok(Buffer::from(
-        confidential_v2::derive_confidential_nullifier_v2(
-            chain_id.trim(),
-            &asset_definition_id.to_string(),
-            spend_key,
-            rho,
-        )
-        .to_vec(),
-    ))
+    let rho = zeroize::Zeroizing::new(parse_fixed_32_hex("rho_hex", &rho_hex)?);
+    let asset_tag =
+        confidential_v2::derive_confidential_asset_tag_v3(&asset_definition_id.to_string())
+            .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
+    let network_tag = confidential_v2::derive_confidential_network_tag_v3(&network_id)
+        .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
+    let nullifier =
+        confidential_v2::derive_confidential_nullifier_v3(spend_key, *rho, asset_tag, network_tag)
+            .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
+    Ok(Buffer::from(nullifier.to_vec()))
 }
-
-/// Build a confidential transfer v2 proof envelope.
-#[napi]
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-pub fn build_confidential_transfer_proof_v2(
-    chain_id: String,
-    asset_definition_id: String,
-    spend_key: Uint8Array,
-    tree_commitments_hex: Vec<String>,
-    inputs: Vec<JsConfidentialTransferInputV2>,
-    outputs: Vec<JsConfidentialTransferOutputV2>,
-    root_hint_hex: String,
-    vk_backend: String,
-    vk_circuit_id: String,
-    vk_bytes: Uint8Array,
-) -> napi::Result<JsConfidentialTransferProofEnvelopeV2> {
-    let chain_id: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
-    })?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid asset definition id: {err}"),
-        )
-    })?;
-    let spend_key = spend_key.as_ref();
-    if spend_key.len() != 32 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "confidential spend key must be 32 bytes",
-        ));
-    }
-    let tree_commitments = parse_confidential_tree_commitments(tree_commitments_hex)?;
-    let inputs = parse_confidential_transfer_inputs_v2(inputs)?;
-    let outputs = parse_confidential_transfer_outputs_v2(outputs)?;
-    let root_hint = parse_fixed_32_hex("root_hint_hex", &root_hint_hex)?;
-    let vk_box = iroha_data_model::proof::VerifyingKeyBox::new(
-        vk_backend.trim().to_owned(),
-        vk_bytes.to_vec(),
-    );
-    let proof = confidential_v2::build_confidential_transfer_proof_v2(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        spend_key,
-        &tree_commitments,
-        &inputs,
-        &outputs,
-        root_hint,
-        vk_circuit_id.trim(),
-        &vk_box,
-    )
-    .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
-    Ok(JsConfidentialTransferProofEnvelopeV2 {
-        nullifiers: proof
-            .nullifiers
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        output_commitments: proof
-            .output_commitments
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        root: Buffer::from(proof.root.to_vec()),
-        proof: Buffer::from(proof.proof.bytes),
-    })
-}
-
-/// Build a confidential unshield v2 proof envelope.
-#[napi]
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-pub fn build_confidential_unshield_proof_v2(
-    chain_id: String,
-    asset_definition_id: String,
-    spend_key: Uint8Array,
-    tree_commitments_hex: Vec<String>,
-    inputs: Vec<JsConfidentialTransferInputV2>,
-    public_amount: String,
-    root_hint_hex: String,
-    vk_backend: String,
-    vk_circuit_id: String,
-    vk_bytes: Uint8Array,
-) -> napi::Result<JsConfidentialUnshieldProofEnvelopeV2> {
-    let chain_id: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
-    })?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid asset definition id: {err}"),
-        )
-    })?;
-    let spend_key = spend_key.as_ref();
-    if spend_key.len() != 32 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "confidential spend key must be 32 bytes",
-        ));
-    }
-    let tree_commitments = parse_confidential_tree_commitments(tree_commitments_hex)?;
-    let inputs = parse_confidential_unshield_inputs_v2(inputs)?;
-    let public_amount = parse_confidential_amount_u128("public_amount", &public_amount)?;
-    let root_hint = parse_fixed_32_hex("root_hint_hex", &root_hint_hex)?;
-    let vk_box = iroha_data_model::proof::VerifyingKeyBox::new(
-        vk_backend.trim().to_owned(),
-        vk_bytes.to_vec(),
-    );
-    let proof = confidential_v2::build_confidential_unshield_proof_v2(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        spend_key,
-        &tree_commitments,
-        &inputs,
-        public_amount,
-        root_hint,
-        vk_circuit_id.trim(),
-        &vk_box,
-    )
-    .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
-    Ok(JsConfidentialUnshieldProofEnvelopeV2 {
-        nullifiers: proof
-            .nullifiers
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        root: Buffer::from(proof.root.to_vec()),
-        proof: Buffer::from(proof.proof.bytes),
-    })
-}
-
-/// Build a confidential unshield v3 proof envelope with optional private change.
-#[napi]
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-pub fn build_confidential_unshield_proof_v3(
-    chain_id: String,
-    asset_definition_id: String,
-    spend_key: Uint8Array,
-    tree_commitments_hex: Vec<String>,
-    inputs: Vec<JsConfidentialTransferInputV2>,
-    outputs: Vec<JsConfidentialUnshieldOutputV3>,
-    public_amount: String,
-    root_hint_hex: String,
-    vk_backend: String,
-    vk_circuit_id: String,
-    vk_bytes: Uint8Array,
-) -> napi::Result<JsConfidentialUnshieldProofEnvelopeV3> {
-    let chain_id: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
-    })?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid asset definition id: {err}"),
-        )
-    })?;
-    let spend_key = spend_key.as_ref();
-    if spend_key.len() != 32 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "confidential spend key must be 32 bytes",
-        ));
-    }
-    let tree_commitments = parse_confidential_tree_commitments(tree_commitments_hex)?;
-    let inputs = parse_confidential_unshield_inputs_v2(inputs)?;
-    let outputs = parse_confidential_unshield_outputs_v3(outputs)?;
-    let public_amount = parse_confidential_amount_u128("public_amount", &public_amount)?;
-    let root_hint = parse_fixed_32_hex("root_hint_hex", &root_hint_hex)?;
-    let vk_box = iroha_data_model::proof::VerifyingKeyBox::new(
-        vk_backend.trim().to_owned(),
-        vk_bytes.to_vec(),
-    );
-    let proof = confidential_v2::build_confidential_unshield_proof_v3(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        spend_key,
-        &tree_commitments,
-        &inputs,
-        &outputs,
-        public_amount,
-        root_hint,
-        vk_circuit_id.trim(),
-        &vk_box,
-    )
-    .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
-    Ok(JsConfidentialUnshieldProofEnvelopeV3 {
-        nullifiers: proof
-            .nullifiers
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        output_commitments: proof
-            .output_commitments
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        root: Buffer::from(proof.root.to_vec()),
-        proof: Buffer::from(proof.proof.bytes),
-    })
-}
-
 /// Produce the canonical SM2 fixture output for the given distinguishing ID, seed, and message.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -2041,15 +1978,21 @@ pub fn sm2_fixture_from_seed(
     let payload =
         encode_sm2_public_key_payload(distid.as_str(), &public_bytes).map_err(norito_to_napi)?;
     let public_key = PublicKey::from_bytes(Algorithm::Sm2, &payload).map_err(norito_to_napi)?;
-    let multihash = public_key.to_string();
-    let prefixed = public_key.to_prefixed_string();
+    let multihash = public_key
+        .try_to_multihash_string()
+        .map_err(norito_to_napi)?;
+    let prefixed = public_key
+        .try_to_prefixed_string()
+        .map_err(norito_to_napi)?;
     let za = public.compute_z(distid.as_str()).map_err(norito_to_napi)?;
     let za_hex = hex::encode_upper(za);
-    let signature = private.sign(&message_bytes);
-    let signature_hex = hex::encode_upper(signature.as_bytes());
+    let signature = private
+        .try_sign(&message_bytes)
+        .map_err(|err| norito_to_napi(format!("failed to sign SM2 fixture message: {err}")))?;
+    let signature_bytes = signature.as_bytes();
+    let signature_hex = hex::encode_upper(signature_bytes);
     let r_hex = hex::encode_upper(signature.r);
     let s_hex = hex::encode_upper(signature.s);
-
     Ok(JsSm2Fixture {
         distid,
         seed_hex: hex::encode_upper(seed_bytes),
@@ -2064,11 +2007,9 @@ pub fn sm2_fixture_from_seed(
         s: s_hex,
     })
 }
-
 fn sm2_distid_arg(distid: Option<String>) -> String {
     distid.unwrap_or_else(Sm2PublicKey::default_distid)
 }
-
 fn parse_sm2_private_key(distid: Option<String>, bytes: &[u8]) -> napi::Result<Sm2PrivateKey> {
     if bytes.len() != SM2_PRIVATE_KEY_LENGTH {
         return Err(napi::Error::new(
@@ -2083,7 +2024,15 @@ fn parse_sm2_private_key(distid: Option<String>, bytes: &[u8]) -> napi::Result<S
     Sm2PrivateKey::from_bytes(distid, bytes)
         .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err.to_string()))
 }
-
+fn try_sign_sm2_message(
+    private: &Sm2PrivateKey,
+    message: &[u8],
+) -> napi::Result<[u8; SM2_SIGNATURE_LENGTH]> {
+    private
+        .try_sign(message)
+        .map(|signature| signature.as_bytes())
+        .map_err(|err| norito_to_napi(format!("failed to sign SM2 message: {err}")))
+}
 fn parse_sm2_public_key(distid: Option<String>, bytes: &[u8]) -> napi::Result<Sm2PublicKey> {
     if bytes.len() != SM2_PUBLIC_KEY_LENGTH {
         return Err(napi::Error::new(
@@ -2098,7 +2047,6 @@ fn parse_sm2_public_key(distid: Option<String>, bytes: &[u8]) -> napi::Result<Sm
     Sm2PublicKey::from_sec1_bytes(distid, bytes)
         .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err.to_string()))
 }
-
 fn parse_sm2_signature(bytes: &[u8]) -> napi::Result<Sm2Signature> {
     if bytes.len() != SM2_SIGNATURE_LENGTH {
         return Err(napi::Error::new(
@@ -2114,18 +2062,48 @@ fn parse_sm2_signature(bytes: &[u8]) -> napi::Result<Sm2Signature> {
     Sm2Signature::from_bytes(&array)
         .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err.to_string()))
 }
-
-fn account_address_err(err: AccountAddressError) -> napi::Error {
-    napi::Error::new(
-        napi::Status::InvalidArg,
-        format!("{}: {err}", err.code_str()),
-    )
+fn account_address_err(err: &AccountAddressError) -> napi::Error {
+    codec_to_napi(iroha_js_codec::account_address_err(err))
 }
-
+fn codec_to_napi(error: iroha_js_codec::CodecError) -> napi::Error {
+    let status = match error.kind() {
+        iroha_js_codec::CodecErrorKind::InvalidArgument => napi::Status::InvalidArg,
+        iroha_js_codec::CodecErrorKind::Failure => napi::Status::GenericFailure,
+    };
+    napi::Error::new(status, error.to_string())
+}
 fn norito_to_napi<E: fmt::Display>(error: E) -> napi::Error {
     napi::Error::new(napi::Status::GenericFailure, error.to_string())
 }
-
+fn parse_confidential_memo_suite_v1(value: &str) -> napi::Result<ConfidentialMemoSuiteV1> {
+    match value {
+        "ml-kem-768-xchacha20-poly1305-v1" => {
+            Ok(ConfidentialMemoSuiteV1::MlKem768XChaCha20Poly1305)
+        }
+        "ml-kem-1024-xchacha20-poly1305-v1" => {
+            Ok(ConfidentialMemoSuiteV1::MlKem1024XChaCha20Poly1305)
+        }
+        _ => Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "suite must be exactly ml-kem-768-xchacha20-poly1305-v1 or ml-kem-1024-xchacha20-poly1305-v1",
+        )),
+    }
+}
+const fn confidential_memo_suite_label_v1(suite: ConfidentialMemoSuiteV1) -> &'static str {
+    match suite {
+        ConfidentialMemoSuiteV1::MlKem768XChaCha20Poly1305 => "ml-kem-768-xchacha20-poly1305-v1",
+        ConfidentialMemoSuiteV1::MlKem1024XChaCha20Poly1305 => "ml-kem-1024-xchacha20-poly1305-v1",
+    }
+}
+fn sign_js_transaction(
+    builder: TransactionBuilder,
+    private_key: &PrivateKey,
+    context: &str,
+) -> napi::Result<SignedTransaction> {
+    builder
+        .try_sign(private_key)
+        .map_err(|err| norito_to_napi(format!("failed to sign {context} transaction: {err}")))
+}
 fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCachePolicy> {
     let mut positive = SORAFS_ALIAS_POSITIVE_TTL_SECS;
     let mut refresh = SORAFS_ALIAS_REFRESH_WINDOW_SECS;
@@ -2135,7 +2113,6 @@ fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCac
     let mut rotation = SORAFS_ALIAS_ROTATION_MAX_AGE_SECS;
     let mut successor = SORAFS_ALIAS_SUCCESSOR_GRACE_SECS;
     let mut governance = SORAFS_ALIAS_GOVERNANCE_GRACE_SECS;
-
     if let Some(policy) = policy {
         if let Some(value) = policy.positive_ttl_secs {
             positive = ensure_positive(value, "positiveTtlSecs")?;
@@ -2162,7 +2139,6 @@ fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCac
             governance = ensure_non_negative(value, "governanceGraceSecs")?;
         }
     }
-
     if refresh > positive {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -2175,7 +2151,6 @@ fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCac
             "hardExpirySecs must be greater than or equal to positiveTtlSecs",
         ));
     }
-
     Ok(AliasCachePolicy::new(
         Duration::from_secs(positive),
         Duration::from_secs(refresh),
@@ -2187,7 +2162,6 @@ fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCac
         Duration::from_secs(governance),
     ))
 }
-
 fn ensure_positive(value: i64, name: &str) -> napi::Result<u64> {
     if value <= 0 {
         return Err(napi::Error::new(
@@ -2195,29 +2169,11 @@ fn ensure_positive(value: i64, name: &str) -> napi::Result<u64> {
             format!("{name} must be greater than zero"),
         ));
     }
-    u64::try_from(value).map_err(|_| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{name} must fit within the JavaScript number range"),
-        )
-    })
+    js_number_to_u64(value, name)
 }
-
 fn ensure_non_negative(value: i64, name: &str) -> napi::Result<u64> {
-    if value < 0 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{name} must be zero or positive"),
-        ));
-    }
-    u64::try_from(value).map_err(|_| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{name} must fit within the JavaScript number range"),
-        )
-    })
+    js_number_to_u64(value, name)
 }
-
 fn parse_hex_bytes(input: &str, context: &str) -> napi::Result<Vec<u8>> {
     let trimmed = input.trim_start_matches("0x");
     if !trimmed.len().is_multiple_of(2) {
@@ -2233,7 +2189,6 @@ fn parse_hex_bytes(input: &str, context: &str) -> napi::Result<Vec<u8>> {
         )
     })
 }
-
 /// Return the default alias cache policy used by `SoraFS` gateways.
 #[napi]
 pub fn sorafs_alias_policy_defaults() -> JsAliasPolicy {
@@ -2265,7 +2220,6 @@ pub fn sorafs_alias_policy_defaults() -> JsAliasPolicy {
         ),
     }
 }
-
 /// Evaluate an alias proof bundle against the provided or default policy.
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String`/struct inputs
 #[napi]
@@ -2276,12 +2230,7 @@ pub fn sorafs_evaluate_alias_proof(
 ) -> napi::Result<JsAliasEvaluation> {
     let policy = alias_policy_from_js(policy.as_ref())?;
     let now = match now_secs {
-        Some(value) => u64::try_from(value).map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                "now_secs must be non-negative and fit within JavaScript number range",
-            )
-        })?,
+        Some(value) => js_number_to_u64(value, "now_secs")?,
         None => unix_now_secs(),
     };
     let trimmed = proof_b64.trim();
@@ -2297,8 +2246,25 @@ pub fn sorafs_evaluate_alias_proof(
             format!("failed to decode base64 proof: {err}"),
         )
     })?;
-    let bundle = decode_alias_proof(&proof_bytes).map_err(norito_to_napi)?;
+    let bundle = decode_alias_proof_untrusted_signers(&proof_bytes).map_err(norito_to_napi)?;
     let evaluation = policy.evaluate(&bundle, now);
+    alias_evaluation_to_js(evaluation)
+}
+fn u64_to_js_number(value: u64, field: &str) -> napi::Result<i64> {
+    if value > JS_MAX_SAFE_INTEGER_U64 {
+        return Err(napi::Error::new(
+            napi::Status::GenericFailure,
+            format!("{field} exceeds JavaScript safe integer range"),
+        ));
+    }
+    i64::try_from(value).map_err(|_| {
+        napi::Error::new(
+            napi::Status::GenericFailure,
+            format!("{field} exceeds JavaScript safe integer range"),
+        )
+    })
+}
+fn alias_evaluation_to_js(evaluation: AliasProofEvaluation) -> napi::Result<JsAliasEvaluation> {
     let state = match evaluation.state {
         AliasProofState::Fresh => "fresh",
         AliasProofState::RefreshWindow => "refresh_window",
@@ -2307,21 +2273,24 @@ pub fn sorafs_evaluate_alias_proof(
     }
     .to_owned();
     let status_label = evaluation.status_label().to_owned();
+    let age_seconds = u64_to_js_number(evaluation.age.as_secs(), "age_seconds")?;
+    let generated_at_unix = u64_to_js_number(evaluation.generated_at_unix, "generated_at_unix")?;
+    let expires_at_unix = u64_to_js_number(evaluation.expires_at_unix, "expires_at_unix")?;
+    let expires_in_seconds = evaluation
+        .expires_in
+        .map(|duration| u64_to_js_number(duration.as_secs(), "expires_in_seconds"))
+        .transpose()?;
     Ok(JsAliasEvaluation {
         state,
         status_label,
         rotation_due: evaluation.rotation_due,
-        age_seconds: i64::try_from(evaluation.age.as_secs()).expect("age fits in i64"),
-        generated_at_unix: i64::try_from(evaluation.generated_at_unix)
-            .expect("generated_at fits in i64"),
-        expires_at_unix: i64::try_from(evaluation.expires_at_unix).expect("expires_at fits in i64"),
-        expires_in_seconds: evaluation
-            .expires_in
-            .map(|dur| i64::try_from(dur.as_secs()).expect("expires_in fits in i64")),
+        age_seconds,
+        generated_at_unix,
+        expires_at_unix,
+        expires_in_seconds,
         servable: evaluation.state.is_servable(),
     })
 }
-
 fn resolve_manifest_cid(opts: &JsAliasProofFixtureOptions) -> napi::Result<Vec<u8>> {
     if let Some(hex) = opts.manifest_cid_hex.as_ref() {
         let cid = parse_hex_bytes(hex, "manifestCidHex")?;
@@ -2333,31 +2302,50 @@ fn resolve_manifest_cid(opts: &JsAliasProofFixtureOptions) -> napi::Result<Vec<u
         }
         Ok(cid)
     } else {
-        Ok(vec![0xAA, 0xBB])
+        Ok(sorafs_manifest::canonical_manifest_root_cid([0xAA; 32]))
     }
 }
-
+fn js_number_to_u64(value: i64, field: &str) -> napi::Result<u64> {
+    let value = u64::try_from(value).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{field} must be non-negative and within JavaScript safe integer range"),
+        )
+    })?;
+    if value > JS_MAX_SAFE_INTEGER_U64 {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{field} must be non-negative and within JavaScript safe integer range"),
+        ));
+    }
+    Ok(value)
+}
 fn resolve_fixture_timestamps(
     opts: &JsAliasProofFixtureOptions,
     now: u64,
 ) -> napi::Result<(u64, u64)> {
     let generated = match opts.generated_at_unix {
-        Some(value) => u64::try_from(value).map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                "generatedAtUnix must be non-negative and fit in JavaScript number range",
-            )
-        })?,
+        Some(value) => js_number_to_u64(value, "generatedAtUnix")?,
         None => now.saturating_sub(60),
     };
-    let expires = match opts.expires_at_unix {
-        Some(value) => u64::try_from(value).map_err(|_| {
-            napi::Error::new(
+    let expires = if let Some(value) = opts.expires_at_unix {
+        js_number_to_u64(value, "expiresAtUnix")?
+    } else {
+        let expires = generated
+            .checked_add(SORAFS_ALIAS_POSITIVE_TTL_SECS)
+            .ok_or_else(|| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "default expiresAtUnix exceeds JavaScript safe integer range",
+                )
+            })?;
+        if expires > JS_MAX_SAFE_INTEGER_U64 {
+            return Err(napi::Error::new(
                 napi::Status::InvalidArg,
-                "expiresAtUnix must be non-negative and fit in JavaScript number range",
-            )
-        })?,
-        None => generated + SORAFS_ALIAS_POSITIVE_TTL_SECS,
+                "default expiresAtUnix exceeds JavaScript safe integer range",
+            ));
+        }
+        expires
     };
     if expires <= generated {
         return Err(napi::Error::new(
@@ -2367,33 +2355,19 @@ fn resolve_fixture_timestamps(
     }
     Ok((generated, expires))
 }
-
 fn resolve_fixture_epochs(opts: &JsAliasProofFixtureOptions) -> napi::Result<(u64, u64)> {
     let bound_at = opts
         .bound_at_epoch
-        .map(u64::try_from)
-        .transpose()
-        .map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                "boundAtEpoch must be non-negative and fit in JavaScript number range",
-            )
-        })?
+        .map(|value| js_number_to_u64(value, "boundAtEpoch"))
+        .transpose()?
         .unwrap_or(1);
     let expiry_epoch = opts
         .expiry_epoch
-        .map(u64::try_from)
-        .transpose()
-        .map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                "expiryEpoch must be non-negative and fit in JavaScript number range",
-            )
-        })?
+        .map(|value| js_number_to_u64(value, "expiryEpoch"))
+        .transpose()?
         .unwrap_or(bound_at + 100);
     Ok((bound_at, expiry_epoch))
 }
-
 fn sign_bundle_with_council(bundle: &mut AliasProofBundleV1) -> napi::Result<()> {
     let root = alias_merkle_root(&bundle.binding, &bundle.merkle_path).map_err(norito_to_napi)?;
     bundle.registry_root = root;
@@ -2402,11 +2376,12 @@ fn sign_bundle_with_council(bundle: &mut AliasProofBundleV1) -> napi::Result<()>
         PrivateKey::from_bytes(Algorithm::Ed25519, &[0x55; 32]).expect("seeded key"),
     )
     .expect("derive keypair");
-    let signature = Signature::new(keypair.private_key(), digest.as_ref());
-    let (_, signer_bytes) = keypair.public_key().to_bytes();
+    let signature =
+        Signature::try_new(keypair.private_key(), digest.as_ref()).map_err(norito_to_napi)?;
+    let signer_bytes = checked_public_key_payload(keypair.public_key())?;
     let signer: [u8; 32] = signer_bytes
         .try_into()
-        .expect("ed25519 public key must be 32 bytes");
+        .map_err(|_| generic_failure("ed25519 public key must be 32 bytes"))?;
     bundle
         .council_signatures
         .push(sorafs_manifest::CouncilSignature {
@@ -2415,7 +2390,6 @@ fn sign_bundle_with_council(bundle: &mut AliasProofBundleV1) -> napi::Result<()>
         });
     bundle.validate().map_err(norito_to_napi)
 }
-
 /// Produce a deterministic alias proof example for documentation and testing.
 #[napi]
 pub fn sorafs_alias_proof_fixture(
@@ -2427,14 +2401,12 @@ pub fn sorafs_alias_proof_fixture(
     let now = unix_now_secs();
     let (generated, expires) = resolve_fixture_timestamps(&opts, now)?;
     let (bound_at, expiry_epoch) = resolve_fixture_epochs(&opts)?;
-
     let binding = AliasBindingV1 {
         alias: alias.clone(),
         manifest_cid,
         bound_at,
         expiry_epoch,
     };
-
     let mut bundle = AliasProofBundleV1 {
         binding,
         registry_root: [0u8; 32],
@@ -2444,26 +2416,21 @@ pub fn sorafs_alias_proof_fixture(
         merkle_path: Vec::new(),
         council_signatures: Vec::new(),
     };
-
     sign_bundle_with_council(&mut bundle)?;
-
     let proof_bytes = norito::to_bytes(&bundle).map_err(norito_to_napi)?;
     let proof_b64 = STANDARD.encode(proof_bytes);
     let registry_root_hex = hex::encode(bundle.registry_root);
-    let generated_i64 = i64::try_from(generated).expect("generated fits in i64");
-    let expires_i64 = i64::try_from(expires).expect("expires fits in i64");
-
+    let generated_i64 = u64_to_js_number(generated, "generated_at_unix")?;
+    let expires_i64 = u64_to_js_number(expires, "expires_at_unix")?;
     Ok(JsAliasProofFixture {
         proof_b64,
         alias,
         generated_at_unix: generated_i64,
         expires_at_unix: expires_i64,
         registry_root_hex,
-        registry_height: i64::try_from(bundle.registry_height)
-            .expect("registry height fits in i64"),
+        registry_height: u64_to_js_number(bundle.registry_height, "registry_height")?,
     })
 }
-
 #[napi(object)]
 /// Provider descriptor used by `sorafsMultiFetchLocal`.
 pub struct JsLocalProviderSpec {
@@ -2478,7 +2445,6 @@ pub struct JsLocalProviderSpec {
     /// Optional provider metadata (range capability, quotas, etc.).
     pub metadata: Option<JsProviderMetadata>,
 }
-
 #[napi(object)]
 #[derive(Clone, Copy)]
 /// Server-advertised chunk range limits for `SoraFS` providers.
@@ -2494,7 +2460,6 @@ pub struct JsRangeCapability {
     /// Whether the provider can attach Merkle proofs alongside chunks.
     pub supports_merkle_proof: Option<bool>,
 }
-
 #[napi(object)]
 #[derive(Clone, Copy)]
 /// Concurrency and throughput quotas enforced during orchestrated fetches.
@@ -2506,7 +2471,6 @@ pub struct JsStreamBudget {
     /// Optional burst allowance expressed in bytes.
     pub burst_bytes: Option<JsU64>,
 }
-
 #[napi(object)]
 /// Transport hint describing how to reach a provider.
 pub struct JsTransportHint {
@@ -2517,21 +2481,17 @@ pub struct JsTransportHint {
     /// Relative priority applied when choosing between multiple hints.
     pub priority: u8,
 }
-
 /// Lossless wrapper that accepts JavaScript `number` (within safe range) or `bigint` and stores it as `u64`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JsU64(pub u64);
-
 impl TypeName for JsU64 {
     fn type_name() -> &'static str {
         "number | bigint"
     }
-
     fn value_type() -> ValueType {
         ValueType::Unknown
     }
 }
-
 impl ValidateNapiValue for JsU64 {
     #[allow(unsafe_code)]
     unsafe fn validate(
@@ -2547,7 +2507,6 @@ impl ValidateNapiValue for JsU64 {
         }
     }
 }
-
 impl FromNapiValue for JsU64 {
     #[allow(unsafe_code)]
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
@@ -2576,7 +2535,7 @@ impl FromNapiValue for JsU64 {
                         "expected integer-valued number",
                     ));
                 }
-                if raw > JS_MAX_SAFE_INTEGER {
+                if raw > JS_MAX_SAFE_INTEGER_F64 {
                     return Err(napi::Error::new(
                         napi::Status::InvalidArg,
                         "number exceeds JavaScript safe integer range; use bigint",
@@ -2614,7 +2573,6 @@ impl FromNapiValue for JsU64 {
         }
     }
 }
-
 impl ToNapiValue for JsU64 {
     #[allow(unsafe_code)]
     unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> napi::Result<sys::napi_value> {
@@ -2626,19 +2584,16 @@ impl ToNapiValue for JsU64 {
         Ok(raw)
     }
 }
-
 impl From<JsU64> for u64 {
     fn from(value: JsU64) -> Self {
         value.0
     }
 }
-
 impl From<u64> for JsU64 {
     fn from(value: u64) -> Self {
         Self(value)
     }
 }
-
 #[napi(object)]
 /// Detailed provider metadata consumed by the orchestrator.
 pub struct JsProviderMetadata {
@@ -2675,7 +2630,6 @@ pub struct JsProviderMetadata {
     /// Transport hints advertising available protocols.
     pub transport_hints: Option<Vec<JsTransportHint>>,
 }
-
 #[napi(object)]
 /// Snapshot of provider telemetry inputs for scoreboard weighting.
 pub struct JsTelemetryEntry {
@@ -2691,12 +2645,13 @@ pub struct JsTelemetryEntry {
     pub token_health: Option<f64>,
     /// Stake weight observed for the provider.
     pub staking_weight: Option<f64>,
+    /// Reputation score in basis points, where `10_000` is full reputation.
+    pub reputation_score_bps: Option<u16>,
     /// Whether the provider is currently penalised.
     pub penalty: Option<bool>,
     /// Last update timestamp expressed in Unix seconds.
     pub last_updated_unix: Option<JsU64>,
 }
-
 #[napi(object)]
 /// Scoreboard boost configuration for a specific provider.
 pub struct JsProviderBoost {
@@ -2705,7 +2660,6 @@ pub struct JsProviderBoost {
     /// Signed adjustment applied to the provider score.
     pub delta: i32,
 }
-
 #[napi(object)]
 /// Scoreboard entry summarising eligibility and weighted score.
 pub struct JsScoreboardEntry {
@@ -2720,7 +2674,6 @@ pub struct JsScoreboardEntry {
     /// Eligibility status string (or reason when ineligible).
     pub eligibility: String,
 }
-
 #[napi(object)]
 #[derive(Default)]
 /// Optional tuning knobs for the local multi-fetch helper.
@@ -2752,7 +2705,6 @@ pub struct JsMultiFetchOptions {
     /// Include the computed scoreboard entries in the return payload.
     pub return_scoreboard: Option<bool>,
 }
-
 #[napi(object)]
 /// Aggregate provider statistics produced by a multi-fetch run.
 pub struct JsMultiFetchProviderReport {
@@ -2765,7 +2717,6 @@ pub struct JsMultiFetchProviderReport {
     /// Whether the provider was disabled due to failures.
     pub disabled: bool,
 }
-
 #[napi(object)]
 /// Per-chunk execution details returned from multi-fetch.
 pub struct JsMultiFetchChunkReceipt {
@@ -2780,7 +2731,6 @@ pub struct JsMultiFetchChunkReceipt {
     /// Size of the chunk payload in bytes.
     pub bytes: u32,
 }
-
 #[napi(object)]
 /// Result payload produced by `sorafsMultiFetchLocal`.
 pub struct JsMultiFetchResult {
@@ -2795,7 +2745,6 @@ pub struct JsMultiFetchResult {
     /// Optional scoreboard entries used for the fetch session.
     pub scoreboard: Option<Vec<JsScoreboardEntry>>,
 }
-
 /// Options controlling DA proof generation behaviour.
 #[napi(object)]
 #[derive(Default)]
@@ -2807,8 +2756,6 @@ pub struct JsDaProofOptions {
     /// Explicit `PoR` leaf indexes to verify.
     pub leaf_indexes: Option<Vec<u32>>,
 }
-
-/// Single proof-of-retrievability record returned to JavaScript callers.
 /// Single proof-of-retrievability record returned to JavaScript callers.
 #[derive(Clone)]
 #[napi(object)]
@@ -2849,12 +2796,13 @@ pub struct JsDaProofRecord {
     pub segment_leaves_hex: Vec<String>,
     #[doc = "Hex digests for each segment-level branch."]
     pub chunk_segments_hex: Vec<String>,
-    #[doc = "Hex digests for each chunk-level branch."]
-    pub chunk_roots_hex: Vec<String>,
+    #[doc = "Total number of chunks committed by the `PoR` root."]
+    pub chunk_count: JsU64,
+    #[doc = "Hex digests in the chunk-level Merkle authentication path."]
+    pub chunk_merkle_path_hex: Vec<String>,
     #[doc = "Whether the proof verified against the supplied root."]
     pub verified: bool,
 }
-
 /// Summary describing manifest/payload `PoR` verification results.
 #[napi(object)]
 pub struct JsDaProofSummary {
@@ -2879,14 +2827,12 @@ pub struct JsDaProofSummary {
     #[doc = "Individual proof records corresponding to the manifest/payload set."]
     pub proofs: Vec<JsDaProofRecord>,
 }
-
 #[derive(Clone)]
 struct DaProofOptionsNormalized {
     sample_count: usize,
     sample_seed: u64,
     explicit_indexes: Vec<usize>,
 }
-
 impl DaProofOptionsNormalized {
     fn from_js(options: Option<JsDaProofOptions>) -> napi::Result<Self> {
         let sample_count = options
@@ -2914,13 +2860,11 @@ impl DaProofOptionsNormalized {
         })
     }
 }
-
 #[derive(Clone, Copy)]
 enum ProofOrigin {
     Sampled,
     Explicit,
 }
-
 impl ProofOrigin {
     fn label(self) -> &'static str {
         match self {
@@ -2929,19 +2873,16 @@ impl ProofOrigin {
         }
     }
 }
-
 struct ProofReport {
     origin: ProofOrigin,
     leaf_index: usize,
     proof: PorProof,
     verified: bool,
 }
-
 fn build_car_plan_from_manifest(manifest: &DaManifestV1) -> napi::Result<CarBuildPlan> {
-    sorafs_car::build_plan_from_da_manifest(manifest)
+    iroha_storage_client::da::build_car_plan_from_manifest(manifest)
         .map_err(|err| invalid_arg(format!("failed to build CAR plan: {err}")))
 }
-
 fn validate_manifest_consistency(manifest: &DaManifestV1, store: &ChunkStore) -> napi::Result<()> {
     let blob_hash_bytes = manifest.blob_hash.as_ref();
     if store.payload_digest().as_bytes() != blob_hash_bytes {
@@ -2961,12 +2902,10 @@ fn validate_manifest_consistency(manifest: &DaManifestV1, store: &ChunkStore) ->
     }
     Ok(())
 }
-
 #[allow(clippy::needless_pass_by_value)]
 fn chunk_store_err(err: ChunkStoreError) -> napi::Error {
     napi::Error::from_reason(format!("chunk store error: {err}"))
 }
-
 fn collect_sampled_proofs(
     store: &ChunkStore,
     payload: &[u8],
@@ -2990,7 +2929,6 @@ fn collect_sampled_proofs(
         })
         .collect())
 }
-
 fn collect_explicit_proofs(
     store: &ChunkStore,
     payload: &[u8],
@@ -3025,11 +2963,9 @@ fn collect_explicit_proofs(
     }
     Ok(proofs)
 }
-
 fn hex_list(values: &[[u8; 32]]) -> Vec<String> {
     values.iter().map(hex::encode).collect()
 }
-
 fn proof_to_js_record(report: &ProofReport) -> JsDaProofRecord {
     JsDaProofRecord {
         origin: report.origin.label().to_string(),
@@ -3050,11 +2986,11 @@ fn proof_to_js_record(report: &ProofReport) -> JsDaProofRecord {
         leaf_bytes_b64: STANDARD.encode(&report.proof.leaf_bytes),
         segment_leaves_hex: hex_list(&report.proof.segment_leaves),
         chunk_segments_hex: hex_list(&report.proof.chunk_segments),
-        chunk_roots_hex: hex_list(&report.proof.chunk_roots),
+        chunk_count: JsU64(report.proof.chunk_count),
+        chunk_merkle_path_hex: hex_list(&report.proof.chunk_merkle_path),
         verified: report.verified,
     }
 }
-
 #[napi(object)]
 /// Norito bridge configuration for the local QUIC proxy.
 pub struct JsProxyNoritoBridgeConfig {
@@ -3063,7 +2999,6 @@ pub struct JsProxyNoritoBridgeConfig {
     /// Optional file extension applied to spool artefacts.
     pub extension: Option<String>,
 }
-
 #[napi(object)]
 /// CAR bridge configuration for the local QUIC proxy.
 pub struct JsProxyCarBridgeConfig {
@@ -3074,7 +3009,6 @@ pub struct JsProxyCarBridgeConfig {
     /// Whether `.zst` archives are permitted.
     pub allow_zst: Option<bool>,
 }
-
 #[napi(object)]
 /// Kaigi bridge configuration for the local QUIC proxy.
 pub struct JsProxyKaigiBridgeConfig {
@@ -3085,7 +3019,6 @@ pub struct JsProxyKaigiBridgeConfig {
     /// Optional room policy label (`public` or `authenticated`).
     pub room_policy: Option<String>,
 }
-
 #[napi(object)]
 /// Optional local QUIC proxy configuration surfaced to gateway fetches.
 pub struct JsLocalProxyConfig {
@@ -3112,153 +3045,6 @@ pub struct JsLocalProxyConfig {
     /// Optional Kaigi bridge configuration.
     pub kaigi_bridge: Option<JsProxyKaigiBridgeConfig>,
 }
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// `QoS` envelope for Taikai cache classes.
-pub struct JsTaikaiQosConfig {
-    /// Priority lane throughput (bytes/sec).
-    pub priority_rate_bps: JsU64,
-    /// Standard lane throughput (bytes/sec).
-    pub standard_rate_bps: JsU64,
-    /// Bulk lane throughput (bytes/sec).
-    pub bulk_rate_bps: JsU64,
-    /// Token burst multiplier.
-    pub burst_multiplier: u32,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Taikai cache tier/retention configuration.
-pub struct JsTaikaiCacheConfig {
-    /// Hot-tier storage capacity in bytes.
-    pub hot_capacity_bytes: JsU64,
-    /// Hot-tier retention window in seconds.
-    pub hot_retention_secs: JsU64,
-    /// Warm-tier storage capacity in bytes.
-    pub warm_capacity_bytes: JsU64,
-    /// Warm-tier retention window in seconds.
-    pub warm_retention_secs: JsU64,
-    /// Cold-tier storage capacity in bytes.
-    pub cold_capacity_bytes: JsU64,
-    /// Cold-tier retention window in seconds.
-    pub cold_retention_secs: JsU64,
-    /// `QoS` token-bucket parameters per class.
-    pub qos: JsTaikaiQosConfig,
-    /// Optional reliability tuning for shard circuit breakers.
-    pub reliability: Option<JsTaikaiReliabilityConfig>,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Reliability configuration for the Taikai pull queue.
-pub struct JsTaikaiReliabilityConfig {
-    /// Consecutive failures required to trip a circuit breaker.
-    pub failures_to_trip: Option<u32>,
-    /// Duration (seconds) a circuit stays open before retry.
-    pub open_secs: Option<JsU64>,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Per-tier hit/insert counters for the Taikai cache.
-pub struct JsTaikaiCacheTierCounts {
-    /// Count recorded for the hot tier.
-    pub hot: JsU64,
-    /// Count recorded for the warm tier.
-    pub warm: JsU64,
-    /// Count recorded for the cold tier.
-    pub cold: JsU64,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Eviction counters partitioned by reason.
-pub struct JsTaikaiCacheEvictionCounts {
-    /// Number of entries evicted due to expiry.
-    pub expired: JsU64,
-    /// Number of entries evicted due to capacity pressure.
-    pub capacity: JsU64,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Eviction counters per tier.
-pub struct JsTaikaiCacheEvictions {
-    /// Evictions from the hot tier.
-    pub hot: JsTaikaiCacheEvictionCounts,
-    /// Evictions from the warm tier.
-    pub warm: JsTaikaiCacheEvictionCounts,
-    /// Evictions from the cold tier.
-    pub cold: JsTaikaiCacheEvictionCounts,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Promotion counters captured by the Taikai cache.
-pub struct JsTaikaiCachePromotions {
-    /// Promotions from warm to hot.
-    pub warm_to_hot: JsU64,
-    /// Promotions from cold to warm.
-    pub cold_to_warm: JsU64,
-    /// Promotions from cold directly to hot.
-    pub cold_to_hot: JsU64,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// `QoS` counters for Taikai cache and queue telemetry.
-pub struct JsTaikaiQosCounts {
-    /// Count recorded for the priority class.
-    pub priority: JsU64,
-    /// Count recorded for the standard class.
-    pub standard: JsU64,
-    /// Count recorded for the bulk class.
-    pub bulk: JsU64,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Snapshot of Taikai cache activity recorded after a fetch.
-pub struct JsTaikaiCacheStats {
-    /// Cache hits per tier.
-    pub hits: JsTaikaiCacheTierCounts,
-    /// Total cache misses.
-    pub misses: JsU64,
-    /// Cache inserts per tier.
-    pub inserts: JsTaikaiCacheTierCounts,
-    /// Evictions observed during the fetch.
-    pub evictions: JsTaikaiCacheEvictions,
-    /// Promotions observed during the fetch.
-    pub promotions: JsTaikaiCachePromotions,
-    /// `QoS` denials recorded during the fetch.
-    pub qos_denials: JsTaikaiQosCounts,
-}
-
-#[napi(object)]
-#[derive(Clone, Copy, Debug)]
-/// Snapshot of the Taikai pull queue state.
-pub struct JsTaikaiQueueStats {
-    /// Queued segment count.
-    pub pending_segments: JsU64,
-    /// Queued bytes across all pending segments.
-    pub pending_bytes: JsU64,
-    /// Pending batches awaiting issuance.
-    pub pending_batches: JsU64,
-    /// Batches currently in flight.
-    pub in_flight_batches: JsU64,
-    /// Number of hedged batches.
-    pub hedged_batches: JsU64,
-    /// `QoS` denials emitted by the shaper.
-    pub shaper_denials: JsTaikaiQosCounts,
-    /// Segments dropped due to backpressure.
-    pub dropped_segments: JsU64,
-    /// Failover events recorded by the queue.
-    pub failovers: JsU64,
-    /// Open circuit count across shards.
-    pub open_circuits: JsU64,
-}
-
 #[napi(object)]
 #[derive(Default)]
 /// Options controlling `sorafsGatewayFetch`.
@@ -3267,10 +3053,8 @@ pub struct JsGatewayFetchOptions {
     pub manifest_envelope_b64: Option<String>,
     /// Expected manifest CID expressed as hexadecimal.
     pub manifest_cid_hex: Option<String>,
-    /// Expected cache/denylist version advertised by gateways.
+    /// Expected cache version advertised by successful gateway responses.
     pub cache_version: Option<String>,
-    /// Base64-encoded moderation proof key for validating denylist tokens.
-    pub moderation_token_key: Option<String>,
     /// Optional client identifier forwarded via headers.
     pub client_id: Option<String>,
     /// Telemetry region label attached to orchestrator metrics.
@@ -3289,8 +3073,6 @@ pub struct JsGatewayFetchOptions {
     pub write_mode: Option<String>,
     /// Optional local proxy configuration for browser integrations.
     pub local_proxy: Option<JsLocalProxyConfig>,
-    /// Optional Taikai cache configuration (SNNet-14 pilots).
-    pub taikai_cache: Option<JsTaikaiCacheConfig>,
     /// File path used to persist the computed scoreboard (mirrors `--scoreboard-out`).
     pub scoreboard_out_path: Option<String>,
     /// Override for the Unix timestamp used when evaluating adverts (`--scoreboard-now`).
@@ -3302,7 +3084,6 @@ pub struct JsGatewayFetchOptions {
     /// Whether the caller allowed a temporary downgrade to a single provider.
     pub allow_single_source_fallback: Option<bool>,
 }
-
 #[napi(object)]
 /// Gateway provider descriptor supplied to orchestrator fetches.
 pub struct JsGatewayProviderSpec {
@@ -3310,6 +3091,8 @@ pub struct JsGatewayProviderSpec {
     pub name: String,
     /// Provider identifier rendered as 32-byte hexadecimal.
     pub provider_id_hex: String,
+    /// Ed25519 key that verifies the provider's stream token, as 32-byte hex.
+    pub gateway_public_key_hex: String,
     /// Base URL for the Torii gateway.
     pub base_url: String,
     /// Stream token presented when fetching chunks.
@@ -3317,7 +3100,6 @@ pub struct JsGatewayProviderSpec {
     /// Optional privacy events endpoint.
     pub privacy_events_url: Option<String>,
 }
-
 #[napi(object)]
 /// CAR archive statistics returned after verification.
 pub struct JsCarArchiveStats {
@@ -3336,7 +3118,6 @@ pub struct JsCarArchiveStats {
     /// Number of `PoR` leaves observed during verification.
     pub por_leaf_count: JsU64,
 }
-
 #[napi(object)]
 /// Council signature exported from a manifest governance proof bundle.
 pub struct JsCouncilSignature {
@@ -3345,14 +3126,12 @@ pub struct JsCouncilSignature {
     /// Raw signature rendered as hexadecimal.
     pub signature_hex: String,
 }
-
 #[napi(object)]
 /// Governance proofs bundled with the manifest.
 pub struct JsManifestGovernance {
     /// Council signatures authorising the manifest.
     pub council_signatures: Vec<JsCouncilSignature>,
 }
-
 #[napi(object)]
 /// CAR verification artefacts emitted after gateway fetches.
 pub struct JsCarVerification {
@@ -3373,7 +3152,6 @@ pub struct JsCarVerification {
     /// CAR archive statistics.
     pub car_archive: JsCarArchiveStats,
 }
-
 #[napi(object)]
 /// Result payload produced by `sorafsGatewayFetch`.
 pub struct JsGatewayFetchResult {
@@ -3427,12 +3205,7 @@ pub struct JsGatewayFetchResult {
     pub car_verification: Option<JsCarVerification>,
     /// Scoreboard metadata captured during the fetch session.
     pub metadata: JsGatewayMetadata,
-    /// Snapshot of Taikai cache activity captured after the fetch.
-    pub taikai_cache_summary: Option<JsTaikaiCacheStats>,
-    /// Snapshot of the Taikai pull queue captured after the fetch.
-    pub taikai_cache_queue: Option<JsTaikaiQueueStats>,
 }
-
 #[napi(object)]
 #[allow(clippy::struct_excessive_bools)]
 /// Scoreboard metadata emitted by the gateway orchestrator.
@@ -3484,70 +3257,6 @@ pub struct JsGatewayMetadata {
     /// Whether implicit provider metadata was allowed when scoring adverts.
     pub allow_implicit_metadata: bool,
 }
-
-impl From<TaikaiCacheStatsSnapshot> for JsTaikaiCacheStats {
-    fn from(stats: TaikaiCacheStatsSnapshot) -> Self {
-        let tier_counts = |counts: TierStats| JsTaikaiCacheTierCounts {
-            hot: JsU64(counts.hot),
-            warm: JsU64(counts.warm),
-            cold: JsU64(counts.cold),
-        };
-        let evictions = |stats: EvictionStats| JsTaikaiCacheEvictions {
-            hot: JsTaikaiCacheEvictionCounts {
-                expired: JsU64(stats.hot.expired),
-                capacity: JsU64(stats.hot.capacity),
-            },
-            warm: JsTaikaiCacheEvictionCounts {
-                expired: JsU64(stats.warm.expired),
-                capacity: JsU64(stats.warm.capacity),
-            },
-            cold: JsTaikaiCacheEvictionCounts {
-                expired: JsU64(stats.cold.expired),
-                capacity: JsU64(stats.cold.capacity),
-            },
-        };
-        let qos = |counts: QosStats| JsTaikaiQosCounts {
-            priority: JsU64(counts.priority),
-            standard: JsU64(counts.standard),
-            bulk: JsU64(counts.bulk),
-        };
-
-        Self {
-            hits: tier_counts(stats.hits),
-            misses: JsU64(stats.misses),
-            inserts: tier_counts(stats.inserts),
-            evictions: evictions(stats.evictions),
-            promotions: JsTaikaiCachePromotions {
-                warm_to_hot: JsU64(stats.promotions.warm_to_hot),
-                cold_to_warm: JsU64(stats.promotions.cold_to_warm),
-                cold_to_hot: JsU64(stats.promotions.cold_to_hot),
-            },
-            qos_denials: qos(stats.qos_denials),
-        }
-    }
-}
-
-impl From<TaikaiPullQueueStats> for JsTaikaiQueueStats {
-    fn from(stats: TaikaiPullQueueStats) -> Self {
-        let qos = JsTaikaiQosCounts {
-            priority: JsU64(stats.shaper_denials.priority),
-            standard: JsU64(stats.shaper_denials.standard),
-            bulk: JsU64(stats.shaper_denials.bulk),
-        };
-        Self {
-            pending_segments: JsU64(stats.pending_segments),
-            pending_bytes: JsU64(stats.pending_bytes),
-            pending_batches: JsU64(stats.pending_batches),
-            in_flight_batches: JsU64(stats.in_flight_batches),
-            hedged_batches: JsU64(stats.hedged_batches),
-            shaper_denials: qos,
-            dropped_segments: JsU64(stats.dropped_segments),
-            failovers: JsU64(stats.failovers),
-            open_circuits: JsU64(stats.open_circuits),
-        }
-    }
-}
-
 fn js_range_capability_to_input(range: JsRangeCapability) -> RangeCapabilityInput {
     RangeCapabilityInput {
         max_chunk_span: range.max_chunk_span,
@@ -3557,7 +3266,6 @@ fn js_range_capability_to_input(range: JsRangeCapability) -> RangeCapabilityInpu
         supports_merkle_proof: range.supports_merkle_proof,
     }
 }
-
 fn js_stream_budget_to_input(budget: JsStreamBudget) -> StreamBudgetInput {
     StreamBudgetInput {
         max_in_flight: budget.max_in_flight,
@@ -3565,7 +3273,6 @@ fn js_stream_budget_to_input(budget: JsStreamBudget) -> StreamBudgetInput {
         burst_bytes: budget.burst_bytes.map(Into::into),
     }
 }
-
 fn js_transport_hints_to_input(hints: &[JsTransportHint]) -> Vec<TransportHintInput> {
     hints
         .iter()
@@ -3576,7 +3283,6 @@ fn js_transport_hints_to_input(hints: &[JsTransportHint]) -> Vec<TransportHintIn
         })
         .collect()
 }
-
 fn js_metadata_to_input(metadata: JsProviderMetadata, alias: &str) -> ProviderMetadataInput {
     let JsProviderMetadata {
         provider_id,
@@ -3596,7 +3302,6 @@ fn js_metadata_to_input(metadata: JsProviderMetadata, alias: &str) -> ProviderMe
         stream_budget,
         transport_hints,
     } = metadata;
-
     ProviderMetadataInput {
         provider_id: Some(provider_id.unwrap_or_else(|| alias.to_string())),
         profile_id,
@@ -3616,7 +3321,6 @@ fn js_metadata_to_input(metadata: JsProviderMetadata, alias: &str) -> ProviderMe
         transport_hints: transport_hints.map(|hints| js_transport_hints_to_input(&hints)),
     }
 }
-
 #[allow(clippy::unnecessary_wraps)]
 fn js_provider_to_local(spec: JsLocalProviderSpec) -> napi::Result<LocalProviderInput> {
     let metadata = match spec.metadata {
@@ -3631,7 +3335,6 @@ fn js_provider_to_local(spec: JsLocalProviderSpec) -> napi::Result<LocalProvider
         metadata,
     })
 }
-
 fn js_telemetry_to_inputs(entries: &[JsTelemetryEntry]) -> Vec<TelemetryEntryInput> {
     entries
         .iter()
@@ -3642,12 +3345,12 @@ fn js_telemetry_to_inputs(entries: &[JsTelemetryEntry]) -> Vec<TelemetryEntryInp
             failure_rate_ewma: entry.failure_rate_ewma,
             token_health: entry.token_health,
             staking_weight: entry.staking_weight,
+            reputation_score_bps: entry.reputation_score_bps,
             penalty: entry.penalty,
             last_updated_unix: entry.last_updated_unix.map(Into::into),
         })
         .collect()
 }
-
 #[allow(clippy::unnecessary_wraps)]
 fn build_local_fetch_options(
     options: Option<JsMultiFetchOptions>,
@@ -3679,7 +3382,6 @@ fn build_local_fetch_options(
     }
     Ok(local)
 }
-
 fn local_fetch_result_to_js(
     result: local_fetch::LocalFetchResult,
 ) -> napi::Result<JsMultiFetchResult> {
@@ -3689,9 +3391,7 @@ fn local_fetch_result_to_js(
             "chunk count exceeds JavaScript number range",
         )
     })?;
-
     let payload = Buffer::from(result.outcome.assemble_payload());
-
     let mut provider_reports = Vec::with_capacity(result.outcome.provider_reports.len());
     for report in &result.outcome.provider_reports {
         provider_reports.push(JsMultiFetchProviderReport {
@@ -3711,7 +3411,6 @@ fn local_fetch_result_to_js(
             disabled: report.disabled,
         });
     }
-
     let mut chunk_receipts = Vec::with_capacity(result.outcome.chunk_receipts.len());
     for receipt in &result.outcome.chunk_receipts {
         chunk_receipts.push(JsMultiFetchChunkReceipt {
@@ -3732,7 +3431,6 @@ fn local_fetch_result_to_js(
             bytes: receipt.bytes,
         });
     }
-
     let scoreboard = result.scoreboard.map(|entries| {
         entries
             .into_iter()
@@ -3745,7 +3443,6 @@ fn local_fetch_result_to_js(
             })
             .collect()
     });
-
     Ok(JsMultiFetchResult {
         chunk_count,
         payload,
@@ -3754,7 +3451,6 @@ fn local_fetch_result_to_js(
         scoreboard,
     })
 }
-
 fn proxy_mode_from_label(label: &str) -> napi::Result<ProxyMode> {
     ProxyMode::parse(label).ok_or_else(|| {
         invalid_arg(format!(
@@ -3762,7 +3458,6 @@ fn proxy_mode_from_label(label: &str) -> napi::Result<ProxyMode> {
         ))
     })
 }
-
 fn build_local_proxy_config(cfg: &JsLocalProxyConfig) -> napi::Result<LocalQuicProxyConfig> {
     let mut proxy = LocalQuicProxyConfig::default();
     if let Some(bind) = cfg.bind_addr.as_ref() {
@@ -3860,80 +3555,6 @@ fn build_local_proxy_config(cfg: &JsLocalProxyConfig) -> napi::Result<LocalQuicP
     }
     Ok(proxy)
 }
-
-fn build_taikai_cache_config(cfg: &JsTaikaiCacheConfig) -> napi::Result<TaikaiCacheConfig> {
-    fn ensure_positive(value: u64, label: &str) -> napi::Result<u64> {
-        if value == 0 {
-            Err(invalid_arg(format!("{label} must be greater than zero")))
-        } else {
-            Ok(value)
-        }
-    }
-    fn duration_from_secs(value: u64, label: &str) -> napi::Result<Duration> {
-        ensure_positive(value, label).map(Duration::from_secs)
-    }
-
-    let qos_cfg = &cfg.qos;
-    if qos_cfg.burst_multiplier == 0 {
-        return Err(invalid_arg(
-            "taikaiCache.qos.burstMultiplier must be greater than zero",
-        ));
-    }
-
-    let reliability_cfg = cfg.reliability.unwrap_or(JsTaikaiReliabilityConfig {
-        failures_to_trip: None,
-        open_secs: None,
-    });
-    let failures_to_trip = reliability_cfg.failures_to_trip.unwrap_or(3).max(1);
-    let open_secs = reliability_cfg.open_secs.map_or(2, Into::into);
-
-    Ok(TaikaiCacheConfig {
-        hot_capacity_bytes: ensure_positive(
-            cfg.hot_capacity_bytes.into(),
-            "taikaiCache.hotCapacityBytes",
-        )?,
-        hot_retention: duration_from_secs(
-            cfg.hot_retention_secs.into(),
-            "taikaiCache.hotRetentionSecs",
-        )?,
-        warm_capacity_bytes: ensure_positive(
-            cfg.warm_capacity_bytes.into(),
-            "taikaiCache.warmCapacityBytes",
-        )?,
-        warm_retention: duration_from_secs(
-            cfg.warm_retention_secs.into(),
-            "taikaiCache.warmRetentionSecs",
-        )?,
-        cold_capacity_bytes: ensure_positive(
-            cfg.cold_capacity_bytes.into(),
-            "taikaiCache.coldCapacityBytes",
-        )?,
-        cold_retention: duration_from_secs(
-            cfg.cold_retention_secs.into(),
-            "taikaiCache.coldRetentionSecs",
-        )?,
-        qos: QosConfig {
-            priority_rate_bps: ensure_positive(
-                qos_cfg.priority_rate_bps.into(),
-                "taikaiCache.qos.priorityRateBps",
-            )?,
-            standard_rate_bps: ensure_positive(
-                qos_cfg.standard_rate_bps.into(),
-                "taikaiCache.qos.standardRateBps",
-            )?,
-            bulk_rate_bps: ensure_positive(
-                qos_cfg.bulk_rate_bps.into(),
-                "taikaiCache.qos.bulkRateBps",
-            )?,
-            burst_multiplier: qos_cfg.burst_multiplier,
-        },
-        reliability: ReliabilityTuning {
-            failures_to_trip,
-            open_secs,
-        },
-    })
-}
-
 fn build_gateway_provider_input(
     spec: &JsGatewayProviderSpec,
 ) -> napi::Result<GatewayProviderInput> {
@@ -3945,6 +3566,16 @@ fn build_gateway_provider_input(
     if provider_id.len() != 64 || !provider_id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid_arg(format!(
             "provider '{name}' has invalid providerIdHex; expected 32-byte hex"
+        )));
+    }
+    let gateway_public_key = spec.gateway_public_key_hex.trim().to_ascii_lowercase();
+    if gateway_public_key.len() != 64
+        || !gateway_public_key
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(invalid_arg(format!(
+            "provider '{name}' has invalid gatewayPublicKeyHex; expected 32-byte hex"
         )));
     }
     let base_url = spec.base_url.trim();
@@ -3968,12 +3599,12 @@ fn build_gateway_provider_input(
     Ok(GatewayProviderInput {
         name,
         provider_id_hex: provider_id,
+        gateway_public_key_hex: gateway_public_key,
         base_url: base_url.to_string(),
         stream_token_b64: stream_token.to_string(),
         privacy_events_url: privacy_url,
     })
 }
-
 fn manifest_envelope_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
     options
         .manifest_envelope_b64
@@ -3982,7 +3613,6 @@ fn manifest_envelope_from_options(options: &JsGatewayFetchOptions) -> Option<Str
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
-
 fn client_id_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
     options
         .client_id
@@ -3991,7 +3621,6 @@ fn client_id_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
-
 fn build_gateway_fetch_config(
     manifest_id_hex: &str,
     chunker_handle: &str,
@@ -4006,12 +3635,6 @@ fn build_gateway_fetch_config(
         .filter(|value| !value.is_empty());
     let expected_cache_version = options
         .cache_version
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let moderation_token_key_b64 = options
-        .moderation_token_key
         .as_ref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
@@ -4032,12 +3655,11 @@ fn build_gateway_fetch_config(
         blinded_cid_b64: None,
         salt_epoch: None,
         expected_cache_version,
-        moderation_token_key_b64,
     })
 }
-
 fn build_gateway_plan(
     specs: &[ChunkFetchSpec],
+    payload_digest: [u8; 32],
     chunker_handle: &str,
 ) -> napi::Result<CarBuildPlan> {
     let descriptor = sorafs_car::chunker_registry::lookup_by_handle(chunker_handle)
@@ -4053,12 +3675,11 @@ fn build_gateway_plan(
             offset: spec.offset,
             length: spec.length,
             digest: spec.digest,
-            taikai_segment_hint: spec.taikai_segment_hint.clone(),
         })
         .collect();
     Ok(CarBuildPlan {
         chunk_profile: descriptor.profile,
-        payload_digest: blake3_hash(&[]),
+        payload_digest: blake3::Hash::from_bytes(payload_digest),
         content_length,
         chunks,
         files: vec![FilePlan {
@@ -4069,7 +3690,6 @@ fn build_gateway_plan(
         }],
     })
 }
-
 fn scoreboard_path_from_options(options: &JsGatewayFetchOptions) -> napi::Result<Option<PathBuf>> {
     let Some(path) = options.scoreboard_out_path.as_ref() else {
         return Ok(None);
@@ -4093,14 +3713,12 @@ fn scoreboard_path_from_options(options: &JsGatewayFetchOptions) -> napi::Result
     }
     Ok(Some(pathbuf))
 }
-
 fn trimmed_string_option(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(ToString::to_string)
 }
-
 #[derive(Clone, Copy)]
 struct ScoreboardMetadataInputs<'a> {
     allow_implicit_metadata: bool,
@@ -4111,11 +3729,9 @@ struct ScoreboardMetadataInputs<'a> {
     gateway_manifest_cid: Option<&'a str>,
     allow_single_source_fallback: bool,
 }
-
 fn option_u64_value(value: Option<u64>) -> Value {
     value.map_or(Value::Null, Value::from)
 }
-
 fn opt_usize_to_u64(value: Option<usize>, field: &str) -> napi::Result<Option<u64>> {
     value
         .map(|val| {
@@ -4124,7 +3740,6 @@ fn opt_usize_to_u64(value: Option<usize>, field: &str) -> napi::Result<Option<u6
         })
         .transpose()
 }
-
 fn transport_policy_labels(
     requested: TransportPolicy,
     override_policy: Option<TransportPolicy>,
@@ -4134,7 +3749,6 @@ fn transport_policy_labels(
         |policy| (policy.label(), true, Some(policy.label())),
     )
 }
-
 fn anonymity_policy_labels(
     requested: AnonymityPolicy,
     override_policy: Option<AnonymityPolicy>,
@@ -4144,7 +3758,6 @@ fn anonymity_policy_labels(
         |policy| (policy.label(), true, Some(policy.label())),
     )
 }
-
 #[allow(clippy::too_many_lines)]
 fn build_scoreboard_metadata_value(
     provider_count: usize,
@@ -4258,15 +3871,13 @@ fn build_scoreboard_metadata_value(
         "anonymity_policy_override_label".into(),
         anonymity_override_label.map_or(Value::Null, Value::from),
     );
-    let write_mode_label = config.write_mode.label().replace('_', "-");
-    metadata.insert("write_mode".into(), Value::from(write_mode_label));
+    metadata.insert("write_mode".into(), Value::from(config.write_mode.label()));
     metadata.insert(
         "write_mode_enforces_pq".into(),
         Value::from(config.write_mode.enforces_pq_only()),
     );
     Ok(Value::Object(metadata))
 }
-
 fn provider_mix_label_from_counts(direct: u64, gateway: u64) -> &'static str {
     match (direct > 0, gateway > 0) {
         (true, true) => "mixed",
@@ -4275,7 +3886,6 @@ fn provider_mix_label_from_counts(direct: u64, gateway: u64) -> &'static str {
         (false, false) => "none",
     }
 }
-
 fn build_gateway_metadata(
     provider_count: usize,
     gateway_provider_count: usize,
@@ -4316,9 +3926,8 @@ fn build_gateway_metadata(
                 config.fetch.provider_failure_threshold
             ))
         })?;
-    let write_mode_label = config.write_mode.label().replace('_', "-");
+    let write_mode_label = config.write_mode.label().to_string();
     let write_mode_enforces_pq = config.write_mode.enforces_pq_only();
-
     Ok(JsGatewayMetadata {
         provider_count: JsU64(provider_count_u64),
         gateway_provider_count: JsU64(gateway_count_u64),
@@ -4345,7 +3954,6 @@ fn build_gateway_metadata(
         allow_implicit_metadata: inputs.allow_implicit_metadata,
     })
 }
-
 fn apply_gateway_options(
     config: &mut OrchestratorConfig,
     options: &JsGatewayFetchOptions,
@@ -4383,14 +3991,8 @@ fn apply_gateway_options(
         config.telemetry_region = Some(trimmed.to_string());
     }
     if let Some(phase) = options.rollout_phase.as_ref() {
-        let trimmed = phase.trim();
-        if trimmed.is_empty() {
-            return Err(invalid_arg("rolloutPhase must not be empty when provided"));
-        }
-        let parsed = RolloutPhase::parse(trimmed).ok_or_else(|| {
-            invalid_arg(
-                "rolloutPhase must be one of 'canary', 'ramp', 'default', or stage_a/stage_b/stage_c aliases",
-            )
+        let parsed = RolloutPhase::parse(phase).ok_or_else(|| {
+            invalid_arg("rolloutPhase must be one of 'canary', 'ramp', or 'default'")
         })?;
         config.rollout_phase = parsed;
         if config.anonymity_policy_override.is_none() {
@@ -4398,26 +4000,14 @@ fn apply_gateway_options(
         }
     }
     if let Some(policy) = options.transport_policy.as_ref() {
-        let trimmed = policy.trim();
-        if trimmed.is_empty() {
-            return Err(invalid_arg(
-                "transportPolicy must not be empty when provided",
-            ));
-        }
-        config.transport_policy = TransportPolicy::parse(trimmed).ok_or_else(|| {
+        config.transport_policy = TransportPolicy::parse(policy).ok_or_else(|| {
             invalid_arg(
                 "transportPolicy must be one of 'soranet-first', 'soranet-strict', or 'direct-only'",
             )
         })?;
     }
     if let Some(policy) = options.anonymity_policy.as_ref() {
-        let trimmed = policy.trim();
-        if trimmed.is_empty() {
-            return Err(invalid_arg(
-                "anonymityPolicy must not be empty when provided",
-            ));
-        }
-        config.anonymity_policy = AnonymityPolicy::parse(trimmed).ok_or_else(|| {
+        config.anonymity_policy = AnonymityPolicy::parse(policy).ok_or_else(|| {
             invalid_arg(
                 "anonymityPolicy must be one of 'anon-guard-pq', 'anon-majority-pq', or 'anon-strict-pq'",
             )
@@ -4425,48 +4015,40 @@ fn apply_gateway_options(
         config.anonymity_policy_override = Some(config.anonymity_policy);
     }
     if let Some(mode) = options.write_mode.as_ref() {
-        let trimmed = mode.trim();
-        if trimmed.is_empty() {
-            return Err(invalid_arg("writeMode must not be empty when provided"));
-        }
-        config.write_mode = WriteModeHint::parse(trimmed).ok_or_else(|| {
-            invalid_arg(
-                "writeMode must be one of 'read-only', 'read_only', 'upload-pq-only', or 'upload_pq_only'",
-            )
+        config.write_mode = WriteModeHint::parse(mode).ok_or_else(|| {
+            invalid_arg("writeMode must be one of 'read-only' or 'upload-pq-only'")
         })?;
     }
     if let Some(proxy_cfg) = options.local_proxy.as_ref() {
         let config_value = build_local_proxy_config(proxy_cfg)?;
         config.local_proxy = Some(config_value);
     }
-    if let Some(cache_cfg) = options.taikai_cache.as_ref() {
-        let cache = build_taikai_cache_config(cache_cfg)?;
-        config.taikai_cache = Some(cache);
-    }
     Ok(max_peers)
 }
-
 fn usize_to_u32(value: usize, field: &str) -> napi::Result<u32> {
     u32::try_from(value)
         .map_err(|_| invalid_arg(format!("{field} exceeds 32-bit range (value: {value})")))
 }
-
 #[allow(clippy::too_many_lines)]
 fn convert_fetch_session_to_js(
     session: FetchSession,
     manifest_id_hex: &str,
     chunker_handle: &str,
+    expected_payload_digest: [u8; 32],
     telemetry_region: Option<String>,
     metadata: JsGatewayMetadata,
 ) -> napi::Result<JsGatewayFetchResult> {
     let outcome = session.outcome;
     let policy_report = session.policy_report;
-
     let payload_bytes = outcome.assemble_payload();
+    if blake3_hash(&payload_bytes).as_bytes() != &expected_payload_digest {
+        return Err(invalid_arg(
+            "assembled payload digest does not match canonical chunk fetch plan",
+        ));
+    }
     let assembled_bytes_u64 = u64::try_from(payload_bytes.len()).map_err(|_| {
         invalid_arg("assembled payload exceeds u64 range (too large for JavaScript)")
     })?;
-
     let chunk_count = usize_to_u32(outcome.chunks.len(), "chunk_count")?;
     let provider_reports = outcome
         .provider_reports
@@ -4482,7 +4064,6 @@ fn convert_fetch_session_to_js(
             })
         })
         .collect::<napi::Result<Vec<_>>>()?;
-
     let chunk_receipts = outcome
         .chunk_receipts
         .iter()
@@ -4499,7 +4080,6 @@ fn convert_fetch_session_to_js(
             })
         })
         .collect::<napi::Result<Vec<_>>>()?;
-
     let local_proxy_manifest_json = match session.local_proxy_manifest.as_ref() {
         Some(manifest) => {
             let value = json::to_value(manifest).map_err(|err| {
@@ -4511,7 +4091,6 @@ fn convert_fetch_session_to_js(
         }
         None => None,
     };
-
     let car_verification = session.car_verification.map(|verification| {
         let car_stats = verification.car_stats;
         let governance = JsManifestGovernance {
@@ -4548,9 +4127,6 @@ fn convert_fetch_session_to_js(
             },
         }
     });
-    let taikai_cache_summary = session.taikai_cache_stats.map(JsTaikaiCacheStats::from);
-    let taikai_cache_queue = session.taikai_cache_queue.map(JsTaikaiQueueStats::from);
-
     Ok(JsGatewayFetchResult {
         manifest_id_hex: manifest_id_hex.to_string(),
         chunker_handle: chunker_handle.to_string(),
@@ -4583,11 +4159,8 @@ fn convert_fetch_session_to_js(
         local_proxy_manifest_json,
         car_verification,
         metadata,
-        taikai_cache_summary,
-        taikai_cache_queue,
     })
 }
-
 #[cfg(test)]
 type FetchViaGatewayOverride = Box<
     dyn Fn(
@@ -4601,17 +4174,14 @@ type FetchViaGatewayOverride = Box<
         + Send
         + Sync,
 >;
-
 #[cfg(test)]
 fn fetch_override_slot() -> &'static std::sync::Mutex<Option<FetchViaGatewayOverride>> {
     static STORAGE: std::sync::OnceLock<std::sync::Mutex<Option<FetchViaGatewayOverride>>> =
         std::sync::OnceLock::new();
     STORAGE.get_or_init(|| std::sync::Mutex::new(None))
 }
-
 #[cfg(test)]
 pub(crate) struct FetchViaGatewayOverrideGuard;
-
 #[cfg(test)]
 pub(crate) fn set_fetch_via_gateway_override<F>(override_fn: F) -> FetchViaGatewayOverrideGuard
 where
@@ -4633,7 +4203,6 @@ where
         .expect("fetch_via_gateway override mutex poisoned") = Some(Box::new(override_fn));
     FetchViaGatewayOverrideGuard
 }
-
 #[cfg(test)]
 impl Drop for FetchViaGatewayOverrideGuard {
     fn drop(&mut self) {
@@ -4643,7 +4212,6 @@ impl Drop for FetchViaGatewayOverrideGuard {
             .expect("fetch_via_gateway override mutex poisoned during drop") = None;
     }
 }
-
 async fn run_fetch_via_gateway(
     config: OrchestratorConfig,
     plan: &CarBuildPlan,
@@ -4667,7 +4235,6 @@ async fn run_fetch_via_gateway(
             max_peers,
         );
     }
-
     fetch_via_gateway(
         config,
         plan,
@@ -4678,7 +4245,6 @@ async fn run_fetch_via_gateway(
     )
     .await
 }
-
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 #[napi(js_name = "sorafsGatewayFetch")]
 /// Execute a gateway-backed multi-provider fetch via the Rust orchestrator.
@@ -4694,21 +4260,20 @@ pub fn sorafs_gateway_fetch(
             "providers list must contain at least one entry",
         ));
     }
-
     let manifest_id = manifest_id_hex.trim().to_ascii_lowercase();
     if manifest_id.len() != 64 || !manifest_id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid_arg("manifestIdHex must be a 32-byte hex string"));
     }
-
     let chunker_handle_trimmed = chunker_handle.trim();
     if chunker_handle_trimmed.is_empty() {
         return Err(invalid_arg("chunkerHandle must not be empty"));
     }
-
     let plan_value: json::Value = json::from_str(&plan_json)
         .map_err(|err| invalid_arg(format!("failed to parse plan JSON: {err}")))?;
-    let mut specs = chunk_fetch_specs_from_json(&plan_value)
+    let parsed_plan = chunk_fetch_plan_from_json(&plan_value)
         .map_err(|err| invalid_arg(format!("invalid chunk fetch plan: {err}")))?;
+    let plan_payload_digest = parsed_plan.payload_digest;
+    let mut specs = parsed_plan.chunk_fetch_specs;
     if specs.is_empty() {
         return Err(invalid_arg(
             "chunk fetch plan must contain at least one chunk",
@@ -4722,14 +4287,11 @@ pub fn sorafs_gateway_fetch(
             )));
         }
     }
-
-    let plan = build_gateway_plan(&specs, chunker_handle_trimmed)?;
-
+    let plan = build_gateway_plan(&specs, plan_payload_digest, chunker_handle_trimmed)?;
     let provider_inputs = providers
         .iter()
         .map(build_gateway_provider_input)
         .collect::<napi::Result<Vec<_>>>()?;
-
     let opts = options.unwrap_or_default();
     let mut orchestrator_config = OrchestratorConfig::default();
     let mut scoreboard_path = scoreboard_path_from_options(&opts)?;
@@ -4739,14 +4301,11 @@ pub fn sorafs_gateway_fetch(
     let telemetry_label = trimmed_string_option(opts.scoreboard_telemetry_label.as_deref());
     let allow_implicit_metadata = opts.scoreboard_allow_implicit_metadata.unwrap_or(false);
     let allow_single_source_fallback = opts.allow_single_source_fallback.unwrap_or(false);
-
     let max_peers = apply_gateway_options(&mut orchestrator_config, &opts)?;
     let telemetry_region = orchestrator_config.telemetry_region.clone();
-
     let gateway_config = build_gateway_fetch_config(&manifest_id, chunker_handle_trimmed, &opts)?;
     let manifest_envelope_present = gateway_config.manifest_envelope_b64.is_some();
     let manifest_cid_metadata = gateway_config.expected_manifest_cid_hex.clone();
-
     let direct_provider_count = 0usize;
     let gateway_provider_count = provider_inputs.len();
     let metadata_inputs = ScoreboardMetadataInputs {
@@ -4758,7 +4317,6 @@ pub fn sorafs_gateway_fetch(
         gateway_manifest_cid: manifest_cid_metadata.as_deref(),
         allow_single_source_fallback,
     };
-
     if let Some(path) = scoreboard_path.take() {
         let metadata = build_scoreboard_metadata_value(
             direct_provider_count,
@@ -4775,10 +4333,8 @@ pub fn sorafs_gateway_fetch(
         &orchestrator_config,
         &metadata_inputs,
     )?;
-
     let runtime = Runtime::new()
         .map_err(|err| generic_failure(format!("failed to initialise Tokio runtime: {err}")))?;
-
     let session = runtime
         .block_on(run_fetch_via_gateway(
             orchestrator_config,
@@ -4789,16 +4345,15 @@ pub fn sorafs_gateway_fetch(
             max_peers,
         ))
         .map_err(map_gateway_error)?;
-
     convert_fetch_session_to_js(
         session,
         &manifest_id,
         chunker_handle_trimmed,
+        plan_payload_digest,
         telemetry_region,
         js_metadata,
     )
 }
-
 #[napi(js_name = "daManifestChunkerHandle")]
 /// Derive the canonical chunker handle used to encode a DA manifest.
 #[allow(clippy::needless_pass_by_value)]
@@ -4806,7 +4361,6 @@ pub fn da_manifest_chunker_handle(manifest_bytes: Uint8Array) -> napi::Result<St
     let manifest = decode_da_manifest(manifest_bytes.as_ref())?;
     derive_da_chunker_handle(&manifest)
 }
-
 #[napi(js_name = "daGenerateProofs")]
 /// Generate `PoR` proofs for a DA payload using the canonical manifest chunk plan.
 #[allow(clippy::needless_pass_by_value)]
@@ -4824,9 +4378,7 @@ pub fn da_generate_proofs(
     let summary = DaProofSummaryInternal::try_from(summary_value)?;
     Ok(summary.into())
 }
-
 const DEFAULT_DA_SAMPLE_COUNT: usize = 8;
-
 #[derive(Clone)]
 struct DaProofSummaryInternal {
     blob_hash_hex: String,
@@ -4839,14 +4391,12 @@ struct DaProofSummaryInternal {
     sample_seed: u64,
     proofs: Vec<JsDaProofRecord>,
 }
-
 #[derive(Clone)]
 struct DaProofOptionsInternal {
     sample_count: usize,
     sample_seed: u64,
     leaf_indexes: Vec<usize>,
 }
-
 impl DaProofOptionsInternal {
     fn from_js(options: Option<JsDaProofOptions>) -> napi::Result<Self> {
         let opts = options.unwrap_or_default();
@@ -4879,7 +4429,6 @@ impl DaProofOptionsInternal {
             leaf_indexes,
         })
     }
-
     fn to_iroha_config(&self) -> IrohaDaProofConfig {
         IrohaDaProofConfig {
             sample_count: self.sample_count,
@@ -4888,7 +4437,6 @@ impl DaProofOptionsInternal {
         }
     }
 }
-
 impl From<DaProofSummaryInternal> for JsDaProofSummary {
     fn from(summary: DaProofSummaryInternal) -> Self {
         JsDaProofSummary {
@@ -4905,10 +4453,8 @@ impl From<DaProofSummaryInternal> for JsDaProofSummary {
         }
     }
 }
-
 impl TryFrom<Value> for DaProofSummaryInternal {
     type Error = napi::Error;
-
     fn try_from(value: Value) -> Result<Self, Self::Error> {
         let map = value
             .as_object()
@@ -4923,7 +4469,6 @@ impl TryFrom<Value> for DaProofSummaryInternal {
         for (idx, entry) in proofs_array.iter().enumerate() {
             proofs.push(parse_da_proof_record(entry, idx)?);
         }
-
         Ok(Self {
             blob_hash_hex: string_field(map, "blob_hash")?,
             chunk_root_hex: string_field(map, "chunk_root")?,
@@ -4937,7 +4482,6 @@ impl TryFrom<Value> for DaProofSummaryInternal {
         })
     }
 }
-
 fn parse_da_proof_record(value: &Value, index: usize) -> napi::Result<JsDaProofRecord> {
     let ctx = format!("proofs[{index}]");
     let map = value
@@ -4962,25 +4506,23 @@ fn parse_da_proof_record(value: &Value, index: usize) -> napi::Result<JsDaProofR
         leaf_bytes_b64: string_field_ctx(map, "leaf_bytes_b64", &ctx)?,
         segment_leaves_hex: string_list_field_ctx(map, "segment_leaves", &ctx)?,
         chunk_segments_hex: string_list_field_ctx(map, "chunk_segments", &ctx)?,
-        chunk_roots_hex: string_list_field_ctx(map, "chunk_roots", &ctx)?,
+        chunk_count: JsU64(u64_field_ctx(map, "chunk_count", &ctx)?),
+        chunk_merkle_path_hex: string_list_field_ctx(map, "chunk_merkle_path", &ctx)?,
         verified: bool_field_ctx(map, "verified", &ctx)?,
     })
 }
-
 fn string_field(map: &Map, key: &str) -> napi::Result<String> {
     map.get(key)
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| invalid_arg(format!("DA proof summary missing string field `{key}`")))
 }
-
 fn string_field_ctx(map: &Map, key: &str, ctx: &str) -> napi::Result<String> {
     map.get(key)
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| invalid_arg(format!("{ctx} missing string field `{key}`")))
 }
-
 fn string_list_field_ctx(map: &Map, key: &str, ctx: &str) -> napi::Result<Vec<String>> {
     let value = map
         .get(key)
@@ -4998,37 +4540,31 @@ fn string_list_field_ctx(map: &Map, key: &str, ctx: &str) -> napi::Result<Vec<St
     }
     Ok(entries)
 }
-
 fn bool_field_ctx(map: &Map, key: &str, ctx: &str) -> napi::Result<bool> {
     match map.get(key) {
         Some(Value::Bool(flag)) => Ok(*flag),
         _ => Err(invalid_arg(format!("{ctx} missing boolean field `{key}`"))),
     }
 }
-
 fn u64_field(map: &Map, key: &str) -> napi::Result<u64> {
     map.get(key)
         .and_then(value_to_u64)
         .ok_or_else(|| invalid_arg(format!("DA proof summary missing integer field `{key}`")))
 }
-
 fn u64_field_ctx(map: &Map, key: &str, ctx: &str) -> napi::Result<u64> {
     map.get(key)
         .and_then(value_to_u64)
         .ok_or_else(|| invalid_arg(format!("{ctx} missing integer field `{key}`")))
 }
-
 fn usize_field(map: &Map, key: &str) -> napi::Result<usize> {
     let value = u64_field(map, key)?;
     usize::try_from(value).map_err(|_| invalid_arg(format!("`{key}` exceeds host limits")))
 }
-
 fn u32_field_ctx(map: &Map, key: &str, ctx: &str) -> napi::Result<u32> {
     let value = u64_field_ctx(map, key, ctx)?;
     u32::try_from(value)
         .map_err(|_| invalid_arg(format!("{ctx}.{key} exceeds 32-bit integer limits")))
 }
-
 fn value_to_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Number(number) => number.as_u64(),
@@ -5036,12 +4572,10 @@ fn value_to_u64(value: &Value) -> Option<u64> {
         _ => None,
     }
 }
-
 fn decode_da_manifest(bytes: &[u8]) -> napi::Result<DaManifestV1> {
     decode_from_bytes(bytes)
         .map_err(|err| invalid_arg(format!("failed to decode DA manifest: {err}")))
 }
-
 fn derive_da_chunker_handle(manifest: &DaManifestV1) -> napi::Result<String> {
     let plan = build_car_plan_from_manifest(manifest)
         .map_err(|err| invalid_arg(format!("failed to derive chunk plan from manifest: {err}")))?;
@@ -5055,7 +4589,6 @@ fn derive_da_chunker_handle(manifest: &DaManifestV1) -> napi::Result<String> {
         descriptor.namespace, descriptor.name, descriptor.semver
     ))
 }
-
 fn map_local_fetch_error(err: LocalFetchError) -> napi::Error {
     match err {
         LocalFetchError::NoProviders => {
@@ -5099,17 +4632,17 @@ fn map_local_fetch_error(err: LocalFetchError) -> napi::Error {
         LocalFetchError::UnknownChunkerHandle(handle) => {
             invalid_arg(format!("unknown chunker handle '{handle}'"))
         }
+        LocalFetchError::IntegrityVerificationDisabled(field) => invalid_arg(format!(
+            "{field} must remain enabled for first-release SoraFS fetch integrity"
+        )),
     }
 }
-
 fn invalid_arg(message: impl Into<String>) -> napi::Error {
     napi::Error::new(napi::Status::InvalidArg, message.into())
 }
-
 fn generic_failure(message: impl Into<String>) -> napi::Error {
     napi::Error::new(napi::Status::GenericFailure, message.into())
 }
-
 fn map_gateway_error(err: GatewayOrchestratorError) -> napi::Error {
     match err {
         GatewayOrchestratorError::Orchestrator(OrchestratorError::MultiSource(multi)) => {
@@ -5118,12 +4651,25 @@ fn map_gateway_error(err: GatewayOrchestratorError) -> napi::Error {
         other => generic_failure(format!("sorafs gateway fetch failed: {other}")),
     }
 }
-
 fn multi_source_js_error(error: MultiSourceError) -> napi::Error {
     use multi_fetch::MultiSourceError::*;
-
     let message = format!("{error}");
     let payload = match error {
+        ResourceLimit(reason) => norito_json!({
+            "kind": "multi_source", "code": "resource_limit", "message": message,
+            "details": reason, "retryable": false,
+        }),
+        DeadlineExceeded => norito_json!({
+            "kind": "multi_source", "code": "deadline_exceeded", "message": message,
+            "retryable": true,
+        }),
+        InvalidPlan(reason) => norito_json!({
+            "kind": "multi_source",
+            "code": "invalid_plan",
+            "message": message,
+            "details": reason.to_string(),
+            "retryable": false,
+        }),
         NoProviders => norito_json!({
             "kind": "multi_source",
             "code": "no_providers",
@@ -5154,6 +4700,30 @@ fn multi_source_js_error(error: MultiSourceError) -> napi::Error {
             "providers": capability_mismatch_values(&providers),
             "retryable": false,
         }),
+        NoPolicyEligibleProviders {
+            chunk_index,
+            providers,
+        } => {
+            let providers = Value::Array(
+                providers
+                    .into_iter()
+                    .map(|provider| {
+                        norito_json!({
+                            "providerId": provider.to_string(),
+                            "reason": "score_policy_denied",
+                        })
+                    })
+                    .collect(),
+            );
+            norito_json!({
+                "kind": "multi_source",
+                "code": "no_policy_eligible_providers",
+                "message": message,
+                "chunkIndex": chunk_index,
+                "providers": providers,
+                "retryable": false,
+            })
+        }
         ExhaustedRetries {
             chunk_index,
             attempts,
@@ -5191,14 +4761,12 @@ fn multi_source_js_error(error: MultiSourceError) -> napi::Error {
         |rendered| napi::Error::new(napi::Status::GenericFailure, rendered),
     )
 }
-
 fn attempt_error_to_value(error: AttemptError) -> Value {
     norito_json!({
         "providerId": error.provider.to_string(),
         "failure": attempt_failure_to_value(error.failure),
     })
 }
-
 fn attempt_failure_to_value(failure: AttemptFailure) -> Value {
     match failure {
         AttemptFailure::Provider {
@@ -5208,12 +4776,9 @@ fn attempt_failure_to_value(failure: AttemptFailure) -> Value {
             let policy = policy_block.map(|policy| {
                 norito_json!({
                     "observedStatus": policy.observed_status.as_u16(),
-                    "canonicalStatus": policy.canonical_status.as_u16(),
                     "code": policy.code,
-                    "cacheVersion": policy.cache_version,
-                    "denylistVersion": policy.denylist_version,
-                    "proofTokenPresent": policy.proof_token_present,
-                    "message": policy.message,
+                    "source": policy.source,
+                    "catalogDigestHex": policy.catalog_digest_hex,
                 })
             });
             norito_json!({
@@ -5228,7 +4793,6 @@ fn attempt_failure_to_value(failure: AttemptFailure) -> Value {
         }),
     }
 }
-
 /// Verify a manifest/payload pair and emit `PoR` proofs for JavaScript callers.
 #[napi]
 /// Generate a summary digest describing the provided manifest/payload `PoR` proofs.
@@ -5259,7 +4823,6 @@ pub fn da_generate_proof_summary(
         .ingest_plan_source(&plan, &mut source)
         .map_err(chunk_store_err)?;
     validate_manifest_consistency(&manifest, &store)?;
-
     let proof_options = DaProofOptionsNormalized::from_js(options)?;
     let por_root = *store.por_tree().root();
     let mut reports =
@@ -5267,7 +4830,6 @@ pub fn da_generate_proof_summary(
     let mut explicit =
         collect_explicit_proofs(&store, payload_bytes.as_ref(), &proof_options, &por_root)?;
     reports.append(&mut explicit);
-
     let proofs_js = reports.iter().map(proof_to_js_record).collect::<Vec<_>>();
     Ok(JsDaProofSummary {
         blob_hash_hex: hex::encode(manifest.blob_hash.as_ref()),
@@ -5282,7 +4844,6 @@ pub fn da_generate_proof_summary(
         proofs: proofs_js,
     })
 }
-
 fn chunk_verification_error_value(error: &ChunkVerificationError) -> Value {
     match error {
         ChunkVerificationError::LengthMismatch { expected, actual } => {
@@ -5301,7 +4862,6 @@ fn chunk_verification_error_value(error: &ChunkVerificationError) -> Value {
         }
     }
 }
-
 fn capability_mismatch_values(
     providers: &[(multi_fetch::ProviderId, CapabilityMismatch)],
 ) -> Value {
@@ -5311,7 +4871,6 @@ fn capability_mismatch_values(
         .collect();
     Value::Array(entries)
 }
-
 fn capability_mismatch_entry(
     provider: &multi_fetch::ProviderId,
     mismatch: &CapabilityMismatch,
@@ -5359,7 +4918,6 @@ fn capability_mismatch_entry(
         }),
     }
 }
-
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String`
 #[napi(js_name = "sorafsMultiFetchLocal")]
 /// Execute a multi-provider fetch entirely against the local filesystem.
@@ -5374,34 +4932,30 @@ pub fn sorafs_multi_fetch_local(
             format!("failed to parse plan JSON: {err}"),
         )
     })?;
-
     let provider_inputs = providers
         .into_iter()
         .map(js_provider_to_local)
         .collect::<napi::Result<Vec<_>>>()?;
-
     let options = build_local_fetch_options(options)?;
-
     let result = local_fetch::execute_local_fetch(&plan_value, provider_inputs, options)
         .map_err(map_local_fetch_error)?;
-
     local_fetch_result_to_js(result)
 }
-
 fn to_js_replication_assignments(
     assignments: Vec<sorafs_manifest::capacity::ReplicationAssignmentV1>,
-) -> Vec<JsReplicationAssignment> {
+) -> napi::Result<Vec<JsReplicationAssignment>> {
     assignments
         .into_iter()
-        .map(|assignment| JsReplicationAssignment {
-            provider_id_hex: hex::encode(assignment.provider_id),
-            slice_gib: i64::try_from(assignment.slice_gib)
-                .expect("slice_gib should fit within JavaScript safe integers"),
-            lane: assignment.lane,
+        .map(|assignment| {
+            let slice_gib = u64_to_js_number(assignment.slice_gib, "slice_gib")?;
+            Ok(JsReplicationAssignment {
+                provider_id_hex: hex::encode(assignment.provider_id),
+                slice_gib,
+                lane: assignment.lane,
+            })
         })
         .collect()
 }
-
 fn to_js_replication_metadata(
     metadata: Vec<sorafs_manifest::capacity::CapacityMetadataEntry>,
 ) -> Vec<JsReplicationMetadataEntry> {
@@ -5413,7 +4967,6 @@ fn to_js_replication_metadata(
         })
         .collect()
 }
-
 fn to_js_replication_order(order: ReplicationOrderV1) -> napi::Result<JsReplicationOrder> {
     let ReplicationOrderV1 {
         version,
@@ -5428,45 +4981,34 @@ fn to_js_replication_order(order: ReplicationOrderV1) -> napi::Result<JsReplicat
         sla,
         metadata,
     } = order;
-
+    let manifest_cid_hex = hex::encode(&manifest_cid);
     let manifest_cid_base64 = STANDARD.encode(&manifest_cid);
     let manifest_cid_utf8 = String::from_utf8(manifest_cid).ok();
     let target_replicas = u32::from(target_replicas);
-    let issued_at_unix = i64::try_from(issued_at).map_err(|_| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            "issued_at exceeds JavaScript integer range",
-        )
-    })?;
-    let deadline_at_unix = i64::try_from(deadline_at).map_err(|_| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            "deadline_at exceeds JavaScript integer range",
-        )
-    })?;
-
+    let assignments = to_js_replication_assignments(assignments)?;
+    let issued_at_unix = u64_to_js_number(issued_at, "issued_at")?;
+    let deadline_at_unix = u64_to_js_number(deadline_at, "deadline_at")?;
     let js_sla = JsReplicationSla {
         ingest_deadline_secs: sla.ingest_deadline_secs,
         min_availability_percent_milli: sla.min_availability_percent_milli,
         min_por_success_percent_milli: sla.min_por_success_percent_milli,
     };
-
     Ok(JsReplicationOrder {
         schema_version: version,
         order_id_hex: hex::encode(order_id),
+        manifest_cid_hex,
         manifest_cid_utf8,
         manifest_cid_base64,
         manifest_digest_hex: hex::encode(manifest_digest),
         chunking_profile,
         target_replicas,
-        assignments: to_js_replication_assignments(assignments),
+        assignments,
         issued_at_unix,
         deadline_at_unix,
         sla: js_sla,
         metadata: to_js_replication_metadata(metadata),
     })
 }
-
 /// Decode a Norito-encoded replication order into a typed JavaScript object.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
@@ -5478,686 +5020,961 @@ pub fn sorafs_decode_replication_order(bytes: Uint8Array) -> napi::Result<JsRepl
         .map_err(|err| norito_to_napi(format!("invalid replication order: {err}")))?;
     to_js_replication_order(order)
 }
-
-fn parse_hash_string(input: &str, context: &str) -> napi::Result<Hash> {
-    let trimmed = input.trim();
-    if trimmed.starts_with("hash:") {
-        return json::from_value(json::Value::String(trimmed.to_owned())).map_err(norito_to_napi);
-    }
-    if trimmed.len() != Hash::LENGTH * 2
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c.is_ascii_whitespace())
-    {
+fn parse_sorafs_generated_at_unix(generated_at_unix: i64) -> napi::Result<u64> {
+    js_number_to_u64(generated_at_unix, "generated_at_unix")
+}
+fn validate_sorafs_reference_label(label: &str, context: &str) -> napi::Result<()> {
+    if label.is_empty() || label.trim().is_empty() {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
-            format!("{context} must be a 64-character hexadecimal hash literal"),
+            format!("{context} must not be blank"),
         ));
     }
-    let uppercase = trimmed.to_ascii_uppercase();
-    Hash::from_str(&uppercase).map_err(|err| {
+    if label.trim() != label {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} must not contain surrounding whitespace"),
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} must not contain control characters"),
+        ));
+    }
+    let maximum = SORAFS_REFERENCE_FFI_MAX_LABEL_BYTES_V1 as usize;
+    if label.len() > maximum {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} must be at most {maximum} UTF-8 bytes"),
+        ));
+    }
+    Ok(())
+}
+fn validate_sorafs_reference_aggregate_bytes(
+    context: &str,
+    sizes: impl IntoIterator<Item = usize>,
+) -> napi::Result<()> {
+    let maximum = SORAFS_REFERENCE_FFI_MAX_INPUT_BYTES_V1 as usize;
+    let mut total = 0usize;
+    for size in sizes {
+        total = total.checked_add(size).ok_or_else(|| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("{context} aggregate byte length overflowed"),
+            )
+        })?;
+        if total > maximum {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("{context} inputs exceed {maximum} aggregate bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+fn validate_sorafs_reference_governance_cid<'a>(
+    cid: Option<&'a [u8]>,
+    context: &str,
+) -> napi::Result<Option<&'a [u8]>> {
+    let Some(cid) = cid else {
+        return Ok(None);
+    };
+    let exact_bytes = SORAFS_REFERENCE_GOVERNANCE_DAG_CID_BYTES_V1 as usize;
+    if cid.len() != exact_bytes {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} must contain exactly {exact_bytes} bytes"),
+        ));
+    }
+    Ok(Some(cid))
+}
+fn parse_sorafs_orderbook_payload_kind(
+    kind: &str,
+) -> napi::Result<OrderbookValidationPayloadKindV1> {
+    parse_sorafs_orderbook_payload_kind_v1(kind).ok_or_else(|| {
         napi::Error::new(
             napi::Status::InvalidArg,
-            format!("{context} invalid hash literal: {err}"),
+            format!("unsupported SoraFS orderbook payload kind `{kind}`"),
         )
     })
 }
-
-fn parse_hash_value(value: json::Value, context: &str) -> napi::Result<Hash> {
-    match value {
-        json::Value::String(ref s) => parse_hash_string(s, context),
-        other => json::from_value(other).map_err(norito_to_napi),
-    }
+fn parse_sorafs_orderbook_side(side: &str) -> napi::Result<OrderSideV1> {
+    parse_sorafs_orderbook_side_v1(side).ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("unsupported SoraFS orderbook side `{side}`"),
+        )
+    })
 }
-
-fn parse_optional_hash(value: Option<json::Value>, context: &str) -> napi::Result<Option<Hash>> {
-    match value {
-        None | Some(json::Value::Null) => Ok(None),
-        Some(value) => parse_hash_value(value, context).map(Some),
-    }
+fn parse_sorafs_orderbook_tier(tier: &str) -> napi::Result<OrderTierV1> {
+    parse_sorafs_orderbook_tier_v1(tier).ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("unsupported SoraFS orderbook tier `{tier}`"),
+        )
+    })
 }
-
-fn parse_optional_string_value(
-    value: Option<json::Value>,
-    context: &str,
-) -> napi::Result<Option<String>> {
-    match value {
-        None | Some(json::Value::Null) => Ok(None),
-        Some(json::Value::String(s)) => Ok(Some(s)),
-        Some(other) => parse_string_value(other, context).map(Some),
-    }
+fn parse_sorafs_orderbook_cancel_reason(reason: &str) -> napi::Result<OrderCancelReasonV1> {
+    parse_sorafs_orderbook_cancel_reason_v1(reason, "owner-requested").ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("unsupported SoraFS orderbook cancel reason `{reason}`"),
+        )
+    })
 }
-
-fn parse_keyed_hash(value: json::Value, context: &str) -> napi::Result<KeyedHash> {
-    let mut map = match value {
-        json::Value::Object(map) => map,
-        other => {
+fn parse_sorafs_decimal_u64(value: &str, context: &str) -> napi::Result<u64> {
+    parse_sorafs_orderbook_decimal_u64_v1(value, context)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
+}
+fn parse_sorafs_xor_quantity(value: &str, context: &str) -> napi::Result<XorQuantity> {
+    parse_sorafs_orderbook_xor_quantity_v1(value, context)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
+}
+fn parse_sorafs_fee_bps(value: u32, context: &str) -> napi::Result<u16> {
+    parse_sorafs_orderbook_fee_bps_v1(value, context)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
+}
+fn parse_sorafs_fixed32(value: &Uint8Array, context: &str) -> napi::Result<[u8; 32]> {
+    parse_fixed32(value, context)
+}
+/// Validate a canonical appeal-finance `CancelAssetLock` V1 payload.
+#[napi]
+pub fn sorafs_validate_appeal_finance_cancel_asset_lock_json(
+    bytes: Uint8Array,
+    label: String,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let outcome =
+        validate_appeal_finance_cancel_asset_lock_bytes(bytes.as_ref(), label, generated_at);
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate a Norito-encoded orderbook payload and return canonical outcome JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_orderbook_payload_json(
+    kind: String,
+    bytes: Uint8Array,
+    label: String,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let kind = parse_sorafs_orderbook_payload_kind(&kind)?;
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let outcome = validate_orderbook_payload_bytes(kind, bytes.as_ref(), label, generated_at);
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Sign an already-encoded mutable orderbook payload and return signed Norito bytes.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_sign_orderbook_payload(
+    kind: String,
+    bytes: Uint8Array,
+    private_key: Uint8Array,
+) -> napi::Result<Buffer> {
+    let kind = parse_sorafs_orderbook_payload_kind(&kind)?;
+    let signed =
+        sign_orderbook_payload_bytes_ed25519_v1(kind, bytes.as_ref(), private_key.as_ref())
+            .map_err(norito_to_napi)?;
+    Ok(Buffer::from(signed))
+}
+/// Build and sign a canonical `SoraFS` orderbook order request from fields.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+#[allow(clippy::too_many_arguments)] // N-API field-level constructor surface
+pub fn sorafs_build_signed_orderbook_order_request(
+    order_id: Uint8Array,
+    side: String,
+    tier: String,
+    price_per_gib: String,
+    quantity_gib: String,
+    remaining_gib: Option<String>,
+    owner_account: Uint8Array,
+    provider_id: Uint8Array,
+    expiry_unix: String,
+    nonce: String,
+    maker_fee_bps: u32,
+    taker_fee_bps: u32,
+    private_key: Uint8Array,
+) -> napi::Result<Buffer> {
+    let quantity_gib = parse_sorafs_decimal_u64(&quantity_gib, "quantity_gib")?;
+    validate_sorafs_orderbook_owner_account(owner_account.as_ref())?;
+    let owner_account = owner_account.as_ref().to_vec();
+    let nonce = parse_sorafs_decimal_u64(&nonce, "nonce")?;
+    if nonce == 0 {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "nonce must be positive",
+        ));
+    }
+    let supplied_order_id = parse_sorafs_fixed32(&order_id, "order_id")?;
+    let expected_order_id = derive_orderbook_order_id_v1(&owner_account, nonce);
+    if supplied_order_id != expected_order_id {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+                "order_id must equal the canonical owner-and-nonce derivation {}",
+                hex::encode(expected_order_id)
+            ),
+        ));
+    }
+    let side = parse_sorafs_orderbook_side(&side)?;
+    let provider_id = if provider_id.is_empty() {
+        None
+    } else {
+        let provider_id = parse_sorafs_fixed32(&provider_id, "provider_id")?;
+        if provider_id == [0; 32] {
             return Err(napi::Error::new(
                 napi::Status::InvalidArg,
-                format!("{context} must be an object (found {other:?})"),
+                "provider_id must not be all zero",
             ));
         }
+        Some(provider_id)
     };
-    let pepper_id = parse_string_value(
-        required_value(&mut map, "pepper_id", context)?,
-        &format!("{context}.pepper_id"),
-    )?;
-    let digest = parse_hash_value(
-        required_value(&mut map, "digest", context)?,
-        &format!("{context}.digest"),
-    )?;
-    Ok(KeyedHash { pepper_id, digest })
+    let fields = OrderbookOrderRequestFieldsV1 {
+        side,
+        tier: parse_sorafs_orderbook_tier(&tier)?,
+        price_per_gib: parse_sorafs_xor_quantity(&price_per_gib, "price_per_gib")?,
+        quantity_gib,
+        remaining_gib: match remaining_gib {
+            Some(value) => parse_sorafs_decimal_u64(&value, "remaining_gib")?,
+            None => quantity_gib,
+        },
+        owner_account,
+        provider_id,
+        expiry_unix: parse_sorafs_decimal_u64(&expiry_unix, "expiry_unix")?,
+        nonce,
+        maker_fee_bps: parse_sorafs_fee_bps(maker_fee_bps, "maker_fee_bps")?,
+        taker_fee_bps: parse_sorafs_fee_bps(taker_fee_bps, "taker_fee_bps")?,
+    };
+    build_signed_orderbook_order_request_bytes_ed25519_v1(fields, private_key.as_ref())
+        .map(Buffer::from)
+        .map_err(norito_to_napi)
 }
-
+/// Derive the canonical `V1` `SoraFS` orderbook order ID from owner bytes and nonce.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_derive_orderbook_order_id(
+    owner_account: Uint8Array,
+    nonce: String,
+) -> napi::Result<Buffer> {
+    validate_sorafs_orderbook_owner_account(owner_account.as_ref())?;
+    let nonce = parse_sorafs_decimal_u64(&nonce, "nonce")?;
+    if nonce == 0 {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "nonce must be positive",
+        ));
+    }
+    Ok(Buffer::from(
+        derive_orderbook_order_id_v1(owner_account.as_ref(), nonce).to_vec(),
+    ))
+}
+/// Build and sign a canonical `SoraFS` orderbook cancellation from fields.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_build_signed_orderbook_order_cancel(
+    order_id: Uint8Array,
+    owner_account: Uint8Array,
+    reason: String,
+    nonce: String,
+    private_key: Uint8Array,
+) -> napi::Result<Buffer> {
+    validate_sorafs_orderbook_owner_account(owner_account.as_ref())?;
+    let fields = OrderbookOrderCancelFieldsV1 {
+        order_id: parse_sorafs_fixed32(&order_id, "order_id")?,
+        owner_account: owner_account.as_ref().to_vec(),
+        reason: parse_sorafs_orderbook_cancel_reason(&reason)?,
+        nonce: parse_sorafs_decimal_u64(&nonce, "nonce")?,
+    };
+    build_signed_orderbook_order_cancel_bytes_ed25519_v1(fields, private_key.as_ref())
+        .map(Buffer::from)
+        .map_err(norito_to_napi)
+}
+fn validate_sorafs_orderbook_owner_account(owner_account: &[u8]) -> napi::Result<()> {
+    validate_sorafs_orderbook_owner_account_v1(owner_account)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
+}
+/// Build and sign a canonical `SoraFS` settlement receipt from fields.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+#[allow(clippy::too_many_arguments)] // N-API field-level constructor surface
+pub fn sorafs_build_signed_orderbook_settlement_receipt(
+    receipt_id: Uint8Array,
+    channel_id: Uint8Array,
+    trade_id: Uint8Array,
+    range_start: String,
+    range_end: String,
+    chunk_hash: Uint8Array,
+    bytes_delivered: String,
+    xor_debited: String,
+    provider_credit: String,
+    fee_amount: String,
+    issued_at_unix: String,
+    private_key: Uint8Array,
+) -> napi::Result<Buffer> {
+    let fields = OrderbookSettlementReceiptFieldsV1 {
+        receipt_id: parse_sorafs_fixed32(&receipt_id, "receipt_id")?,
+        channel_id: parse_sorafs_fixed32(&channel_id, "channel_id")?,
+        trade_id: parse_sorafs_fixed32(&trade_id, "trade_id")?,
+        range_start: parse_sorafs_decimal_u64(&range_start, "range_start")?,
+        range_end: parse_sorafs_decimal_u64(&range_end, "range_end")?,
+        chunk_hash: parse_sorafs_fixed32(&chunk_hash, "chunk_hash")?,
+        bytes_delivered: parse_sorafs_decimal_u64(&bytes_delivered, "bytes_delivered")?,
+        xor_debited: parse_sorafs_xor_quantity(&xor_debited, "xor_debited")?,
+        provider_credit: parse_sorafs_xor_quantity(&provider_credit, "provider_credit")?,
+        fee_amount: parse_sorafs_xor_quantity(&fee_amount, "fee_amount")?,
+        issued_at_unix: parse_sorafs_decimal_u64(&issued_at_unix, "issued_at_unix")?,
+    };
+    build_signed_orderbook_settlement_receipt_bytes_ed25519_v1(fields, private_key.as_ref())
+        .map(Buffer::from)
+        .map_err(norito_to_napi)
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SorafsPdpPayloadKind {
+    Commitment,
+    Challenge,
+    Proof,
+}
+fn parse_sorafs_pdp_payload_kind(kind: &str) -> napi::Result<SorafsPdpPayloadKind> {
+    match kind {
+        "commitment" => Ok(SorafsPdpPayloadKind::Commitment),
+        "challenge" => Ok(SorafsPdpPayloadKind::Challenge),
+        "proof" => Ok(SorafsPdpPayloadKind::Proof),
+        _ => Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("unsupported SoraFS PDP payload kind `{kind}`"),
+        )),
+    }
+}
+fn parse_sorafs_fixture_bundle_payload_kind(
+    kind: &str,
+) -> napi::Result<FixtureBundlePayloadKindV1> {
+    match kind {
+        "provider-advert" => Ok(FixtureBundlePayloadKindV1::ProviderAdvert),
+        "provider-admission-envelope" => Ok(FixtureBundlePayloadKindV1::ProviderAdmissionEnvelope),
+        "replication-order" => Ok(FixtureBundlePayloadKindV1::ReplicationOrder),
+        "por-challenge" => Ok(FixtureBundlePayloadKindV1::PorChallenge),
+        "por-proof" => Ok(FixtureBundlePayloadKindV1::PorProof),
+        "potr-receipt" => Ok(FixtureBundlePayloadKindV1::PotrReceipt),
+        "repair-evidence" => Ok(FixtureBundlePayloadKindV1::RepairEvidence),
+        "repair-report" => Ok(FixtureBundlePayloadKindV1::RepairReport),
+        "repair-task-record" => Ok(FixtureBundlePayloadKindV1::RepairTaskRecord),
+        "repair-slash-proposal" => Ok(FixtureBundlePayloadKindV1::RepairSlashProposal),
+        "repair-task-event" => Ok(FixtureBundlePayloadKindV1::RepairTaskEvent),
+        "orderbook-order-request" => Ok(FixtureBundlePayloadKindV1::OrderbookOrderRequest),
+        "orderbook-order-cancel" => Ok(FixtureBundlePayloadKindV1::OrderbookOrderCancel),
+        "orderbook-trade-event" => Ok(FixtureBundlePayloadKindV1::OrderbookTradeEvent),
+        "orderbook-settlement-channel" => {
+            Ok(FixtureBundlePayloadKindV1::OrderbookSettlementChannel)
+        }
+        "orderbook-settlement-receipt" => {
+            Ok(FixtureBundlePayloadKindV1::OrderbookSettlementReceipt)
+        }
+        "pdp-commitment" => Ok(FixtureBundlePayloadKindV1::PdpCommitment),
+        "pdp-challenge" => Ok(FixtureBundlePayloadKindV1::PdpChallenge),
+        "pdp-proof" => Ok(FixtureBundlePayloadKindV1::PdpProof),
+        _ => Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("unsupported SoraFS fixture-bundle payload kind `{kind}`"),
+        )),
+    }
+}
+/// Validate a Norito-encoded PDP payload and return canonical outcome JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_pdp_payload_json(
+    kind: String,
+    bytes: Uint8Array,
+    label: String,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let kind = parse_sorafs_pdp_payload_kind(&kind)?;
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let outcome = match kind {
+        SorafsPdpPayloadKind::Commitment => {
+            validate_pdp_commitment_bytes(bytes.as_ref(), label, generated_at)
+        }
+        SorafsPdpPayloadKind::Challenge => {
+            validate_pdp_challenge_bytes(bytes.as_ref(), label, generated_at)
+        }
+        SorafsPdpPayloadKind::Proof => {
+            validate_pdp_proof_bytes(bytes.as_ref(), label, generated_at)
+        }
+    };
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate PDP commitment/challenge binding and return canonical outcome JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_pdp_commitment_challenge_json(
+    commitment: Uint8Array,
+    commitment_label: String,
+    challenge: Uint8Array,
+    challenge_label: String,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let outcome = validate_pdp_commitment_challenge_bytes(
+        commitment.as_ref(),
+        challenge.as_ref(),
+        commitment_label,
+        challenge_label,
+        generated_at,
+    );
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate PDP challenge/proof binding and return canonical outcome JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_pdp_challenge_proof_json(
+    challenge: Uint8Array,
+    challenge_label: String,
+    proof: Uint8Array,
+    proof_label: String,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let outcome = validate_pdp_challenge_proof_bytes(
+        challenge.as_ref(),
+        proof.as_ref(),
+        challenge_label,
+        proof_label,
+        generated_at,
+    );
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate PDP commitment/challenge/proof binding and return canonical outcome JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_pdp_bundle_json(
+    commitment: Uint8Array,
+    commitment_label: String,
+    challenge: Uint8Array,
+    challenge_label: String,
+    proof: Uint8Array,
+    proof_label: String,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let outcome = validate_pdp_commitment_challenge_proof_bytes(
+        commitment.as_ref(),
+        challenge.as_ref(),
+        proof.as_ref(),
+        commitment_label,
+        challenge_label,
+        proof_label,
+        generated_at,
+    );
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate a bounded heterogeneous `SoraFS` fixture bundle and its canonical
+/// cross-links, returning `ValidationOutcomeV1` JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // N-API boundary requires owned inputs
+pub fn sorafs_validate_fixture_bundle_json(
+    payloads: Vec<JsSorafsReferenceBundlePayload>,
+    now_unix: i64,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let maximum_payloads = SORAFS_REFERENCE_FFI_MAX_BUNDLE_PAYLOADS_V1 as usize;
+    if payloads.is_empty() || payloads.len() > maximum_payloads {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("payloads must contain 1..={maximum_payloads} entries"),
+        ));
+    }
+    let now = js_number_to_u64(now_unix, "now_unix")?;
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let mut kinds = Vec::with_capacity(payloads.len());
+    let mut total_bytes = 0usize;
+    for (index, payload) in payloads.iter().enumerate() {
+        kinds.push(parse_sorafs_fixture_bundle_payload_kind(&payload.kind)?);
+        validate_sorafs_reference_label(&payload.label, &format!("payloads[{index}].label"))?;
+        total_bytes = total_bytes
+            .checked_add(payload.bytes.len())
+            .and_then(|total| total.checked_add(payload.label.len()))
+            .ok_or_else(|| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "fixture-bundle aggregate byte length overflowed",
+                )
+            })?;
+        let maximum_bytes = SORAFS_REFERENCE_FFI_MAX_BUNDLE_TOTAL_BYTES_V1 as usize;
+        if total_bytes > maximum_bytes {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("fixture-bundle inputs exceed {maximum_bytes} aggregate bytes"),
+            ));
+        }
+    }
+    let borrowed = payloads
+        .iter()
+        .zip(kinds)
+        .map(|(payload, kind)| {
+            FixtureBundlePayloadV1::new(kind, payload.label.clone(), payload.bytes.as_ref())
+        })
+        .collect::<Vec<_>>();
+    let outcome = validate_fixture_bundle_payloads(&borrowed, now, generated_at);
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate one canonical governance log node against its required expected CID.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_governance_log_node_json(
+    bytes: Uint8Array,
+    label: String,
+    expected_node_cid: Uint8Array,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    validate_sorafs_reference_label(&label, "label")?;
+    let expected_node_cid = validate_sorafs_reference_governance_cid(
+        Some(expected_node_cid.as_ref()),
+        "expected_node_cid",
+    )?
+    .expect("required CID was supplied");
+    validate_sorafs_reference_aggregate_bytes(
+        "governance log-node validation",
+        [bytes.len(), label.len(), expected_node_cid.len()],
+    )?;
+    let outcome = validate_governance_log_node_bytes(
+        bytes.as_ref(),
+        label,
+        Some(expected_node_cid),
+        generated_at,
+    );
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate one canonical governance DAG block and return outcome JSON.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn sorafs_validate_governance_dag_block_json(
+    bytes: Uint8Array,
+    label: String,
+    expected_block_cid: Option<Uint8Array>,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    validate_sorafs_reference_label(&label, "label")?;
+    let expected_block_cid = expected_block_cid.as_ref().map(|cid| {
+        let cid: &[u8] = cid.as_ref();
+        cid
+    });
+    let expected_block_cid =
+        validate_sorafs_reference_governance_cid(expected_block_cid, "expected_block_cid")?;
+    validate_sorafs_reference_aggregate_bytes(
+        "governance DAG block validation",
+        [
+            bytes.len(),
+            label.len(),
+            expected_block_cid.map_or(0, <[u8]>::len),
+        ],
+    )?;
+    let outcome = validate_governance_dag_block_bytes(
+        bytes.as_ref(),
+        label,
+        expected_block_cid,
+        generated_at,
+    );
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+/// Validate a signed governance DAG head against an ordered contiguous block tail.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // N-API boundary requires owned inputs
+pub fn sorafs_validate_governance_dag_head_chain_json(
+    head: Uint8Array,
+    head_label: String,
+    blocks: Vec<JsSorafsGovernanceDagBlockInput>,
+    generated_at_unix: i64,
+) -> napi::Result<String> {
+    let generated_at = parse_sorafs_generated_at_unix(generated_at_unix)?;
+    let maximum_blocks = SORAFS_REFERENCE_GOVERNANCE_DAG_MAX_BLOCKS_V1 as usize;
+    if blocks.is_empty() || blocks.len() > maximum_blocks {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("blocks must contain 1..={maximum_blocks} entries"),
+        ));
+    }
+    validate_sorafs_reference_label(&head_label, "head_label")?;
+    let mut sizes = Vec::with_capacity(2 + blocks.len() * 2);
+    sizes.extend([head.len(), head_label.len()]);
+    for (index, block) in blocks.iter().enumerate() {
+        validate_sorafs_reference_label(&block.label, &format!("blocks[{index}].label"))?;
+        sizes.extend([block.bytes.len(), block.label.len()]);
+    }
+    validate_sorafs_reference_aggregate_bytes("governance DAG head-chain validation", sizes)?;
+    let block_payloads = blocks
+        .iter()
+        .map(|block| (block.bytes.as_ref(), block.label.clone()))
+        .collect::<Vec<_>>();
+    let outcome = validate_governance_dag_head_chain_bytes(
+        head.as_ref(),
+        head_label,
+        &block_payloads,
+        generated_at,
+    );
+    json::to_string(&outcome).map_err(norito_to_napi)
+}
+#[cfg(test)]
+mod sorafs_orderbook_validation_tests {
+    use super::*;
+    use sorafs_manifest::ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1;
+    #[test]
+    fn parse_sorafs_orderbook_payload_kind_requires_exact_v1_name() {
+        assert_eq!(
+            parse_sorafs_orderbook_payload_kind("order-request").unwrap(),
+            OrderbookValidationPayloadKindV1::OrderRequest
+        );
+        assert_eq!(
+            parse_sorafs_orderbook_payload_kind("settlement-channel").unwrap(),
+            OrderbookValidationPayloadKindV1::SettlementChannel
+        );
+        for retired in [
+            "order",
+            "order_request",
+            " ORDER-REQUEST",
+            "request",
+            "runtime-snapshot",
+        ] {
+            assert!(parse_sorafs_orderbook_payload_kind(retired).is_err());
+        }
+        assert!(parse_sorafs_orderbook_side("Bid").is_err());
+        assert!(parse_sorafs_orderbook_tier(" hot").is_err());
+        assert!(parse_sorafs_orderbook_cancel_reason("owner_requested").is_err());
+    }
+    #[test]
+    fn orderbook_owner_account_validation_enforces_v1_byte_ceiling() {
+        let bounded =
+            validate_sorafs_orderbook_owner_account(&[0x45; ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1]);
+        assert!(bounded.is_ok());
+        assert!(
+            validate_sorafs_orderbook_owner_account(
+                &[0x45; ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1]
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn parse_sorafs_pdp_payload_kind_requires_exact_v1_name() {
+        assert_eq!(
+            parse_sorafs_pdp_payload_kind("commitment").unwrap(),
+            SorafsPdpPayloadKind::Commitment
+        );
+        assert_eq!(
+            parse_sorafs_pdp_payload_kind("challenge").unwrap(),
+            SorafsPdpPayloadKind::Challenge
+        );
+        assert_eq!(
+            parse_sorafs_pdp_payload_kind("proof").unwrap(),
+            SorafsPdpPayloadKind::Proof
+        );
+        for retired in ["pdp-commitment", "pdp_challenge", " PROOF", "Proof"] {
+            assert!(parse_sorafs_pdp_payload_kind(retired).is_err());
+        }
+    }
+    #[test]
+    fn fixture_bundle_selector_and_cross_links_are_exact() {
+        assert_eq!(
+            parse_sorafs_fixture_bundle_payload_kind("potr-receipt").unwrap(),
+            FixtureBundlePayloadKindV1::PotrReceipt
+        );
+        for retired in ["potr_receipt", "PoR-proof", "proof", " repair-report"] {
+            assert!(parse_sorafs_fixture_bundle_payload_kind(retired).is_err());
+        }
+        let order =
+            include_bytes!("../../../fixtures/sorafs_manifest/replication_order/order_v1.to");
+        let proof = include_bytes!("../../../fixtures/sorafs_manifest/por/proof_v1.to");
+        let outcome_json = sorafs_validate_fixture_bundle_json(
+            vec![
+                JsSorafsReferenceBundlePayload {
+                    kind: "replication-order".to_owned(),
+                    bytes: Buffer::from(order.to_vec()),
+                    label: "replication-order.to".to_owned(),
+                },
+                JsSorafsReferenceBundlePayload {
+                    kind: "por-proof".to_owned(),
+                    bytes: Buffer::from(proof.to_vec()),
+                    label: "por-proof.to".to_owned(),
+                },
+            ],
+            1_700_000_001,
+            1_700_001_237,
+        )
+        .expect("validate fixture bundle");
+        let outcome: json::Value = json::from_json(&outcome_json).expect("outcome JSON");
+        assert_eq!(
+            outcome.get("status").and_then(json::Value::as_str),
+            Some("Ok")
+        );
+        assert_eq!(
+            outcome.get("generated_at").and_then(json::Value::as_u64),
+            Some(1_700_001_237)
+        );
+    }
+    #[test]
+    fn parse_sorafs_xor_quantity_preserves_the_exact_signed_512_boundary() {
+        const MAX_SCALED: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824.503042047";
+        assert_eq!(MAX_SCALED.len(), 155);
+        assert_eq!(
+            parse_sorafs_xor_quantity(MAX_SCALED, "amount")
+                .expect("maximum scaled XOR quantity")
+                .to_string(),
+            MAX_SCALED
+        );
+        assert!(parse_sorafs_xor_quantity("0.000000001", "amount").is_ok());
+        for invalid in ["1.0", "0.0000000001", &"1".repeat(156)] {
+            assert!(parse_sorafs_xor_quantity(invalid, "amount").is_err());
+        }
+    }
+    #[test]
+    fn governance_dag_reference_bounds_are_enforced_before_native_dispatch() {
+        let maximum_label = SORAFS_REFERENCE_FFI_MAX_LABEL_BYTES_V1 as usize;
+        assert!(validate_sorafs_reference_label(&"a".repeat(maximum_label), "label").is_ok());
+        assert!(validate_sorafs_reference_label(&"a".repeat(maximum_label + 1), "label").is_err());
+        let maximum_input = SORAFS_REFERENCE_FFI_MAX_INPUT_BYTES_V1 as usize;
+        assert!(
+            validate_sorafs_reference_aggregate_bytes("governance DAG", [maximum_input]).is_ok()
+        );
+        assert!(
+            validate_sorafs_reference_aggregate_bytes("governance DAG", [maximum_input, 1])
+                .is_err()
+        );
+        assert!(validate_sorafs_reference_governance_cid(None, "expected CID").is_ok());
+        let exact_cid = [0_u8; SORAFS_REFERENCE_GOVERNANCE_DAG_CID_BYTES_V1 as usize];
+        assert!(validate_sorafs_reference_governance_cid(Some(&exact_cid), "expected CID").is_ok());
+        for invalid_length in [0, exact_cid.len() - 1, exact_cid.len() + 1] {
+            let invalid = vec![0_u8; invalid_length];
+            assert!(
+                validate_sorafs_reference_governance_cid(Some(&invalid), "expected CID").is_err()
+            );
+        }
+    }
+    #[test]
+    fn governance_log_node_reference_fixture_has_stable_outcome() {
+        let node =
+            include_bytes!("../../../fixtures/sorafs_manifest/moderation/governance_node_v1.to");
+        let expected_node_cid =
+            hex::decode("4dd7d8901fd8fdd78ce9edd0456fa1dc6bb072709ddc762e43116013c15ff20c")
+                .expect("fixture node CID");
+        let outcome = validate_governance_log_node_bytes(
+            node,
+            "moderation/governance_node_v1.to",
+            Some(expected_node_cid.as_slice()),
+            1_700_001_234,
+        );
+        assert_eq!(outcome.status.as_str(), "Ok");
+        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_eq!(outcome.generated_at, 1_700_001_234);
+    }
+    #[test]
+    fn appeal_finance_cancel_asset_lock_native_outcomes_are_stable() {
+        let canonical = include_bytes!(
+            "../../../fixtures/sorafs_manifest/appeal_finance/cancel_asset_lock_v1.to"
+        );
+        let zero = include_bytes!(
+            "../../../fixtures/sorafs_manifest/appeal_finance/negative/cancel_asset_lock_zero_expected_v1.to"
+        );
+        let accepted = sorafs_validate_appeal_finance_cancel_asset_lock_json(
+            Uint8Array::from(canonical.to_vec()),
+            "cancel_asset_lock_v1.to".to_owned(),
+            41,
+        )
+        .expect("validate canonical CancelAssetLock");
+        let accepted: json::Value = json::from_json(&accepted).expect("accepted outcome JSON");
+        assert_eq!(
+            accepted.get("code").and_then(json::Value::as_str),
+            Some("SFS-OK-000")
+        );
+        let rejected = sorafs_validate_appeal_finance_cancel_asset_lock_json(
+            Uint8Array::from(zero.to_vec()),
+            "cancel_asset_lock_zero_expected_v1.to".to_owned(),
+            42,
+        )
+        .expect("validate zero-quantity CancelAssetLock");
+        let rejected: json::Value = json::from_json(&rejected).expect("rejected outcome JSON");
+        assert_eq!(
+            rejected.get("code").and_then(json::Value::as_str),
+            Some("SFS-VAL-001")
+        );
+    }
+    #[test]
+    fn governance_dag_reference_fixtures_have_stable_positive_and_negative_outcomes() {
+        let root = include_bytes!("../../../fixtures/sorafs_manifest/governance/dag_block_0_v1.to");
+        let child =
+            include_bytes!("../../../fixtures/sorafs_manifest/governance/dag_block_1_v1.to");
+        let head = include_bytes!("../../../fixtures/sorafs_manifest/governance/dag_head_v1.to");
+        let block_outcome =
+            validate_governance_dag_block_bytes(root, "root.to", None, 1_700_001_234);
+        assert!(block_outcome.is_ok());
+        assert_eq!(block_outcome.generated_at, 1_700_001_234);
+        let blocks = [
+            (root.as_slice(), "root.to".to_owned()),
+            (child.as_slice(), "child.to".to_owned()),
+        ];
+        let chain_outcome =
+            validate_governance_dag_head_chain_bytes(head, "head.to", &blocks, 1_700_001_235);
+        assert!(chain_outcome.is_ok());
+        assert_eq!(chain_outcome.generated_at, 1_700_001_235);
+        let reordered = [
+            (child.as_slice(), "child.to".to_owned()),
+            (root.as_slice(), "root.to".to_owned()),
+        ];
+        let negative =
+            validate_governance_dag_head_chain_bytes(head, "head.to", &reordered, 1_700_001_236);
+        assert_eq!(negative.status.as_str(), "Error");
+        assert_eq!(negative.code, "SFS-GOV-006");
+    }
+}
+fn parse_hash_value(value: json::Value, context: &str) -> napi::Result<Hash> {
+    iroha_js_codec::parse_hash_value(value, context).map_err(codec_to_napi)
+}
+#[cfg(test)]
+fn parse_optional_kaigi_scalar(
+    value: Option<json::Value>,
+    context: &str,
+) -> napi::Result<Option<KaigiAuthorizationScalarV1>> {
+    iroha_js_codec::parse_optional_kaigi_scalar(value, context).map_err(codec_to_napi)
+}
+#[cfg(test)]
 fn parse_optional_commitment(
     value: Option<json::Value>,
     context: &str,
 ) -> napi::Result<Option<KaigiParticipantCommitment>> {
-    match value {
-        None | Some(json::Value::Null) => Ok(None),
-        Some(json::Value::Object(mut map)) => {
-            let commitment_value = map.remove("commitment").ok_or_else(|| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    format!("{context}.commitment field missing"),
-                )
-            })?;
-            let commitment = parse_hash_value(commitment_value, &format!("{context}.commitment"))?;
-            let alias_tag_value = map.remove("alias_tag").or_else(|| map.remove("aliasTag"));
-            let alias_tag = match alias_tag_value {
-                None | Some(json::Value::Null) => None,
-                Some(json::Value::String(s)) => Some(s),
-                Some(other) => {
-                    return Err(napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("{context}.alias_tag must be a string when present, got {other:?}"),
-                    ));
-                }
-            };
-            Ok(Some(KaigiParticipantCommitment {
-                commitment,
-                alias_tag,
-            }))
-        }
-        Some(other) => json::from_value(other).map(Some).map_err(norito_to_napi),
-    }
+    iroha_js_codec::parse_optional_commitment(value, context).map_err(codec_to_napi)
 }
-
+#[cfg(test)]
 fn parse_optional_nullifier(
     value: Option<json::Value>,
     context: &str,
 ) -> napi::Result<Option<KaigiParticipantNullifier>> {
-    match value {
-        None | Some(json::Value::Null) => Ok(None),
-        Some(json::Value::Object(mut map)) => {
-            let digest_value = map.remove("digest").ok_or_else(|| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    format!("{context}.digest field missing"),
-                )
-            })?;
-            let digest = parse_hash_value(digest_value, &format!("{context}.digest"))?;
-            let issued_at_value = map
-                .remove("issued_at_ms")
-                .or_else(|| map.remove("issuedAtMs").or_else(|| map.remove("issuedAt")));
-            let issued_at_ms: u64 = issued_at_value
-                .ok_or_else(|| {
-                    napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("{context}.issued_at_ms field missing"),
-                    )
-                })
-                .and_then(|value| json::from_value(value).map_err(norito_to_napi))?;
-            Ok(Some(KaigiParticipantNullifier {
-                digest,
-                issued_at_ms,
-            }))
-        }
-        Some(other) => json::from_value(other).map(Some).map_err(norito_to_napi),
-    }
+    iroha_js_codec::parse_optional_nullifier(value, context).map_err(codec_to_napi)
 }
-
-fn optional_hash_to_json(value: Option<&Hash>) -> json::Value {
-    value.map_or(json::Value::Null, |hash| {
-        json::to_value(hash).expect("hash serialization")
-    })
+#[cfg(test)]
+fn optional_kaigi_scalar_to_json(value: Option<&KaigiAuthorizationScalarV1>) -> json::Value {
+    iroha_js_codec::optional_kaigi_scalar_to_json(value)
 }
-
+#[cfg(test)]
 fn optional_commitment_to_json(value: Option<&KaigiParticipantCommitment>) -> json::Value {
-    value.map_or(json::Value::Null, |commitment| {
-        let mut map = json::Map::new();
-        map.insert(
-            "commitment".to_owned(),
-            json::to_value(&commitment.commitment).expect("commitment serialization"),
-        );
-        map.insert(
-            "alias_tag".to_owned(),
-            commitment
-                .alias_tag
-                .as_ref()
-                .map_or(json::Value::Null, |alias| {
-                    json::Value::String(alias.clone())
-                }),
-        );
-        json::Value::Object(map)
-    })
+    iroha_js_codec::optional_commitment_to_json(value)
 }
-
+#[cfg(test)]
 fn optional_nullifier_to_json(value: Option<&KaigiParticipantNullifier>) -> json::Value {
-    value.map_or(json::Value::Null, |nullifier| {
-        let mut map = json::Map::new();
-        map.insert(
-            "digest".to_owned(),
-            json::to_value(&nullifier.digest).expect("nullifier serialization"),
-        );
-        map.insert(
-            "issued_at_ms".to_owned(),
-            json::Value::Number(json::Number::U64(nullifier.issued_at_ms)),
-        );
-        json::Value::Object(map)
-    })
+    iroha_js_codec::optional_nullifier_to_json(value)
 }
-
-fn optional_proof_to_json(value: Option<&Vec<u8>>) -> json::Value {
-    value.map_or(json::Value::Null, |bytes| {
-        json::Value::String(STANDARD.encode(bytes))
-    })
-}
-
-fn parse_optional_base64(
-    value: Option<json::Value>,
-    context: &str,
-) -> napi::Result<Option<Vec<u8>>> {
-    match value {
-        None | Some(json::Value::Null) => Ok(None),
-        Some(json::Value::String(s)) => STANDARD.decode(s.as_bytes()).map(Some).map_err(|err| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be a valid base64 string: {err}"),
-            )
-        }),
-        Some(other) => json::from_value(other).map_err(norito_to_napi),
-    }
-}
-
-fn parse_base64(value: json::Value, context: &str) -> napi::Result<Vec<u8>> {
-    match value {
-        json::Value::String(s) => STANDARD.decode(s.as_bytes()).map_err(|err| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be a valid base64 string: {err}"),
-            )
-        }),
-        json::Value::Array(bytes) => {
-            let mut buffer = Vec::with_capacity(bytes.len());
-            for (index, value) in bytes.into_iter().enumerate() {
-                let number = match value {
-                    json::Value::Number(n) => n.as_u64().ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("{context}[{index}] must be an unsigned byte"),
-                        )
-                    })?,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("{context}[{index}] must be an unsigned byte, found {other:?}"),
-                        ));
-                    }
-                };
-                if number > 0xFF {
-                    return Err(napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("{context}[{index}] must be between 0 and 255"),
-                    ));
-                }
-                buffer.push(u8::try_from(number).expect("validated byte range"));
-            }
-            Ok(buffer)
-        }
-        other => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be a base64 string or byte array (found {other:?})"),
-        )),
-    }
-}
-
-fn required_value(map: &mut json::Map, key: &str, context: &str) -> napi::Result<json::Value> {
-    map.remove(key).ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context}.{key} field missing"),
-        )
-    })
-}
-
-fn parse_string_value(value: json::Value, context: &str) -> napi::Result<String> {
-    match value {
-        json::Value::String(s) => Ok(s),
-        other => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be a string (found {other:?})"),
-        )),
-    }
-}
-
-fn parse_account_id_value(value: json::Value, context: &str) -> napi::Result<AccountId> {
-    let literal = parse_string_value(value, context)?;
-    parse_account_id(&literal, context)
-}
-
-fn parse_rwa_id_value(value: json::Value, context: &str) -> napi::Result<RwaId> {
-    let literal = parse_string_value(value, context)?;
-    literal.parse().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid RWA id `{literal}`: {err}"),
-        )
-    })
-}
-
 fn account_id_to_canonical_i105(account_id: &AccountId) -> napi::Result<String> {
-    account_id.canonical_i105().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("failed to encode account id as canonical I105: {err}"),
-        )
-    })
+    iroha_js_codec::account_id_to_canonical_i105(account_id).map_err(codec_to_napi)
 }
-
+#[cfg(test)]
 fn parse_rwa_parent_refs_value(
     value: json::Value,
     context: &str,
 ) -> napi::Result<Vec<RwaParentRef>> {
-    let json::Value::Array(entries) = value else {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be an array"),
-        ));
-    };
-    let mut parents = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.into_iter().enumerate() {
-        let entry_context = format!("{context}[{index}]");
-        let json::Value::Object(mut fields) = entry else {
-            return Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{entry_context} must be an object"),
-            ));
-        };
-        let rwa = parse_rwa_id_value(
-            required_value(&mut fields, "rwa", &entry_context)?,
-            &format!("{entry_context}.rwa"),
-        )?;
-        let quantity: Numeric =
-            json::from_value(required_value(&mut fields, "quantity", &entry_context)?)
-                .map_err(norito_to_napi)?;
-        parents.push(RwaParentRef::new(rwa, quantity));
-    }
-    Ok(parents)
+    iroha_js_codec::parse_rwa_parent_refs_value(value, context).map_err(codec_to_napi)
 }
-
+#[cfg(test)]
 fn rwa_parent_refs_to_json(parents: &[RwaParentRef]) -> json::Value {
-    json::Value::Array(
-        parents
-            .iter()
-            .map(|parent| {
-                norito_json!({
-                    "rwa": parent.rwa().to_string(),
-                    "quantity": parent.quantity(),
-                })
-            })
-            .collect(),
-    )
+    iroha_js_codec::rwa_parent_refs_to_json(parents)
 }
-
-fn rwa_status_to_json(status: Option<&Name>) -> json::Value {
-    status.map_or(json::Value::Null, |status| {
-        json::Value::String(status.to_string())
-    })
-}
-
-fn rwa_control_policy_to_json(policy: &RwaControlPolicy) -> napi::Result<json::Value> {
-    let controller_accounts = policy
-        .controller_accounts()
-        .iter()
-        .map(account_id_to_canonical_i105)
-        .collect::<napi::Result<Vec<_>>>()?;
-    let mut payload = json::Map::new();
-    payload.insert(
-        "controller_accounts".to_owned(),
-        json::to_value(&controller_accounts).map_err(norito_to_napi)?,
-    );
-    payload.insert(
-        "controller_roles".to_owned(),
-        json::to_value(
-            &policy
-                .controller_roles()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(norito_to_napi)?,
-    );
-    payload.insert(
-        "freeze_enabled".to_owned(),
-        json::Value::Bool(*policy.freeze_enabled()),
-    );
-    payload.insert(
-        "hold_enabled".to_owned(),
-        json::Value::Bool(*policy.hold_enabled()),
-    );
-    payload.insert(
-        "force_transfer_enabled".to_owned(),
-        json::Value::Bool(*policy.force_transfer_enabled()),
-    );
-    payload.insert(
-        "redeem_enabled".to_owned(),
-        json::Value::Bool(*policy.redeem_enabled()),
-    );
-    Ok(json::Value::Object(payload))
-}
-
+#[cfg(test)]
 fn new_rwa_to_json(rwa: &NewRwa) -> napi::Result<json::Value> {
-    Ok(norito_json!({
-        "domain": rwa.domain(),
-        "quantity": rwa.quantity(),
-        "spec": rwa.spec(),
-        "primary_reference": rwa.primary_reference(),
-        "status": rwa_status_to_json(rwa.status().as_ref()),
-        "metadata": rwa.metadata(),
-        "parents": rwa_parent_refs_to_json(rwa.parents()),
-        "controls": rwa_control_policy_to_json(rwa.controls())?,
-    }))
+    iroha_js_codec::new_rwa_to_json(rwa).map_err(codec_to_napi)
 }
-
-fn normalize_zk_ballot_public_inputs_json(raw: &str, context: &str) -> napi::Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be valid JSON"),
-        ));
-    }
-    let mut value: json::Value = json::from_str(trimmed).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be valid JSON: {err}"),
-        )
-    })?;
-    normalize_zk_ballot_public_inputs(&mut value, context)?;
-    json::to_string(&value).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be valid JSON: {err}"),
-        )
-    })
-}
-
+#[cfg(test)]
 fn normalize_zk_ballot_public_inputs(value: &mut json::Value, context: &str) -> napi::Result<()> {
-    let map = match value {
-        json::Value::Object(map) => map,
-        other => {
-            return Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be a JSON object (found {other:?})"),
-            ));
-        }
-    };
-    reject_zk_public_input_key(map, "durationBlocks", "duration_blocks", context)?;
-    reject_zk_public_input_key(map, "root_hint_hex", "root_hint", context)?;
-    reject_zk_public_input_key(map, "rootHintHex", "root_hint", context)?;
-    reject_zk_public_input_key(map, "rootHint", "root_hint", context)?;
-    reject_zk_public_input_key(map, "nullifier_hex", "nullifier", context)?;
-    reject_zk_public_input_key(map, "nullifierHex", "nullifier", context)?;
-    canonicalize_hex32_public_input(map, "root_hint", "root_hint", context)?;
-    canonicalize_hex32_public_input(map, "nullifier", "nullifier", context)?;
-    let has_owner = zk_hint_present(map, "owner");
-    let has_amount = zk_hint_present(map, "amount");
-    let has_duration = zk_hint_present(map, "duration_blocks");
-    let any = has_owner || has_amount || has_duration;
-    if any && !(has_owner && has_amount && has_duration) {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!(
-                "{context} must include owner, amount, and duration_blocks when providing lock hints"
-            ),
-        ));
-    }
-    ensure_zk_public_input_owner_canonical(map, context)?;
-    Ok(())
+    iroha_js_codec::normalize_zk_ballot_public_inputs(value, context).map_err(codec_to_napi)
 }
-
-fn reject_zk_public_input_key(
-    map: &json::Map,
-    key: &str,
-    canonical: &str,
+fn require_exact_json_fields(
+    fields: &json::Map,
+    expected: &[&str],
     context: &str,
 ) -> napi::Result<()> {
-    if map.contains_key(key) {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must use {canonical} (unsupported key {key})"),
-        ));
-    }
-    Ok(())
+    iroha_js_codec::require_exact_json_fields(fields, expected, context).map_err(codec_to_napi)
 }
-
-fn ensure_zk_public_input_owner_canonical(map: &json::Map, context: &str) -> napi::Result<()> {
-    let Some(value) = map.get("owner") else {
-        return Ok(());
-    };
-    if matches!(value, json::Value::Null) {
-        return Ok(());
-    }
-    let owner = value.as_str().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context}.owner must be a canonical I105 account id"),
-        )
-    })?;
-    let canonical = AccountId::parse_encoded(owner)
-        .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-        .map(|account| account.to_string())
-        .map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context}.owner must be a canonical I105 account id"),
-            )
-        })?;
-    if canonical != owner {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context}.owner must use canonical I105 account id form"),
-        ));
-    }
-    Ok(())
+fn validation_fee_policy_from_json_value(
+    value: json::Value,
+) -> napi::Result<ValidationFeePolicyV1> {
+    iroha_js_codec::validation_fee_policy_from_json_value(value).map_err(codec_to_napi)
 }
-
-fn canonicalize_hex32_public_input(
-    map: &mut json::Map,
-    key: &str,
-    label: &str,
-    context: &str,
-) -> napi::Result<()> {
-    let Some(value) = map.get_mut(key) else {
-        return Ok(());
-    };
-    if matches!(value, json::Value::Null) {
-        return Ok(());
-    }
-    let raw = value.as_str().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context}.{label} must be 32-byte hex"),
-        )
-    })?;
-    let canonical = canonicalize_hex32_value(raw).ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context}.{label} must be 32-byte hex"),
-        )
-    })?;
-    *value = json::Value::String(canonical);
-    Ok(())
-}
-
-fn canonicalize_hex32_value(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once(':') {
-        if scheme.is_empty() || scheme.eq_ignore_ascii_case("blake2b32") {
-            rest
-        } else {
-            return None;
-        }
-    } else {
-        trimmed
-    };
-    let body = without_scheme.trim();
-    let body = body
-        .strip_prefix("0x")
-        .or_else(|| body.strip_prefix("0X"))
-        .unwrap_or(body)
-        .trim();
-    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(body.to_ascii_lowercase())
-}
-
-fn zk_hint_present(map: &json::Map, key: &str) -> bool {
-    map.get(key)
-        .is_some_and(|value| !matches!(value, json::Value::Null))
-}
-
-fn parse_u64_value(value: json::Value, context: &str) -> napi::Result<u64> {
-    match value {
-        json::Value::Number(number) => number.as_u64().ok_or_else(|| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be an unsigned integer"),
-            )
-        }),
-        json::Value::String(s) => s.parse::<u64>().map_err(|err| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be an unsigned integer string: {err}"),
-            )
-        }),
-        other => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be an unsigned integer (found {other:?})"),
-        )),
-    }
-}
-
-fn parse_u32_value(value: json::Value, context: &str) -> napi::Result<u32> {
-    let parsed = parse_u64_value(value, context)?;
-    u32::try_from(parsed).map_err(|_| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must fit into u32"),
-        )
-    })
-}
-
-fn remove_case_insensitive(map: &mut json::Map, key: &str) -> Option<json::Value> {
-    map.remove(key)
-        .or_else(|| map.remove(&key.to_ascii_lowercase()))
-        .or_else(|| map.remove(&key.to_ascii_uppercase()))
-}
-
-fn parse_u8_value(value: json::Value, context: &str) -> napi::Result<u8> {
-    let parsed = parse_u64_value(value, context)?;
-    u8::try_from(parsed).map_err(|_| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must fit into u8"),
-        )
-    })
-}
-
-fn parse_u128_value(value: json::Value, context: &str) -> napi::Result<u128> {
-    match value {
-        json::Value::Number(number) => number.as_u64().map(u128::from).ok_or_else(|| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be an unsigned integer"),
-            )
-        }),
-        json::Value::String(s) => s.parse::<u128>().map_err(|err| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("{context} must be an unsigned integer string: {err}"),
-            )
-        }),
-        other => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be an unsigned integer (found {other:?})"),
-        )),
-    }
-}
-
-fn parse_optional_voting_mode(
-    value: Option<json::Value>,
-    context: &str,
-) -> napi::Result<Option<VotingMode>> {
-    match value {
-        None | Some(json::Value::Null) => Ok(None),
-        Some(json::Value::String(label)) => {
-            let mode = match label.trim() {
-                "Zk" | "zk" | "ZK" => VotingMode::Zk,
-                "Plain" | "plain" | "PLAIN" => VotingMode::Plain,
-                other => {
-                    return Err(napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("{context}.mode must be one of: Zk, Plain (found {other})"),
-                    ));
-                }
-            };
-            Ok(Some(mode))
-        }
-        Some(other) => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context}.mode must be a string (found {other:?})"),
-        )),
-    }
-}
-
-fn parse_council_derivation_kind(
+fn validation_fee_payout_binding_from_json_value(
     value: json::Value,
     context: &str,
-) -> napi::Result<CouncilDerivationKind> {
-    let label = parse_string_value(value, context)?;
-    match label.as_str() {
-        "Vrf" | "vrf" | "VRF" => Ok(CouncilDerivationKind::Vrf),
-        "Fallback" | "fallback" | "FALLBACK" => Ok(CouncilDerivationKind::Fallback),
-        other => Err(napi::Error::new(
+) -> napi::Result<ValidationFeeTreasuryPayoutBindingV1> {
+    const FIELDS: &[&str] = &[
+        "contract_address",
+        "code_hash",
+        "entrypoint",
+        "treasury_account_id",
+        "ds_asset_id",
+        "xor_asset_id",
+        "pool_contract_address",
+        "pool_code_hash",
+        "pool_vault_account_id",
+        "reward_pool_account_id",
+        "reference_feed_id",
+        "reference_feed_config_version",
+        "reference_provider_accounts",
+        "max_sbd_per_attempt_minor",
+        "max_sbd_per_day_minor",
+        "min_interval_ms",
+        "max_source_age_ms",
+        "max_slippage_bps",
+        "validator_lane_id",
+        "min_reward_claim_xor_minor",
+    ];
+    let fields = value.as_object().ok_or_else(|| {
+        napi::Error::new(
             napi::Status::InvalidArg,
-            format!("{context} must be either \"Vrf\" or \"Fallback\" (found {other})"),
-        )),
+            format!("{context} must be an object"),
+        )
+    })?;
+    require_exact_json_fields(fields, FIELDS, context)?;
+    json::from_value(value).map_err(norito_to_napi)
+}
+fn validate_validation_fee_payout_binding(
+    payout_binding: &ValidationFeeTreasuryPayoutBindingV1,
+) -> napi::Result<()> {
+    if let Some(reason) = payout_binding.invariant_error() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid validation-fee payout binding: {reason}"),
+        ));
     }
-}
-
-fn council_derivation_to_json(kind: CouncilDerivationKind) -> json::Value {
-    let label = match kind {
-        CouncilDerivationKind::Vrf => "Vrf",
-        CouncilDerivationKind::Fallback => "Fallback",
-    };
-    json::Value::String(label.to_owned())
-}
-
-fn voting_mode_to_json(mode: VotingMode) -> &'static str {
-    match mode {
-        VotingMode::Zk => "Zk",
-        VotingMode::Plain => "Plain",
+    if payout_binding.contract_address.subject_id() != payout_binding.treasury_account_id {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "validation-fee payout contract subject must equal the payout treasury",
+        ));
     }
+    Ok(())
 }
-
+fn validation_fee_proposal_operator(value: &str) -> napi::Result<AccountId> {
+    if value.is_empty() || value.trim() != value {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "proposal operator must be one canonical domainless AccountId",
+        ));
+    }
+    let account = AccountId::parse_encoded(value).map_err(|error| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid proposal operator: {error}"),
+        )
+    })?;
+    if account.to_string() != value {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "proposal operator must use canonical AccountId form",
+        ));
+    }
+    Ok(account)
+}
+fn validate_validation_fee_policy_proposal(policy: &ValidationFeePolicyV1) -> napi::Result<()> {
+    iroha_js_codec::validate_validation_fee_policy_proposal(policy).map_err(codec_to_napi)
+}
 fn instruction_from_json(payload: &str) -> napi::Result<InstructionBox> {
-    let value: json::Value = json::from_json(payload).map_err(norito_to_napi)?;
-    value_to_instruction(value)
+    iroha_js_codec::instruction_from_json(payload).map_err(codec_to_napi)
 }
-
 fn parse_instruction_payloads(payloads: Vec<String>) -> napi::Result<Vec<InstructionBox>> {
     if payloads.is_empty() {
         return Err(napi::Error::new(
@@ -6172,13 +5989,174 @@ fn parse_instruction_payloads(payloads: Vec<String>) -> napi::Result<Vec<Instruc
     }
     Ok(instructions)
 }
-
+fn parse_executable_batch_payloads(
+    payloads: Vec<String>,
+) -> napi::Result<Vec<ExecutableBatchItem>> {
+    if payloads.is_empty() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "executable batch entries must be a non-empty array",
+        ));
+    }
+    let mut entries = Vec::with_capacity(payloads.len());
+    for (index, payload) in payloads.into_iter().enumerate() {
+        let value: json::Value = json::from_json(&payload).map_err(|err| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("invalid executable batch entry {index} JSON: {err}"),
+            )
+        })?;
+        let json::Value::Object(mut fields) = value else {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("executable batch entry {index} must be an object"),
+            ));
+        };
+        let kind = fields.remove("kind").ok_or_else(|| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("executable batch entry {index} is missing kind"),
+            )
+        })?;
+        let json::Value::String(kind) = kind else {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("executable batch entry {index} kind must be a string"),
+            ));
+        };
+        let entry = match kind.as_str() {
+            "instruction" => {
+                let instruction = fields.remove("instruction").ok_or_else(|| {
+                    napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!("executable batch entry {index} is missing instruction"),
+                    )
+                })?;
+                if !fields.is_empty() {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!("executable batch instruction entry {index} has unknown fields"),
+                    ));
+                }
+                let instruction = match instruction {
+                    json::Value::String(payload) => instruction_from_json(&payload)?,
+                    value => value_to_instruction(value)?,
+                };
+                ExecutableBatchItem::Instruction(instruction)
+            }
+            "contractCall" => {
+                let contract_address = fields.remove("contractAddress").ok_or_else(|| {
+                    napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!(
+                            "executable batch contract call {index} is missing contractAddress"
+                        ),
+                    )
+                })?;
+                let json::Value::String(contract_address) = contract_address else {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!(
+                            "executable batch contract call {index} contractAddress must be a string"
+                        ),
+                    ));
+                };
+                if contract_address.trim() != contract_address {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!(
+                            "executable batch contract call {index} contractAddress must be exact"
+                        ),
+                    ));
+                }
+                let contract_address: ContractAddress =
+                    contract_address.parse().map_err(|err| {
+                        napi::Error::new(
+                            napi::Status::InvalidArg,
+                            format!(
+                                "invalid executable batch contractAddress at entry {index}: {err}"
+                            ),
+                        )
+                    })?;
+                let expected_code_hash = fields.remove("expectedCodeHash").ok_or_else(|| {
+                    napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!(
+                            "executable batch contract call {index} is missing expectedCodeHash"
+                        ),
+                    )
+                })?;
+                let expected_code_hash = parse_hash_value(
+                    expected_code_hash,
+                    &format!("executable batch contract call {index} expectedCodeHash"),
+                )?;
+                let entrypoint = fields.remove("entrypoint").ok_or_else(|| {
+                    napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!("executable batch contract call {index} is missing entrypoint"),
+                    )
+                })?;
+                let json::Value::String(entrypoint) = entrypoint else {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!(
+                            "executable batch contract call {index} entrypoint must be a string"
+                        ),
+                    ));
+                };
+                if entrypoint.is_empty() || entrypoint.trim() != entrypoint {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!(
+                            "executable batch contract call {index} entrypoint must be a non-empty exact string"
+                        ),
+                    ));
+                }
+                let arguments = match fields.remove("arguments") {
+                    None | Some(json::Value::Null) => None,
+                    Some(value) => {
+                        let bytes: Vec<u8> = json::from_value(value).map_err(|err| {
+                            napi::Error::new(
+                                napi::Status::InvalidArg,
+                                format!("invalid executable batch contract call {index} arguments: {err}"),
+                            )
+                        })?;
+                        Some(ContractArgumentRecord::try_new(bytes).map_err(|err| {
+                            napi::Error::new(napi::Status::InvalidArg, err.to_string())
+                        })?)
+                    }
+                };
+                if !fields.is_empty() {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        format!("executable batch contract call entry {index} has unknown fields"),
+                    ));
+                }
+                ExecutableBatchItem::ContractCall(ContractInvocation {
+                    contract_address,
+                    expected_code_hash,
+                    entrypoint,
+                    arguments,
+                })
+            }
+            _ => {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    format!(
+                        "executable batch entry {index} kind must be instruction or contractCall"
+                    ),
+                ));
+            }
+        };
+        entries.push(entry);
+    }
+    Ok(entries)
+}
 fn encode_trigger_action(action: &Action) -> napi::Result<String> {
     norito::to_bytes(action)
         .map(|bytes| STANDARD.encode(bytes))
         .map_err(norito_to_napi)
 }
-
 fn parse_metadata_payload(context: &str, payload: Option<String>) -> napi::Result<Metadata> {
     payload.map_or_else(
         || Ok(Metadata::default()),
@@ -6192,2686 +6170,90 @@ fn parse_metadata_payload(context: &str, payload: Option<String>) -> napi::Resul
         },
     )
 }
-
+#[cfg(test)]
+fn validate_governance_instruction_selectors(value: &json::Value) -> napi::Result<()> {
+    iroha_js_codec::validate_governance_instruction_selectors(value).map_err(codec_to_napi)
+}
 #[allow(clippy::too_many_lines)] // comprehensive translation keeps instruction handling centralized
 fn value_to_instruction(value: json::Value) -> napi::Result<InstructionBox> {
-    if let Ok(instruction) = json::from_value::<InstructionBox>(value.clone()) {
-        return Ok(instruction);
-    }
-    match value {
-        json::Value::Object(mut map) => {
-            if let Some(json::Value::Object(mut register_map)) = map.remove("Register") {
-                if let Some(domain_value) = register_map.remove("Domain") {
-                    let new_domain: NewDomain =
-                        json::from_value(domain_value).map_err(norito_to_napi)?;
-                    let register_box = RegisterBox::Domain(Register::<Domain>::domain(new_domain));
-                    return Ok(InstructionBox::from(register_box));
-                }
-                if let Some(account_value) = register_map.remove("Account") {
-                    let new_account: NewAccount =
-                        json::from_value(account_value).map_err(norito_to_napi)?;
-                    let register_box =
-                        RegisterBox::Account(Register::<Account>::account(new_account));
-                    return Ok(InstructionBox::from(register_box));
-                }
-                if let Some(asset_value) = register_map.remove("AssetDefinition") {
-                    let new_asset: NewAssetDefinition =
-                        json::from_value(asset_value).map_err(norito_to_napi)?;
-                    let register_box = RegisterBox::AssetDefinition(
-                        Register::<AssetDefinition>::asset_definition(new_asset),
-                    );
-                    return Ok(InstructionBox::from(register_box));
-                }
-                if let Some(nft_value) = register_map.remove("Nft") {
-                    let new_nft: NewNft = json::from_value(nft_value).map_err(norito_to_napi)?;
-                    let register_box = RegisterBox::Nft(Register::<Nft>::nft(new_nft));
-                    return Ok(InstructionBox::from(register_box));
-                }
-                if let Some(role_value) = register_map.remove("Role") {
-                    let new_role: NewRole = json::from_value(role_value).map_err(norito_to_napi)?;
-                    let register_box = RegisterBox::Role(Register::<Role>::role(new_role));
-                    return Ok(InstructionBox::from(register_box));
-                }
-                if let Some(trigger_value) = register_map.remove("Trigger") {
-                    let trigger: Trigger =
-                        json::from_value(trigger_value).map_err(norito_to_napi)?;
-                    let register_box = RegisterBox::Trigger(Register::<Trigger>::trigger(trigger));
-                    return Ok(InstructionBox::from(register_box));
-                }
-                if let Some(peer_value) = register_map.remove("Peer") {
-                    let peer_registration: RegisterPeerWithPop =
-                        json::from_value(peer_value).map_err(norito_to_napi)?;
-                    let register_box = RegisterBox::Peer(peer_registration);
-                    return Ok(InstructionBox::from(register_box));
-                }
-            }
-            if let Some(json::Value::Object(mut mint_map)) = map.remove("Mint") {
-                if let Some(json::Value::Object(mut asset_fields)) = mint_map.remove("Asset") {
-                    let quantity_value = asset_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Mint.Asset.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        asset_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Mint.Asset.destination field missing",
-                            )
-                        })?;
-                    let quantity: Numeric =
-                        json::from_value(quantity_value).map_err(norito_to_napi)?;
-                    let destination: AssetId =
-                        json::from_value(destination_value).map_err(norito_to_napi)?;
-                    let mint = Mint::asset_numeric(quantity, destination);
-                    return Ok(InstructionBox::from(MintBox::Asset(mint)));
-                }
-                if let Some(json::Value::Object(mut trigger_fields)) =
-                    mint_map.remove("TriggerRepetitions")
-                {
-                    let repetitions_value = trigger_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Mint.TriggerRepetitions.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        trigger_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Mint.TriggerRepetitions.destination field missing",
-                            )
-                        })?;
-                    let repetitions: u32 =
-                        json::from_value(repetitions_value).map_err(norito_to_napi)?;
-                    let trigger_id: TriggerId =
-                        json::from_value(destination_value).map_err(norito_to_napi)?;
-                    let mint = Mint::trigger_repetitions(repetitions, trigger_id);
-                    return Ok(InstructionBox::from(MintBox::TriggerRepetitions(mint)));
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported Mint instruction variant; expected keys: Asset or TriggerRepetitions",
-                ));
-            }
-            if let Some(json::Value::Object(mut unregister_map)) = map.remove("Unregister") {
-                if let Some(peer_value) = unregister_map.remove("Peer") {
-                    let peer_id: PeerId = json::from_value(peer_value).map_err(norito_to_napi)?;
-                    let unregister_box = UnregisterBox::Peer(Unregister::<Peer>::peer(peer_id));
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                if let Some(domain_value) = unregister_map.remove("Domain") {
-                    let domain_id: DomainId =
-                        json::from_value(domain_value).map_err(norito_to_napi)?;
-                    let unregister_box =
-                        UnregisterBox::Domain(Unregister::<Domain>::domain(domain_id));
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                if let Some(account_value) = unregister_map.remove("Account") {
-                    let account_id = parse_account_id_value(account_value, "Unregister.Account")?;
-                    let unregister_box =
-                        UnregisterBox::Account(Unregister::<Account>::account(account_id));
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                if let Some(asset_value) = unregister_map.remove("AssetDefinition") {
-                    let definition_id: AssetDefinitionId =
-                        json::from_value(asset_value).map_err(norito_to_napi)?;
-                    let unregister_box =
-                        UnregisterBox::AssetDefinition(
-                            Unregister::<AssetDefinition>::asset_definition(definition_id),
-                        );
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                if let Some(nft_value) = unregister_map.remove("Nft") {
-                    let nft_id: NftId = json::from_value(nft_value).map_err(norito_to_napi)?;
-                    let unregister_box = UnregisterBox::Nft(Unregister::<Nft>::nft(nft_id));
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                if let Some(role_value) = unregister_map.remove("Role") {
-                    let role_id: RoleId = json::from_value(role_value).map_err(norito_to_napi)?;
-                    let unregister_box = UnregisterBox::Role(Unregister::<Role>::role(role_id));
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                if let Some(trigger_value) = unregister_map.remove("Trigger") {
-                    let trigger_id: TriggerId =
-                        json::from_value(trigger_value).map_err(norito_to_napi)?;
-                    let unregister_box =
-                        UnregisterBox::Trigger(Unregister::<Trigger>::trigger(trigger_id));
-                    return Ok(InstructionBox::from(unregister_box));
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported Unregister instruction variant; expected keys: Peer, Domain, Account, AssetDefinition, Nft, Role, Trigger",
-                ));
-            }
-            if let Some(json::Value::Object(mut burn_map)) = map.remove("Burn") {
-                if let Some(json::Value::Object(mut asset_fields)) = burn_map.remove("Asset") {
-                    let quantity_value = asset_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Burn.Asset.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        asset_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Burn.Asset.destination field missing",
-                            )
-                        })?;
-                    let quantity: Numeric =
-                        json::from_value(quantity_value).map_err(norito_to_napi)?;
-                    let asset_id: AssetId =
-                        json::from_value(destination_value).map_err(norito_to_napi)?;
-                    let burn = Burn::asset_numeric(quantity, asset_id);
-                    return Ok(InstructionBox::from(BurnBox::Asset(burn)));
-                }
-                if let Some(json::Value::Object(mut trigger_fields)) =
-                    burn_map.remove("TriggerRepetitions")
-                {
-                    let repetitions_value = trigger_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Burn.TriggerRepetitions.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        trigger_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Burn.TriggerRepetitions.destination field missing",
-                            )
-                        })?;
-                    let repetitions: u32 =
-                        json::from_value(repetitions_value).map_err(norito_to_napi)?;
-                    let trigger_id: TriggerId =
-                        json::from_value(destination_value).map_err(norito_to_napi)?;
-                    let burn = Burn::trigger_repetitions(repetitions, trigger_id);
-                    return Ok(InstructionBox::from(BurnBox::TriggerRepetitions(burn)));
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported Burn instruction variant; expected keys: Asset or TriggerRepetitions",
-                ));
-            }
-            if let Some(json::Value::Object(mut execute_fields)) = map.remove("ExecuteTrigger") {
-                let trigger: TriggerId = json::from_value(required_value(
-                    &mut execute_fields,
-                    "trigger",
-                    "ExecuteTrigger",
-                )?)
-                .map_err(norito_to_napi)?;
-                let args = execute_fields
-                    .remove("args")
-                    .map(Json::from)
-                    .unwrap_or_default();
-                return Ok(InstructionBox::from(ExecuteTrigger { trigger, args }));
-            }
-            if let Some(json::Value::Object(mut transfer_map)) = map.remove("Transfer") {
-                if let Some(json::Value::Object(mut asset_fields)) = transfer_map.remove("Asset") {
-                    let source_value = asset_fields.remove("source").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Asset.source field missing",
-                        )
-                    })?;
-                    let quantity_value = asset_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Asset.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        asset_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Transfer.Asset.destination field missing",
-                            )
-                        })?;
-                    let source: AssetId = json::from_value(source_value).map_err(norito_to_napi)?;
-                    let quantity: Numeric =
-                        json::from_value(quantity_value).map_err(norito_to_napi)?;
-                    let destination =
-                        parse_account_id_value(destination_value, "Transfer.Asset.destination")?;
-                    let transfer = Transfer::asset_numeric(source, quantity, destination);
-                    return Ok(InstructionBox::from(TransferBox::Asset(transfer)));
-                }
-                if let Some(json::Value::Object(mut domain_fields)) = transfer_map.remove("Domain")
-                {
-                    let source_value = domain_fields.remove("source").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Domain.source field missing",
-                        )
-                    })?;
-                    let object_value = domain_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Domain.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        domain_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Transfer.Domain.destination field missing",
-                            )
-                        })?;
-                    let source = parse_account_id_value(source_value, "Transfer.Domain.source")?;
-                    let domain_id: DomainId =
-                        json::from_value(object_value).map_err(norito_to_napi)?;
-                    let destination =
-                        parse_account_id_value(destination_value, "Transfer.Domain.destination")?;
-                    let transfer = Transfer::domain(source, domain_id, destination);
-                    return Ok(InstructionBox::from(TransferBox::Domain(transfer)));
-                }
-                if let Some(json::Value::Object(mut definition_fields)) =
-                    transfer_map.remove("AssetDefinition")
-                {
-                    let source_value = definition_fields.remove("source").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.AssetDefinition.source field missing",
-                        )
-                    })?;
-                    let object_value = definition_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.AssetDefinition.object field missing",
-                        )
-                    })?;
-                    let destination_value =
-                        definition_fields.remove("destination").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "Transfer.AssetDefinition.destination field missing",
-                            )
-                        })?;
-                    let source =
-                        parse_account_id_value(source_value, "Transfer.AssetDefinition.source")?;
-                    let definition: AssetDefinitionId =
-                        json::from_value(object_value).map_err(norito_to_napi)?;
-                    let destination = parse_account_id_value(
-                        destination_value,
-                        "Transfer.AssetDefinition.destination",
-                    )?;
-                    let transfer = Transfer::asset_definition(source, definition, destination);
-                    return Ok(InstructionBox::from(TransferBox::AssetDefinition(transfer)));
-                }
-                if let Some(json::Value::Object(mut nft_fields)) = transfer_map.remove("Nft") {
-                    let source_value = nft_fields.remove("source").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Nft.source field missing",
-                        )
-                    })?;
-                    let object_value = nft_fields.remove("object").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Nft.object field missing",
-                        )
-                    })?;
-                    let destination_value = nft_fields.remove("destination").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "Transfer.Nft.destination field missing",
-                        )
-                    })?;
-                    let source = parse_account_id_value(source_value, "Transfer.Nft.source")?;
-                    let nft_id: NftId = json::from_value(object_value).map_err(norito_to_napi)?;
-                    let destination =
-                        parse_account_id_value(destination_value, "Transfer.Nft.destination")?;
-                    let transfer = Transfer::nft(source, nft_id, destination);
-                    return Ok(InstructionBox::from(TransferBox::Nft(transfer)));
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported Transfer instruction variant; expected keys: Asset, Domain, AssetDefinition, or Nft",
-                ));
-            }
-            if let Some(json::Value::Object(mut grant_map)) = map.remove("Grant") {
-                if let Some(json::Value::Object(mut fields)) = grant_map.remove("Permission") {
-                    let object_value = required_value(&mut fields, "object", "Grant.Permission")?;
-                    let destination = parse_account_id_value(
-                        required_value(&mut fields, "destination", "Grant.Permission")?,
-                        "Grant.Permission.destination",
-                    )?;
-                    if !fields.is_empty() {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "Grant.Permission contains unsupported fields: {}",
-                                fields.keys().cloned().collect::<Vec<_>>().join(",")
-                            ),
-                        ));
-                    }
-                    let mut permission_fields = match object_value {
-                        json::Value::Object(map) => map,
-                        other => {
-                            return Err(napi::Error::new(
-                                napi::Status::InvalidArg,
-                                format!(
-                                    "Grant.Permission.object must be an object (found {other:?})"
-                                ),
-                            ));
-                        }
-                    };
-                    permission_fields
-                        .entry("payload".to_owned())
-                        .or_insert(json::Value::Null);
-                    let permission: Permission =
-                        json::from_value(json::Value::Object(permission_fields))
-                            .map_err(norito_to_napi)?;
-                    let grant = Grant::account_permission(permission, destination);
-                    return Ok(InstructionBox::from(GrantBox::Permission(grant)));
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported Grant instruction variant; expected key: Permission",
-                ));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("SetAssetDefinitionAlias") {
-                let asset_definition_id: AssetDefinitionId = parse_string_value(
-                    required_value(
-                        &mut fields,
-                        "asset_definition_id",
-                        "SetAssetDefinitionAlias",
-                    )?,
-                    "SetAssetDefinitionAlias.asset_definition_id",
-                )?
-                .parse()
-                .map_err(|err| {
-                    napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!(
-                            "invalid SetAssetDefinitionAlias.asset_definition_id literal: {err}"
-                        ),
-                    )
-                })?;
-                let alias = parse_optional_string_value(
-                    fields.remove("alias"),
-                    "SetAssetDefinitionAlias.alias",
-                )?
-                .map(|literal| {
-                    literal.parse::<AssetDefinitionAlias>().map_err(|err| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("invalid SetAssetDefinitionAlias.alias literal: {err}"),
-                        )
-                    })
-                })
-                .transpose()?;
-                let lease_expiry_ms = match fields.remove("lease_expiry_ms") {
-                    None | Some(json::Value::Null) => None,
-                    Some(value) => Some(parse_u64_value(
-                        value,
-                        "SetAssetDefinitionAlias.lease_expiry_ms",
-                    )?),
-                };
-                if !fields.is_empty() {
-                    return Err(napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!(
-                            "SetAssetDefinitionAlias contains unsupported fields: {}",
-                            fields.keys().cloned().collect::<Vec<_>>().join(",")
-                        ),
-                    ));
-                }
-                let instruction = match alias {
-                    Some(alias) => {
-                        SetAssetDefinitionAlias::bind(asset_definition_id, alias, lease_expiry_ms)
-                    }
-                    None => SetAssetDefinitionAlias::clear(asset_definition_id),
-                };
-                return Ok(InstructionBox::from(instruction));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("RegisterRwa") {
-                let rwa_value = required_value(&mut fields, "rwa", "RegisterRwa")?;
-                let json::Value::Object(mut fields) = rwa_value else {
-                    return Err(napi::Error::new(
-                        napi::Status::InvalidArg,
-                        "RegisterRwa.rwa must be an object",
-                    ));
-                };
-                let domain: DomainId =
-                    json::from_value(required_value(&mut fields, "domain", "RegisterRwa.rwa")?)
-                        .map_err(norito_to_napi)?;
-                let quantity: Numeric =
-                    json::from_value(required_value(&mut fields, "quantity", "RegisterRwa.rwa")?)
-                        .map_err(norito_to_napi)?;
-                let spec =
-                    json::from_value(required_value(&mut fields, "spec", "RegisterRwa.rwa")?)
-                        .map_err(norito_to_napi)?;
-                let primary_reference = parse_string_value(
-                    required_value(&mut fields, "primary_reference", "RegisterRwa.rwa")?,
-                    "RegisterRwa.rwa.primary_reference",
-                )?;
-                let status: Option<Name> =
-                    fields
-                        .remove("status")
-                        .map_or(Ok(None), |value| match value {
-                            json::Value::Null => Ok(None),
-                            other => json::from_value(other).map_err(norito_to_napi),
-                        })?;
-                let metadata = fields
-                    .remove("metadata")
-                    .map_or(Ok(Metadata::default()), |value| {
-                        json::from_value(value).map_err(norito_to_napi)
-                    })?;
-                let parents = fields.remove("parents").map_or(Ok(Vec::new()), |value| {
-                    parse_rwa_parent_refs_value(value, "RegisterRwa.rwa.parents")
-                })?;
-                let controls = fields
-                    .remove("controls")
-                    .map_or(Ok(RwaControlPolicy::default()), |value| {
-                        json::from_value(value).map_err(norito_to_napi)
-                    })?;
-                let register = RegisterRwa {
-                    rwa: NewRwa::new(
-                        domain,
-                        quantity,
-                        spec,
-                        primary_reference,
-                        status,
-                        metadata,
-                        parents,
-                        controls,
-                    ),
-                };
-                return Ok(InstructionBox::from(RwaInstructionBox::from(register)));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("TransferRwa") {
-                let source = parse_account_id_value(
-                    required_value(&mut fields, "source", "TransferRwa")?,
-                    "TransferRwa.source",
-                )?;
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "TransferRwa")?,
-                    "TransferRwa.rwa",
-                )?;
-                let quantity: Numeric =
-                    json::from_value(required_value(&mut fields, "quantity", "TransferRwa")?)
-                        .map_err(norito_to_napi)?;
-                let destination = parse_account_id_value(
-                    required_value(&mut fields, "destination", "TransferRwa")?,
-                    "TransferRwa.destination",
-                )?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(TransferRwa {
-                    source,
-                    rwa,
-                    quantity,
-                    destination,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("MergeRwas") {
-                let parents = parse_rwa_parent_refs_value(
-                    required_value(&mut fields, "parents", "MergeRwas")?,
-                    "MergeRwas.parents",
-                )?;
-                let primary_reference = parse_string_value(
-                    required_value(&mut fields, "primary_reference", "MergeRwas")?,
-                    "MergeRwas.primary_reference",
-                )?;
-                let status: Option<Name> =
-                    fields
-                        .remove("status")
-                        .map_or(Ok(None), |value| match value {
-                            json::Value::Null => Ok(None),
-                            other => json::from_value(other).map_err(norito_to_napi),
-                        })?;
-                let metadata = fields
-                    .remove("metadata")
-                    .map_or(Ok(Metadata::default()), |value| {
-                        json::from_value(value).map_err(norito_to_napi)
-                    })?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(MergeRwas {
-                    parents,
-                    primary_reference,
-                    status,
-                    metadata,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("RedeemRwa") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "RedeemRwa")?,
-                    "RedeemRwa.rwa",
-                )?;
-                let quantity: Numeric =
-                    json::from_value(required_value(&mut fields, "quantity", "RedeemRwa")?)
-                        .map_err(norito_to_napi)?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(RedeemRwa {
-                    rwa,
-                    quantity,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("FreezeRwa") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "FreezeRwa")?,
-                    "FreezeRwa.rwa",
-                )?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(FreezeRwa {
-                    rwa,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("UnfreezeRwa") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "UnfreezeRwa")?,
-                    "UnfreezeRwa.rwa",
-                )?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(UnfreezeRwa {
-                    rwa,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("HoldRwa") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "HoldRwa")?,
-                    "HoldRwa.rwa",
-                )?;
-                let quantity: Numeric =
-                    json::from_value(required_value(&mut fields, "quantity", "HoldRwa")?)
-                        .map_err(norito_to_napi)?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(HoldRwa {
-                    rwa,
-                    quantity,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("ReleaseRwa") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "ReleaseRwa")?,
-                    "ReleaseRwa.rwa",
-                )?;
-                let quantity: Numeric =
-                    json::from_value(required_value(&mut fields, "quantity", "ReleaseRwa")?)
-                        .map_err(norito_to_napi)?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(ReleaseRwa {
-                    rwa,
-                    quantity,
-                })));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("ForceTransferRwa") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "ForceTransferRwa")?,
-                    "ForceTransferRwa.rwa",
-                )?;
-                let quantity: Numeric =
-                    json::from_value(required_value(&mut fields, "quantity", "ForceTransferRwa")?)
-                        .map_err(norito_to_napi)?;
-                let destination = parse_account_id_value(
-                    required_value(&mut fields, "destination", "ForceTransferRwa")?,
-                    "ForceTransferRwa.destination",
-                )?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(
-                    ForceTransferRwa {
-                        rwa,
-                        quantity,
-                        destination,
-                    },
-                )));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("SetRwaControls") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "SetRwaControls")?,
-                    "SetRwaControls.rwa",
-                )?;
-                let controls: RwaControlPolicy =
-                    json::from_value(required_value(&mut fields, "controls", "SetRwaControls")?)
-                        .map_err(norito_to_napi)?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(
-                    SetRwaControls { rwa, controls },
-                )));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("SetRwaKeyValue") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "SetRwaKeyValue")?,
-                    "SetRwaKeyValue.rwa",
-                )?;
-                let key: Name =
-                    json::from_value(required_value(&mut fields, "key", "SetRwaKeyValue")?)
-                        .map_err(norito_to_napi)?;
-                let value: Json =
-                    json::from_value(required_value(&mut fields, "value", "SetRwaKeyValue")?)
-                        .map_err(norito_to_napi)?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(
-                    SetKeyValue::rwa(rwa, key, value),
-                )));
-            }
-            if let Some(json::Value::Object(mut fields)) = map.remove("RemoveRwaKeyValue") {
-                let rwa = parse_rwa_id_value(
-                    required_value(&mut fields, "rwa", "RemoveRwaKeyValue")?,
-                    "RemoveRwaKeyValue.rwa",
-                )?;
-                let key: Name =
-                    json::from_value(required_value(&mut fields, "key", "RemoveRwaKeyValue")?)
-                        .map_err(norito_to_napi)?;
-                return Ok(InstructionBox::from(RwaInstructionBox::from(
-                    RemoveKeyValue::rwa(rwa, key),
-                )));
-            }
-            if let Some(json::Value::Object(mut kaigi_map)) = map.remove("Kaigi") {
-                if let Some(json::Value::Object(mut create_fields)) =
-                    kaigi_map.remove("CreateKaigi")
-                {
-                    let call_value = create_fields.remove("call").ok_or_else(|| {
-                        napi::Error::new(napi::Status::InvalidArg, "CreateKaigi.call field missing")
-                    })?;
-                    let call: NewKaigi = json::from_value(call_value).map_err(|err| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("CreateKaigi.call parse error: {err}"),
-                        )
-                    })?;
-                    let commitment = parse_optional_commitment(
-                        create_fields.remove("commitment"),
-                        "CreateKaigi",
-                    )?;
-                    let nullifier =
-                        parse_optional_nullifier(create_fields.remove("nullifier"), "CreateKaigi")?;
-                    let roster_root = parse_optional_hash(
-                        create_fields.remove("roster_root"),
-                        "CreateKaigi.roster_root",
-                    )?;
-                    let proof =
-                        parse_optional_base64(create_fields.remove("proof"), "CreateKaigi.proof")?;
-                    let instruction = CreateKaigi {
-                        call,
-                        commitment,
-                        nullifier,
-                        roster_root,
-                        proof,
-                    };
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut join_fields)) = kaigi_map.remove("JoinKaigi") {
-                    let call_id_value = join_fields.remove("call_id").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "JoinKaigi.call_id field missing",
-                        )
-                    })?;
-                    let call_id: KaigiId =
-                        json::from_value(call_id_value).map_err(norito_to_napi)?;
-                    let participant_value = join_fields.remove("participant").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "JoinKaigi.participant field missing",
-                        )
-                    })?;
-                    let participant =
-                        parse_account_id_value(participant_value, "JoinKaigi.participant")?;
-                    let commitment =
-                        parse_optional_commitment(join_fields.remove("commitment"), "JoinKaigi")?;
-                    let nullifier =
-                        parse_optional_nullifier(join_fields.remove("nullifier"), "JoinKaigi")?;
-                    let roster_root = parse_optional_hash(
-                        join_fields.remove("roster_root"),
-                        "JoinKaigi.roster_root",
-                    )?;
-                    let proof =
-                        parse_optional_base64(join_fields.remove("proof"), "JoinKaigi.proof")?;
-                    let join = JoinKaigi {
-                        call_id,
-                        participant,
-                        commitment,
-                        nullifier,
-                        roster_root,
-                        proof,
-                    };
-                    return Ok(Box::new(join).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut leave_fields)) = kaigi_map.remove("LeaveKaigi")
-                {
-                    let call_id_value = leave_fields.remove("call_id").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "LeaveKaigi.call_id field missing",
-                        )
-                    })?;
-                    let call_id: KaigiId =
-                        json::from_value(call_id_value).map_err(norito_to_napi)?;
-                    let participant_value =
-                        leave_fields.remove("participant").ok_or_else(|| {
-                            napi::Error::new(
-                                napi::Status::InvalidArg,
-                                "LeaveKaigi.participant field missing",
-                            )
-                        })?;
-                    let participant =
-                        parse_account_id_value(participant_value, "LeaveKaigi.participant")?;
-                    let commitment =
-                        parse_optional_commitment(leave_fields.remove("commitment"), "LeaveKaigi")?;
-                    let nullifier =
-                        parse_optional_nullifier(leave_fields.remove("nullifier"), "LeaveKaigi")?;
-                    let roster_root = parse_optional_hash(
-                        leave_fields.remove("roster_root"),
-                        "LeaveKaigi.roster_root",
-                    )?;
-                    let proof =
-                        parse_optional_base64(leave_fields.remove("proof"), "LeaveKaigi.proof")?;
-                    let leave = LeaveKaigi {
-                        call_id,
-                        participant,
-                        commitment,
-                        nullifier,
-                        roster_root,
-                        proof,
-                    };
-                    return Ok(Box::new(leave).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut end_fields)) = kaigi_map.remove("EndKaigi") {
-                    let call_id_value = end_fields.remove("call_id").ok_or_else(|| {
-                        napi::Error::new(napi::Status::InvalidArg, "EndKaigi.call_id field missing")
-                    })?;
-                    let call_id: KaigiId =
-                        json::from_value(call_id_value).map_err(norito_to_napi)?;
-                    let ended_at = match end_fields.remove("ended_at_ms") {
-                        None | Some(json::Value::Null) => None,
-                        Some(value) => Some(json::from_value(value).map_err(norito_to_napi)?),
-                    };
-                    let commitment =
-                        parse_optional_commitment(end_fields.remove("commitment"), "EndKaigi")?;
-                    let nullifier =
-                        parse_optional_nullifier(end_fields.remove("nullifier"), "EndKaigi")?;
-                    let roster_root = parse_optional_hash(
-                        end_fields.remove("roster_root"),
-                        "EndKaigi.roster_root",
-                    )?;
-                    let proof =
-                        parse_optional_base64(end_fields.remove("proof"), "EndKaigi.proof")?;
-                    let end = EndKaigi {
-                        call_id,
-                        ended_at_ms: ended_at,
-                        commitment,
-                        nullifier,
-                        roster_root,
-                        proof,
-                    };
-                    return Ok(Box::new(end).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut usage_fields)) =
-                    kaigi_map.remove("RecordKaigiUsage")
-                {
-                    let call_id_value = usage_fields.remove("call_id").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "RecordKaigiUsage.call_id field missing",
-                        )
-                    })?;
-                    let call_id: KaigiId =
-                        json::from_value(call_id_value).map_err(norito_to_napi)?;
-                    let duration_value = usage_fields.remove("duration_ms").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "RecordKaigiUsage.duration_ms field missing",
-                        )
-                    })?;
-                    let duration_ms: u64 =
-                        json::from_value(duration_value).map_err(norito_to_napi)?;
-                    let billed_gas = usage_fields
-                        .remove("billed_gas")
-                        .map(|value| json::from_value(value).map_err(norito_to_napi))
-                        .transpose()?
-                        .unwrap_or_default();
-                    let usage_commitment = parse_optional_hash(
-                        usage_fields.remove("usage_commitment"),
-                        "RecordKaigiUsage.usage_commitment",
-                    )?;
-                    let proof = parse_optional_base64(
-                        usage_fields.remove("proof"),
-                        "RecordKaigiUsage.proof",
-                    )?;
-                    let usage = RecordKaigiUsage {
-                        call_id,
-                        duration_ms,
-                        billed_gas,
-                        usage_commitment,
-                        proof,
-                    };
-                    return Ok(Box::new(usage).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut manifest_fields)) =
-                    kaigi_map.remove("SetKaigiRelayManifest")
-                {
-                    let call_id_value = manifest_fields.remove("call_id").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "SetKaigiRelayManifest.call_id field missing",
-                        )
-                    })?;
-                    let call_id: KaigiId =
-                        json::from_value(call_id_value).map_err(norito_to_napi)?;
-                    let relay_manifest =
-                        manifest_fields
-                            .remove("relay_manifest")
-                            .map_or(Ok(None), |value| match value {
-                                json::Value::Null => Ok(None),
-                                other => json::from_value(other).map(Some).map_err(norito_to_napi),
-                            })?;
-                    let manifest = SetKaigiRelayManifest {
-                        call_id,
-                        relay_manifest,
-                    };
-                    return Ok(Box::new(manifest).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut register_fields)) =
-                    kaigi_map.remove("RegisterKaigiRelay")
-                {
-                    let relay_value = register_fields.remove("relay").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "RegisterKaigiRelay.relay field missing",
-                        )
-                    })?;
-                    let relay: KaigiRelayRegistration =
-                        json::from_value(relay_value).map_err(norito_to_napi)?;
-                    let registration = RegisterKaigiRelay { relay };
-                    return Ok(Box::new(registration).into_instruction_box());
-                }
-                if let Some(json::Value::Object(mut health_fields)) =
-                    kaigi_map.remove("ReportKaigiRelayHealth")
-                {
-                    let call_id_value = health_fields.remove("call_id").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "ReportKaigiRelayHealth.call_id field missing",
-                        )
-                    })?;
-                    let call_id: KaigiId =
-                        json::from_value(call_id_value).map_err(norito_to_napi)?;
-                    let relay_id_value = health_fields.remove("relay_id").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "ReportKaigiRelayHealth.relay_id field missing",
-                        )
-                    })?;
-                    let relay_id =
-                        parse_account_id_value(relay_id_value, "ReportKaigiRelayHealth.relay_id")?;
-                    let status_value = health_fields.remove("status").ok_or_else(|| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            "ReportKaigiRelayHealth.status field missing",
-                        )
-                    })?;
-                    let status: KaigiRelayHealthStatus =
-                        json::from_value(status_value).map_err(norito_to_napi)?;
-                    let reported_at_ms = health_fields
-                        .remove("reported_at_ms")
-                        .map_or(Ok(0_u64), |value| {
-                            json::from_value(value).map_err(norito_to_napi)
-                        })?;
-                    let notes =
-                        health_fields
-                            .remove("notes")
-                            .map_or(Ok(None), |value| match value {
-                                json::Value::Null => Ok(None),
-                                other => json::from_value(other).map(Some).map_err(norito_to_napi),
-                            })?;
-                    let report = ReportKaigiRelayHealth {
-                        call_id,
-                        relay_id,
-                        status,
-                        reported_at_ms,
-                        notes,
-                    };
-                    return Ok(Box::new(report).into_instruction_box());
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported Kaigi instruction variant; see iroha_data_model::isi::kaigi for supported set",
-                ));
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("ProposeDeployContract") {
-                let contract_address: iroha_data_model::smart_contract::ContractAddress =
-                    parse_string_value(
-                        required_value(&mut fields, "contract_address", "ProposeDeployContract")?,
-                        "ProposeDeployContract.contract_address",
-                    )?
-                    .parse()
-                    .map_err(|err| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "invalid ProposeDeployContract.contract_address literal: {err}"
-                            ),
-                        )
-                    })?;
-                let code_hash_hex = parse_string_value(
-                    required_value(&mut fields, "code_hash_hex", "ProposeDeployContract")?,
-                    "ProposeDeployContract.code_hash_hex",
-                )?;
-                let abi_hash_hex = parse_string_value(
-                    required_value(&mut fields, "abi_hash_hex", "ProposeDeployContract")?,
-                    "ProposeDeployContract.abi_hash_hex",
-                )?;
-                let abi_version = parse_string_value(
-                    required_value(&mut fields, "abi_version", "ProposeDeployContract")?,
-                    "ProposeDeployContract.abi_version",
-                )?;
-                let window = match fields.remove("window") {
-                    None | Some(json::Value::Null) => None,
-                    Some(value) => Some(json::from_value(value).map_err(norito_to_napi)?),
-                };
-                let mode =
-                    parse_optional_voting_mode(fields.remove("mode"), "ProposeDeployContract")?;
-                let manifest_provenance = match fields.remove("manifest_provenance") {
-                    None | Some(json::Value::Null) => None,
-                    Some(value) => Some(json::from_value(value).map_err(norito_to_napi)?),
-                };
-                let instruction = ProposeDeployContract {
-                    contract_address,
-                    code_hash_hex,
-                    abi_hash_hex,
-                    abi_version,
-                    window,
-                    mode,
-                    manifest_provenance,
-                };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("CastZkBallot") {
-                let election_id = parse_string_value(
-                    required_value(&mut fields, "election_id", "CastZkBallot")?,
-                    "CastZkBallot.election_id",
-                )?;
-                let proof_b64 = parse_string_value(
-                    required_value(&mut fields, "proof_b64", "CastZkBallot")?,
-                    "CastZkBallot.proof_b64",
-                )?;
-                let public_inputs_json = parse_string_value(
-                    required_value(&mut fields, "public_inputs_json", "CastZkBallot")?,
-                    "CastZkBallot.public_inputs_json",
-                )?;
-                let public_inputs_json = normalize_zk_ballot_public_inputs_json(
-                    public_inputs_json.as_str(),
-                    "CastZkBallot.public_inputs_json",
-                )?;
-                let ballot = CastZkBallot {
-                    election_id,
-                    proof_b64,
-                    public_inputs_json,
-                };
-                return Ok(Box::new(ballot).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("CastPlainBallot") {
-                let referendum_id = parse_string_value(
-                    required_value(&mut fields, "referendum_id", "CastPlainBallot")?,
-                    "CastPlainBallot.referendum_id",
-                )?;
-                let owner_value = required_value(&mut fields, "owner", "CastPlainBallot")?;
-                let owner = parse_account_id_value(owner_value, "CastPlainBallot.owner")?;
-                let amount = parse_u128_value(
-                    required_value(&mut fields, "amount", "CastPlainBallot")?,
-                    "CastPlainBallot.amount",
-                )?;
-                let duration_blocks = parse_u64_value(
-                    required_value(&mut fields, "duration_blocks", "CastPlainBallot")?,
-                    "CastPlainBallot.duration_blocks",
-                )?;
-                let direction = parse_u8_value(
-                    required_value(&mut fields, "direction", "CastPlainBallot")?,
-                    "CastPlainBallot.direction",
-                )?;
-                let ballot = CastPlainBallot {
-                    referendum_id,
-                    owner,
-                    amount,
-                    duration_blocks,
-                    direction,
-                };
-                return Ok(Box::new(ballot).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("RegisterCitizen") {
-                let owner_value = required_value(&mut fields, "owner", "RegisterCitizen")?;
-                let owner = parse_account_id_value(owner_value, "RegisterCitizen.owner")?;
-                let amount = parse_u128_value(
-                    required_value(&mut fields, "amount", "RegisterCitizen")?,
-                    "RegisterCitizen.amount",
-                )?;
-                let instruction = RegisterCitizen { owner, amount };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(enact_value) = map.remove("EnactReferendum") {
-                let enact: EnactReferendum =
-                    json::from_value(enact_value).map_err(norito_to_napi)?;
-                return Ok(Box::new(enact).into_instruction_box());
-            }
-
-            if let Some(finalize_value) = map.remove("FinalizeReferendum") {
-                let finalize: FinalizeReferendum =
-                    json::from_value(finalize_value).map_err(norito_to_napi)?;
-                return Ok(Box::new(finalize).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("PersistCouncilForEpoch") {
-                let epoch = parse_u64_value(
-                    required_value(&mut fields, "epoch", "PersistCouncilForEpoch")?,
-                    "PersistCouncilForEpoch.epoch",
-                )?;
-                let members_value =
-                    required_value(&mut fields, "members", "PersistCouncilForEpoch")?;
-                let members: Vec<AccountId> =
-                    json::from_value(members_value).map_err(norito_to_napi)?;
-                let alternates_value = fields
-                    .remove("alternates")
-                    .unwrap_or_else(|| json::Value::Array(Vec::new()));
-                let alternates: Vec<AccountId> =
-                    json::from_value(alternates_value).map_err(norito_to_napi)?;
-                let verified = parse_u32_value(
-                    fields
-                        .remove("verified")
-                        .unwrap_or_else(|| json::Value::Number(json::Number::from(0u64))),
-                    "PersistCouncilForEpoch.verified",
-                )?;
-                let candidates_count = parse_u32_value(
-                    required_value(&mut fields, "candidates_count", "PersistCouncilForEpoch")?,
-                    "PersistCouncilForEpoch.candidates_count",
-                )?;
-                let derived_by_value =
-                    required_value(&mut fields, "derived_by", "PersistCouncilForEpoch")?;
-                let derived_by = parse_council_derivation_kind(
-                    derived_by_value,
-                    "PersistCouncilForEpoch.derived_by",
-                )?;
-                let persist = PersistCouncilForEpoch {
-                    epoch,
-                    members,
-                    alternates,
-                    verified,
-                    candidates_count,
-                    derived_by,
-                };
-                return Ok(Box::new(persist).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("SubmitAgendaProposal") {
-                let proposal: AgendaProposalV1 = json::from_value(required_value(
-                    &mut fields,
-                    "proposal",
-                    "SubmitAgendaProposal",
-                )?)
-                .map_err(norito_to_napi)?;
-                let instruction = SubmitAgendaProposal { proposal };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("RegisterSmartContractCode") {
-                let manifest_value =
-                    required_value(&mut fields, "manifest", "RegisterSmartContractCode")?;
-                let manifest: ContractManifest =
-                    json::from_value(manifest_value).map_err(norito_to_napi)?;
-                let instruction = RegisterSmartContractCode { manifest };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("RegisterSmartContractBytes")
-            {
-                let code_hash_value =
-                    required_value(&mut fields, "code_hash", "RegisterSmartContractBytes")?;
-                let code_hash =
-                    parse_hash_value(code_hash_value, "RegisterSmartContractBytes.code_hash")?;
-                let code_value = required_value(&mut fields, "code", "RegisterSmartContractBytes")?;
-                let code = parse_base64(code_value, "RegisterSmartContractBytes.code")?;
-                let instruction = RegisterSmartContractBytes { code_hash, code };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("RemoveSmartContractBytes") {
-                let code_hash_value =
-                    required_value(&mut fields, "code_hash", "RemoveSmartContractBytes")?;
-                let code_hash =
-                    parse_hash_value(code_hash_value, "RemoveSmartContractBytes.code_hash")?;
-                let reason = parse_optional_string_value(
-                    fields.remove("reason"),
-                    "RemoveSmartContractBytes.reason",
-                )?;
-                let instruction = RemoveSmartContractBytes { code_hash, reason };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("ActivateContractInstance") {
-                let contract_address: iroha_data_model::smart_contract::ContractAddress =
-                    parse_string_value(
-                        required_value(
-                            &mut fields,
-                            "contract_address",
-                            "ActivateContractInstance",
-                        )?,
-                        "ActivateContractInstance.contract_address",
-                    )?
-                    .parse()
-                    .map_err(|err| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "invalid ActivateContractInstance.contract_address literal: {err}"
-                            ),
-                        )
-                    })?;
-                let code_hash_value =
-                    required_value(&mut fields, "code_hash", "ActivateContractInstance")?;
-                let code_hash =
-                    parse_hash_value(code_hash_value, "ActivateContractInstance.code_hash")?;
-                let instruction = ActivateContractInstance {
-                    contract_address,
-                    code_hash,
-                };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(json::Value::Object(mut fields)) = map.remove("DeactivateContractInstance")
-            {
-                let contract_address: iroha_data_model::smart_contract::ContractAddress =
-                    parse_string_value(
-                        required_value(
-                            &mut fields,
-                            "contract_address",
-                            "DeactivateContractInstance",
-                        )?,
-                        "DeactivateContractInstance.contract_address",
-                    )?
-                    .parse()
-                    .map_err(|err| {
-                        napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "invalid DeactivateContractInstance.contract_address literal: {err}"
-                            ),
-                        )
-                    })?;
-                let reason = parse_optional_string_value(
-                    fields.remove("reason"),
-                    "DeactivateContractInstance.reason",
-                )?;
-                let instruction = DeactivateContractInstance {
-                    contract_address,
-                    reason,
-                };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(value) = map.remove("ClaimTwitterFollowReward") {
-                let mut fields = match value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "ClaimTwitterFollowReward payload must be an object (found {other:?})"
-                            ),
-                        ));
-                    }
-                };
-                let binding_hash = parse_keyed_hash(
-                    required_value(&mut fields, "binding_hash", "ClaimTwitterFollowReward")?,
-                    "ClaimTwitterFollowReward.binding_hash",
-                )?;
-                let instruction = ClaimTwitterFollowReward { binding_hash };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(value) = map.remove("SendToTwitter") {
-                let mut fields = match value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("SendToTwitter payload must be an object (found {other:?})"),
-                        ));
-                    }
-                };
-                let binding_hash = parse_keyed_hash(
-                    required_value(&mut fields, "binding_hash", "SendToTwitter")?,
-                    "SendToTwitter.binding_hash",
-                )?;
-                let amount: Numeric =
-                    json::from_value(required_value(&mut fields, "amount", "SendToTwitter")?)
-                        .map_err(norito_to_napi)?;
-                let instruction = SendToTwitter {
-                    binding_hash,
-                    amount,
-                };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(value) = map.remove("CancelTwitterEscrow") {
-                let mut fields = match value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "CancelTwitterEscrow payload must be an object (found {other:?})"
-                            ),
-                        ));
-                    }
-                };
-                let binding_hash = parse_keyed_hash(
-                    required_value(&mut fields, "binding_hash", "CancelTwitterEscrow")?,
-                    "CancelTwitterEscrow.binding_hash",
-                )?;
-                let instruction = CancelTwitterEscrow { binding_hash };
-                return Ok(Box::new(instruction).into_instruction_box());
-            }
-
-            if let Some(custom_value) = remove_case_insensitive(&mut map, "Custom") {
-                let mut custom_map = match custom_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "Custom instruction payload must be an object (found {other:?})"
-                            ),
-                        ));
-                    }
-                };
-                let payload =
-                    remove_case_insensitive(&mut custom_map, "payload").ok_or_else(|| {
-                        napi::Error::new(napi::Status::InvalidArg, "Custom.payload field missing")
-                    })?;
-                return Ok(InstructionBox::from(CustomInstruction::new(payload)));
-            }
-
-            if let Some(multisig_value) = remove_case_insensitive(&mut map, "Multisig") {
-                let multisig_map = match multisig_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!(
-                                "Multisig instruction payload must be an object (found {other:?})"
-                            ),
-                        ));
-                    }
-                };
-                return Ok(InstructionBox::from(CustomInstruction::new(
-                    json::Value::Object(multisig_map),
-                )));
-            }
-
-            if let Some(propose_value) = remove_case_insensitive(&mut map, "MultisigPropose") {
-                let propose_fields = match propose_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("MultisigPropose payload must be an object (found {other:?})"),
-                        ));
-                    }
-                };
-                let mut payload = json::Map::new();
-                payload.insert("Propose".to_owned(), json::Value::Object(propose_fields));
-                return Ok(InstructionBox::from(CustomInstruction::new(
-                    json::Value::Object(payload),
-                )));
-            }
-
-            if let Some(approve_value) = remove_case_insensitive(&mut map, "MultisigApprove") {
-                let approve_fields = match approve_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("MultisigApprove payload must be an object (found {other:?})"),
-                        ));
-                    }
-                };
-                let mut payload = json::Map::new();
-                payload.insert("Approve".to_owned(), json::Value::Object(approve_fields));
-                return Ok(InstructionBox::from(CustomInstruction::new(
-                    json::Value::Object(payload),
-                )));
-            }
-
-            if let Some(cancel_value) = remove_case_insensitive(&mut map, "MultisigCancel") {
-                let cancel_fields = match cancel_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("MultisigCancel payload must be an object (found {other:?})"),
-                        ));
-                    }
-                };
-                let mut payload = json::Map::new();
-                payload.insert("Cancel".to_owned(), json::Value::Object(cancel_fields));
-                return Ok(InstructionBox::from(CustomInstruction::new(
-                    json::Value::Object(payload),
-                )));
-            }
-
-            if let Some(register_value) = remove_case_insensitive(&mut map, "MultisigRegister") {
-                let register_fields = match register_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("MultisigRegister payload must be an object (found {other:?})"),
-                        ));
-                    }
-                };
-                let mut payload = json::Map::new();
-                payload.insert("Register".to_owned(), json::Value::Object(register_fields));
-                return Ok(InstructionBox::from(CustomInstruction::new(
-                    json::Value::Object(payload),
-                )));
-            }
-
-            if let Some(zk_value) = remove_case_insensitive(&mut map, "Zk") {
-                let mut zk_map = match zk_value {
-                    json::Value::Object(map) => map,
-                    other => {
-                        return Err(napi::Error::new(
-                            napi::Status::InvalidArg,
-                            format!("Zk instruction payload must be an object (found {other:?})"),
-                        ));
-                    }
-                };
-                if let Some(payload) = zk_map.remove("RegisterZkAsset") {
-                    let instruction: RegisterZkAsset =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("ScheduleConfidentialPolicyTransition") {
-                    let instruction: ScheduleConfidentialPolicyTransition =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("CancelConfidentialPolicyTransition") {
-                    let instruction: CancelConfidentialPolicyTransition =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("Shield") {
-                    let instruction: Shield = json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("ZkTransfer") {
-                    let instruction: ZkTransfer =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("Unshield") {
-                    let instruction: Unshield =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("CreateElection") {
-                    let instruction: CreateElection =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("SubmitBallot") {
-                    let instruction: SubmitBallot =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                if let Some(payload) = zk_map.remove("FinalizeElection") {
-                    let instruction: FinalizeElection =
-                        json::from_value(payload).map_err(norito_to_napi)?;
-                    return Ok(Box::new(instruction).into_instruction_box());
-                }
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "unsupported zk instruction variant",
-                ));
-            }
-
-            Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                "unsupported instruction; refer to Iroha data model instructions for supported variants",
-            ))
-        }
-        _ => Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "instruction JSON must be an object",
-        )),
-    }
+    iroha_js_codec::value_to_instruction(value).map_err(codec_to_napi)
 }
-
 #[allow(clippy::too_many_lines)] // mirrors `value_to_instruction` for full roundtrips
+#[cfg(test)]
 fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json::Value> {
-    let instruction_ref: &dyn InstructionTrait = &**instruction;
-    if let Some(register_box) = instruction_ref.as_any().downcast_ref::<RegisterBox>() {
-        let mut register_map = json::Map::new();
-        match register_box {
-            RegisterBox::Domain(register) => {
-                let inner = json::to_value(register.object()).map_err(norito_to_napi)?;
-                register_map.insert("Domain".to_owned(), inner);
-            }
-            RegisterBox::Account(register) => {
-                let inner = json::to_value(register.object()).map_err(norito_to_napi)?;
-                register_map.insert("Account".to_owned(), inner);
-            }
-            RegisterBox::AssetDefinition(register) => {
-                let inner = json::to_value(register.object()).map_err(norito_to_napi)?;
-                register_map.insert("AssetDefinition".to_owned(), inner);
-            }
-            RegisterBox::Nft(register) => {
-                let inner = json::to_value(register.object()).map_err(norito_to_napi)?;
-                register_map.insert("Nft".to_owned(), inner);
-            }
-            RegisterBox::Role(register) => {
-                let inner = json::to_value(register.object()).map_err(norito_to_napi)?;
-                register_map.insert("Role".to_owned(), inner);
-            }
-            RegisterBox::Trigger(register) => {
-                let inner = json::to_value(register.object()).map_err(norito_to_napi)?;
-                register_map.insert("Trigger".to_owned(), inner);
-            }
-            RegisterBox::Peer(register) => {
-                let inner = json::to_value(register).map_err(norito_to_napi)?;
-                register_map.insert("Peer".to_owned(), inner);
-            }
-        }
-        if !register_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Register".to_owned(), json::Value::Object(register_map));
-            return Ok(json::Value::Object(outer));
-        }
-    }
-
-    if let Some(unregister_box) = instruction_ref.as_any().downcast_ref::<UnregisterBox>() {
-        let mut unregister_map = json::Map::new();
-        match unregister_box {
-            UnregisterBox::Peer(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("Peer".to_owned(), inner);
-            }
-            UnregisterBox::Domain(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("Domain".to_owned(), inner);
-            }
-            UnregisterBox::Account(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("Account".to_owned(), inner);
-            }
-            UnregisterBox::AssetDefinition(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("AssetDefinition".to_owned(), inner);
-            }
-            UnregisterBox::Nft(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("Nft".to_owned(), inner);
-            }
-            UnregisterBox::Role(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("Role".to_owned(), inner);
-            }
-            UnregisterBox::Trigger(unregister) => {
-                let inner = json::to_value(&unregister.object).map_err(norito_to_napi)?;
-                unregister_map.insert("Trigger".to_owned(), inner);
-            }
-        }
-        if !unregister_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Unregister".to_owned(), json::Value::Object(unregister_map));
-            return Ok(json::Value::Object(outer));
-        }
-    }
-
-    if let Some(mint_box) = instruction_ref.as_any().downcast_ref::<MintBox>() {
-        let mut mint_map = json::Map::new();
-        if let MintBox::Asset(mint) = mint_box {
-            let mut asset_fields = json::Map::new();
-            let object = json::to_value(mint.object()).map_err(norito_to_napi)?;
-            let destination = json::Value::String(mint.destination().canonical_literal());
-            asset_fields.insert("object".to_owned(), object);
-            asset_fields.insert("destination".to_owned(), destination);
-            mint_map.insert("Asset".to_owned(), json::Value::Object(asset_fields));
-        }
-        if let MintBox::TriggerRepetitions(mint) = mint_box {
-            let mut trigger_fields = json::Map::new();
-            let repetitions = json::to_value(mint.object()).map_err(norito_to_napi)?;
-            let destination = json::to_value(mint.destination()).map_err(norito_to_napi)?;
-            trigger_fields.insert("object".to_owned(), repetitions);
-            trigger_fields.insert("destination".to_owned(), destination);
-            mint_map.insert(
-                "TriggerRepetitions".to_owned(),
-                json::Value::Object(trigger_fields),
-            );
-        }
-        if !mint_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Mint".to_owned(), json::Value::Object(mint_map));
-            return Ok(json::Value::Object(outer));
-        }
-    }
-
-    if let Some(transfer_box) = instruction_ref.as_any().downcast_ref::<TransferBox>() {
-        let mut transfer_map = json::Map::new();
-        if let TransferBox::Asset(transfer) = transfer_box {
-            let mut asset_fields = json::Map::new();
-            let source = json::Value::String(transfer.source().canonical_literal());
-            let quantity = json::to_value(transfer.object()).map_err(norito_to_napi)?;
-            let destination = json::to_value(transfer.destination()).map_err(norito_to_napi)?;
-            asset_fields.insert("source".to_owned(), source);
-            asset_fields.insert("object".to_owned(), quantity);
-            asset_fields.insert("destination".to_owned(), destination);
-            transfer_map.insert("Asset".to_owned(), json::Value::Object(asset_fields));
-        }
-        if let TransferBox::Domain(transfer) = transfer_box {
-            let mut domain_fields = json::Map::new();
-            let source = json::to_value(transfer.source()).map_err(norito_to_napi)?;
-            let object = json::to_value(transfer.object()).map_err(norito_to_napi)?;
-            let destination = json::to_value(transfer.destination()).map_err(norito_to_napi)?;
-            domain_fields.insert("source".to_owned(), source);
-            domain_fields.insert("object".to_owned(), object);
-            domain_fields.insert("destination".to_owned(), destination);
-            transfer_map.insert("Domain".to_owned(), json::Value::Object(domain_fields));
-        }
-        if let TransferBox::AssetDefinition(transfer) = transfer_box {
-            let mut definition_fields = json::Map::new();
-            let source = json::to_value(transfer.source()).map_err(norito_to_napi)?;
-            let object = json::to_value(transfer.object()).map_err(norito_to_napi)?;
-            let destination = json::to_value(transfer.destination()).map_err(norito_to_napi)?;
-            definition_fields.insert("source".to_owned(), source);
-            definition_fields.insert("object".to_owned(), object);
-            definition_fields.insert("destination".to_owned(), destination);
-            transfer_map.insert(
-                "AssetDefinition".to_owned(),
-                json::Value::Object(definition_fields),
-            );
-        }
-        if let TransferBox::Nft(transfer) = transfer_box {
-            let mut nft_fields = json::Map::new();
-            let source = json::to_value(transfer.source()).map_err(norito_to_napi)?;
-            let object = json::to_value(transfer.object()).map_err(norito_to_napi)?;
-            let destination = json::to_value(transfer.destination()).map_err(norito_to_napi)?;
-            nft_fields.insert("source".to_owned(), source);
-            nft_fields.insert("object".to_owned(), object);
-            nft_fields.insert("destination".to_owned(), destination);
-            transfer_map.insert("Nft".to_owned(), json::Value::Object(nft_fields));
-        }
-        if !transfer_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Transfer".to_owned(), json::Value::Object(transfer_map));
-            return Ok(json::Value::Object(outer));
-        }
-    }
-
-    if let Some(burn_box) = instruction_ref.as_any().downcast_ref::<BurnBox>() {
-        let mut burn_map = json::Map::new();
-        if let BurnBox::Asset(burn) = burn_box {
-            let mut asset_fields = json::Map::new();
-            let object = json::to_value(burn.object()).map_err(norito_to_napi)?;
-            let destination = json::Value::String(burn.destination().canonical_literal());
-            asset_fields.insert("object".to_owned(), object);
-            asset_fields.insert("destination".to_owned(), destination);
-            burn_map.insert("Asset".to_owned(), json::Value::Object(asset_fields));
-        }
-        if let BurnBox::TriggerRepetitions(burn) = burn_box {
-            let mut trigger_fields = json::Map::new();
-            let repetitions = json::to_value(burn.object()).map_err(norito_to_napi)?;
-            let destination = json::to_value(burn.destination()).map_err(norito_to_napi)?;
-            trigger_fields.insert("object".to_owned(), repetitions);
-            trigger_fields.insert("destination".to_owned(), destination);
-            burn_map.insert(
-                "TriggerRepetitions".to_owned(),
-                json::Value::Object(trigger_fields),
-            );
-        }
-        if !burn_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Burn".to_owned(), json::Value::Object(burn_map));
-            return Ok(json::Value::Object(outer));
-        }
-    }
-
-    if let Some(grant_box) = instruction_ref.as_any().downcast_ref::<GrantBox>() {
-        if let GrantBox::Permission(grant) = grant_box {
-            let mut fields = json::Map::new();
-            fields.insert(
-                "object".to_owned(),
-                json::to_value(grant.object()).map_err(norito_to_napi)?,
-            );
-            fields.insert(
-                "destination".to_owned(),
-                json::to_value(grant.destination()).map_err(norito_to_napi)?,
-            );
-            let mut grant_map = json::Map::new();
-            grant_map.insert("Permission".to_owned(), json::Value::Object(fields));
-            let mut outer = json::Map::new();
-            outer.insert("Grant".to_owned(), json::Value::Object(grant_map));
-            return Ok(json::Value::Object(outer));
-        }
-    }
-
-    if let Some(alias) = instruction_ref
-        .as_any()
-        .downcast_ref::<SetAssetDefinitionAlias>()
-    {
-        let mut fields = json::Map::new();
-        fields.insert(
-            "asset_definition_id".to_owned(),
-            json::Value::String(alias.asset_definition_id().to_string()),
-        );
-        fields.insert(
-            "alias".to_owned(),
-            alias.alias().as_ref().map_or(json::Value::Null, |value| {
-                json::Value::String(value.to_string())
-            }),
-        );
-        fields.insert(
-            "lease_expiry_ms".to_owned(),
-            alias
-                .lease_expiry_ms()
-                .as_ref()
-                .map_or(json::Value::Null, |value| {
-                    json::Value::Number(json::Number::from(*value))
-                }),
-        );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SetAssetDefinitionAlias".to_owned(),
-            json::Value::Object(fields),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(execute_trigger) = instruction_ref.as_any().downcast_ref::<ExecuteTrigger>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "trigger".to_owned(),
-            json::to_value(execute_trigger.trigger()).map_err(norito_to_napi)?,
-        );
-        let args = json::parse_value(execute_trigger.args().get()).map_err(|error| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                format!("ExecuteTrigger.args is not valid JSON: {error}"),
-            )
-        })?;
-        payload.insert("args".to_owned(), args);
-        let mut outer = json::Map::new();
-        outer.insert("ExecuteTrigger".to_owned(), json::Value::Object(payload));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(rwa_box) = instruction_ref.as_any().downcast_ref::<RwaInstructionBox>() {
-        let (label, payload) = match rwa_box {
-            RwaInstructionBox::Register(register) => (
-                "RegisterRwa",
-                norito_json!({ "rwa": new_rwa_to_json(register.rwa())? }),
-            ),
-            RwaInstructionBox::Transfer(transfer) => (
-                "TransferRwa",
-                norito_json!({
-                    "source": account_id_to_canonical_i105(transfer.source())?,
-                    "rwa": transfer.rwa().to_string(),
-                    "quantity": transfer.quantity(),
-                    "destination": account_id_to_canonical_i105(transfer.destination())?,
-                }),
-            ),
-            RwaInstructionBox::Merge(merge) => {
-                let mut payload = json::Map::new();
-                payload.insert(
-                    "parents".to_owned(),
-                    rwa_parent_refs_to_json(merge.parents()),
-                );
-                payload.insert(
-                    "primary_reference".to_owned(),
-                    json::Value::String(merge.primary_reference().clone()),
-                );
-                payload.insert(
-                    "status".to_owned(),
-                    rwa_status_to_json(merge.status().as_ref()),
-                );
-                payload.insert(
-                    "metadata".to_owned(),
-                    json::to_value(merge.metadata()).map_err(norito_to_napi)?,
-                );
-                ("MergeRwas", json::Value::Object(payload))
-            }
-            RwaInstructionBox::Redeem(redeem) => (
-                "RedeemRwa",
-                norito_json!({
-                    "rwa": redeem.rwa().to_string(),
-                    "quantity": redeem.quantity(),
-                }),
-            ),
-            RwaInstructionBox::Freeze(freeze) => (
-                "FreezeRwa",
-                norito_json!({ "rwa": freeze.rwa().to_string() }),
-            ),
-            RwaInstructionBox::Unfreeze(unfreeze) => (
-                "UnfreezeRwa",
-                norito_json!({ "rwa": unfreeze.rwa().to_string() }),
-            ),
-            RwaInstructionBox::Hold(hold) => (
-                "HoldRwa",
-                norito_json!({
-                    "rwa": hold.rwa().to_string(),
-                    "quantity": hold.quantity(),
-                }),
-            ),
-            RwaInstructionBox::Release(release) => (
-                "ReleaseRwa",
-                norito_json!({
-                    "rwa": release.rwa().to_string(),
-                    "quantity": release.quantity(),
-                }),
-            ),
-            RwaInstructionBox::ForceTransfer(force_transfer) => (
-                "ForceTransferRwa",
-                norito_json!({
-                    "rwa": force_transfer.rwa().to_string(),
-                    "quantity": force_transfer.quantity(),
-                    "destination": account_id_to_canonical_i105(force_transfer.destination())?,
-                }),
-            ),
-            RwaInstructionBox::SetControls(set_controls) => (
-                "SetRwaControls",
-                norito_json!({
-                    "rwa": set_controls.rwa().to_string(),
-                    "controls": rwa_control_policy_to_json(set_controls.controls())?,
-                }),
-            ),
-            RwaInstructionBox::SetKeyValue(set) => (
-                "SetRwaKeyValue",
-                norito_json!({
-                    "rwa": set.object().to_string(),
-                    "key": set.key().clone(),
-                    "value": json::to_value(set.value()).map_err(norito_to_napi)?,
-                }),
-            ),
-            RwaInstructionBox::RemoveKeyValue(remove) => (
-                "RemoveRwaKeyValue",
-                norito_json!({
-                    "rwa": remove.object().to_string(),
-                    "key": remove.key().clone(),
-                }),
-            ),
-        };
-        let mut outer = json::Map::new();
-        outer.insert(label.to_owned(), payload);
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(custom_instruction) = instruction_ref.as_any().downcast_ref::<CustomInstruction>() {
-        let payload_json =
-            json::parse_value(custom_instruction.payload.get()).map_err(|error| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    format!("Custom.payload is not valid JSON: {error}"),
-                )
-            })?;
-        return Ok(custom_json_value(payload_json));
-    }
-
-    if let Some(register) = instruction_ref.as_any().downcast_ref::<RegisterRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RegisterRwa".to_owned(),
-            norito_json!({ "rwa": new_rwa_to_json(register.rwa())? }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(transfer) = instruction_ref.as_any().downcast_ref::<TransferRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "TransferRwa".to_owned(),
-            norito_json!({
-                "source": account_id_to_canonical_i105(transfer.source())?,
-                "rwa": transfer.rwa().to_string(),
-                "quantity": transfer.quantity(),
-                "destination": account_id_to_canonical_i105(transfer.destination())?,
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(merge) = instruction_ref.as_any().downcast_ref::<MergeRwas>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "parents".to_owned(),
-            rwa_parent_refs_to_json(merge.parents()),
-        );
-        payload.insert(
-            "primary_reference".to_owned(),
-            json::Value::String(merge.primary_reference().clone()),
-        );
-        payload.insert(
-            "status".to_owned(),
-            rwa_status_to_json(merge.status().as_ref()),
-        );
-        payload.insert(
-            "metadata".to_owned(),
-            json::to_value(merge.metadata()).map_err(norito_to_napi)?,
-        );
-        let mut outer = json::Map::new();
-        outer.insert("MergeRwas".to_owned(), json::Value::Object(payload));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(redeem) = instruction_ref.as_any().downcast_ref::<RedeemRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RedeemRwa".to_owned(),
-            norito_json!({
-                "rwa": redeem.rwa().to_string(),
-                "quantity": redeem.quantity(),
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(freeze) = instruction_ref.as_any().downcast_ref::<FreezeRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "FreezeRwa".to_owned(),
-            norito_json!({ "rwa": freeze.rwa().to_string() }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(unfreeze) = instruction_ref.as_any().downcast_ref::<UnfreezeRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "UnfreezeRwa".to_owned(),
-            norito_json!({ "rwa": unfreeze.rwa().to_string() }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(hold) = instruction_ref.as_any().downcast_ref::<HoldRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "HoldRwa".to_owned(),
-            norito_json!({
-                "rwa": hold.rwa().to_string(),
-                "quantity": hold.quantity(),
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(release) = instruction_ref.as_any().downcast_ref::<ReleaseRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ReleaseRwa".to_owned(),
-            norito_json!({
-                "rwa": release.rwa().to_string(),
-                "quantity": release.quantity(),
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(force_transfer) = instruction_ref.as_any().downcast_ref::<ForceTransferRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ForceTransferRwa".to_owned(),
-            norito_json!({
-                "rwa": force_transfer.rwa().to_string(),
-                "quantity": force_transfer.quantity(),
-                "destination": account_id_to_canonical_i105(force_transfer.destination())?,
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(set_controls) = instruction_ref.as_any().downcast_ref::<SetRwaControls>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SetRwaControls".to_owned(),
-            norito_json!({
-                "rwa": set_controls.rwa().to_string(),
-                "controls": rwa_control_policy_to_json(set_controls.controls())?,
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(submit) = instruction_ref
-        .as_any()
-        .downcast_ref::<SubmitAgendaProposal>()
-    {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SubmitAgendaProposal".to_owned(),
-            norito_json!({
-                "proposal": submit.proposal,
-            }),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(propose) = instruction_ref
-        .as_any()
-        .downcast_ref::<ProposeDeployContract>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "contract_address".to_owned(),
-            json::Value::String(propose.contract_address.to_string()),
-        );
-        inner.insert(
-            "code_hash_hex".to_owned(),
-            json::Value::String(propose.code_hash_hex.clone()),
-        );
-        inner.insert(
-            "abi_hash_hex".to_owned(),
-            json::Value::String(propose.abi_hash_hex.clone()),
-        );
-        inner.insert(
-            "abi_version".to_owned(),
-            json::Value::String(propose.abi_version.clone()),
-        );
-        if let Some(window) = &propose.window {
-            inner.insert(
-                "window".to_owned(),
-                json::to_value(window).map_err(norito_to_napi)?,
-            );
-        }
-        if let Some(mode) = propose.mode {
-            inner.insert(
-                "mode".to_owned(),
-                json::Value::String(voting_mode_to_json(mode).to_owned()),
-            );
-        }
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ProposeDeployContract".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(ballot) = instruction_ref.as_any().downcast_ref::<CastZkBallot>() {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String(ballot.election_id.clone()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(ballot.proof_b64.clone()),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(ballot.public_inputs_json.clone()),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(ballot) = instruction_ref.as_any().downcast_ref::<CastPlainBallot>() {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "referendum_id".to_owned(),
-            json::Value::String(ballot.referendum_id.clone()),
-        );
-        inner.insert(
-            "owner".to_owned(),
-            json::to_value(&ballot.owner).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "amount".to_owned(),
-            json::Value::String(ballot.amount.to_string()),
-        );
-        inner.insert(
-            "duration_blocks".to_owned(),
-            json::to_value(&ballot.duration_blocks).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "direction".to_owned(),
-            json::to_value(&ballot.direction).map_err(norito_to_napi)?,
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastPlainBallot".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(citizen) = instruction_ref.as_any().downcast_ref::<RegisterCitizen>() {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "owner".to_owned(),
-            json::to_value(&citizen.owner).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "amount".to_owned(),
-            json::Value::String(citizen.amount.to_string()),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("RegisterCitizen".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(register) = instruction_ref.as_any().downcast_ref::<RegisterZkAsset>() {
-        return Ok(zk_json_value(
-            "RegisterZkAsset",
-            json::to_value(register).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(transition) = instruction_ref
-        .as_any()
-        .downcast_ref::<ScheduleConfidentialPolicyTransition>()
-    {
-        return Ok(zk_json_value(
-            "ScheduleConfidentialPolicyTransition",
-            json::to_value(transition).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(cancel) = instruction_ref
-        .as_any()
-        .downcast_ref::<CancelConfidentialPolicyTransition>()
-    {
-        return Ok(zk_json_value(
-            "CancelConfidentialPolicyTransition",
-            json::to_value(cancel).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(shield) = instruction_ref.as_any().downcast_ref::<Shield>() {
-        return Ok(zk_json_value(
-            "Shield",
-            json::to_value(shield).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(transfer) = instruction_ref.as_any().downcast_ref::<ZkTransfer>() {
-        return Ok(zk_json_value(
-            "ZkTransfer",
-            json::to_value(transfer).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(unshield) = instruction_ref.as_any().downcast_ref::<Unshield>() {
-        return Ok(zk_json_value(
-            "Unshield",
-            json::to_value(unshield).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(create) = instruction_ref.as_any().downcast_ref::<CreateElection>() {
-        return Ok(zk_json_value(
-            "CreateElection",
-            json::to_value(create).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(submit) = instruction_ref.as_any().downcast_ref::<SubmitBallot>() {
-        return Ok(zk_json_value(
-            "SubmitBallot",
-            json::to_value(submit).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(finalize) = instruction_ref.as_any().downcast_ref::<FinalizeElection>() {
-        return Ok(zk_json_value(
-            "FinalizeElection",
-            json::to_value(finalize).map_err(norito_to_napi)?,
-        ));
-    }
-
-    if let Some(enact) = instruction_ref.as_any().downcast_ref::<EnactReferendum>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "EnactReferendum".to_owned(),
-            json::to_value(enact).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(finalize) = instruction_ref
-        .as_any()
-        .downcast_ref::<FinalizeReferendum>()
-    {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "FinalizeReferendum".to_owned(),
-            json::to_value(finalize).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(persist) = instruction_ref
-        .as_any()
-        .downcast_ref::<PersistCouncilForEpoch>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "epoch".to_owned(),
-            json::to_value(&persist.epoch).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "members".to_owned(),
-            json::to_value(&persist.members).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "alternates".to_owned(),
-            json::to_value(&persist.alternates).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "verified".to_owned(),
-            json::to_value(&persist.verified).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "candidates_count".to_owned(),
-            json::to_value(&persist.candidates_count).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "derived_by".to_owned(),
-            council_derivation_to_json(persist.derived_by),
-        );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "PersistCouncilForEpoch".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(register_code) = instruction_ref
-        .as_any()
-        .downcast_ref::<RegisterSmartContractCode>()
-    {
-        let mut manifest_value = json::to_value(&register_code.manifest).map_err(norito_to_napi)?;
-        if let Some(map) = manifest_value.as_object_mut()
-            && map.get("provenance").is_some_and(json::Value::is_null)
-        {
-            map.remove("provenance");
-        }
-        let mut inner = json::Map::new();
-        inner.insert("manifest".to_owned(), manifest_value);
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RegisterSmartContractCode".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(register_bytes) = instruction_ref
-        .as_any()
-        .downcast_ref::<RegisterSmartContractBytes>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "code_hash".to_owned(),
-            json::to_value(&register_bytes.code_hash).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "code".to_owned(),
-            json::Value::String(STANDARD.encode(&register_bytes.code)),
-        );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RegisterSmartContractBytes".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(remove_bytes) = instruction_ref
-        .as_any()
-        .downcast_ref::<RemoveSmartContractBytes>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "code_hash".to_owned(),
-            json::to_value(&remove_bytes.code_hash).map_err(norito_to_napi)?,
-        );
-        if let Some(reason) = &remove_bytes.reason {
-            inner.insert("reason".to_owned(), json::Value::String(reason.clone()));
-        }
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RemoveSmartContractBytes".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(activate) = instruction_ref
-        .as_any()
-        .downcast_ref::<ActivateContractInstance>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "contract_address".to_owned(),
-            json::Value::String(activate.contract_address.to_string()),
-        );
-        inner.insert(
-            "code_hash".to_owned(),
-            json::to_value(&activate.code_hash).map_err(norito_to_napi)?,
-        );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ActivateContractInstance".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(deactivate) = instruction_ref
-        .as_any()
-        .downcast_ref::<DeactivateContractInstance>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "contract_address".to_owned(),
-            json::Value::String(deactivate.contract_address.to_string()),
-        );
-        if let Some(reason) = &deactivate.reason {
-            inner.insert("reason".to_owned(), json::Value::String(reason.clone()));
-        }
-        let mut outer = json::Map::new();
-        outer.insert(
-            "DeactivateContractInstance".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(claim) = instruction_ref
-        .as_any()
-        .downcast_ref::<ClaimTwitterFollowReward>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "binding_hash".to_owned(),
-            json::to_value(&claim.binding_hash).map_err(norito_to_napi)?,
-        );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ClaimTwitterFollowReward".to_owned(),
-            json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(send) = instruction_ref.as_any().downcast_ref::<SendToTwitter>() {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "binding_hash".to_owned(),
-            json::to_value(&send.binding_hash).map_err(norito_to_napi)?,
-        );
-        inner.insert(
-            "amount".to_owned(),
-            json::to_value(&send.amount).map_err(norito_to_napi)?,
-        );
-        let mut outer = json::Map::new();
-        outer.insert("SendToTwitter".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(cancel) = instruction_ref
-        .as_any()
-        .downcast_ref::<CancelTwitterEscrow>()
-    {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "binding_hash".to_owned(),
-            json::to_value(&cancel.binding_hash).map_err(norito_to_napi)?,
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CancelTwitterEscrow".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
-    }
-
-    if let Some(create) = instruction_ref.as_any().downcast_ref::<CreateKaigi>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call".to_owned(),
-            json::to_value(create.call()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "commitment".to_owned(),
-            optional_commitment_to_json(create.commitment().as_ref()),
-        );
-        payload.insert(
-            "nullifier".to_owned(),
-            optional_nullifier_to_json(create.nullifier().as_ref()),
-        );
-        payload.insert(
-            "roster_root".to_owned(),
-            optional_hash_to_json(create.roster_root().as_ref()),
-        );
-        payload.insert(
-            "proof".to_owned(),
-            optional_proof_to_json(create.proof().as_ref()),
-        );
-        return Ok(kaigi_json_value(
-            "CreateKaigi",
-            json::Value::Object(payload),
-        ));
-    }
-    if let Some(join) = instruction_ref.as_any().downcast_ref::<JoinKaigi>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call_id".to_owned(),
-            json::to_value(join.call_id()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "participant".to_owned(),
-            json::to_value(join.participant()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "commitment".to_owned(),
-            optional_commitment_to_json(join.commitment().as_ref()),
-        );
-        payload.insert(
-            "nullifier".to_owned(),
-            optional_nullifier_to_json(join.nullifier().as_ref()),
-        );
-        payload.insert(
-            "roster_root".to_owned(),
-            optional_hash_to_json(join.roster_root().as_ref()),
-        );
-        payload.insert(
-            "proof".to_owned(),
-            optional_proof_to_json(join.proof().as_ref()),
-        );
-        return Ok(kaigi_json_value("JoinKaigi", json::Value::Object(payload)));
-    }
-    if let Some(leave) = instruction_ref.as_any().downcast_ref::<LeaveKaigi>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call_id".to_owned(),
-            json::to_value(leave.call_id()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "participant".to_owned(),
-            json::to_value(leave.participant()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "commitment".to_owned(),
-            optional_commitment_to_json(leave.commitment().as_ref()),
-        );
-        payload.insert(
-            "nullifier".to_owned(),
-            optional_nullifier_to_json(leave.nullifier().as_ref()),
-        );
-        payload.insert(
-            "roster_root".to_owned(),
-            optional_hash_to_json(leave.roster_root().as_ref()),
-        );
-        payload.insert(
-            "proof".to_owned(),
-            optional_proof_to_json(leave.proof().as_ref()),
-        );
-        return Ok(kaigi_json_value("LeaveKaigi", json::Value::Object(payload)));
-    }
-    if let Some(end) = instruction_ref.as_any().downcast_ref::<EndKaigi>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call_id".to_owned(),
-            json::to_value(end.call_id()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "ended_at_ms".to_owned(),
-            json::to_value(end.ended_at_ms()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "commitment".to_owned(),
-            optional_commitment_to_json(end.commitment().as_ref()),
-        );
-        payload.insert(
-            "nullifier".to_owned(),
-            optional_nullifier_to_json(end.nullifier().as_ref()),
-        );
-        payload.insert(
-            "roster_root".to_owned(),
-            optional_hash_to_json(end.roster_root().as_ref()),
-        );
-        payload.insert(
-            "proof".to_owned(),
-            optional_proof_to_json(end.proof().as_ref()),
-        );
-        return Ok(kaigi_json_value("EndKaigi", json::Value::Object(payload)));
-    }
-    if let Some(usage) = instruction_ref.as_any().downcast_ref::<RecordKaigiUsage>() {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call_id".to_owned(),
-            json::to_value(usage.call_id()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "duration_ms".to_owned(),
-            json::to_value(usage.duration_ms()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "billed_gas".to_owned(),
-            json::to_value(usage.billed_gas()).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "usage_commitment".to_owned(),
-            optional_hash_to_json(usage.usage_commitment().as_ref()),
-        );
-        payload.insert(
-            "proof".to_owned(),
-            optional_proof_to_json(usage.proof().as_ref()),
-        );
-        return Ok(kaigi_json_value(
-            "RecordKaigiUsage",
-            json::Value::Object(payload),
-        ));
-    }
-    if let Some(health) = instruction_ref
-        .as_any()
-        .downcast_ref::<ReportKaigiRelayHealth>()
-    {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call_id".to_owned(),
-            json::to_value(&health.call_id).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "relay_id".to_owned(),
-            json::to_value(&health.relay_id).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "status".to_owned(),
-            json::to_value(&health.status).map_err(norito_to_napi)?,
-        );
-        payload.insert(
-            "reported_at_ms".to_owned(),
-            json::Value::Number(health.reported_at_ms.into()),
-        );
-        payload.insert(
-            "notes".to_owned(),
-            health
-                .notes
-                .as_ref()
-                .map_or(json::Value::Null, |s| json::Value::String(s.clone())),
-        );
-        return Ok(kaigi_json_value(
-            "ReportKaigiRelayHealth",
-            json::Value::Object(payload),
-        ));
-    }
-    if let Some(manifest) = instruction_ref
-        .as_any()
-        .downcast_ref::<SetKaigiRelayManifest>()
-    {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "call_id".to_owned(),
-            json::to_value(manifest.call_id()).map_err(norito_to_napi)?,
-        );
-        let relay_manifest = manifest.relay_manifest().clone();
-        payload.insert(
-            "relay_manifest".to_owned(),
-            json::to_value(&relay_manifest).map_err(norito_to_napi)?,
-        );
-        return Ok(kaigi_json_value(
-            "SetKaigiRelayManifest",
-            json::Value::Object(payload),
-        ));
-    }
-    if let Some(registration) = instruction_ref
-        .as_any()
-        .downcast_ref::<RegisterKaigiRelay>()
-    {
-        let mut payload = json::Map::new();
-        payload.insert(
-            "relay".to_owned(),
-            json::to_value(registration.relay()).map_err(norito_to_napi)?,
-        );
-        return Ok(kaigi_json_value(
-            "RegisterKaigiRelay",
-            json::Value::Object(payload),
-        ));
-    }
-
-    Err(napi::Error::new(
-        napi::Status::GenericFailure,
-        "unsupported instruction variant; JSON conversion is not yet implemented for this instruction",
-    ))
+    iroha_js_codec::instruction_to_json_value(instruction).map_err(codec_to_napi)
 }
-
-fn kaigi_json_value(tag: &str, payload: json::Value) -> json::Value {
-    let mut variant = json::Map::new();
-    variant.insert(tag.to_owned(), payload);
-    let mut outer = json::Map::new();
-    outer.insert("Kaigi".to_owned(), json::Value::Object(variant));
-    json::Value::Object(outer)
-}
-
+#[cfg(test)]
 fn custom_json_value(payload: json::Value) -> json::Value {
-    let mut custom = json::Map::new();
-    custom.insert("payload".to_owned(), payload);
-    let mut outer = json::Map::new();
-    outer.insert("Custom".to_owned(), json::Value::Object(custom));
-    json::Value::Object(outer)
+    iroha_js_codec::custom_json_value(payload)
 }
-
-fn zk_json_value(tag: &str, payload: json::Value) -> json::Value {
-    let mut variant = json::Map::new();
-    variant.insert(tag.to_owned(), payload);
-    let mut outer = json::Map::new();
-    outer.insert("zk".to_owned(), json::Value::Object(variant));
-    json::Value::Object(outer)
+fn encode_canonical_signed_transaction_v1(
+    transaction: &SignedTransaction,
+) -> napi::Result<Vec<u8>> {
+    transaction.encode_wire_v1().map_err(norito_to_napi)
 }
+fn decode_canonical_signed_transaction_v1(bytes: &[u8]) -> napi::Result<SignedTransaction> {
+    use iroha_version::codec::DecodeVersioned as _;
 
-fn try_decode_signed_transaction_adaptive_with_flags(
-    payload: &[u8],
-    flags: u8,
-) -> Result<SignedTransaction, String> {
-    let attempt = catch_unwind(AssertUnwindSafe(|| {
-        let _guard = core::DecodeFlagsGuard::enter_with_hint(flags, flags);
-        norito::codec::decode_adaptive::<SignedTransaction>(payload)
-    }));
-    match attempt {
-        Ok(Ok(tx)) => Ok(tx),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("panic".to_owned()),
+    if bytes.first() != Some(&1) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "signed transaction must be canonical VersionedSignedTransaction V1 bytes",
+        ));
     }
+    let _canonical_flags =
+        norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let transaction = SignedTransaction::decode_all_versioned(bytes).map_err(|error| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid canonical VersionedSignedTransaction V1: {error}"),
+        )
+    })?;
+    let canonical = encode_canonical_signed_transaction_v1(&transaction)?;
+    if canonical.as_slice() != bytes {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "signed transaction is not the exact canonical VersionedSignedTransaction V1 encoding",
+        ));
+    }
+    Ok(transaction)
 }
-
-fn try_decode_signed_transaction_versioned(bytes: &[u8]) -> Result<SignedTransaction, String> {
-    let Some((&version, payload)) = bytes.split_first() else {
-        return Err("empty payload".to_owned());
-    };
-    if version != 1 {
-        return Err(format!("unsupported version byte {version}"));
-    }
-    let (decoded, used) =
-        SignedTransaction::decode_from_slice(payload).map_err(|err| err.to_string())?;
-    if used != payload.len() {
-        return Err(format!("trailing bytes ({used} of {} used)", payload.len()));
-    }
-    Ok(decoded)
-}
-
-fn decode_signed_transaction(bytes: &[u8]) -> napi::Result<SignedTransaction> {
-    let mut attempts = Vec::new();
-
-    match try_decode_signed_transaction_versioned(bytes) {
-        Ok(decoded) => return Ok(decoded),
-        Err(err) => attempts.push(format!("versioned: {err}")),
-    }
-
-    match SignedTransaction::decode_from_slice(bytes) {
-        Ok((decoded, used)) if used == bytes.len() => return Ok(decoded),
-        Ok((_, used)) => attempts.push(format!(
-            "bare adaptive: trailing bytes ({used} of {} used)",
-            bytes.len()
-        )),
-        Err(err) => attempts.push(format!("bare adaptive: {err}")),
-    }
-
-    match norito::decode_from_bytes::<SignedTransaction>(bytes) {
-        Ok(decoded) => return Ok(decoded),
-        Err(err) => attempts.push(format!("framed norito: {err}")),
-    }
-
-    if let Ok(view) = core::from_bytes_view(bytes) {
-        let payload = view.as_bytes();
-        let packed = core::header_flags::PACKED_STRUCT;
-        for (label, flags) in [
-            ("framed payload flags", view.flags() | view.flags_hint()),
-            ("framed payload no flags", 0),
-            ("framed payload packed-struct", packed),
-        ] {
-            match try_decode_signed_transaction_adaptive_with_flags(payload, flags) {
-                Ok(decoded) => return Ok(decoded),
-                Err(err) => attempts.push(format!("{label}: {err}")),
-            }
-        }
-    }
-
-    match try_decode_signed_transaction_adaptive_with_flags(bytes, 0) {
-        Ok(decoded) => Ok(decoded),
-        Err(err) => {
-            attempts.push(format!("headerless adaptive fallback: {err}"));
-            Err(napi::Error::new(
-                napi::Status::GenericFailure,
-                format!(
-                    "failed to decode signed transaction; attempts: {}",
-                    attempts.join("; ")
-                ),
-            ))
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)] // mirrors TransactionBuilder inputs for clarity
-fn assemble_transaction(
-    chain_id: ChainId,
-    authority: AccountId,
-    instructions: Vec<InstructionBox>,
+/// Declare one proof attachment as the execution proof carrier of a proved IVM executable.
+fn ivm_proved_execution_plan(
+    attachment: &ProofAttachment,
+) -> napi::Result<iroha_data_model::transaction::SignedAttachmentPlanV1> {
+    let mut plan = iroha_data_model::transaction::SignedAttachmentPlanV1::new();
+    plan.push_action(
+        iroha_data_model::transaction::signed_attachments::PlannedActionV1::ivm_proved_execution(
+            attachment,
+        )
+        .map_err(norito_to_napi)?,
+    );
+    Ok(plan)
+}
+fn configure_transaction_builder(
+    mut builder: TransactionBuilder,
     metadata: Metadata,
+    attachments: Option<iroha_data_model::transaction::SignedAttachmentPlanV1>,
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
-    secret: &[u8],
-) -> napi::Result<JsSignedTransaction> {
-    if instructions.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "instructions must be a non-empty array",
-        ));
-    }
-
-    let mut builder = TransactionBuilder::new(chain_id, authority).with_instructions(instructions);
-
+) -> napi::Result<TransactionBuilder> {
     if let Some(ms) = creation_time_ms {
-        let millis = u64::try_from(ms).map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                "creation time must be non-negative",
-            )
-        })?;
+        let millis = js_number_to_u64(ms, "creation_time_ms")?;
         builder.set_creation_time(Duration::from_millis(millis));
     }
-
     if let Some(ms) = ttl_ms {
-        let millis = u64::try_from(ms)
-            .map_err(|_| napi::Error::new(napi::Status::InvalidArg, "ttl must be non-negative"))?;
+        let millis = js_number_to_u64(ms, "ttl_ms")?;
+        if millis == 0 {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "ttl_ms must be positive",
+            ));
+        }
         builder.set_ttl(Duration::from_millis(millis));
     }
-
     if let Some(value) = nonce {
         let nonce = NonZeroU32::new(value).ok_or_else(|| {
             napi::Error::new(
@@ -8881,125 +6263,471 @@ fn assemble_transaction(
         })?;
         builder.set_nonce(nonce);
     }
-
     builder = builder.with_metadata(metadata);
-
-    let private_key = PrivateKey::from_bytes(Algorithm::Ed25519, secret).map_err(norito_to_napi)?;
-    let signed = builder.sign(&private_key);
-    let signed_bytes = Encode::encode(&signed);
-    let hash = Buffer::from(signed.hash().as_ref().to_vec());
-
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_bytes),
-        hash,
-    })
+    if let Some(attachments) = attachments {
+        // The executable and every other signed field are final here, so the
+        // declared actions are validated against the payload they are bound to.
+        builder = builder
+            .with_attachment_plan(attachments)
+            .map_err(norito_to_napi)?;
+    }
+    Ok(builder)
 }
-
-/// Compute the canonical pipeline hash for a Norito-serialized signed transaction.
+fn parse_fee_payment_intent(fee_payment_json: &str) -> napi::Result<FeePaymentIntent> {
+    let intent = norito::json::from_str::<FeePaymentIntent>(fee_payment_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid fee payment intent JSON: {err}"),
+        )
+    })?;
+    intent.validate().map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid fee payment intent: {err}"),
+        )
+    })?;
+    Ok(intent)
+}
+#[allow(clippy::too_many_arguments)] // mirrors TransactionBuilder inputs for clarity
+fn assemble_executable_transaction(
+    network_id: NetworkId,
+    authority: AccountId,
+    executable: Executable,
+    fee_payment: FeePaymentIntent,
+    metadata: Metadata,
+    attachments: Option<iroha_data_model::transaction::SignedAttachmentPlanV1>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    secret: &[u8],
+    algorithm: Option<String>,
+    codec_options: TransactionCodecOptions,
+) -> napi::Result<JsSignedTransaction> {
+    let builder = configure_transaction_builder(
+        TransactionBuilder::new(network_id, authority, fee_payment).with_executable(executable),
+        metadata,
+        attachments,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+    )?;
+    let algorithm =
+        transaction_signing_algorithm(&builder.payload().authority, algorithm.as_deref())?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret).map_err(norito_to_napi)?;
+    let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
+    transaction_codec::signed_result(&signed, codec_options)
+}
+#[allow(clippy::too_many_arguments)] // mirrors TransactionBuilder inputs for clarity
+fn assemble_transaction(
+    network_id: NetworkId,
+    authority: AccountId,
+    instructions: Vec<InstructionBox>,
+    fee_payment: FeePaymentIntent,
+    metadata: Metadata,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    secret: &[u8],
+    algorithm: Option<String>,
+    codec_options: TransactionCodecOptions,
+) -> napi::Result<JsSignedTransaction> {
+    if instructions.is_empty() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "instructions must be a non-empty array",
+        ));
+    }
+    assemble_executable_transaction(
+        network_id,
+        authority,
+        Executable::from(instructions),
+        fee_payment,
+        metadata,
+        None,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+        secret,
+        algorithm,
+        codec_options,
+    )
+}
+fn checked_batch_executable(
+    entries: Vec<ExecutableBatchItem>,
+    fee_payment: &FeePaymentIntent,
+) -> napi::Result<Executable> {
+    if entries.is_empty() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "executable batch entries must be a non-empty array",
+        ));
+    }
+    let executable = Executable::Batch(entries.into());
+    if executable.requires_transaction_gas_limit() && fee_payment.gas_limit().is_none() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "fee payment gas limit is required when an executable batch contains a contract call",
+        ));
+    }
+    Ok(executable)
+}
+/// Compute the external intent hash for an explicitly selected signed archive.
+///
+/// The default is current version-1 wire. Dense archives have no governed submission mapping.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
-pub fn hash_signed_transaction(bytes: Uint8Array) -> napi::Result<Buffer> {
-    let tx = decode_signed_transaction(bytes.as_ref())?;
-    let hash = tx.hash();
+pub fn hash_signed_transaction(
+    bytes: Uint8Array,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<Buffer> {
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
+    let hash = transaction_codec::signed_hash(&tx, options.layout)?;
     Ok(Buffer::from(hash.as_ref().to_vec()))
 }
-
-/// Decode a Norito-serialized signed transaction into its JSON representation.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
-pub fn decode_signed_transaction_json(bytes: Uint8Array) -> napi::Result<String> {
-    ensure_packed_struct_disabled();
-    let tx = decode_signed_transaction(bytes.as_ref())?;
-    json::to_json(&tx).map_err(norito_to_napi)
-}
-
-/// Convert a versioned signed transaction payload into Norito bytes.
-///
-/// This is used by Torii deployments that expose legacy `/transaction` submit
-/// endpoints expecting `application/x-norito`.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
-pub fn encode_signed_transaction_norito(bytes: Uint8Array) -> napi::Result<Buffer> {
-    ensure_packed_struct_disabled();
-    let tx = decode_signed_transaction(bytes.as_ref())?;
-    let encoded = norito::to_bytes(&tx).map_err(norito_to_napi)?;
-    Ok(Buffer::from(encoded))
-}
-
-/// Decode a Norito-framed transaction submission receipt into its JSON representation.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
-pub fn decode_transaction_receipt_json(bytes: Uint8Array) -> napi::Result<String> {
-    ensure_packed_struct_disabled();
-    let receipt: TransactionSubmissionReceipt =
-        decode_from_bytes(bytes.as_ref()).map_err(norito_to_napi)?;
-    json::to_json(&receipt).map_err(norito_to_napi)
-}
-
-/// Re-sign a Norito-serialized transaction with the provided Ed25519 private key
-/// and return the updated signed transaction bytes.
+/// Compute the detached-signature preimage used by Torii for a signed
+/// transaction scaffold: `HashOf::new(tx.payload())`.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
-pub fn sign_transaction(bytes: Uint8Array, secret: Uint8Array) -> napi::Result<Buffer> {
-    let tx = decode_signed_transaction(bytes.as_ref())?;
-    let mut builder = TransactionBuilder::new(tx.chain().clone(), tx.authority().clone())
-        .with_executable(tx.instructions().clone())
-        .with_metadata(tx.metadata().clone());
-
-    if let Some(nonce) = tx.nonce() {
-        builder.set_nonce(nonce);
+pub fn hash_signed_transaction_payload(
+    bytes: Uint8Array,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<Buffer> {
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
+    let hash = transaction_codec::payload_hash(tx.payload(), options.layout)?;
+    Ok(Buffer::from(hash.as_ref().to_vec()))
+}
+/// Compute the canonical identity of an authorized instruction batch. Torii
+/// uses this hash as the multisig instruction commitment, independently of occurrence identity.
+#[napi]
+pub fn hash_instruction_batch(
+    instructions_json: Vec<String>,
+    network_prefix: f64,
+) -> napi::Result<Buffer> {
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    let _chain_guard = ChainDiscriminantGuard::enter(prefix);
+    let instructions = parse_instruction_payloads(instructions_json)?;
+    let hash = iroha_crypto::HashOf::new(&instructions);
+    Ok(Buffer::from(hash.as_ref().to_vec()))
+}
+/// Decode an explicitly selected signed archive into model JSON.
+///
+/// The default is current version-1 wire; bare and framed layouts require explicit options.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn decode_signed_transaction_json(
+    bytes: Uint8Array,
+    network_prefix: f64,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<String> {
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    let _chain_guard = ChainDiscriminantGuard::enter(prefix);
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
+    json::to_json(&tx).map_err(norito_to_napi)
+}
+/// Encode one JSON contract-call payload with the exact Kotodama entrypoint
+/// schema into the canonical signed `EntrypointArgumentRecordV1` bytes.
+/// Account literals must match the caller's required network prefix.
+#[napi]
+pub fn encode_contract_argument_record_json(
+    schema_json: String,
+    payload_json: String,
+    network_prefix: f64,
+) -> napi::Result<Buffer> {
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    let _chain_guard = ChainDiscriminantGuard::enter(prefix);
+    let schema_value = json::parse_value(&schema_json).map_err(norito_to_napi)?;
+    let schema: iroha_data_model::smart_contract::entrypoint::EntrypointArgumentSchemaV1 =
+        json::from_value(schema_value).map_err(norito_to_napi)?;
+    let payload_value = json::parse_value(&payload_json).map_err(norito_to_napi)?;
+    let payload: Json = json::from_value(payload_value).map_err(norito_to_napi)?;
+    let record = ivm_abi::arguments::encode_argument_record_from_json(&schema, &payload)
+        .map_err(norito_to_napi)?;
+    Ok(Buffer::from(record))
+}
+/// Validate and return the exact canonical `VersionedSignedTransaction` V1 wire.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
+pub fn encode_signed_transaction_versioned(bytes: Uint8Array) -> napi::Result<Buffer> {
+    let tx = decode_canonical_signed_transaction_v1(bytes.as_ref())?;
+    Ok(Buffer::from(encode_canonical_signed_transaction_v1(&tx)?))
+}
+/// Encode a `/v1/pipeline/transactions/batch` payload as a framed Norito
+/// `Vec<Vec<u8>>`, where every item is a versioned signed transaction payload.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // N-API arrays own their buffers at the boundary
+pub fn encode_transaction_payload_batch(payloads: Vec<Buffer>) -> napi::Result<Buffer> {
+    if payloads.is_empty() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transaction payload batch must contain at least one payload",
+        ));
     }
-    builder.set_creation_time(tx.creation_time());
-    if let Some(ttl) = tx.time_to_live() {
-        builder.set_ttl(ttl);
+    let payloads: Vec<Vec<u8>> = payloads
+        .into_iter()
+        .map(|payload| payload.as_ref().to_vec())
+        .collect();
+    let encoded = norito::to_bytes(&payloads).map_err(norito_to_napi)?;
+    Ok(Buffer::from(encoded))
+}
+/// Re-sign an explicitly selected signed archive with the private key of its single-key authority.
+///
+/// The caller must provide the exact expected genesis-derived network identity;
+/// foreign-network and genesis-domain payloads are rejected before signing.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
+pub fn sign_transaction(
+    network_id: Uint8Array,
+    bytes: Uint8Array,
+    secret: Uint8Array,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<Buffer> {
+    let expected_network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
+    require_expected_transaction_network_id(
+        tx.network_id(),
+        &expected_network_id,
+        "JavaScript transaction re-signer",
+    )?;
+    let builder = TransactionBuilder::from_payload(tx.payload().clone()).map_err(norito_to_napi)?;
+    let algorithm = transaction_signing_algorithm(&builder.payload().authority, None)?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
+    let signed = transaction_codec::sign(builder, &private_key, options.layout)?;
+    Ok(Buffer::from(transaction_codec::encode_signed(
+        &signed, options,
+    )?))
+}
+fn privacy_compiled_profile_catalog() -> napi::Result<PrivacyCompiledProfileCatalogV1> {
+    let catalog = compiled_privacy_profile_catalog_v1().map_err(|error| {
+        napi::Error::new(
+            napi::Status::GenericFailure,
+            format!("build local privacy compiled-profile catalog: {error}"),
+        )
+    })?;
+    debug_assert_eq!(
+        catalog.protocols.len(),
+        PrivacyRuntimeProtocolIdV1::ALL.len()
+    );
+    debug_assert!(
+        catalog
+            .protocols
+            .iter()
+            .map(|row| row.protocol_id)
+            .eq(PrivacyRuntimeProtocolIdV1::ALL)
+    );
+    Ok(catalog)
+}
+fn encode_privacy_compiled_profile_catalog_archive(
+    value: &PrivacyCompiledProfileCatalogV1,
+    context: &str,
+) -> napi::Result<Buffer> {
+    let mut bytes = norito::encode_canonical(value).map_err(|err| {
+        napi::Error::new(napi::Status::GenericFailure, format!("{context}: {err}"))
+    })?;
+    if bytes.len() > PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1 {
+        bytes.fill(0);
+        return Err(napi::Error::new(
+            napi::Status::GenericFailure,
+            format!(
+                "{context}: encoded privacy compiled-profile catalog exceeds {PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1} bytes"
+            ),
+        ));
     }
-    if let Some(attachments) = tx.attachments() {
-        builder = builder.with_attachments(attachments.clone());
+    let status = validate_local_privacy_compiled_profile_catalog_archive_v1(&bytes);
+    if !status.is_valid() {
+        bytes.fill(0);
+        return Err(napi::Error::new(
+            napi::Status::GenericFailure,
+            format!(
+                "{context}: native archive validation failed with status {}",
+                status.code()
+            ),
+        ));
     }
-
-    let private_key =
-        PrivateKey::from_bytes(Algorithm::Ed25519, secret.as_ref()).map_err(norito_to_napi)?;
-    let signed = builder.sign(&private_key);
-    Ok(Buffer::from(Encode::encode(&signed)))
+    Ok(Buffer::from(bytes))
+}
+#[napi]
+/// Return this binary's canonical typed Norito V1 privacy compiled-profile catalog.
+///
+/// This local catalog contains no committed height, committed protocol policy, or
+/// readiness state. Those fields are authoritative only in a fresh
+/// `PrivacyCapabilitySnapshotV1` fetched from live Torii.
+pub fn privacy_compiled_profile_catalog_v1() -> napi::Result<Buffer> {
+    let catalog = privacy_compiled_profile_catalog()?;
+    encode_privacy_compiled_profile_catalog_archive(
+        &catalog,
+        "encode local privacy compiled-profile catalog",
+    )
+}
+#[napi]
+/// Validate an archive as this binary's exact canonical local compiled-profile catalog.
+pub fn privacy_validate_compiled_profile_catalog_v1(archive: Uint8Array) -> i32 {
+    validate_local_privacy_compiled_profile_catalog_archive_v1(archive.as_ref()).code()
+}
+fn decode_privacy_exact12_capability_manifest_v1(
+    archive: &[u8],
+) -> napi::Result<PrivacyExact12CapabilityManifestV1> {
+    let status = validate_privacy_capability_archive_v1(archive);
+    if !status.is_valid() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+                "invalid canonical Exact12 capability manifest archive (native status {})",
+                status.code()
+            ),
+        ));
+    }
+    let manifest: PrivacyExact12CapabilityManifestV1 =
+        norito::decode_from_bytes(archive).map_err(|_| {
+            napi::Error::new(
+                napi::Status::GenericFailure,
+                "native Exact12 capability manifest validation/decode disagreement",
+            )
+        })?;
+    let canonical = manifest.canonical_bytes().map_err(|_| {
+        napi::Error::new(
+            napi::Status::GenericFailure,
+            "native Exact12 capability manifest validation/re-encoding disagreement",
+        )
+    })?;
+    if canonical.as_slice() != archive {
+        return Err(napi::Error::new(
+            napi::Status::GenericFailure,
+            "native Exact12 capability manifest bytes changed after validation",
+        ));
+    }
+    Ok(manifest)
+}
+#[napi(js_name = "privacyValidateExact12CapabilityManifestV1")]
+/// Validate an archive as the exact canonical public Exact12 capability manifest.
+pub fn privacy_validate_exact12_capability_manifest_v1(archive: Uint8Array) -> i32 {
+    validate_privacy_capability_archive_v1(archive.as_ref()).code()
+}
+#[napi(js_name = "privacyExact12CapabilityManifestJsonV1")]
+/// Decode a validated canonical Exact12 manifest to its lossless typed JSON projection.
+pub fn privacy_exact12_capability_manifest_json_v1(archive: Uint8Array) -> napi::Result<String> {
+    let manifest = decode_privacy_exact12_capability_manifest_v1(archive.as_ref())?;
+    json::to_json(&manifest).map_err(norito_to_napi)
+}
+#[napi(js_name = "privacyRequireExact12CapabilityTupleV1")]
+/// Require selected native admission, the authenticated transport's expected network,
+/// and exact equality with this binary's local profile row.
+pub fn privacy_require_exact12_capability_tuple_v1(
+    archive: Uint8Array,
+    protocol_id: String,
+    expected_network_id: Uint8Array,
+) -> napi::Result<bool> {
+    let expected_network_id = parse_transaction_network_id_bytes(expected_network_id.as_ref())?;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::from_canonical_label(&protocol_id).ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            "protocol_id must be one exact retained Exact12 identifier; aliases and retired identifiers are rejected",
+        )
+    })?;
+    let manifest = decode_privacy_exact12_capability_manifest_v1(archive.as_ref())?;
+    require_privacy_exact12_network_v1(&manifest.network_id, &expected_network_id)?;
+    let network_row = manifest
+        .protocols
+        .iter()
+        .find(|row| row.protocol_id == protocol_id)
+        .ok_or_else(|| {
+            napi::Error::new(
+                napi::Status::GenericFailure,
+                "validated Exact12 manifest omitted its selected canonical row",
+            )
+        })?;
+    // Query the selected real implementation first: policy cannot manufacture availability.
+    let local_profile =
+        iroha_core_privacy::privacy_profiles::compiled_privacy_profile_v1(protocol_id)
+            .map_err(norito_to_napi)?;
+    if !network_row.is_network_available()
+        || network_row.compiled_profile
+            != iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Available(
+                local_profile.snapshot(),
+            )
+    {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+                "local native profile for {} does not match the available committed Exact12 capability tuple",
+                protocol_id.canonical_label()
+            ),
+        ));
+    }
+    let limits = network_row.effective_protocol_limits_v1().ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            "selected native profile is unavailable",
+        )
+    })?;
+    limits
+        .validate_with_ceiling(&local_profile.protocol_limits)
+        .map_err(norito_to_napi)?;
+    Ok(true)
 }
 
+fn require_privacy_exact12_network_v1(
+    actual: &NetworkId,
+    expected: &NetworkId,
+) -> napi::Result<()> {
+    if actual != expected {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "Exact12 committed network identity does not match the authenticated Torii network",
+        ));
+    }
+    Ok(())
+}
 /// Result of signing a transaction via the native helper.
 #[napi(object)]
 pub struct JsSignedTransaction {
-    /// Norito-encoded signed transaction bytes.
+    /// Exact canonical `VersionedSignedTransaction` V1 bytes.
     pub signed_transaction: Buffer,
     /// Canonical pipeline hash for the signed transaction.
     pub hash: Buffer,
 }
-
-/// Result of building an authority-free private Kaigi transaction entrypoint.
+/// Canonical transaction payload prepared for an external signer.
 #[napi(object)]
-pub struct JsPrivateKaigiTransactionEntrypoint {
-    /// Norito-encoded transaction entrypoint bytes.
-    pub transaction_entrypoint: Buffer,
-    /// Canonical pipeline hash used by Torii status polling.
-    pub hash: Buffer,
-    /// Action hash bound into the fee-spend proof.
-    pub action_hash: Buffer,
+pub struct JsTransactionPayload {
+    /// Bare adaptive-Norito transaction payload bytes.
+    pub payload_bytes: Buffer,
+    /// Iroha transaction prehash signed by an external signer.
+    pub payload_hash: Buffer,
 }
-
-/// Result of building a private Kaigi confidential XOR fee-spend envelope.
+/// Exact unsigned transaction draft whose field prefixes are the published JavaScript API.
 #[napi(object)]
-pub struct JsPrivateKaigiFeeSpendEnvelope {
-    /// Asset definition that the confidential fee spend targets.
-    pub asset_definition_id: String,
-    /// Recent shielded Merkle root bound into the spend.
-    pub anchor_root: Buffer,
-    /// Consumed nullifiers for the fee spend.
-    pub nullifiers: Vec<Buffer>,
-    /// Output commitments created by the fee spend.
-    pub output_commitments: Vec<Buffer>,
-    /// Encrypted payloads attached to the output commitments.
-    pub encrypted_change_payloads: Vec<Buffer>,
-    /// Norito-encoded `OpenVerifyEnvelope` payload.
-    pub proof: Buffer,
+#[expect(clippy::struct_field_names)]
+pub struct JsTransactionPayloadDraft {
+    /// Canonical Norito JSON for `TransactionPayload`, sent unchanged to `/v1/fees/quote`.
+    pub payload_json: String,
+    /// Bare adaptive-Norito transaction payload bytes before the quote is applied.
+    pub payload_bytes: Buffer,
+    /// Iroha transaction prehash for the draft payload.
+    pub payload_hash: Buffer,
 }
-
+/// Input accepted by the external-signature transaction finalizer.
+#[napi(object)]
+pub struct JsExternalTransactionSignature {
+    /// Exact expected genesis-derived network identity.
+    pub network_id: Buffer,
+    /// Bare adaptive-Norito payload previously returned by the payload builder.
+    pub payload_bytes: Buffer,
+    /// Optional lowercase hexadecimal copy of the expected payload hash.
+    pub payload_hash_hex: Option<String>,
+    /// Raw Ed25519 signature bytes over the Iroha payload prehash.
+    pub signature: Buffer,
+    /// Raw Ed25519 public-key bytes expected to control the authority account.
+    pub public_key: Buffer,
+    /// Required canonical authority selecting the account network and binding the payload.
+    pub authority: String,
+}
 /// Input note material for confidential transfer/unshield proof construction.
 #[napi(object)]
 #[derive(Clone)]
@@ -9008,12 +6736,11 @@ pub struct JsConfidentialTransferInputV2 {
     pub amount: String,
     /// Note rho rendered as 32-byte hexadecimal.
     pub rho_hex: String,
-    /// Note diversifier rendered as 32-byte hexadecimal; omitted legacy notes use the default tag.
+    /// Required note diversifier rendered as 32-byte hexadecimal.
     pub diversifier_hex: Option<String>,
     /// Current note leaf index inside the confidential tree.
     pub leaf_index: u32,
 }
-
 /// Output note material for confidential transfer proof construction.
 #[napi(object)]
 #[derive(Clone)]
@@ -9025,7 +6752,6 @@ pub struct JsConfidentialTransferOutputV2 {
     /// Recipient owner tag rendered as 32-byte hexadecimal.
     pub owner_tag_hex: String,
 }
-
 /// Output note material for confidential unshield v3 change-note construction.
 #[napi(object)]
 #[derive(Clone)]
@@ -9035,7 +6761,6 @@ pub struct JsConfidentialUnshieldOutputV3 {
     /// Fresh note rho rendered as 32-byte hexadecimal.
     pub rho_hex: String,
 }
-
 /// Diversified confidential v2 payment address material.
 #[napi(object)]
 pub struct JsConfidentialReceiveAddressV2 {
@@ -9044,7 +6769,6 @@ pub struct JsConfidentialReceiveAddressV2 {
     /// Note diversifier rendered as 32-byte hexadecimal.
     pub diversifier_hex: String,
 }
-
 /// Result of building a confidential transfer v2 proof envelope.
 #[napi(object)]
 pub struct JsConfidentialTransferProofEnvelopeV2 {
@@ -9057,197 +6781,30 @@ pub struct JsConfidentialTransferProofEnvelopeV2 {
     /// Norito-encoded `OpenVerifyEnvelope` payload.
     pub proof: Buffer,
 }
-
-/// Result of building a confidential unshield v2 proof envelope.
-#[napi(object)]
-pub struct JsConfidentialUnshieldProofEnvelopeV2 {
-    /// Nullifiers consumed by the proof.
-    pub nullifiers: Vec<Buffer>,
-    /// Merkle root bound into the proof.
-    pub root: Buffer,
-    /// Norito-encoded `OpenVerifyEnvelope` payload.
-    pub proof: Buffer,
-}
-
-/// Result of building a confidential unshield v3 proof envelope.
-#[napi(object)]
-pub struct JsConfidentialUnshieldProofEnvelopeV3 {
-    /// Nullifiers consumed by the proof.
-    pub nullifiers: Vec<Buffer>,
-    /// Output commitments created by the proof.
-    pub output_commitments: Vec<Buffer>,
-    /// Merkle root bound into the proof.
-    pub root: Buffer,
-    /// Norito-encoded `OpenVerifyEnvelope` payload.
-    pub proof: Buffer,
-}
-
-fn parse_private_kaigi_json<T>(context: &str, payload: &str) -> napi::Result<T>
-where
-    T: JsonDeserialize,
-{
-    json::from_json(payload).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid {context} json: {err}"),
-        )
-    })
-}
-
-fn parse_kaigi_id_literal(value: &str, context: &str) -> napi::Result<KaigiId> {
-    let trimmed = value.trim();
-    let Some((domain, call_name)) = trimmed.split_once(':') else {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be in `domain.dataspace:callName` format"),
-        ));
-    };
-    let domain_id = DomainId::parse_fully_qualified(domain).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid {context} domain id: {err}"),
-        )
-    })?;
-    let call_name = Name::from_str(call_name).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid {context} call name: {err}"),
-        )
-    })?;
-    Ok(KaigiId::new(domain_id, call_name))
-}
-
-fn normalize_private_kaigi_creation_time_ms(creation_time_ms: Option<i64>) -> napi::Result<u64> {
-    creation_time_ms.map_or_else(
-        || {
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-                .map_err(norito_to_napi)
-        },
-        |ms| {
-            u64::try_from(ms).map_err(|_| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "creation_time_ms must be non-negative",
-                )
-            })
-        },
-    )
-}
-
-fn validate_private_kaigi_fee_fixture(
-    vk_backend: &str,
-    vk_circuit_id: &str,
-    vk_bytes: &[u8],
-) -> napi::Result<Vec<u8>> {
-    if vk_backend != "halo2/ipa" {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!(
-                "unsupported private Kaigi fee transfer verifier backend `{vk_backend}`; expected halo2/ipa"
-            ),
-        ));
-    }
-    if vk_bytes.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "vk_bytes must be present for private Kaigi fee spend construction",
-        ));
-    }
-
-    let network_vk =
-        iroha_data_model::proof::VerifyingKeyBox::new(vk_backend.to_owned(), vk_bytes.to_vec());
-    let fixture = halo2_fixture_envelope(
-        vk_circuit_id.to_owned(),
-        hash_verifying_key_box(&network_vk),
-    );
-    let fixture_vk_bytes = fixture.vk_bytes.ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("unsupported private Kaigi fee verifier circuit `{vk_circuit_id}`"),
-        )
-    })?;
-    if fixture_vk_bytes != vk_bytes {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!(
-                "private Kaigi fee verifier `{vk_backend}::{vk_circuit_id}` does not match the built-in fixture circuit"
-            ),
-        ));
-    }
-    Ok(fixture.proof_bytes)
-}
-
-fn build_private_kaigi_fee_change_payload(
-    asset_definition_id: &str,
-    action_hash_hex: &str,
-    fee_amount: &str,
-) -> Vec<u8> {
-    json::to_string(&norito_json!({
-        "schema": "iroha.private_kaigi.change.v1",
-        "asset_definition_id": asset_definition_id,
-        "action_hash_hex": action_hash_hex,
-        "fee_amount": fee_amount,
-        "change_amount": "0",
-    }))
-    .expect("private Kaigi change payload JSON serialization")
-    .into_bytes()
-}
-
-fn normalize_private_kaigi_fee_amount(fee_amount: &str) -> napi::Result<String> {
-    let fee_amount = fee_amount.trim().to_owned();
-    if fee_amount.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "fee_amount must be non-empty",
-        ));
-    }
-    let _parsed_fee_amount = Numeric::from_str(&fee_amount).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid fee_amount numeric literal: {err}"),
-        )
-    })?;
-    Ok(fee_amount)
-}
-
-fn normalize_private_kaigi_nonce(nonce: Option<u32>) -> napi::Result<Option<NonZeroU32>> {
-    nonce
-        .map(|value| {
-            NonZeroU32::new(value).ok_or_else(|| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "nonce must be non-zero (fits in u32)",
-                )
-            })
-        })
-        .transpose()
-}
-
 fn parse_fixed_32_hex(context: &str, value: &str) -> napi::Result<[u8; 32]> {
-    let normalized = value.trim();
-    let normalized = normalized.strip_prefix("0x").unwrap_or(normalized);
-    let decoded = hex::decode(normalized).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be valid hex: {err}"),
-        )
-    })?;
-    if decoded.len() != 32 {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
-            format!("{context} must be exactly 32 bytes"),
+            format!("{context} must be exactly 64 lowercase hex characters"),
         ));
     }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&decoded);
-    Ok(out)
+    let mut decoded = zeroize::Zeroizing::new([0_u8; 32]);
+    hex::decode_to_slice(value, decoded.as_mut()).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} must be canonical hex"),
+        )
+    })?;
+    Ok(*decoded)
 }
 
 fn parse_confidential_amount_u128(context: &str, value: &str) -> napi::Result<u128> {
-    let normalized = value.trim();
-    if normalized.is_empty() {
+    let normalized = value;
+    if normalized.is_empty() || !normalized.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             format!("{context} must be a non-empty whole number"),
@@ -9260,204 +6817,462 @@ fn parse_confidential_amount_u128(context: &str, value: &str) -> napi::Result<u1
         )
     })
 }
-
 fn parse_confidential_tree_commitments(
     commitments_hex: Vec<String>,
 ) -> napi::Result<Vec<[u8; 32]>> {
-    commitments_hex
+    parse_fixed_32_hex_list("tree_commitments_hex", commitments_hex)
+}
+fn parse_fixed_32_hex_list(context: &str, values: Vec<String>) -> napi::Result<Vec<[u8; 32]>> {
+    values
         .into_iter()
         .enumerate()
-        .map(|(index, value)| parse_fixed_32_hex(&format!("tree_commitments_hex[{index}]"), &value))
+        .map(|(index, value)| parse_fixed_32_hex(&format!("{context}[{index}]"), &value))
         .collect()
 }
-
-fn parse_optional_confidential_diversifier_hex(
+fn parse_required_confidential_diversifier_hex(
     context: &str,
     value: Option<&str>,
 ) -> napi::Result<[u8; 32]> {
-    match value.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => parse_fixed_32_hex(context, value),
-        None => Ok(confidential_v2::default_confidential_diversifier_v2()),
+    let value = value.ok_or_else(|| {
+        napi::Error::new(napi::Status::InvalidArg, format!("{context} is required"))
+    })?;
+    if value.is_empty() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} is required"),
+        ));
     }
+    if value.trim() != value {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} must not contain surrounding whitespace"),
+        ));
+    }
+    parse_fixed_32_hex(context, value)
 }
-
 fn parse_confidential_transfer_inputs_v2(
     inputs: Vec<JsConfidentialTransferInputV2>,
 ) -> napi::Result<Vec<ConfidentialTransferInputV2>> {
+    let inputs = zeroize::Zeroizing::new(inputs);
     inputs
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, input)| {
-            Ok(ConfidentialTransferInputV2 {
-                amount: parse_confidential_amount_u128(
-                    &format!("inputs[{index}].amount"),
-                    &input.amount,
-                )?,
-                rho: parse_fixed_32_hex(&format!("inputs[{index}].rho_hex"), &input.rho_hex)?,
-                diversifier: parse_optional_confidential_diversifier_hex(
-                    &format!("inputs[{index}].diversifier_hex"),
-                    input.diversifier_hex.as_deref(),
-                )?,
-                leaf_index: usize::try_from(input.leaf_index).map_err(|_| {
-                    napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("inputs[{index}].leaf_index is out of range"),
-                    )
-                })?,
-            })
+            // Establish the clearing owner before any fallible private-field parsing.
+            let mut parsed = ConfidentialTransferInputV2 {
+                amount: 0,
+                rho: [0; 32],
+                diversifier: [0; 32],
+                leaf_index: 0,
+            };
+            parsed.amount =
+                parse_confidential_amount_u128(&format!("inputs[{index}].amount"), &input.amount)?;
+            parsed.rho = parse_fixed_32_hex(&format!("inputs[{index}].rho_hex"), &input.rho_hex)?;
+            parsed.diversifier = parse_required_confidential_diversifier_hex(
+                &format!("inputs[{index}].diversifier_hex"),
+                input.diversifier_hex.as_deref(),
+            )?;
+            parsed.leaf_index = usize::try_from(input.leaf_index).map_err(|_| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    format!("inputs[{index}].leaf_index is out of range"),
+                )
+            })?;
+            Ok(parsed)
         })
         .collect()
 }
-
 fn parse_confidential_unshield_inputs_v2(
     inputs: Vec<JsConfidentialTransferInputV2>,
 ) -> napi::Result<Vec<ConfidentialUnshieldInputV2>> {
+    let inputs = zeroize::Zeroizing::new(inputs);
     inputs
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, input)| {
-            Ok(ConfidentialUnshieldInputV2 {
-                amount: parse_confidential_amount_u128(
-                    &format!("inputs[{index}].amount"),
-                    &input.amount,
-                )?,
-                rho: parse_fixed_32_hex(&format!("inputs[{index}].rho_hex"), &input.rho_hex)?,
-                diversifier: parse_optional_confidential_diversifier_hex(
-                    &format!("inputs[{index}].diversifier_hex"),
-                    input.diversifier_hex.as_deref(),
-                )?,
-                leaf_index: usize::try_from(input.leaf_index).map_err(|_| {
-                    napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("inputs[{index}].leaf_index is out of range"),
-                    )
-                })?,
-            })
+            // Establish the clearing owner before any fallible private-field parsing.
+            let mut parsed = ConfidentialUnshieldInputV2 {
+                amount: 0,
+                rho: [0; 32],
+                diversifier: [0; 32],
+                leaf_index: 0,
+            };
+            parsed.amount =
+                parse_confidential_amount_u128(&format!("inputs[{index}].amount"), &input.amount)?;
+            parsed.rho = parse_fixed_32_hex(&format!("inputs[{index}].rho_hex"), &input.rho_hex)?;
+            parsed.diversifier = parse_required_confidential_diversifier_hex(
+                &format!("inputs[{index}].diversifier_hex"),
+                input.diversifier_hex.as_deref(),
+            )?;
+            parsed.leaf_index = usize::try_from(input.leaf_index).map_err(|_| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    format!("inputs[{index}].leaf_index is out of range"),
+                )
+            })?;
+            Ok(parsed)
         })
         .collect()
 }
-
 fn parse_confidential_transfer_outputs_v2(
     outputs: Vec<JsConfidentialTransferOutputV2>,
 ) -> napi::Result<Vec<ConfidentialTransferOutputV2>> {
+    let outputs = zeroize::Zeroizing::new(outputs);
     outputs
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, output)| {
-            Ok(ConfidentialTransferOutputV2 {
-                amount: parse_confidential_amount_u128(
-                    &format!("outputs[{index}].amount"),
-                    &output.amount,
-                )?,
-                rho: parse_fixed_32_hex(&format!("outputs[{index}].rho_hex"), &output.rho_hex)?,
-                owner_tag: parse_fixed_32_hex(
-                    &format!("outputs[{index}].owner_tag_hex"),
-                    &output.owner_tag_hex,
-                )?,
-            })
+            let mut parsed = ConfidentialTransferOutputV2 {
+                amount: 0,
+                rho: [0; 32],
+                owner_tag: [0; 32],
+            };
+            parsed.amount = parse_confidential_amount_u128(
+                &format!("outputs[{index}].amount"),
+                &output.amount,
+            )?;
+            parsed.rho = parse_fixed_32_hex(&format!("outputs[{index}].rho_hex"), &output.rho_hex)?;
+            parsed.owner_tag = parse_fixed_32_hex(
+                &format!("outputs[{index}].owner_tag_hex"),
+                &output.owner_tag_hex,
+            )?;
+            Ok(parsed)
         })
         .collect()
 }
-
 fn parse_confidential_unshield_outputs_v3(
     outputs: Vec<JsConfidentialUnshieldOutputV3>,
 ) -> napi::Result<Vec<ConfidentialUnshieldOutputV3>> {
+    let outputs = zeroize::Zeroizing::new(outputs);
     outputs
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, output)| {
-            Ok(ConfidentialUnshieldOutputV3 {
-                amount: parse_confidential_amount_u128(
-                    &format!("outputs[{index}].amount"),
-                    &output.amount,
-                )?,
-                rho: parse_fixed_32_hex(&format!("outputs[{index}].rho_hex"), &output.rho_hex)?,
-            })
+            let mut parsed = ConfidentialUnshieldOutputV3 {
+                amount: 0,
+                rho: [0; 32],
+            };
+            parsed.amount = parse_confidential_amount_u128(
+                &format!("outputs[{index}].amount"),
+                &output.amount,
+            )?;
+            parsed.rho = parse_fixed_32_hex(&format!("outputs[{index}].rho_hex"), &output.rho_hex)?;
+            Ok(parsed)
         })
         .collect()
 }
-
-fn private_kaigi_fee_aux_json(
-    action_hash_hex: &str,
-    chain_id: &str,
-    asset_definition_id: &str,
-    fee_amount: &str,
-) -> Vec<u8> {
-    json::to_string(&norito_json!({
-        "schema": "iroha.private_kaigi.fee.v1",
-        "action_hash_hex": action_hash_hex,
-        "chain_id": chain_id,
-        "asset_definition_id": asset_definition_id,
-        "fee_amount": fee_amount,
-    }))
-    .expect("private Kaigi fee aux JSON serialization")
-    .into_bytes()
-}
-
-fn build_private_kaigi_fee_digest(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(label);
-    for part in parts {
-        hasher.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(part);
-    }
-    *hasher.finalize().as_bytes()
-}
-
-fn build_private_kaigi_entrypoint_result(
-    tx: PrivateKaigiTransaction,
-) -> JsPrivateKaigiTransactionEntrypoint {
-    let action_hash = tx.action_hash();
-    let hash = tx.hash();
-    let entrypoint = TransactionEntrypoint::PrivateKaigi(tx);
-    let entrypoint_bytes = Encode::encode(&entrypoint);
-    JsPrivateKaigiTransactionEntrypoint {
-        transaction_entrypoint: Buffer::from(entrypoint_bytes),
-        hash: Buffer::from(hash.as_ref().to_vec()),
-        action_hash: Buffer::from(action_hash.as_ref().to_vec()),
-    }
-}
-
-fn encode_private_kaigi_fee_proof(
-    proof_bytes: &[u8],
-    action_hash_hex: &str,
-    chain_id: &str,
-    asset_definition_id: &str,
-    fee_amount: &str,
-) -> napi::Result<Vec<u8>> {
-    let mut envelope: iroha_data_model::zk::OpenVerifyEnvelope =
-        norito::decode_from_bytes(proof_bytes).map_err(|err| {
-            napi::Error::new(
-                napi::Status::GenericFailure,
-                format!("failed to decode private Kaigi fee proof fixture: {err}"),
-            )
-        })?;
-    envelope.aux =
-        private_kaigi_fee_aux_json(action_hash_hex, chain_id, asset_definition_id, fee_amount);
-    norito::to_bytes(&envelope).map_err(|err| {
+const EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES: usize = 1024 * 1024;
+const EXTERNAL_TRANSACTION_METADATA_MAX_BYTES: usize = 64 * 1024;
+pub(crate) fn parse_transaction_network_id_bytes(value: &[u8]) -> napi::Result<NetworkId> {
+    let bytes: [u8; Hash::LENGTH] = value.try_into().map_err(|_| {
         napi::Error::new(
-            napi::Status::GenericFailure,
-            format!("failed to encode private Kaigi fee proof envelope: {err}"),
+            napi::Status::InvalidArg,
+            "networkId must contain exactly 32 genesis-header hash bytes",
         )
+    })?;
+    let hash = hex::encode(bytes).parse::<Hash>().map_err(|error| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("networkId must contain a marked Iroha hash: {error}"),
+        )
+    })?;
+    Ok(NetworkId::from_genesis_hash(
+        HashOf::<BlockHeader>::from_untyped_unchecked(hash),
+    ))
+}
+fn require_expected_transaction_network_id(
+    actual: Option<&NetworkId>,
+    expected: &NetworkId,
+    context: &str,
+) -> napi::Result<()> {
+    match actual {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} payload NetworkId does not match the expected NetworkId"),
+        )),
+        None => Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{context} cannot accept a genesis-domain transaction"),
+        )),
+    }
+}
+fn require_matching_i105_discriminant(
+    expected: u16,
+    account: &str,
+    label: &str,
+) -> napi::Result<()> {
+    let actual =
+        AccountAddress::i105_discriminant(account).map_err(|error| account_address_err(&error))?;
+    if actual != expected {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label} uses chain discriminant {actual}, expected {expected} from authority"),
+        ));
+    }
+    Ok(())
+}
+/// Build the exact transparent asset-transfer payload consumed by an external signer.
+#[napi]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub fn build_transfer_asset_payload(
+    network_id: Uint8Array,
+    authority: String,
+    source_asset_holding_id: String,
+    quantity: String,
+    destination_account_id: String,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    layout: Option<String>,
+) -> napi::Result<JsTransactionPayload> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    if authority.trim() != authority || destination_account_id.trim() != destination_account_id {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "authority and destination account ids must not contain surrounding whitespace",
+        ));
+    }
+    if source_asset_holding_id.trim() != source_asset_holding_id {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "source asset holding id must not contain surrounding whitespace",
+        ));
+    }
+    let authority_discriminant = AccountAddress::i105_discriminant(&authority)
+        .map_err(|error| account_address_err(&error))?;
+    require_matching_i105_discriminant(
+        authority_discriminant,
+        &destination_account_id,
+        "destination account",
+    )?;
+    let source_account_literal = source_asset_holding_id.split('#').nth(1).ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            "source asset holding id must include an I105 owner account",
+        )
+    })?;
+    require_matching_i105_discriminant(
+        authority_discriminant,
+        source_account_literal,
+        "source asset owner",
+    )?;
+    if source_account_literal != authority {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transparent browser transfer requires the source asset owner to equal authority",
+        ));
+    }
+    let _chain_guard = ChainDiscriminantGuard::enter(authority_discriminant);
+    let authority = parse_account_id(&authority, "authority account id")?;
+    let authority_algorithm = match authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "transparent browser transfer requires a single-key authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    if authority_algorithm != Algorithm::Ed25519 {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transparent browser transfer supports only Ed25519 authorities",
+        ));
+    }
+    let source = AssetId::parse_literal(&source_asset_holding_id).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid source asset holding id: {err}"),
+        )
+    })?;
+    if source.canonical_literal() != source_asset_holding_id {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "source asset holding id must use its exact canonical literal",
+        ));
+    }
+    let destination = parse_account_id(&destination_account_id, "destination account id")?;
+    let quantity = parse_positive_transfer_quantity(&quantity)?;
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
+    if metadata_json
+        .as_ref()
+        .is_some_and(|metadata| metadata.len() > EXTERNAL_TRANSACTION_METADATA_MAX_BYTES)
+    {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transaction metadata json exceeds 65536 bytes",
+        ));
+    }
+    let metadata = parse_metadata_payload("transaction", metadata_json)?;
+    let instruction: InstructionBox =
+        Transfer::asset_quantity(source, quantity, destination).into();
+    let builder = configure_transaction_builder(
+        TransactionBuilder::new(network_id, authority, fee_payment)
+            .with_instructions([instruction]),
+        metadata,
+        None,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+    )?;
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
+    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transaction payload exceeds 1048576 bytes",
+        ));
+    }
+    Ok(JsTransactionPayload {
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
+        payload_bytes: Buffer::from(payload_bytes),
     })
 }
+fn parse_positive_transfer_quantity(source: &str) -> napi::Result<Quantity> {
+    let quantity = Quantity::from_str(source).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid transfer quantity: {err}"),
+        )
+    })?;
+    if quantity.to_string() != source {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transfer quantity must use its exact canonical decimal spelling",
+        ));
+    }
+    if quantity.is_zero() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transfer quantity must be greater than zero",
+        ));
+    }
+    Ok(quantity)
+}
+/// Finalize a signed transaction; its payload binds the exact `NetworkId`, not the genesis domain.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn finalize_signed_transaction(
+    input: JsExternalTransactionSignature,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let payload_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&input.authority)?;
+    let expected_authority = parse_account_id(&input.authority, "asserted authority account id")?;
+    let expected_network_id = parse_transaction_network_id_bytes(input.network_id.as_ref())?;
+    if input.payload_bytes.is_empty()
+        || input.payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES
+    {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "payloadBytes must contain 1..=1048576 bytes",
+        ));
+    }
+    let builder = transaction_codec::decode_payload(input.payload_bytes.as_ref(), payload_options)
+        .map_err(|err| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("invalid canonical transaction payload: {err}"),
+            )
+        })?;
+    require_expected_transaction_network_id(
+        builder.payload().network_id(),
+        &expected_network_id,
+        "JavaScript external transaction finalizer",
+    )?;
 
+    let payload_hash = transaction_codec::payload_hash(builder.payload(), codec_options.layout)?;
+    if let Some(expected) = input.payload_hash_hex {
+        let normalized = expected.strip_prefix("0x").unwrap_or(&expected);
+        let decoded = hex::decode(normalized).map_err(|_| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "payloadHashHex must be exactly 32 hexadecimal bytes",
+            )
+        })?;
+        if decoded.len() != Hash::LENGTH || decoded.as_slice() != payload_hash {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "payloadHashHex does not match payloadBytes",
+            ));
+        }
+    }
+    let algorithm = match expected_authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "expected a single-key transaction authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    // The carried key must be the single key of the authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); its bytes are checked before any key is decoded.
+    let witness = AuthorityWitnessRef::Single {
+        algorithm,
+        key: input.public_key.as_ref(),
+    };
+    if expected_authority.bind_signer_witness(witness).is_err() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "publicKey does not control the transaction authority",
+        ));
+    }
+    let signature = iroha_crypto::parse_account_signature(algorithm, input.signature.as_ref())
+        .map_err(norito_to_napi)?;
+    if builder.payload().authority != expected_authority {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "asserted authority does not match payloadBytes",
+        ));
+    }
+    let public_key = witness.single_public_key().map_err(norito_to_napi)?;
+    // The key controls the authority (checked above), so the transaction
+    // carries it as its witness (`specs/account_id_commitment.md` section 5.2).
+    let tx = builder
+        .try_build_with_signature(signature, &public_key)
+        .map_err(|_| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "publicKey does not control the transaction authority",
+            )
+        })?;
+    tx.signature()
+        .payload()
+        .verify(&public_key, &payload_hash)
+        .map_err(norito_to_napi)?;
+    transaction_codec::signed_result(&tx, codec_options)
+}
 /// Build and sign a single-instruction `RegisterDomain` transaction.
 #[napi]
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)] // JS bindings expose this exact surface to callers
 pub fn build_register_domain_transaction(
-    chain_id: String,
+    network_id: Uint8Array,
     authority: String,
     domain_id: String,
+    fee_payment_json: String,
     metadata_json: Option<String>,
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
     secret: Uint8Array,
+    private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
-    let chain_id: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
-    })?;
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
     let domain_id = DomainId::parse_fully_qualified(&domain_id).map_err(|err| {
         napi::Error::new(
@@ -9465,268 +7280,516 @@ pub fn build_register_domain_transaction(
             format!("invalid domain id: {err}"),
         )
     })?;
-
     let domain_metadata = parse_metadata_payload("domain", metadata_json)?;
     let new_domain = Domain::new(domain_id).with_metadata(domain_metadata);
     let instruction: InstructionBox = Register::<Domain>::domain(new_domain).into();
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
     assemble_transaction(
-        chain_id,
+        network_id,
         authority,
         vec![instruction],
+        fee_payment,
         Metadata::default(),
         creation_time_ms,
         ttl_ms,
         nonce,
         secret.as_ref(),
+        private_key_algorithm,
+        codec_options,
     )
 }
-
 #[allow(clippy::too_many_arguments)] // helper mirrors the JS surface for clarity
 fn build_transaction_from_instructions_json(
-    chain_id: ChainId,
+    network_id: NetworkId,
     authority: AccountId,
     instructions_json: Vec<String>,
+    fee_payment_json: String,
     metadata_json: Option<String>,
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
     secret: &[u8],
+    private_key_algorithm: Option<String>,
+    codec_options: TransactionCodecOptions,
 ) -> napi::Result<JsSignedTransaction> {
     let instructions = parse_instruction_payloads(instructions_json)?;
-
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
     let metadata = parse_metadata_payload("transaction", metadata_json)?;
     assemble_transaction(
-        chain_id,
+        network_id,
         authority,
         instructions,
+        fee_payment,
         metadata,
         creation_time_ms,
         ttl_ms,
         nonce,
         secret,
+        private_key_algorithm,
+        codec_options,
     )
 }
-
+#[allow(clippy::too_many_arguments)]
+fn build_transaction_payload_from_instructions_json(
+    network_id: NetworkId,
+    authority: AccountId,
+    instructions_json: Vec<String>,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    codec_options: TransactionCodecOptions,
+) -> napi::Result<JsTransactionPayloadDraft> {
+    let instructions = parse_instruction_payloads(instructions_json)?;
+    if instructions.is_empty() {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "instructions must be a non-empty array",
+        ));
+    }
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
+    let metadata = parse_metadata_payload("transaction", metadata_json)?;
+    let builder = configure_transaction_builder(
+        TransactionBuilder::new(network_id, authority, fee_payment).with_instructions(instructions),
+        metadata,
+        None,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+    )?;
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
+    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transaction payload exceeds 1048576 bytes",
+        ));
+    }
+    let payload_json = json::to_json(builder.payload()).map_err(norito_to_napi)?;
+    Ok(JsTransactionPayloadDraft {
+        payload_json,
+        payload_bytes: Buffer::from(payload_bytes),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn build_transaction_payload_from_batch_json(
+    network_id: NetworkId,
+    authority: AccountId,
+    entries_json: Vec<String>,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    codec_options: TransactionCodecOptions,
+) -> napi::Result<JsTransactionPayloadDraft> {
+    let entries = parse_executable_batch_payloads(entries_json)?;
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
+    let executable = checked_batch_executable(entries, &fee_payment)?;
+    let metadata = parse_metadata_payload("transaction", metadata_json)?;
+    let builder = configure_transaction_builder(
+        TransactionBuilder::new(network_id, authority, fee_payment).with_executable(executable),
+        metadata,
+        None,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+    )?;
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
+    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "transaction payload exceeds 1048576 bytes",
+        ));
+    }
+    let payload_json = json::to_json(builder.payload()).map_err(norito_to_napi)?;
+    Ok(JsTransactionPayloadDraft {
+        payload_json,
+        payload_bytes: Buffer::from(payload_bytes),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
+    })
+}
+/// Build, but do not sign, the exact arbitrary-instruction payload sent to fee quoting.
+#[napi]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub fn build_transaction_payload(
+    network_id: Uint8Array,
+    authority: String,
+    instructions_json: Vec<String>,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    layout: Option<String>,
+) -> napi::Result<JsTransactionPayloadDraft> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
+    let authority = parse_account_id(&authority, "authority account id")?;
+    build_transaction_payload_from_instructions_json(
+        network_id,
+        authority,
+        instructions_json,
+        fee_payment_json,
+        metadata_json,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+        codec_options,
+    )
+}
+/// Build, but do not sign, an exact ordered mixed executable-batch payload.
+#[napi]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub fn build_executable_batch_transaction_payload(
+    network_id: Uint8Array,
+    authority: String,
+    entries_json: Vec<String>,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    layout: Option<String>,
+) -> napi::Result<JsTransactionPayloadDraft> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
+    let authority = parse_account_id(&authority, "authority account id")?;
+    build_transaction_payload_from_batch_json(
+        network_id,
+        authority,
+        entries_json,
+        fee_payment_json,
+        metadata_json,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+        codec_options,
+    )
+}
+fn same_fee_payer_selection(draft: &FeePaymentIntent, quoted: &FeePaymentIntent) -> bool {
+    draft.has_same_payer_and_gas_bound(quoted)
+}
+fn scoped_chain_discriminant_for_transaction_payload(
+    payload_json: &str,
+) -> napi::Result<ChainDiscriminantGuard> {
+    let payload: json::Value = json::from_json(payload_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid transaction payload JSON: {err}"),
+        )
+    })?;
+    let authority = payload
+        .get("authority")
+        .and_then(json::Value::as_str)
+        .ok_or_else(|| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "transaction payload must contain a canonical authority account id",
+            )
+        })?;
+    scoped_chain_discriminant_for_literal(authority)
+}
+/// Replace only an unsigned payload's fee limits with the quote result and sign it.
+/// The payload must bind the caller's exact expected `NetworkId` and cannot use the genesis domain.
+/// Its required authority selects the network prefix for all account literals.
+#[napi]
+#[allow(clippy::needless_pass_by_value)]
+pub fn sign_quoted_transaction_payload(
+    network_id: Uint8Array,
+    payload_json: String,
+    quoted_fee_payment_json: String,
+    secret: Uint8Array,
+    private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let _chain_guard = scoped_chain_discriminant_for_transaction_payload(&payload_json)?;
+    let expected_network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let mut payload: TransactionPayload = json::from_json(&payload_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid transaction payload JSON: {err}"),
+        )
+    })?;
+    require_expected_transaction_network_id(
+        payload.network_id(),
+        &expected_network_id,
+        "quoted JavaScript transaction signer",
+    )?;
+    let quoted_fee_payment = parse_fee_payment_intent(&quoted_fee_payment_json)?;
+    if !same_fee_payer_selection(&payload.fee_payment, &quoted_fee_payment) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "quoted fee intent changed the selected payer, exact sponsor program revision, or gas bound",
+        ));
+    }
+    payload.fee_payment = quoted_fee_payment;
+    let builder = TransactionBuilder::from_payload(payload).map_err(norito_to_napi)?;
+    let algorithm = transaction_signing_algorithm(
+        &builder.payload().authority,
+        private_key_algorithm.as_deref(),
+    )?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
+    let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
+    transaction_codec::signed_result(&signed, codec_options)
+}
+/// Replace only an unsigned proved-IVM payload's fee limits, reattach its proof, and sign it.
+/// The payload must bind the caller's exact expected `NetworkId` and cannot use the genesis domain.
+/// Its required authority selects the network prefix for all account literals.
+#[napi]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)] // explicit N-API input and codec options
+pub fn sign_quoted_ivm_proved_transaction_payload(
+    network_id: Uint8Array,
+    payload_json: String,
+    attachment_json: String,
+    quoted_fee_payment_json: String,
+    secret: Uint8Array,
+    private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let _chain_guard = scoped_chain_discriminant_for_transaction_payload(&payload_json)?;
+    let expected_network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let mut payload: TransactionPayload = json::from_json(&payload_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid transaction payload JSON: {err}"),
+        )
+    })?;
+    require_expected_transaction_network_id(
+        payload.network_id(),
+        &expected_network_id,
+        "quoted proved-IVM JavaScript transaction signer",
+    )?;
+    if !matches!(payload.instructions, Executable::IvmProved(_)) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "quoted proved-IVM signer requires an IvmProved executable",
+        ));
+    }
+    let attachment: ProofAttachment = json::from_json(&attachment_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid ProofAttachment json: {err}"),
+        )
+    })?;
+    let quoted_fee_payment = parse_fee_payment_intent(&quoted_fee_payment_json)?;
+    if !same_fee_payer_selection(&payload.fee_payment, &quoted_fee_payment) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "quoted fee intent changed the selected payer, exact sponsor program revision, or gas bound",
+        ));
+    }
+    payload.fee_payment = quoted_fee_payment;
+    let builder = TransactionBuilder::from_payload(payload)
+        .map_err(norito_to_napi)?
+        .with_attachment_plan(ivm_proved_execution_plan(&attachment)?)
+        .map_err(norito_to_napi)?;
+    let algorithm = transaction_signing_algorithm(
+        &builder.payload().authority,
+        private_key_algorithm.as_deref(),
+    )?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
+    let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
+    transaction_codec::signed_result(&signed, codec_options)
+}
 /// Build and sign a transaction from an array of instruction JSON payloads.
 #[napi]
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)] // JS bindings expose this exact surface to callers
 pub fn build_transaction(
-    chain_id: String,
+    network_id: Uint8Array,
     authority: String,
     instructions_json: Vec<String>,
+    fee_payment_json: String,
     metadata_json: Option<String>,
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
     secret: Uint8Array,
+    private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
-    let chain_id: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
-    })?;
-    let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
-
     build_transaction_from_instructions_json(
-        chain_id,
+        network_id,
         authority,
         instructions_json,
+        fee_payment_json,
         metadata_json,
         creation_time_ms,
         ttl_ms,
         nonce,
         secret.as_ref(),
+        private_key_algorithm,
+        codec_options,
     )
 }
-
-/// Build a private Kaigi create transaction entrypoint.
-#[napi]
-#[allow(clippy::needless_pass_by_value)]
-pub fn build_private_create_kaigi_transaction(
-    chain_id: String,
-    call_json: String,
-    artifacts_json: String,
-    fee_spend_json: String,
-    metadata_json: Option<String>,
-    creation_time_ms: Option<i64>,
-    nonce: Option<u32>,
-) -> napi::Result<JsPrivateKaigiTransactionEntrypoint> {
-    let chain: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
-    })?;
-    let call: PrivateKaigiTemplate = parse_private_kaigi_json("private create call", &call_json)?;
-    let artifacts: PrivateKaigiArtifacts =
-        parse_private_kaigi_json("private Kaigi artifacts", &artifacts_json)?;
-    let fee_spend: PrivateKaigiFeeSpend =
-        parse_private_kaigi_json("private Kaigi fee spend", &fee_spend_json)?;
-    let metadata = parse_metadata_payload("private Kaigi", metadata_json)?;
-    let tx = PrivateKaigiTransaction {
-        chain,
-        creation_time_ms: normalize_private_kaigi_creation_time_ms(creation_time_ms)?,
-        nonce: normalize_private_kaigi_nonce(nonce)?,
-        metadata,
-        action: PrivateKaigiAction::Create(PrivateCreateKaigi { call }),
-        artifacts,
-        fee_spend,
-    };
-    Ok(build_private_kaigi_entrypoint_result(tx))
-}
-
-/// Build a deterministic confidential XOR fee-spend envelope for private Kaigi.
-///
-/// This helper only supports transfer verifying keys whose circuit id matches one of the
-/// built-in Halo2 fixture circuits. The caller must pass the active `vk_transfer` record bytes
-/// advertised by the network so the helper can verify the local fixture matches the network VK.
+/// Build and sign a transaction from ordered instruction and contract-call entries.
 #[napi]
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-pub fn build_private_kaigi_fee_spend(
-    chain_id: String,
-    asset_definition_id: String,
-    action_hash: Uint8Array,
-    anchor_root_hex: String,
-    fee_amount: String,
-    vk_backend: String,
-    vk_circuit_id: String,
-    vk_bytes: Uint8Array,
-) -> napi::Result<JsPrivateKaigiFeeSpendEnvelope> {
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
+pub fn build_executable_batch_transaction(
+    network_id: Uint8Array,
+    authority: String,
+    entries_json: Vec<String>,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    secret: Uint8Array,
+    private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
+    let authority = parse_account_id(&authority, "authority account id")?;
+    let entries = parse_executable_batch_payloads(entries_json)?;
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
+    let executable = checked_batch_executable(entries, &fee_payment)?;
+    let metadata = parse_metadata_payload("transaction", metadata_json)?;
+    assemble_executable_transaction(
+        network_id,
+        authority,
+        executable,
+        fee_payment,
+        metadata,
+        None,
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+        secret.as_ref(),
+        private_key_algorithm,
+        codec_options,
+    )
+}
+/// Build, but do not sign, an `Executable::IvmProved` payload and its proof attachment.
+///
+/// The returned payload is the exact payload that must be submitted to the fee-quote endpoint
+/// before applying the quoted limits with [`sign_quoted_ivm_proved_transaction_payload`].
+#[napi]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub fn build_ivm_proved_transaction_payload(
+    network_id: Uint8Array,
+    authority: String,
+    proved_json: String,
+    attachment_json: String,
+    fee_payment_json: String,
+    metadata_json: Option<String>,
+    creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
+    nonce: Option<u32>,
+    layout: Option<String>,
+) -> napi::Result<JsTransactionPayloadDraft> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
+    let authority = parse_account_id(&authority, "authority account id")?;
+    let proved: IvmProved = json::from_json(&proved_json).map_err(|err| {
         napi::Error::new(
             napi::Status::InvalidArg,
-            format!("invalid asset definition id: {err}"),
+            format!("invalid IvmProved json: {err}"),
         )
     })?;
-    if action_hash.len() != 32 {
+    let attachment: ProofAttachment = json::from_json(&attachment_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid ProofAttachment json: {err}"),
+        )
+    })?;
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
+    let metadata = parse_metadata_payload("transaction", metadata_json)?;
+    let builder = configure_transaction_builder(
+        TransactionBuilder::new(network_id, authority, fee_payment)
+            .with_executable(Executable::IvmProved(proved)),
+        metadata,
+        Some(ivm_proved_execution_plan(&attachment)?),
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+    )?;
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
+    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
-            "action_hash must be exactly 32 bytes",
+            "transaction payload exceeds 1048576 bytes",
         ));
     }
-    let anchor_root = parse_fixed_32_hex("anchor_root_hex", &anchor_root_hex)?;
-    let fee_amount = normalize_private_kaigi_fee_amount(&fee_amount)?;
-    let vk_backend = vk_backend.trim();
-    let vk_circuit_id = vk_circuit_id.trim();
-    let proof_bytes =
-        validate_private_kaigi_fee_fixture(vk_backend, vk_circuit_id, vk_bytes.as_ref())?;
-    let asset_definition_string = asset_definition_id.to_string();
-    let action_hash_hex = hex::encode(action_hash.as_ref());
-    let nullifier = build_private_kaigi_fee_digest(
-        b"iroha.private_kaigi.fee.nullifier.v1",
-        &[
-            action_hash.as_ref(),
-            chain_id.as_bytes(),
-            asset_definition_string.as_bytes(),
-        ],
-    );
-    let output_commitment = build_private_kaigi_fee_digest(
-        b"iroha.private_kaigi.fee.output.v1",
-        &[
-            action_hash.as_ref(),
-            fee_amount.as_bytes(),
-            anchor_root.as_slice(),
-        ],
-    );
-    let encrypted_change_payload = build_private_kaigi_fee_change_payload(
-        &asset_definition_string,
-        &action_hash_hex,
-        &fee_amount,
-    );
-    let encoded = encode_private_kaigi_fee_proof(
-        &proof_bytes,
-        &action_hash_hex,
-        chain_id.trim(),
-        &asset_definition_string,
-        &fee_amount,
-    )?;
-
-    Ok(JsPrivateKaigiFeeSpendEnvelope {
-        asset_definition_id: asset_definition_id.to_string(),
-        anchor_root: Buffer::from(anchor_root.to_vec()),
-        nullifiers: vec![Buffer::from(nullifier.to_vec())],
-        output_commitments: vec![Buffer::from(output_commitment.to_vec())],
-        encrypted_change_payloads: vec![Buffer::from(encrypted_change_payload)],
-        proof: Buffer::from(encoded),
+    let payload_json = json::to_json(builder.payload()).map_err(norito_to_napi)?;
+    Ok(JsTransactionPayloadDraft {
+        payload_json,
+        payload_bytes: Buffer::from(payload_bytes),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
     })
 }
-
-/// Build a private Kaigi join transaction entrypoint.
+/// Build and sign a transaction carrying an `Executable::IvmProved` payload and its proof attachment.
 #[napi]
-#[allow(clippy::needless_pass_by_value)]
-pub fn build_private_join_kaigi_transaction(
-    chain_id: String,
-    call_id: String,
-    artifacts_json: String,
-    fee_spend_json: String,
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)] // JS bindings expose this exact surface to callers
+pub fn build_ivm_proved_transaction(
+    network_id: Uint8Array,
+    authority: String,
+    proved_json: String,
+    attachment_json: String,
+    fee_payment_json: String,
     metadata_json: Option<String>,
     creation_time_ms: Option<i64>,
+    ttl_ms: Option<i64>,
     nonce: Option<u32>,
-) -> napi::Result<JsPrivateKaigiTransactionEntrypoint> {
-    let chain: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
+    secret: Uint8Array,
+    private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
+    let authority = parse_account_id(&authority, "authority account id")?;
+    let proved: IvmProved = json::from_json(&proved_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid IvmProved json: {err}"),
+        )
     })?;
-    let call_id = parse_kaigi_id_literal(&call_id, "call_id")?;
-    let artifacts: PrivateKaigiArtifacts =
-        parse_private_kaigi_json("private Kaigi artifacts", &artifacts_json)?;
-    let fee_spend: PrivateKaigiFeeSpend =
-        parse_private_kaigi_json("private Kaigi fee spend", &fee_spend_json)?;
-    let metadata = parse_metadata_payload("private Kaigi", metadata_json)?;
-    let tx = PrivateKaigiTransaction {
-        chain,
-        creation_time_ms: normalize_private_kaigi_creation_time_ms(creation_time_ms)?,
-        nonce: normalize_private_kaigi_nonce(nonce)?,
-        metadata,
-        action: PrivateKaigiAction::Join(PrivateJoinKaigi { call_id }),
-        artifacts,
-        fee_spend,
-    };
-    Ok(build_private_kaigi_entrypoint_result(tx))
-}
-
-/// Build a private Kaigi end transaction entrypoint.
-#[napi]
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-pub fn build_private_end_kaigi_transaction(
-    chain_id: String,
-    call_id: String,
-    ended_at_ms: Option<i64>,
-    artifacts_json: String,
-    fee_spend_json: String,
-    metadata_json: Option<String>,
-    creation_time_ms: Option<i64>,
-    nonce: Option<u32>,
-) -> napi::Result<JsPrivateKaigiTransactionEntrypoint> {
-    let chain: ChainId = chain_id.parse().map_err(|err| {
-        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
+    let attachment: ProofAttachment = json::from_json(&attachment_json).map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid ProofAttachment json: {err}"),
+        )
     })?;
-    let call_id = parse_kaigi_id_literal(&call_id, "call_id")?;
-    let ended_at_ms = ended_at_ms
-        .map(|value| {
-            u64::try_from(value).map_err(|_| {
-                napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "ended_at_ms must be non-negative when provided",
-                )
-            })
-        })
-        .transpose()?;
-    let artifacts: PrivateKaigiArtifacts =
-        parse_private_kaigi_json("private Kaigi artifacts", &artifacts_json)?;
-    let fee_spend: PrivateKaigiFeeSpend =
-        parse_private_kaigi_json("private Kaigi fee spend", &fee_spend_json)?;
-    let metadata = parse_metadata_payload("private Kaigi", metadata_json)?;
-    let tx = PrivateKaigiTransaction {
-        chain,
-        creation_time_ms: normalize_private_kaigi_creation_time_ms(creation_time_ms)?,
-        nonce: normalize_private_kaigi_nonce(nonce)?,
+    let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
+    let metadata = parse_metadata_payload("transaction", metadata_json)?;
+    assemble_executable_transaction(
+        network_id,
+        authority,
+        Executable::IvmProved(proved),
+        fee_payment,
         metadata,
-        action: PrivateKaigiAction::End(PrivateEndKaigi {
-            call_id,
-            ended_at_ms,
-        }),
-        artifacts,
-        fee_spend,
-    };
-    Ok(build_private_kaigi_entrypoint_result(tx))
+        Some(ivm_proved_execution_plan(&attachment)?),
+        creation_time_ms,
+        ttl_ms,
+        nonce,
+        secret.as_ref(),
+        private_key_algorithm,
+        codec_options,
+    )
 }
-
 /// Build a Norito-encoded trigger action that executes on a time schedule.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -9738,37 +7801,13 @@ pub fn build_time_trigger_action(
     repeats: Option<u32>,
     metadata_json: Option<String>,
 ) -> napi::Result<String> {
-    let start_timestamp_ms = u64::try_from(start_timestamp_ms).map_err(|_| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "start_timestamp_ms must be a positive integer",
-        )
-    })?;
-    if start_timestamp_ms == 0 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "start_timestamp_ms must be greater than zero",
-        ));
-    }
+    let start_timestamp_ms = ensure_positive(start_timestamp_ms, "start_timestamp_ms")?;
     let period_ms = if let Some(period) = period_ms {
-        let as_u64 = u64::try_from(period).map_err(|_| {
-            napi::Error::new(
-                napi::Status::InvalidArg,
-                "period_ms must be a positive integer when provided",
-            )
-        })?;
-        if as_u64 == 0 {
-            return Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                "period_ms must be greater than zero when provided",
-            ));
-        }
-        Some(as_u64)
+        Some(ensure_positive(period, "period_ms")?)
     } else {
         None
     };
-
-    let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "trigger authority")?;
     let instructions = parse_instruction_payloads(instructions_json)?;
     let executable = Executable::from(instructions);
@@ -9783,22 +7822,20 @@ pub fn build_time_trigger_action(
         None => Repeats::Indefinitely,
     };
     let metadata = parse_metadata_payload("trigger", metadata_json)?;
-
     let mut schedule = TimeSchedule::starting_at(Duration::from_millis(start_timestamp_ms));
     if let Some(period) = period_ms {
         schedule = schedule.with_period(Duration::from_millis(period));
     }
-
     let action = Action::new(
         executable,
         repeats,
         authority,
         TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
     )
+    .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error.to_string()))?
     .with_metadata(metadata);
     encode_trigger_action(&action)
 }
-
 /// Build a Norito-encoded trigger action that fires at the pre-commit stage.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
@@ -9808,7 +7845,7 @@ pub fn build_precommit_trigger_action(
     repeats: Option<u32>,
     metadata_json: Option<String>,
 ) -> napi::Result<String> {
-    let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
+    let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "trigger authority")?;
     let instructions = parse_instruction_payloads(instructions_json)?;
     let executable = Executable::from(instructions);
@@ -9823,44 +7860,688 @@ pub fn build_precommit_trigger_action(
         None => Repeats::Indefinitely,
     };
     let metadata = parse_metadata_payload("trigger", metadata_json)?;
-
     let action = Action::new(
         executable,
         repeats,
         authority,
         TimeEventFilter::new(ExecutionTime::PreCommit),
     )
+    .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error.to_string()))?
     .with_metadata(metadata);
     encode_trigger_action(&action)
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Cursor, path::PathBuf, str::FromStr, sync::Arc};
-
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    fn test_network_id(label: &[u8]) -> NetworkId {
+        NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+            label,
+        )))
+    }
+    fn test_network_id_bytes(label: &[u8]) -> Uint8Array {
+        Uint8Array::from(test_network_id(label).as_bytes().to_vec())
+    }
+    #[test]
+    fn crypto_algorithm_parser_accepts_exact_canonical_labels() {
+        assert_eq!(
+            parse_crypto_algorithm(None).expect("default crypto algorithm"),
+            Algorithm::MlDsa
+        );
+        assert_eq!(
+            parse_crypto_algorithm(None).expect("default crypto algorithm"),
+            Algorithm::default()
+        );
+        for expected in SUPPORTED_CRYPTO_ALGORITHMS {
+            let label = expected.as_static_str();
+            assert_eq!(
+                parse_crypto_algorithm(Some(label)).expect("canonical crypto algorithm label"),
+                *expected,
+                "{label}"
+            );
+        }
+    }
+    #[test]
+    fn crypto_algorithm_parser_rejects_aliases_and_noncanonical_spellings() {
+        for label in [
+            "",
+            "ed",
+            "eddsa",
+            "ed-25519",
+            "ED25519",
+            "secp",
+            "SECP_256K1",
+            "mldsa",
+            "ML-DSA",
+            "ML-DSA-65",
+            "mldsa65",
+            " ml-dsa",
+            "ml-dsa ",
+            "BLS-NORMAL",
+            "bls12381g1",
+            "blssmall",
+            "gost256a",
+            "GOST-3410-2012-256-PARAMSETA",
+            "SM2",
+            "ML-DSA-44",
+            "ml\u{ff0d}dsa",
+        ] {
+            assert!(
+                parse_crypto_algorithm(Some(label)).is_err(),
+                "noncanonical crypto algorithm label {label:?} must fail"
+            );
+        }
+    }
+    #[test]
+    fn transaction_network_id_requires_exact_marked_32_bytes() {
+        let expected = test_network_id(b"js-network-id-boundary");
+        assert_eq!(
+            parse_transaction_network_id_bytes(expected.as_bytes())
+                .expect("canonical network id bytes"),
+            expected
+        );
+        for invalid in [vec![], vec![0; Hash::LENGTH - 1], vec![0; Hash::LENGTH + 1]] {
+            assert!(
+                parse_transaction_network_id_bytes(&invalid).is_err(),
+                "network id byte length {} must be rejected",
+                invalid.len()
+            );
+        }
+        let mut unmarked = *expected.as_bytes();
+        unmarked[Hash::LENGTH - 1] &= !1;
+        assert!(
+            parse_transaction_network_id_bytes(&unmarked).is_err(),
+            "an unmarked digest must not be normalized into a NetworkId"
+        );
+    }
+    #[test]
+    fn axt_touch_manifest_trims_drops_and_orders_unicode_paths() {
+        let bmp_private_use = "\u{e000}/bmp-private-use";
+        let astral = "\u{10000}/astral";
+        let manifest = axt_touch_manifest(
+            vec![
+                String::new(),
+                " \t\n".to_owned(),
+                "\u{85}".to_owned(),
+                "\u{3000}".to_owned(),
+                format!(" {astral} "),
+                bmp_private_use.to_owned(),
+                astral.to_owned(),
+            ],
+            vec!["\u{2003}write/path\u{202f}".to_owned(), "\r\n".to_owned()],
+        )
+        .expect("canonical touch manifest");
+        let decoded: TouchManifest =
+            json::from_json(&manifest.manifest_json).expect("decode touch manifest JSON");
+        assert_eq!(
+            decoded.read,
+            vec![bmp_private_use.to_owned(), astral.to_owned()]
+        );
+        assert_eq!(decoded.write, vec!["write/path".to_owned()]);
+    }
+    #[test]
+    fn axt_compute_binding_rejects_alternate_norito_layout() {
+        let descriptor = AxtDescriptorBuilder::new()
+            .dataspace(DataSpaceId::new(7))
+            .touch(
+                DataSpaceId::new(7),
+                ["read/path".to_owned()],
+                ["write/path".to_owned()],
+            )
+            .build()
+            .expect("valid AXT descriptor");
+        let canonical = {
+            let _canonical =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(&descriptor).expect("encode canonical descriptor")
+        };
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let alternate = {
+            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+            norito::to_bytes(&descriptor).expect("encode alternate-layout descriptor")
+        };
+        assert_ne!(alternate, canonical);
+        assert_eq!(
+            decode_from_bytes::<AxtDescriptor>(&alternate)
+                .expect("ordinary Norito accepts its advertised layout"),
+            descriptor
+        );
+        let canonical_binding =
+            axt_compute_binding(Buffer::from(canonical.clone())).expect("canonical descriptor");
+        let error = axt_compute_binding(Buffer::from(alternate))
+            .err()
+            .expect("alternate Norito layout must be rejected");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("canonical Norito V1 layout"));
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        let ambient_before = norito::to_bytes(&descriptor).expect("encode ambient descriptor");
+        let ambient_binding = axt_compute_binding(Buffer::from(canonical))
+            .expect("canonical descriptor under alternate ambient flags");
+        assert_eq!(
+            ambient_binding.to_vec(),
+            canonical_binding.to_vec(),
+            "canonical binding must be independent of ambient Norito flags"
+        );
+        assert_eq!(
+            norito::to_bytes(&descriptor).expect("encode after canonical binding"),
+            ambient_before,
+            "canonical decoding must restore the caller's ambient layout"
+        );
+    }
+    #[test]
+    fn validation_fee_hash_roles_distinguish_raw_digests_from_iroha_hashes() {
+        let hash = Uint8Array::from(vec![0x02; 32]);
+        assert_eq!(
+            validation_fee_fixed_hash(&hash, "checkpoint")
+                .expect("non-zero even-ending raw digest is valid"),
+            [0x02; 32]
+        );
+        assert!(validation_fee_fixed_hash(&Uint8Array::from(vec![0; 32]), "checkpoint").is_err());
+        assert!(validation_fee_iroha_hash(&hash, "checkpoint").is_err());
+        assert_eq!(
+            validation_fee_iroha_hash(&Uint8Array::from(vec![0x03; 32]), "checkpoint")
+                .expect("marked Iroha hash"),
+            [0x03; 32],
+        );
+    }
+    fn replication_order_with_timestamps(issued_at: u64, deadline_at: u64) -> ReplicationOrderV1 {
+        ReplicationOrderV1 {
+            version: 1,
+            order_id: [1; 32],
+            manifest_cid: vec![1],
+            manifest_digest: [1; 32],
+            chunking_profile: String::new(),
+            target_replicas: 0,
+            assignments: Vec::new(),
+            issued_at,
+            deadline_at,
+            sla: sorafs_manifest::capacity::ReplicationOrderSlaV1 {
+                ingest_deadline_secs: 0,
+                min_availability_percent_milli: 0,
+                min_por_success_percent_milli: 0,
+            },
+            metadata: Vec::new(),
+        }
+    }
+    fn transaction_builder_for_number_boundary() -> TransactionBuilder {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        TransactionBuilder::new(
+            test_network_id(b"js-number-boundary"),
+            AccountId::new(keypair.public_key().clone()),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+    }
+    #[test]
+    fn alias_policy_number_fields_accept_js_max_safe_integer() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let options = JsAliasPolicy {
+            positive_ttl_secs: Some(maximum),
+            refresh_window_secs: Some(maximum),
+            hard_expiry_secs: Some(maximum),
+            negative_ttl_secs: Some(maximum),
+            revocation_ttl_secs: Some(maximum),
+            rotation_max_age_secs: Some(maximum),
+            successor_grace_secs: Some(maximum),
+            governance_grace_secs: Some(maximum),
+        };
+        let policy = alias_policy_from_js(Some(&options))
+            .expect("policy fields at JavaScript's safe integer limit must be accepted");
+        for duration in [
+            policy.positive_ttl(),
+            policy.refresh_window(),
+            policy.hard_expiry(),
+            policy.negative_ttl(),
+            policy.revocation_ttl(),
+            policy.rotation_max_age(),
+            policy.successor_grace(),
+            policy.governance_grace(),
+        ] {
+            assert_eq!(duration.as_secs(), JS_MAX_SAFE_INTEGER_U64);
+        }
+    }
+    #[test]
+    fn alias_policy_number_fields_above_js_max_safe_integer_return_errors() {
+        let over_limit = i64::try_from(JS_MAX_SAFE_INTEGER_U64 + 1)
+            .expect("integer immediately above JavaScript's safe limit must fit in i64");
+        let cases = [
+            (
+                "positiveTtlSecs",
+                JsAliasPolicy {
+                    positive_ttl_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "refreshWindowSecs",
+                JsAliasPolicy {
+                    refresh_window_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "hardExpirySecs",
+                JsAliasPolicy {
+                    hard_expiry_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "negativeTtlSecs",
+                JsAliasPolicy {
+                    negative_ttl_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "revocationTtlSecs",
+                JsAliasPolicy {
+                    revocation_ttl_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "rotationMaxAgeSecs",
+                JsAliasPolicy {
+                    rotation_max_age_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "successorGraceSecs",
+                JsAliasPolicy {
+                    successor_grace_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "governanceGraceSecs",
+                JsAliasPolicy {
+                    governance_grace_secs: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (field, options) in cases {
+            let error = alias_policy_from_js(Some(&options))
+                .expect_err("policy field above JavaScript's safe integer limit must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("safe integer"));
+        }
+    }
+    #[test]
+    fn sorafs_generated_at_input_enforces_js_safe_integer_range() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        assert_eq!(
+            parse_sorafs_generated_at_unix(maximum)
+                .expect("JavaScript max safe integer must be accepted"),
+            JS_MAX_SAFE_INTEGER_U64
+        );
+        let error = parse_sorafs_generated_at_unix(maximum + 1)
+            .expect_err("timestamp above JavaScript's safe integer limit must be rejected");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("generated_at_unix"));
+        assert!(error.reason.contains("safe integer"));
+    }
+    #[test]
+    fn transaction_timestamp_inputs_enforce_js_safe_integer_range() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let _ = configure_transaction_builder(
+            transaction_builder_for_number_boundary(),
+            Metadata::default(),
+            None,
+            Some(maximum),
+            Some(maximum),
+            None,
+        )
+        .expect("transaction timestamps at JavaScript's safe integer limit must be accepted");
+        for (field, creation_time_ms, ttl_ms) in [
+            ("creation_time_ms", Some(maximum + 1), None),
+            ("ttl_ms", None, Some(maximum + 1)),
+        ] {
+            let error = configure_transaction_builder(
+                transaction_builder_for_number_boundary(),
+                Metadata::default(),
+                None,
+                creation_time_ms,
+                ttl_ms,
+                None,
+            )
+            .expect_err("transaction timestamp above the safe integer limit must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("safe integer"));
+        }
+    }
+    #[test]
+    fn time_trigger_inputs_enforce_js_safe_integer_range() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let accepted_error = build_time_trigger_action(
+            String::new(),
+            Vec::new(),
+            maximum,
+            Some(maximum),
+            None,
+            None,
+        )
+        .expect_err("invalid authority must fail after accepting safe timestamp inputs");
+        assert!(!accepted_error.reason.contains("safe integer"));
+        for (field, start_timestamp_ms, period_ms) in [
+            ("start_timestamp_ms", maximum + 1, None),
+            ("period_ms", 1, Some(maximum + 1)),
+        ] {
+            let error = build_time_trigger_action(
+                String::new(),
+                Vec::new(),
+                start_timestamp_ms,
+                period_ms,
+                None,
+                None,
+            )
+            .expect_err("trigger timestamp above the safe integer limit must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("safe integer"));
+        }
+    }
+    #[test]
+    fn alias_evaluation_dto_accepts_js_max_safe_integer_fields() {
+        let maximum = JS_MAX_SAFE_INTEGER_U64;
+        let expected = i64::try_from(maximum).expect("JavaScript safe integer must fit in i64");
+        let evaluation = AliasProofEvaluation {
+            state: AliasProofState::Fresh,
+            rotation_due: false,
+            age: std::time::Duration::from_secs(maximum),
+            generated_at_unix: maximum,
+            expires_at_unix: maximum,
+            expires_in: Some(std::time::Duration::from_secs(maximum)),
+        };
+        let dto = alias_evaluation_to_js(evaluation)
+            .expect("JavaScript max safe integer should be representable by the binding");
+        assert_eq!(dto.age_seconds, expected);
+        assert_eq!(dto.generated_at_unix, expected);
+        assert_eq!(dto.expires_at_unix, expected);
+        assert_eq!(dto.expires_in_seconds, Some(expected));
+    }
+    #[test]
+    fn alias_evaluation_dto_fields_above_js_max_safe_integer_return_errors() {
+        let over_limit = JS_MAX_SAFE_INTEGER_U64 + 1;
+        let base = AliasProofEvaluation {
+            state: AliasProofState::Fresh,
+            rotation_due: false,
+            age: std::time::Duration::ZERO,
+            generated_at_unix: 1,
+            expires_at_unix: 2,
+            expires_in: Some(std::time::Duration::from_secs(1)),
+        };
+        let cases = [
+            (
+                "age_seconds",
+                AliasProofEvaluation {
+                    age: std::time::Duration::from_secs(over_limit),
+                    ..base
+                },
+            ),
+            (
+                "generated_at_unix",
+                AliasProofEvaluation {
+                    generated_at_unix: over_limit,
+                    ..base
+                },
+            ),
+            (
+                "expires_at_unix",
+                AliasProofEvaluation {
+                    expires_at_unix: over_limit,
+                    ..base
+                },
+            ),
+            (
+                "expires_in_seconds",
+                AliasProofEvaluation {
+                    expires_in: Some(std::time::Duration::from_secs(over_limit)),
+                    ..base
+                },
+            ),
+        ];
+        for (field, evaluation) in cases {
+            let error = alias_evaluation_to_js(evaluation)
+                .err()
+                .expect("out-of-range alias evaluation field must return an error");
+            assert_eq!(error.status, napi::Status::GenericFailure);
+            assert!(
+                error.reason.contains(field),
+                "unexpected error for {field}: {error}"
+            );
+        }
+    }
+    #[test]
+    fn alias_evaluation_now_secs_enforces_js_safe_integer_range() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let accepted_error = sorafs_evaluate_alias_proof(String::new(), None, Some(maximum))
+            .err()
+            .expect("empty proof must be rejected after accepting the timestamp");
+        assert!(accepted_error.reason.contains("proof must not be empty"));
+        let rejected_error = sorafs_evaluate_alias_proof(String::new(), None, Some(maximum + 1))
+            .err()
+            .expect("timestamp above JavaScript's safe integer limit must be rejected");
+        assert_eq!(rejected_error.status, napi::Status::InvalidArg);
+        assert!(rejected_error.reason.contains("now_secs"));
+        assert!(rejected_error.reason.contains("safe integer"));
+    }
+    #[test]
+    fn alias_fixture_explicit_timestamps_enforce_js_safe_integer_range() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let over_limit = maximum + 1;
+        let accepted = resolve_fixture_timestamps(
+            &JsAliasProofFixtureOptions {
+                generated_at_unix: Some(maximum - 1),
+                expires_at_unix: Some(maximum),
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("timestamps through JavaScript's safe integer limit must be accepted");
+        assert_eq!(
+            accepted,
+            (JS_MAX_SAFE_INTEGER_U64 - 1, JS_MAX_SAFE_INTEGER_U64)
+        );
+        for (field, options) in [
+            (
+                "generatedAtUnix",
+                JsAliasProofFixtureOptions {
+                    generated_at_unix: Some(over_limit),
+                    expires_at_unix: Some(over_limit + 1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "expiresAtUnix",
+                JsAliasProofFixtureOptions {
+                    generated_at_unix: Some(1),
+                    expires_at_unix: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = resolve_fixture_timestamps(&options, 0)
+                .expect_err("timestamp above JavaScript's safe integer limit must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("safe integer"));
+        }
+    }
+    #[test]
+    fn alias_fixture_default_manifest_cid_is_canonical() {
+        let cid = resolve_manifest_cid(&JsAliasProofFixtureOptions::default())
+            .expect("default manifest CID should resolve");
+        assert_eq!(
+            cid,
+            sorafs_manifest::canonical_manifest_root_cid([0xAA; 32])
+        );
+    }
+    #[test]
+    fn alias_fixture_epoch_overrides_enforce_js_safe_integer_range() {
+        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let over_limit = maximum + 1;
+        let accepted = resolve_fixture_epochs(&JsAliasProofFixtureOptions {
+            bound_at_epoch: Some(maximum),
+            expiry_epoch: Some(maximum),
+            ..Default::default()
+        })
+        .expect("epoch overrides through JavaScript's safe integer limit must be accepted");
+        assert_eq!(accepted, (JS_MAX_SAFE_INTEGER_U64, JS_MAX_SAFE_INTEGER_U64));
+        for (field, options) in [
+            (
+                "boundAtEpoch",
+                JsAliasProofFixtureOptions {
+                    bound_at_epoch: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+            (
+                "expiryEpoch",
+                JsAliasProofFixtureOptions {
+                    expiry_epoch: Some(over_limit),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = resolve_fixture_epochs(&options)
+                .expect_err("epoch above JavaScript's safe integer limit must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("safe integer"));
+        }
+    }
+    #[test]
+    fn alias_fixture_default_expiry_accepts_js_max_safe_integer() {
+        let generated_at_unix =
+            i64::try_from(JS_MAX_SAFE_INTEGER_U64 - SORAFS_ALIAS_POSITIVE_TTL_SECS)
+                .expect("JavaScript safe integer must fit in i64");
+        let expected_expiry = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        let fixture = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions {
+            generated_at_unix: Some(generated_at_unix),
+            ..Default::default()
+        }))
+        .expect("default expiry at the JavaScript safe integer limit should be representable");
+        assert_eq!(fixture.generated_at_unix, generated_at_unix);
+        assert_eq!(fixture.expires_at_unix, expected_expiry);
+    }
+    #[test]
+    fn alias_fixture_default_expiry_above_js_max_safe_integer_returns_error() {
+        let generated_at_unix =
+            i64::try_from(JS_MAX_SAFE_INTEGER_U64 - SORAFS_ALIAS_POSITIVE_TTL_SECS + 1)
+                .expect("JavaScript safe integer must fit in i64");
+        let error = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions {
+            generated_at_unix: Some(generated_at_unix),
+            ..Default::default()
+        }))
+        .err()
+        .expect("out-of-range default expiry must return an error");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("default expiresAtUnix"));
+    }
+    #[test]
+    fn replication_assignment_slice_gib_accepts_js_max_safe_integer() {
+        let assignments = to_js_replication_assignments(vec![
+            sorafs_manifest::capacity::ReplicationAssignmentV1 {
+                provider_id: [1; 32],
+                slice_gib: JS_MAX_SAFE_INTEGER_U64,
+                lane: None,
+            },
+        ])
+        .expect("JavaScript max safe integer should be representable by the binding");
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(
+            assignments[0].slice_gib,
+            i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+                .expect("JavaScript safe integer must fit in i64")
+        );
+    }
+    #[test]
+    fn replication_assignment_slice_gib_above_js_max_safe_integer_returns_error() {
+        let error = to_js_replication_assignments(vec![
+            sorafs_manifest::capacity::ReplicationAssignmentV1 {
+                provider_id: [1; 32],
+                slice_gib: JS_MAX_SAFE_INTEGER_U64 + 1,
+                lane: None,
+            },
+        ])
+        .err()
+        .expect("slice_gib above JavaScript's safe integer limit must return an error");
+        assert_eq!(error.status, napi::Status::GenericFailure);
+        assert!(error.reason.contains("slice_gib"));
+    }
+    #[test]
+    fn replication_order_timestamps_accept_js_max_safe_integer() {
+        let order = to_js_replication_order(replication_order_with_timestamps(
+            JS_MAX_SAFE_INTEGER_U64,
+            JS_MAX_SAFE_INTEGER_U64,
+        ))
+        .expect("JavaScript max safe integer should be representable by the binding");
+        let expected = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
+            .expect("JavaScript safe integer must fit in i64");
+        assert_eq!(order.issued_at_unix, expected);
+        assert_eq!(order.deadline_at_unix, expected);
+    }
+    #[test]
+    fn replication_order_timestamps_above_js_max_safe_integer_return_errors() {
+        let over_limit = JS_MAX_SAFE_INTEGER_U64 + 1;
+        for (field, order) in [
+            (
+                "issued_at",
+                replication_order_with_timestamps(over_limit, 1),
+            ),
+            (
+                "deadline_at",
+                replication_order_with_timestamps(1, over_limit),
+            ),
+        ] {
+            let error = to_js_replication_order(order)
+                .err()
+                .expect("timestamp above JavaScript's safe integer limit must be rejected");
+            assert_eq!(error.status, napi::Status::GenericFailure);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("safe integer"));
+        }
+    }
+    #[test]
+    fn confidential_network_tags_bind_the_exact_network() {
+        let first = test_network_id(b"same-label-first-genesis");
+        let second = test_network_id(b"same-label-second-genesis");
+        assert_ne!(
+            confidential_v2::derive_confidential_network_tag_v3(&first)
+                .expect("first exact network tag"),
+            confidential_v2::derive_confidential_network_tag_v3(&second)
+                .expect("second exact network tag"),
+            "equal display labels must not collapse distinct genesis identities"
+        );
+    }
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature};
     use iroha_data_model::{
         HasMetadata,
         account::AccountId,
         asset::id::{AssetDefinitionId, AssetId},
-        da::{
-            manifest::{ChunkCommitment, ChunkRole, DaManifestV1},
-            types::{
-                BlobClass, BlobCodec, BlobDigest, ErasureProfile, ExtraMetadata, MetadataEntry,
-                MetadataVisibility, RetentionPolicy, StorageTicketId,
-            },
-        },
-        domain::DomainId,
+        da::manifest::DaManifestV1,
         events::EventFilterBox,
         isi::{
             Burn, BurnBox, CreateKaigi, CustomInstruction, InstructionBox, JoinKaigi, LeaveKaigi,
             Mint, MintBox, RecordKaigiUsage, RegisterBox, RegisterKaigiRelay, RegisterPeerWithPop,
             SetKaigiRelayManifest, Transfer, TransferBox, Unregister, UnregisterBox,
+            UnregisterKaigiRelay,
             governance::{
-                AtWindow, CastPlainBallot, CastZkBallot, CouncilDerivationKind, EnactReferendum,
-                FinalizeReferendum, PersistCouncilForEpoch, ProposeDeployContract, RegisterCitizen,
-                VotingMode,
+                CastPlainBallot, CastZkBallot, ProposeDeployContract, ProposeValidationFeePolicy,
+                RegisterCitizen,
             },
             smart_contract_code::{
                 ActivateContractInstance, RegisterSmartContractBytes, RegisterSmartContractCode,
@@ -9870,34 +8551,43 @@ mod tests {
             KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiPrivacyMode,
             KaigiRelayHop, KaigiRelayManifest, KaigiRelayRegistration, KaigiRoomPolicy, NewKaigi,
         },
-        metadata::Metadata,
         ministry::{
             AgendaEvidenceAttachment, AgendaEvidenceKind, AgendaProposalAction,
             AgendaProposalSubmitter, AgendaProposalSummary, AgendaProposalTarget, AgendaProposalV1,
         },
-        name::Name,
-        nexus::LaneId,
         nft::NftId,
-        peer::{Peer, PeerId},
+        proof::{ProofAttachment, ProofBox, VerifyingKeyId},
         rwa::{NewRwa, RwaControlPolicy, RwaId, RwaParentRef},
         smart_contract::manifest::{
             AccessSetHints, ContractManifest, EntryPointKind, EntrypointDescriptor,
             EntrypointParamDescriptor, KotobaTranslation, KotobaTranslationEntry,
         },
         transaction::{
-            Executable, TransactionSubmissionReceipt, TransactionSubmissionReceiptPayload,
+            Executable, IvmBytecode, IvmProved, TransactionSubmissionReceipt,
+            TransactionSubmissionReceiptPayload,
         },
         trigger::TriggerId,
+        validation_fee::{
+            VALIDATION_FEE_DS_SCALE, VALIDATION_FEE_POLICY_SCHEMA_VERSION,
+            VALIDATION_FEE_TREASURY_PAYOUT_EXEMPTION_CLASS, ValidationFeeChargingMode,
+            ValidationFeeTreasuryPayoutBindingV1, initial_validation_fee_amount,
+        },
     };
+    use iroha_model_base::{
+        domain::DomainId,
+        metadata::Metadata,
+        name::Name,
+        peer::{Peer, PeerId},
+    };
+    use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy};
     use norito::{
-        NoritoDeserialize,
         codec::{Decode as NoritoDecode, Encode as NoritoEncode},
         from_bytes,
         json::{self, Value},
         to_bytes,
     };
     use sorafs_car::{
-        CarBuildPlan, CarWriter, chunker_registry, fetch_plan::chunk_fetch_specs_to_string,
+        CarBuildPlan, CarWriter, chunker_registry, fetch_plan::chunk_fetch_plan_to_string,
     };
     use sorafs_chunker::ChunkProfile;
     use sorafs_manifest::{
@@ -9905,19 +8595,744 @@ mod tests {
         StorageClass, StreamTokenBodyV1, StreamTokenV1,
     };
     use sorafs_orchestrator::{
-        AnonymityPolicy, GatewayCarVerification, OrchestratorConfig, PolicyOverride, PolicyReport,
-        PolicyStatus, RolloutPhase, TransportPolicy, prelude::BrowserExtensionManifest,
-        proxy::ProxyMode, taikai_cache::PromotionStats,
+        GatewayCarVerification, OrchestratorConfig, PolicyOverride, PolicyReport, PolicyStatus,
+        prelude::BrowserExtensionManifest, proxy::ProxyMode,
     };
+    use std::{fs, io::Cursor, path::PathBuf, str::FromStr, sync::Arc};
     use tempfile::tempdir;
-
-    use super::*;
-
-    fn disable_packed_struct_once() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(ensure_packed_struct_disabled);
+    #[test]
+    fn retired_generic_zk_instruction_variants_are_not_parseable() {
+        for variant in [
+            ["Sh", "ield"].concat(),
+            ["Zk", "Transfer"].concat(),
+            ["Un", "shield"].concat(),
+        ] {
+            let payload = format!(r#"{{"Zk":{{"{variant}":{{}}}}}}"#);
+            let error = instruction_from_json(&payload)
+                .expect_err("retired generic privacy instruction must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert_eq!(error.reason, "unsupported zk instruction variant");
+        }
+        let source = include_str!("lib.rs");
+        for retired_type_use in [
+            ["let instruction: ", "Sh", "ield"].concat(),
+            ["downcast_ref::<", "Sh", "ield", ">"].concat(),
+            ["let instruction: ", "Zk", "Transfer"].concat(),
+            ["downcast_ref::<", "Zk", "Transfer", ">"].concat(),
+            ["let instruction: ", "Un", "shield"].concat(),
+            ["downcast_ref::<", "Un", "shield", ">"].concat(),
+        ] {
+            assert!(
+                !source.contains(&retired_type_use),
+                "JS host must not compile against retired type use {retired_type_use}"
+            );
+        }
+        assert!(source.contains("RegisterZkAsset"));
     }
-
+    #[test]
+    fn subscription_draft_instruction_json_roundtrips() {
+        let authority = AccountId::new(
+            KeyPair::random_with_algorithm(Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let trigger_id: TriggerId = "sub_bill_demo".parse().expect("trigger id");
+        let trigger = Trigger::new(
+            trigger_id.clone(),
+            Action::new(
+                Executable::from(Vec::<InstructionBox>::new()),
+                Repeats::Indefinitely,
+                authority,
+                TimeEventFilter::new(ExecutionTime::PreCommit),
+            )
+            .expect("trigger action fixture satisfies validation invariants"),
+        );
+        let register =
+            InstructionBox::from(RegisterBox::Trigger(Register::<Trigger>::trigger(trigger)));
+        let register_json =
+            instruction_to_json_value(&register).expect("register trigger instruction JSON");
+        let register_fields = register_json
+            .get("Register")
+            .and_then(json::Value::as_object)
+            .and_then(|value| value.get("Trigger"))
+            .and_then(json::Value::as_object)
+            .expect("register trigger fields");
+        let trigger_id_literal = trigger_id.to_string();
+        assert_eq!(
+            register_fields.get("id").and_then(json::Value::as_str),
+            Some(trigger_id_literal.as_str()),
+        );
+        let reparsed_register =
+            value_to_instruction(register_json).expect("parse register trigger instruction JSON");
+        assert_eq!(
+            InstructionTrait::dyn_encode(&*register),
+            InstructionTrait::dyn_encode(&*reparsed_register),
+        );
+        let nft_id: NftId = "sub_demo$subscriptions.universal"
+            .parse()
+            .expect("subscription NFT id");
+        let set = InstructionBox::from(SetKeyValue::nft(
+            nft_id.clone(),
+            "subscription".parse().expect("subscription metadata key"),
+            Json::new("active"),
+        ));
+        let set_json = instruction_to_json_value(&set).expect("set NFT value instruction JSON");
+        let set_fields = set_json
+            .get("SetKeyValue")
+            .and_then(json::Value::as_object)
+            .and_then(|value| value.get("Nft"))
+            .and_then(json::Value::as_object)
+            .expect("set NFT value fields");
+        let nft_id_literal = nft_id.to_string();
+        assert_eq!(
+            set_fields.get("object").and_then(json::Value::as_str),
+            Some(nft_id_literal.as_str()),
+        );
+        let reparsed_set =
+            value_to_instruction(set_json).expect("parse set NFT value instruction JSON");
+        assert_eq!(
+            InstructionTrait::dyn_encode(&*set),
+            InstructionTrait::dyn_encode(&*reparsed_set),
+        );
+    }
+    #[test]
+    fn subscription_trigger_action_inspection_binds_first_release_semantics() {
+        use iroha_data_model::{
+            events::execute_trigger::ExecuteTriggerEventFilter,
+            subscription::{SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionTriggerRef},
+        };
+        let authority = AccountId::new(
+            KeyPair::random_with_algorithm(Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let subscription_id: NftId = "sub_demo$subscriptions.universal"
+            .parse()
+            .expect("subscription NFT id");
+        let max_cycles = NonZeroU64::new(17).expect("positive cycle limit");
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            SUBSCRIPTION_TRIGGER_REF_METADATA_KEY
+                .parse()
+                .expect("subscription reference key"),
+            Json::new(SubscriptionTriggerRef {
+                subscription_nft_id: subscription_id.clone(),
+            }),
+        );
+        let billing_action = Action::new(
+            Executable::Ivm(IvmBytecode::from_compiled(
+                subscription_syscall_program_bytes(
+                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
+                    max_cycles,
+                ),
+            )),
+            Repeats::Exactly(1),
+            authority.clone(),
+            TimeEventFilter(ExecutionTime::Schedule(TimeSchedule {
+                start_ms: 42_000,
+                period_ms: None,
+            })),
+        )
+        .expect("trigger action fixture satisfies validation invariants")
+        .with_metadata(metadata);
+        let encoded_billing = json::to_value(&billing_action)
+            .expect("billing action JSON")
+            .as_str()
+            .expect("encoded billing action")
+            .to_owned();
+        let billing_summary: json::Value = json::from_json(
+            &inspect_subscription_trigger_action(encoded_billing, 369.0)
+                .expect("inspect billing subscription trigger"),
+        )
+        .expect("billing summary JSON");
+        assert_eq!(
+            billing_summary["kind"],
+            json::Value::String("billing".to_owned())
+        );
+        assert_eq!(billing_summary["charge_at_ms"].as_u64(), Some(42_000));
+        let subscription_id_literal = subscription_id.to_string();
+        assert_eq!(
+            billing_summary["subscription_id"].as_str(),
+            Some(subscription_id_literal.as_str())
+        );
+        assert_eq!(
+            billing_summary["authority"].as_str(),
+            Some(authority.to_i105_for_discriminant(369).unwrap().as_str())
+        );
+        let usage_trigger_id: TriggerId = "sub_usage_demo".parse().expect("usage trigger id");
+        let usage_action = Action::new(
+            Executable::Ivm(IvmBytecode::from_compiled(
+                subscription_syscall_program_bytes(
+                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
+                    max_cycles,
+                ),
+            )),
+            Repeats::Indefinitely,
+            authority.clone(),
+            ExecuteTriggerEventFilter::new()
+                .for_trigger(usage_trigger_id.clone())
+                .under_authority(authority),
+        )
+        .expect("trigger action fixture satisfies validation invariants");
+        let encoded_usage = json::to_value(&usage_action)
+            .expect("usage action JSON")
+            .as_str()
+            .expect("encoded usage action")
+            .to_owned();
+        let usage_summary: json::Value = json::from_json(
+            &inspect_subscription_trigger_action(encoded_usage, 369.0)
+                .expect("inspect usage subscription trigger"),
+        )
+        .expect("usage summary JSON");
+        assert_eq!(
+            usage_summary["kind"],
+            json::Value::String("usage".to_owned())
+        );
+        let usage_trigger_id_literal = usage_trigger_id.to_string();
+        assert_eq!(
+            usage_summary["trigger_id"].as_str(),
+            Some(usage_trigger_id_literal.as_str())
+        );
+    }
+    fn canonical_kotodama_request(source: &str) -> JsKotodamaCompileRequest {
+        JsKotodamaCompileRequest {
+            artifacts: Vec::new(),
+            source: source.to_owned(),
+            source_name: None,
+            sources: None,
+            imports: None,
+            packages: None,
+            zk: false,
+        }
+    }
+    #[test]
+    fn multi_source_invalid_plan_is_a_structured_non_retryable_error() {
+        let error = multi_source_js_error(MultiSourceError::InvalidPlan(
+            sorafs_car::CarPlanError::EmptyInput,
+        ));
+        assert_eq!(error.status, napi::Status::GenericFailure);
+        let payload: Value = json::from_str(&error.reason).expect("structured error JSON");
+        assert_eq!(payload["kind"], Value::String("multi_source".to_owned()));
+        assert_eq!(payload["code"], Value::String("invalid_plan".to_owned()));
+        assert_eq!(payload["retryable"], Value::Bool(false));
+        assert_eq!(
+            payload["details"],
+            Value::String("input payload is empty".to_owned())
+        );
+    }
+    #[test]
+    fn multi_source_resource_and_deadline_errors_preserve_structured_shape() {
+        for (error, code, retryable) in [
+            (
+                MultiSourceError::ResourceLimit("eager payload limit"),
+                "resource_limit",
+                false,
+            ),
+            (
+                MultiSourceError::DeadlineExceeded,
+                "deadline_exceeded",
+                true,
+            ),
+        ] {
+            let error = multi_source_js_error(error);
+            let payload: Value = json::from_str(&error.reason).expect("structured error JSON");
+            assert_eq!(payload["kind"].as_str(), Some("multi_source"));
+            assert_eq!(payload["code"].as_str(), Some(code));
+            assert_eq!(payload["retryable"].as_bool(), Some(retryable));
+        }
+    }
+    #[test]
+    fn multi_source_policy_exclusion_is_a_structured_non_retryable_error() {
+        let error = multi_source_js_error(MultiSourceError::NoPolicyEligibleProviders {
+            chunk_index: 4,
+            providers: vec![
+                multi_fetch::ProviderId::new("alpha"),
+                multi_fetch::ProviderId::new("beta"),
+            ],
+        });
+        assert_eq!(error.status, napi::Status::GenericFailure);
+        let payload: Value = json::from_str(&error.reason).expect("structured error JSON");
+        assert_eq!(payload["kind"], Value::String("multi_source".to_owned()));
+        assert_eq!(
+            payload["code"],
+            Value::String("no_policy_eligible_providers".to_owned())
+        );
+        assert_eq!(payload["chunkIndex"].as_u64(), Some(4));
+        assert_eq!(
+            payload["providers"],
+            Value::Array(vec![
+                norito_json!({
+                    "providerId": "alpha",
+                    "reason": "score_policy_denied",
+                }),
+                norito_json!({
+                    "providerId": "beta",
+                    "reason": "score_policy_denied",
+                }),
+            ])
+        );
+        assert_eq!(payload["retryable"], Value::Bool(false));
+    }
+    #[test]
+    fn canonical_kotodama_binding_returns_full_artifact_manifest() {
+        let request = canonical_kotodama_request(
+            r"seiyaku Demo { permission RunDemo;
+                hajimari() {}
+                kaizen() {}
+                kotoage fn run() authorize(RunDemo) {}
+                view fn ping() authorize(anyone) -> int { return 1; }
+            }",
+        );
+        let result = compile_kotodama_request(&request).expect("compile canonical Kotodama source");
+        assert!(result.ok);
+        assert!(result.diagnostics_json.is_none());
+        let output = result.output.expect("successful compiler output");
+        assert!(!output.artifact_bytes.is_empty());
+        assert!(output.manifest_json.contains("compiler_fingerprint"));
+        for branded in ["Kotoage", "View", "Hajimari", "Kaizen"] {
+            assert!(
+                output.manifest_json.contains(branded),
+                "manifest omitted branded entrypoint kind {branded}: {}",
+                output.manifest_json
+            );
+        }
+        for retired in ["Public", "Init", "Upgrade"] {
+            assert!(
+                !output
+                    .manifest_json
+                    .contains(&format!(r#""kind":"{retired}""#)),
+                "manifest exposed retired English entrypoint kind {retired}: {}",
+                output.manifest_json
+            );
+        }
+        assert_eq!(output.code_hash.len(), 64);
+        assert_eq!(output.abi_hash.len(), 64);
+        assert!(output.source_map_json.contains("\"kind\": \"source-map\""));
+        assert!(output.source_map_json.contains(&output.code_hash));
+        assert!(output.budget_report_json.contains("\"kind\": \"budget\""));
+        assert!(output.budget_report_json.contains(&output.code_hash));
+    }
+    #[test]
+    fn canonical_kotodama_binding_preserves_structured_unicode_diagnostics() {
+        let source = "seiyaku Demo {\n🙂\n🙂\n}";
+        let request = kotodama_lang::session::CompileRequest {
+            source,
+            source_name: None,
+        };
+        let expected = kotodama_lang::session::CompilerSession::default()
+            .build(request)
+            .expect_err("invalid Unicode tokens must fail compilation");
+        assert!(
+            expected.diagnostics.len() >= 2,
+            "independent invalid tokens must produce multiple diagnostics"
+        );
+        let spans = expected
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.primary_span.as_ref())
+            .map(|span| (span.start.line, span.start.column, span.end.column))
+            .collect::<Vec<_>>();
+        assert!(spans.contains(&(2, 1, 2)));
+        assert!(spans.contains(&(3, 1, 2)));
+        let result = compile_kotodama_request(&canonical_kotodama_request(source))
+            .expect("render compiler diagnostics");
+        assert!(!result.ok);
+        assert!(result.output.is_none());
+        let expected_json = expected.render_json().expect("render expected diagnostics");
+        assert_eq!(
+            result.diagnostics_json.as_deref(),
+            Some(expected_json.as_str()),
+            "the binding must expose the canonical Norito JSON without reformatting fields"
+        );
+    }
+    #[test]
+    fn canonical_kotodama_request_preserves_source_name_and_selects_zk_policy() {
+        let source = r"
+seiyaku Privacy { permission CanCommitPrivateInput;
+  kotoage fn commit() authorize(CanCommitPrivateInput) {
+    let Secret<int> value = crypto::private_input(0);
+    let Secret<int> blinding = crypto::private_input(1);
+    let commitment = crypto::valcom(left: value, right: blinding);
+    crypto::commit_output();
+  }
+}
+";
+        let request = JsKotodamaCompileRequest {
+            artifacts: Vec::new(),
+            source: source.to_owned(),
+            source_name: Some("contracts/privacy.ko".to_owned()),
+            sources: None,
+            imports: None,
+            packages: None,
+            zk: true,
+        };
+        let result = compile_kotodama_request(&request).expect("compile canonical ZK request");
+        assert!(result.ok);
+        let output = result.output.expect("successful ZK compiler output");
+        assert!(output.source_map_json.contains("contracts/privacy.ko"));
+        assert!(output.budget_report_json.contains("contracts/privacy.ko"));
+        let non_zk = JsKotodamaCompileRequest {
+            artifacts: Vec::new(),
+            zk: false,
+            ..request
+        };
+        let result = compile_kotodama_request(&non_zk).expect("render non-ZK diagnostics");
+        assert!(!result.ok);
+        assert!(
+            result
+                .diagnostics_json
+                .as_deref()
+                .is_some_and(|diagnostics| diagnostics.contains("E_SECRET_REQUIRES_ZK"))
+        );
+    }
+    #[test]
+    fn canonical_kotodama_request_compiles_named_companion_inventory() {
+        let request = JsKotodamaCompileRequest {
+            artifacts: Vec::new(),
+            source: "seiyaku App { include \"parts/view.ko\"; import \"math.ko\" as arith; }"
+                .into(),
+            source_name: Some("app.ko".into()),
+            sources: Some(vec![
+                JsKotodamaSourceFile {
+                    source_name: "parts/view.ko".into(),
+                    source: "view fn value(int input) authorize(anyone) -> int { return arith::value(input: input); }"
+                        .into(),
+                },
+                JsKotodamaSourceFile {
+                    source_name: "math.ko".into(),
+                    // Source maps describe emitted instructions; keep the helper's work
+                    // dependent on a runtime argument so literal folding cannot remove it.
+                    source: "module Math { export fn value(int input) -> int { return input + 7; } }".into(),
+                },
+            ]),
+            imports: None,
+            packages: None,
+            zk: false,
+        };
+        let result = compile_kotodama_request(&request).expect("source inventory is bounded");
+        assert!(result.ok, "{:?}", result.diagnostics_json);
+        let output = result.output.expect("compiled source set");
+        assert!(output.source_map_json.contains("parts/view.ko"));
+        assert!(output.source_map_json.contains("math.ko"));
+    }
+    #[test]
+    fn canonical_kotodama_request_compiles_locked_package_companions() {
+        let mut request = JsKotodamaCompileRequest {
+            artifacts: Vec::new(),
+            source:
+                "seiyaku App { view fn value(int input) authorize(anyone) -> int { return calc::value(input: input); } }"
+                    .into(),
+            source_name: Some("app.ko".into()),
+            sources: None,
+            imports: Some(vec![JsKotodamaSourceImport {
+                alias: "calc".into(),
+                package: "example/arithmetic@1".into(),
+            }]),
+            packages: Some(vec![JsKotodamaSourcePackage {
+                artifacts: Vec::new(),
+                identity: "example/arithmetic@1".into(),
+                modules: vec![JsKotodamaSourceFile {
+                    source_name: "src/lib.ko".into(),
+                    source: "module Arithmetic { include \"body.ko\"; }".into(),
+                }],
+                sources: Some(vec![JsKotodamaSourceFile {
+                    source_name: "src/body.ko".into(),
+                    // Keep emitted work in the companion for its source-map assertion.
+                    source: "export fn value(int input) -> int { return input + 7; }".into(),
+                }]),
+                exports: vec!["value".into()],
+                imports: None,
+            }]),
+            zk: false,
+        };
+        let result = compile_kotodama_request(&request).expect("bounded locked package request");
+        assert!(result.ok, "{:?}", result.diagnostics_json);
+        let output = result.output.expect("locked source bundle output");
+        assert!(output.source_map_json.contains("src/body.ko"));
+        assert!(output.source_map_json.contains("source_id"));
+        request.packages.as_mut().expect("package")[0]
+            .sources
+            .as_mut()
+            .expect("companions")[0]
+            .source = "export fn value(int input) -> int { return missing; }".into();
+        let invalid = compile_kotodama_request(&request).expect("bounded invalid source");
+        assert!(!invalid.ok);
+        let diagnostics = invalid.diagnostics_json.expect("native package diagnostic");
+        assert!(diagnostics.contains("src/body.ko"));
+        assert!(diagnostics.contains("example/arithmetic@1"));
+    }
+    #[test]
+    fn canonical_kotodama_request_rejects_unbounded_or_control_source_names() {
+        for source_name in [
+            String::new(),
+            "contracts/private\nleak.ko".to_owned(),
+            "x".repeat(MAX_KOTODAMA_SOURCE_NAME_BYTES + 1),
+        ] {
+            let request = JsKotodamaCompileRequest {
+                artifacts: Vec::new(),
+                source: "seiyaku Demo { view fn ping() authorize(anyone) -> int { return 1; } }"
+                    .to_owned(),
+                source_name: Some(source_name),
+                sources: None,
+                imports: None,
+                packages: None,
+                zk: false,
+            };
+            assert!(compile_kotodama_request(&request).is_err());
+        }
+    }
+    #[test]
+    fn disabled_local_fetch_integrity_checks_are_invalid_arguments() {
+        for field in ["verify_digests", "verify_lengths"] {
+            let error =
+                map_local_fetch_error(LocalFetchError::IntegrityVerificationDisabled(field));
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains(field));
+            assert!(error.reason.contains("must remain enabled"));
+        }
+    }
+    #[test]
+    fn privacy_compiled_profile_catalog_is_the_exact_closed_local_registry() {
+        let catalog = privacy_compiled_profile_catalog().expect("compiled-profile catalog");
+        catalog
+            .validate()
+            .expect("canonical compiled-profile catalog");
+        assert_eq!(catalog.protocols.len(), PrivacyRuntimeProtocolIdV1::COUNT);
+        assert!(
+            catalog
+                .protocols
+                .iter()
+                .map(|row| row.protocol_id)
+                .eq(PrivacyRuntimeProtocolIdV1::ALL)
+        );
+    }
+    #[test]
+    fn privacy_compiled_profile_catalog_napi_archive_round_trips_and_rejects_substitution() {
+        let bytes = privacy_compiled_profile_catalog_v1()
+            .expect("encode N-API compiled-profile catalog")
+            .to_vec();
+        assert_eq!(
+            privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(bytes.clone())),
+            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid
+                .code()
+        );
+        let catalog: PrivacyCompiledProfileCatalogV1 =
+            norito::decode_from_bytes(&bytes).expect("decode N-API compiled-profile catalog");
+        catalog.validate().expect("N-API compiled-profile catalog");
+        assert_eq!(catalog.protocols.len(), PrivacyRuntimeProtocolIdV1::COUNT);
+        assert!(
+            norito::decode_from_bytes::<iroha_data_model::privacy::PrivacyCapabilitySnapshotV1>(
+                &bytes
+            )
+            .is_err(),
+            "a local compiled-profile catalog must not decode as network readiness"
+        );
+        assert!(
+            !iroha_data_model::privacy::validate_privacy_capability_archive_v1(&bytes).is_valid(),
+            "a local compiled-profile catalog must not pass snapshot admission"
+        );
+        let mut one_byte_fake = norito::encode_canonical(&0_u8).expect("encode one-byte fake");
+        one_byte_fake[6..22].copy_from_slice(&bytes[6..22]);
+        assert_ne!(
+            privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(one_byte_fake)),
+            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid
+                .code()
+        );
+        let mut substituted = catalog;
+        let profile = substituted
+            .protocols
+            .iter_mut()
+            .find_map(|row| match &mut row.compiled_profile {
+                iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Available(profile) => {
+                    Some(profile)
+                }
+                iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Unavailable(_) => None,
+            })
+            .expect("at least one compiled profile");
+        let mut digest = *profile.parameter_digest.as_bytes();
+        digest[0] ^= 0x80;
+        profile.parameter_digest = iroha_data_model::privacy::PrivacyParameterDigestV1::new(digest);
+        profile
+            .validate()
+            .expect("substituted profile remains structurally valid");
+        let substituted = norito::encode_canonical(&substituted).expect("encode substitution");
+        assert_eq!(
+            iroha_data_model::privacy::validate_privacy_compiled_profile_catalog_archive_v1(
+                &substituted,
+            ),
+            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid,
+            "the generic validator must accept the structurally valid substitution",
+        );
+        assert_eq!(
+            privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(substituted)),
+            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::InvalidCatalog
+                .code()
+        );
+    }
+    fn available_exact12_capability_manifest_archive() -> (PrivacyRuntimeProtocolIdV1, Vec<u8>) {
+        use iroha_data_model::privacy::{
+            PRIVACY_CAPABILITY_SNAPSHOT_VERSION_V1, PrivacyCapabilityRowV1,
+            PrivacyCapabilitySnapshotV1, PrivacyConsensusPolicyV1,
+        };
+        let active_protocol = PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1;
+        let catalog = privacy_compiled_profile_catalog().expect("compiled-profile catalog");
+        let protocols = catalog
+            .protocols
+            .into_iter()
+            .map(|row| PrivacyCapabilityRowV1 {
+                protocol_id: row.protocol_id,
+                compiled_profile: row.compiled_profile,
+                policy: None,
+            })
+            .collect();
+        let manifest = PrivacyCapabilitySnapshotV1 {
+            version: PRIVACY_CAPABILITY_SNAPSHOT_VERSION_V1,
+            network_id: test_network_id(b"privacy-exact12-network"),
+            committed_height: 3,
+            consensus_policy: PrivacyConsensusPolicyV1::taira_default(),
+            protocols,
+        }
+        .exact12_capability_manifest_v1()
+        .expect("available Exact12 capability manifest without registration");
+        (
+            active_protocol,
+            manifest
+                .canonical_bytes()
+                .expect("canonical manifest bytes"),
+        )
+    }
+    #[test]
+    fn privacy_exact12_optional_policy_preserves_native_availability_and_tuple_binding() {
+        use iroha_data_model::privacy::{
+            PrivacyCompiledProfileResultV1, PrivacyParameterDigestV1, PrivacyProtocolPolicyV1,
+            PrivacyRuntimeProtocolLimitsV1,
+        };
+        let (protocol, archive) = available_exact12_capability_manifest_archive();
+        let mut manifest = decode_privacy_exact12_capability_manifest_v1(&archive).unwrap();
+        assert!(manifest.protocols.iter().all(|row| row.policy.is_none()));
+        let row = manifest
+            .protocols
+            .iter_mut()
+            .find(|row| row.protocol_id == protocol)
+            .unwrap();
+        let mut limits = row.effective_protocol_limits_v1().unwrap();
+        let PrivacyRuntimeProtocolLimitsV1::AnonymousPgcKOutOfNV1(ref mut pgc) = limits else {
+            panic!("selected PGC limits")
+        };
+        pgc.max_recipient_count = 1;
+        row.policy = Some(PrivacyProtocolPolicyV1 {
+            protocol_id: protocol,
+            current_limits: limits,
+            pending_update: None,
+        });
+        manifest.manifest_digest = manifest.computed_manifest_digest().unwrap();
+        assert!(
+            privacy_require_exact12_capability_tuple_v1(
+                Uint8Array::from(manifest.canonical_bytes().unwrap()),
+                protocol.canonical_label().to_owned(),
+                test_network_id_bytes(b"privacy-exact12-network"),
+            )
+            .unwrap()
+        );
+        let row = manifest
+            .protocols
+            .iter_mut()
+            .find(|row| row.protocol_id == protocol)
+            .unwrap();
+        let PrivacyCompiledProfileResultV1::Available(ref mut profile) = row.compiled_profile
+        else {
+            panic!("compiled PGC")
+        };
+        profile.parameter_digest = PrivacyParameterDigestV1::new([0x91; 32]);
+        manifest.manifest_digest = manifest.computed_manifest_digest().unwrap();
+        let error = privacy_require_exact12_capability_tuple_v1(
+            Uint8Array::from(manifest.canonical_bytes().unwrap()),
+            protocol.canonical_label().to_owned(),
+            test_network_id_bytes(b"privacy-exact12-network"),
+        )
+        .expect_err("valid resource policy cannot authorize another native tuple");
+        assert!(
+            error
+                .reason
+                .contains("does not match the available committed Exact12 capability tuple"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn privacy_exact12_manifest_napi_validates_decodes_and_requires_local_tuple() {
+        let (active_protocol, archive) = available_exact12_capability_manifest_archive();
+        assert_eq!(
+            privacy_validate_exact12_capability_manifest_v1(Uint8Array::from(archive.clone())),
+            iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1::Valid.code()
+        );
+        let json = privacy_exact12_capability_manifest_json_v1(Uint8Array::from(archive.clone()))
+            .expect("decode canonical Exact12 manifest JSON");
+        assert!(json.contains("manifest_digest"));
+        assert!(json.contains("operation_schema"));
+        assert!(json.contains("\"readiness\":\"available\""));
+        assert!(json.contains("network_id"));
+        assert!(!json.contains("qualification"));
+        assert!(!json.contains("production_qualification"));
+        assert!(!json.contains("available-experimental"));
+        assert!(!json.contains("limitation"));
+        assert!(
+            privacy_require_exact12_capability_tuple_v1(
+                Uint8Array::from(archive.clone()),
+                active_protocol.canonical_label().to_owned(),
+                test_network_id_bytes(b"privacy-exact12-network"),
+            )
+            .is_ok()
+        );
+        assert!(
+            privacy_require_exact12_capability_tuple_v1(
+                Uint8Array::from(archive.clone()),
+                PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1
+                    .canonical_label()
+                    .to_owned(),
+                test_network_id_bytes(b"privacy-exact12-network"),
+            )
+            .is_err(),
+            "incomplete native X509 security must not be authorized by a manifest"
+        );
+        assert!(
+            privacy_require_exact12_capability_tuple_v1(
+                Uint8Array::from(archive.clone()),
+                active_protocol.canonical_label().to_owned(),
+                test_network_id_bytes(b"privacy-exact12-other-network"),
+            )
+            .is_err(),
+            "a valid foreign manifest cannot cross the authenticated network boundary"
+        );
+        for retired in [
+            "jindo-lattice-pcs-zk-v0",
+            "sis-with-hints",
+            "zk-ams-recursive-admission-v0",
+        ] {
+            assert!(
+                privacy_require_exact12_capability_tuple_v1(
+                    Uint8Array::from(archive.clone()),
+                    retired.to_owned(),
+                    test_network_id_bytes(b"privacy-exact12-network"),
+                )
+                .is_err(),
+                "accepted retired or aliased protocol {retired}"
+            );
+        }
+        let mut suffixed = archive;
+        suffixed.push(0);
+        assert_ne!(
+            privacy_validate_exact12_capability_manifest_v1(Uint8Array::from(suffixed)),
+            iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1::Valid.code()
+        );
+    }
+    #[test]
+    fn privacy_exact12_admission_binds_the_committed_network_genesis() {
+        let expected = test_network_id(b"privacy-exact12-network");
+        let other = test_network_id(b"privacy-exact12-other-network");
+        assert!(require_privacy_exact12_network_v1(&expected, &expected).is_ok());
+        assert!(require_privacy_exact12_network_v1(&other, &expected).is_err());
+        assert!(require_privacy_exact12_network_v1(&expected, &other).is_err());
+    }
     fn hash_literal(byte: u8) -> String {
         let mut buf = [byte; Hash::LENGTH];
         buf[buf.len() - 1] |= 1;
@@ -9927,34 +9342,505 @@ mod tests {
             other => panic!("expected hash literal string, got {other:?}"),
         }
     }
-
     #[test]
-    fn build_kaigi_roster_join_proof_emits_envelope() {
-        let proof = build_kaigi_roster_join_proof_bytes(&[0x42; 32], &empty_roster_root_hash())
-            .expect("build proof");
-
-        assert_eq!(proof.commitment.len(), Hash::LENGTH);
-        assert_eq!(proof.nullifier.len(), Hash::LENGTH);
-        assert_eq!(proof.roster_root.len(), Hash::LENGTH);
-        assert!(!proof.proof.is_empty());
-
-        let envelope: iroha_data_model::zk::OpenVerifyEnvelope =
-            norito::decode_from_bytes(proof.proof.as_ref()).expect("decode envelope");
-        assert_eq!(envelope.circuit_id, KAIGI_ROSTER_BACKEND);
-        assert_eq!(envelope.public_inputs, KAIGI_ROSTER_PUBLIC_INPUTS_DESC);
+    fn single_key_transaction_uses_the_authoritys_algorithm_when_omitted() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let pair = KeyPair::try_from_seed(vec![0x41; 32], algorithm).unwrap();
+            let authority = AccountId::new(pair.public_key().clone());
+            assert_eq!(
+                transaction_signing_algorithm(&authority, None).unwrap(),
+                algorithm
+            );
+            assert!(transaction_signing_algorithm(&authority, Some("invalid")).is_err());
+        }
+        // A multisig authority names no algorithm; the request or the default selects it.
+        let member = iroha_data_model::account::MultisigMember::new(
+            KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+            1,
+        )
+        .unwrap();
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(1, vec![member]).unwrap(),
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, None).unwrap(),
+            Algorithm::default()
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, Some("secp256k1")).unwrap(),
+            Algorithm::Secp256k1
+        );
     }
-
+    #[test]
+    fn crypto_keypair_exports_checked_public_key_payload() {
+        let seed = vec![0xA5; 32];
+        let expected =
+            KeyPair::try_from_seed(seed.clone(), Algorithm::Ed25519).expect("checked seed keypair");
+        let (_, expected_public_key) = expected
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let keypair = crypto_keypair(Some("ed25519".to_owned()), Some(Uint8Array::from(seed)))
+            .expect("derive keypair");
+        assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str());
+        assert_eq!(keypair.public_key.as_ref(), expected_public_key);
+    }
+    #[test]
+    fn ed25519_keypair_derives_checked_public_key_payload() {
+        let seed = vec![0x5C; 32];
+        let expected =
+            KeyPair::try_from_seed(seed.clone(), Algorithm::Ed25519).expect("checked seed keypair");
+        let (_, expected_public_key) = expected
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let keypair = ed25519_keypair(Some(Uint8Array::from(seed))).expect("derive keypair");
+        assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str());
+        assert_eq!(keypair.public_key.as_ref(), expected_public_key);
+    }
+    #[test]
+    fn keypair_bindings_reject_non_cryptographic_seed_lengths() {
+        let short = Uint8Array::from(b"human password".to_vec());
+        let err = ed25519_keypair(Some(short))
+            .err()
+            .expect("short Ed25519 seed must fail");
+        assert!(err.reason.contains("exactly 32 bytes"));
+        let short = Uint8Array::from(b"human password".to_vec());
+        let err = crypto_keypair(Some("secp256k1".to_owned()), Some(short))
+            .err()
+            .expect("short generic seed must fail");
+        assert!(err.reason.contains("exactly 32 bytes"));
+    }
+    #[test]
+    fn crypto_keypair_random_path_uses_checked_generation() {
+        let keypair = crypto_keypair(None, None).expect("checked random keypair generation");
+        assert_eq!(keypair.algorithm, Algorithm::MlDsa.as_static_str());
+        assert_eq!(
+            keypair.public_key.len(),
+            iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
+        );
+    }
+    #[test]
+    fn crypto_public_key_from_private_exports_checked_payload() {
+        let mut private_key_bytes = [0u8; 32];
+        private_key_bytes[31] = 1;
+        let private_key =
+            PrivateKey::from_bytes(Algorithm::Secp256k1, &private_key_bytes).expect("private key");
+        let public_key = PublicKey::from(private_key);
+        let (_, expected_public_key) = public_key
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let public_key = crypto_public_key_from_private(
+            "secp256k1".to_owned(),
+            Uint8Array::from(private_key_bytes.to_vec()),
+        )
+        .expect("derive public key");
+        assert_eq!(public_key.as_ref(), expected_public_key);
+    }
+    #[test]
+    fn crypto_sign_exports_verifiable_signature() {
+        let seed = vec![0x33; 32];
+        let message = b"js-host-crypto-sign";
+        let keypair =
+            KeyPair::try_from_seed(seed.clone(), Algorithm::Ed25519).expect("checked seed keypair");
+        let (_, public_key) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let signature = crypto_sign(
+            "ed25519".to_owned(),
+            Uint8Array::from(seed),
+            Uint8Array::from(message.to_vec()),
+        )
+        .expect("crypto sign");
+        let verified = crypto_verify(
+            "ed25519".to_owned(),
+            Uint8Array::from(public_key.to_vec()),
+            Uint8Array::from(message.to_vec()),
+            Uint8Array::from(signature.as_ref().to_vec()),
+        )
+        .expect("crypto verify");
+        assert!(verified);
+    }
+    #[test]
+    fn crypto_verify_rejects_all_zero_signature_material() {
+        let seed = vec![0x33; 32];
+        let message = b"js-host-crypto-sign";
+        let keypair =
+            KeyPair::try_from_seed(seed, Algorithm::Ed25519).expect("checked seed keypair");
+        let (_, public_key) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let signature = vec![0_u8; 64];
+        let verified = crypto_verify(
+            "ed25519".to_owned(),
+            Uint8Array::from(public_key.to_vec()),
+            Uint8Array::from(message.to_vec()),
+            Uint8Array::from(signature),
+        )
+        .expect("crypto verify");
+        assert!(!verified);
+    }
+    #[test]
+    fn crypto_verify_rejects_malformed_ed25519_signature_r() {
+        const SMALL_ORDER_R: [u8; 32] = [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ];
+        const NONCANONICAL_R: [u8; 32] = [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ];
+        let seed = vec![0x33; 32];
+        let message = b"js-host-crypto-sign";
+        let keypair =
+            KeyPair::try_from_seed(seed, Algorithm::Ed25519).expect("checked seed keypair");
+        let (_, public_key) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let valid_signature = Signature::try_new(keypair.private_key(), message)
+            .expect("checked Ed25519 JS host fixture signature");
+        for (label, replacement_r) in [
+            ("small-order", SMALL_ORDER_R),
+            ("noncanonical", NONCANONICAL_R),
+        ] {
+            let mut signature = valid_signature.payload().to_vec();
+            signature[..replacement_r.len()].copy_from_slice(&replacement_r);
+            let verified = crypto_verify(
+                "ed25519".to_owned(),
+                Uint8Array::from(public_key.to_vec()),
+                Uint8Array::from(message.to_vec()),
+                Uint8Array::from(signature),
+            )
+            .expect("crypto verify should return false for malformed material");
+            assert!(!verified, "{label} Ed25519 signature R must not verify");
+        }
+    }
+    #[test]
+    fn crypto_verify_rejects_malformed_mldsa_signature_lengths() {
+        let seed = vec![0x44; 32];
+        let message = b"js-host-crypto-mldsa-sign";
+        let keypair =
+            KeyPair::try_from_seed(seed, Algorithm::MlDsa).expect("checked ML-DSA keypair");
+        let (_, public_key) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("checked ML-DSA public-key payload");
+        let (_alg, private_key) = keypair.private_key().to_bytes();
+        let public_key = public_key.to_vec();
+        let signature = crypto_sign(
+            Algorithm::MlDsa.as_static_str().to_owned(),
+            Uint8Array::from(private_key),
+            Uint8Array::from(message.to_vec()),
+        )
+        .expect("crypto sign");
+        assert!(
+            crypto_verify(
+                Algorithm::MlDsa.as_static_str().to_owned(),
+                Uint8Array::from(public_key.clone()),
+                Uint8Array::from(message.to_vec()),
+                Uint8Array::from(signature.as_ref().to_vec()),
+            )
+            .expect("crypto verify"),
+            "valid ML-DSA signature must verify"
+        );
+        let mut short = signature.as_ref().to_vec();
+        short.pop();
+        let mut overlong = signature.as_ref().to_vec();
+        overlong.push(0x42);
+        for (label, malformed) in [
+            ("short", short),
+            ("overlong", overlong),
+            ("all-zero", vec![0_u8; signature.as_ref().len()]),
+        ] {
+            let verified = crypto_verify(
+                Algorithm::MlDsa.as_static_str().to_owned(),
+                Uint8Array::from(public_key.clone()),
+                Uint8Array::from(message.to_vec()),
+                Uint8Array::from(malformed),
+            )
+            .expect("crypto verify should return false for malformed material");
+            assert!(!verified, "{label} ML-DSA signature must not verify");
+        }
+    }
+    #[test]
+    fn crypto_verify_rejects_malformed_ed25519_public_key_material() {
+        const SMALL_ORDER_PUBLIC_KEY: [u8; 32] = [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ];
+        const NONCANONICAL_PUBLIC_KEY: [u8; 32] = [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ];
+        let seed = vec![0x33; 32];
+        let message = b"js-host-crypto-public-key-admission";
+        let keypair =
+            KeyPair::try_from_seed(seed, Algorithm::Ed25519).expect("checked seed keypair");
+        let signature = Signature::try_new(keypair.private_key(), message)
+            .expect("checked Ed25519 JS host fixture signature");
+        for (label, public_key, expected) in [
+            ("all-zero", [0_u8; 32], "all zero"),
+            ("small-order", SMALL_ORDER_PUBLIC_KEY, "small-order"),
+            ("noncanonical", NONCANONICAL_PUBLIC_KEY, "canonical"),
+        ] {
+            let err = crypto_verify(
+                "ed25519".to_owned(),
+                Uint8Array::from(public_key.to_vec()),
+                Uint8Array::from(message.to_vec()),
+                Uint8Array::from(signature.payload().to_vec()),
+            )
+            .expect_err("malformed Ed25519 public key must fail admission");
+            let message = err.to_string();
+            assert!(
+                message.contains(expected),
+                "{label} public key produced unexpected error: {message}"
+            );
+        }
+    }
+    #[test]
+    fn crypto_public_key_multihash_rejects_malformed_ed25519_public_key_material() {
+        const SMALL_ORDER_PUBLIC_KEY: [u8; 32] = [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ];
+        const NONCANONICAL_PUBLIC_KEY: [u8; 32] = [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ];
+        for (label, public_key, expected) in [
+            ("all-zero", [0_u8; 32], "all zero"),
+            ("small-order", SMALL_ORDER_PUBLIC_KEY, "small-order"),
+            ("noncanonical", NONCANONICAL_PUBLIC_KEY, "canonical"),
+        ] {
+            let err = crypto_public_key_multihash(
+                "ed25519".to_owned(),
+                Uint8Array::from(public_key.to_vec()),
+            )
+            .expect_err("malformed Ed25519 public key must fail multihash admission");
+            let message = err.to_string();
+            assert!(
+                message.contains(expected),
+                "{label} public key produced unexpected multihash error: {message}"
+            );
+        }
+    }
+    #[test]
+    fn crypto_multihash_helpers_use_checked_formatters() {
+        let seed = vec![0x5A; 32];
+        let keypair =
+            KeyPair::try_from_seed(seed, Algorithm::Ed25519).expect("fixture seed keypair");
+        let (_, public_payload) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        let expected_public = keypair
+            .public_key()
+            .try_to_multihash_string()
+            .expect("checked public-key multihash");
+        let expected_private = ExposedPrivateKey(keypair.private_key().clone())
+            .try_to_multihash_string()
+            .expect("checked private-key multihash");
+        let (_, private_payload) = keypair.private_key().to_bytes();
+        assert_eq!(
+            crypto_public_key_multihash(
+                "ed25519".to_owned(),
+                Uint8Array::from(public_payload.to_vec()),
+            )
+            .expect("format public key multihash"),
+            expected_public
+        );
+        assert_eq!(
+            crypto_private_key_multihash("ed25519".to_owned(), Uint8Array::from(private_payload),)
+                .expect("format private key multihash"),
+            expected_private
+        );
+    }
+    #[test]
+    fn sm2_fixture_from_seed_uses_checked_public_key_formatters() {
+        let distid = "js-sm2-fixture".to_owned();
+        let seed = b"js-sm2-fixture-seed".to_vec();
+        let message = b"js-sm2-fixture-message".to_vec();
+        let fixture = sm2_fixture_from_seed(
+            distid.clone(),
+            Uint8Array::from(seed.clone()),
+            Uint8Array::from(message),
+        )
+        .expect("build SM2 fixture");
+        let private = Sm2PrivateKey::from_seed(&distid, &seed).expect("derive SM2 key");
+        let public_bytes = private.public_key().to_sec1_bytes(false);
+        let payload =
+            encode_sm2_public_key_payload(&distid, &public_bytes).expect("SM2 public payload");
+        let public_key = PublicKey::from_bytes(Algorithm::Sm2, &payload).expect("SM2 public key");
+        assert_eq!(
+            fixture.public_key_multihash,
+            public_key
+                .try_to_multihash_string()
+                .expect("checked SM2 public-key multihash")
+        );
+        assert_eq!(
+            fixture.public_key_prefixed,
+            public_key
+                .try_to_prefixed_string()
+                .expect("checked SM2 public-key prefixed multihash")
+        );
+    }
+    #[test]
+    fn sm2_sign_uses_checked_signing_and_verifies() {
+        let distid = "js-sm2-checked-signing".to_owned();
+        let private =
+            Sm2PrivateKey::from_seed(&distid, b"js-sm2-checked-signing-seed").expect("SM2 key");
+        let message = b"js-host SM2 checked signing";
+        let signature = sm2_sign(
+            Uint8Array::from(private.secret_bytes().to_vec()),
+            Uint8Array::from(message.to_vec()),
+            Some(distid.clone()),
+        )
+        .expect("checked SM2 signing");
+        let verified = sm2_verify(
+            Uint8Array::from(private.public_key().to_sec1_bytes(false)),
+            Uint8Array::from(message.to_vec()),
+            Uint8Array::from(signature.as_ref().to_vec()),
+            Some(distid),
+        )
+        .expect("SM2 verify");
+        assert!(verified);
+    }
+    #[test]
+    fn sm2_verify_rejects_zero_scalar_signature_material() {
+        let distid = "js-sm2-zero-scalar-signature".to_owned();
+        let private =
+            Sm2PrivateKey::from_seed(&distid, b"js-sm2-zero-scalar-seed").expect("SM2 key");
+        let public_key = private.public_key().to_sec1_bytes(false);
+        let message = b"js-host SM2 zero-scalar signature";
+        let mut zero_r = [0u8; SM2_SIGNATURE_LENGTH];
+        zero_r[SM2_SIGNATURE_LENGTH - 1] = 1;
+        let mut zero_s = [0u8; SM2_SIGNATURE_LENGTH];
+        zero_s[31] = 1;
+        for (label, signature) in [
+            ("all-zero", [0u8; SM2_SIGNATURE_LENGTH]),
+            ("zero-r", zero_r),
+            ("zero-s", zero_s),
+        ] {
+            let err = sm2_verify(
+                Uint8Array::from(public_key.clone()),
+                Uint8Array::from(message.to_vec()),
+                Uint8Array::from(signature.to_vec()),
+                Some(distid.clone()),
+            )
+            .expect_err("zero-scalar SM2 signature must fail before verification");
+            assert!(
+                err.to_string().contains("SM2 signature"),
+                "{label} signature produced unexpected error: {err}"
+            );
+        }
+    }
+    #[test]
+    fn alias_proof_fixture_uses_checked_council_signer_payload() {
+        let fixture = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions {
+            generated_at_unix: Some(10),
+            expires_at_unix: Some(20),
+            ..Default::default()
+        }))
+        .expect("build alias proof fixture");
+        let proof_bytes = BASE64
+            .decode(fixture.proof_b64.as_bytes())
+            .expect("decode proof fixture");
+        let bundle = decode_alias_proof_untrusted_signers(&proof_bytes)
+            .expect("decode alias proof integrity");
+        let keypair = KeyPair::from_private_key(
+            PrivateKey::from_bytes(Algorithm::Ed25519, &[0x55; 32]).expect("seeded key"),
+        )
+        .expect("derive keypair");
+        let (_, expected_signer) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("checked public-key payload");
+        assert_eq!(bundle.council_signatures.len(), 1);
+        assert_eq!(
+            bundle.council_signatures[0].signer.as_slice(),
+            expected_signer
+        );
+    }
     fn sample_hash(byte: u8) -> [u8; Hash::LENGTH] {
         let mut buf = [byte; Hash::LENGTH];
         buf[buf.len() - 1] |= 1;
         buf
     }
-
     fn sample_account(_domain: &str) -> AccountId {
         let keypair = KeyPair::random();
         AccountId::new(keypair.public_key().clone())
     }
-
+    fn cast_plain_ballot_json(owner: &AccountId, amount: json::Value) -> json::Value {
+        let mut fields = json::Map::new();
+        fields.insert(
+            "referendum_id".to_owned(),
+            json::Value::String("ref-plain".to_owned()),
+        );
+        fields.insert(
+            "owner".to_owned(),
+            json::to_value(owner).expect("serialize ballot owner"),
+        );
+        fields.insert("amount".to_owned(), amount);
+        fields.insert(
+            "duration_blocks".to_owned(),
+            json::to_value(&42_u64).expect("serialize ballot duration"),
+        );
+        fields.insert(
+            "direction".to_owned(),
+            json::to_value(&1_u8).expect("serialize ballot direction"),
+        );
+        json::Value::Object(json::Map::from_iter([(
+            "CastPlainBallot".to_owned(),
+            json::Value::Object(fields),
+        )]))
+    }
+    fn governance_selector_instruction_json(variant: &str, selector: &str) -> json::Value {
+        match variant {
+            "CastZkBallot" => norito_json!({
+                "CastZkBallot": norito_json!({ "election_id": selector })
+            }),
+            "CastPlainBallot" => {
+                let mut value = cast_plain_ballot_json(
+                    &sample_account("wonderland"),
+                    json::Value::String("1".to_owned()),
+                );
+                value
+                    .get_mut("CastPlainBallot")
+                    .and_then(json::Value::as_object_mut)
+                    .expect("complete plain ballot fixture")
+                    .insert(
+                        "referendum_id".to_owned(),
+                        json::Value::String(selector.to_owned()),
+                    );
+                value
+            }
+            "CreateElection" => norito_json!({
+                "zk": norito_json!({
+                    "CreateElection": norito_json!({ "election_id": selector })
+                })
+            }),
+            "SubmitBallot" => norito_json!({
+                "zk": norito_json!({
+                    "SubmitBallot": norito_json!({ "election_id": selector })
+                })
+            }),
+            "FinalizeElection" => norito_json!({
+                "zk": norito_json!({
+                    "FinalizeElection": norito_json!({ "election_id": selector })
+                })
+            }),
+            _ => panic!("unsupported governance selector instruction {variant}"),
+        }
+    }
     fn account_json_literal(account: &AccountId) -> String {
         json::to_value(account)
             .expect("serialize account id")
@@ -9962,29 +9848,36 @@ mod tests {
             .expect("account id json literal should be string")
             .to_owned()
     }
-
+    fn register_citizen_json(owner: &AccountId, amount: json::Value) -> json::Value {
+        json::Value::Object(json::Map::from_iter([(
+            "RegisterCitizen".to_owned(),
+            json::Value::Object(json::Map::from_iter([
+                (
+                    "owner".to_owned(),
+                    json::Value::String(account_json_literal(owner)),
+                ),
+                ("amount".to_owned(), amount),
+            ])),
+        )]))
+    }
     fn canonical_owner_literal(_domain: &str) -> String {
         account_json_literal(&sample_account("wonderland"))
     }
-
     fn noncanonical_owner_literal(domain: &str) -> String {
         let account = sample_account(domain);
         format!("{}@{domain}", account_json_literal(&account))
     }
-
     fn sample_rwa_id(domain: &str, byte: u8) -> RwaId {
         RwaId::generated(
             DomainId::try_new(domain, "universal").expect("valid domain id"),
             Hash::prehashed(sample_hash(byte)),
         )
     }
-
     fn sample_kaigi_id(domain: &str, call_name: &str) -> KaigiId {
         let domain_id = DomainId::try_new(domain, "universal").expect("valid domain id");
         let call = Name::from_str(call_name).expect("valid kaigi name");
         KaigiId::new(domain_id, call)
     }
-
     fn sample_agenda_proposal() -> AgendaProposalV1 {
         AgendaProposalV1 {
             version: 1,
@@ -10021,56 +9914,52 @@ mod tests {
             duplicates: vec!["AC-2025-014".to_owned()],
         }
     }
-
-    fn sample_taikai_cache_options() -> JsTaikaiCacheConfig {
-        JsTaikaiCacheConfig {
-            hot_capacity_bytes: JsU64(8_388_608),
-            hot_retention_secs: JsU64(45),
-            warm_capacity_bytes: JsU64(33_554_432),
-            warm_retention_secs: JsU64(180),
-            cold_capacity_bytes: JsU64(268_435_456),
-            cold_retention_secs: JsU64(3_600),
-            qos: JsTaikaiQosConfig {
-                priority_rate_bps: JsU64(83_886_080),
-                standard_rate_bps: JsU64(41_943_040),
-                bulk_rate_bps: JsU64(12_582_912),
-                burst_multiplier: 4,
-            },
-            reliability: None,
+    #[test]
+    fn gateway_policy_block_uses_canonical_compliance_evidence_only() {
+        let value = attempt_failure_to_value(AttemptFailure::Provider {
+            message: "blocked".to_owned(),
+            policy_block: Some(multi_fetch::PolicyBlockEvidence {
+                observed_status: "451".parse().expect("valid HTTP status"),
+                code: "gateway_compliance_denied".to_owned(),
+                source: "legal_safety_hold".to_owned(),
+                catalog_digest_hex:
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            }),
+        });
+        let policy = value
+            .get("policyBlock")
+            .and_then(Value::as_object)
+            .expect("policy block object");
+        assert_eq!(policy.len(), 4);
+        assert_eq!(
+            policy.get("observedStatus").and_then(Value::as_u64),
+            Some(451)
+        );
+        assert_eq!(
+            policy.get("code").and_then(Value::as_str),
+            Some("gateway_compliance_denied")
+        );
+        assert_eq!(
+            policy.get("source").and_then(Value::as_str),
+            Some("legal_safety_hold")
+        );
+        assert_eq!(
+            policy.get("catalogDigestHex").and_then(Value::as_str),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        for removed in [
+            "canonicalStatus",
+            "cacheVersion",
+            "denylistVersion",
+            "proofTokenPresent",
+            "message",
+        ] {
+            assert!(
+                !policy.contains_key(removed),
+                "removed policy evidence field `{removed}` must stay absent"
+            );
         }
     }
-
-    #[test]
-    fn gateway_options_apply_taikai_cache_config() {
-        let mut config = OrchestratorConfig::default();
-        let opts = JsGatewayFetchOptions {
-            taikai_cache: Some(sample_taikai_cache_options()),
-            ..Default::default()
-        };
-        apply_gateway_options(&mut config, &opts).expect("taikai cache applies");
-        let cache = config.taikai_cache.expect("cache configured");
-        assert_eq!(cache.hot_capacity_bytes, 8_388_608);
-        assert_eq!(cache.cold_retention.as_secs(), 3_600);
-        assert_eq!(cache.qos.burst_multiplier, 4);
-    }
-
-    #[test]
-    fn taikai_cache_validation_rejects_invalid_values() {
-        let mut config = OrchestratorConfig::default();
-        let mut invalid = sample_taikai_cache_options();
-        invalid.qos.burst_multiplier = 0;
-        let opts = JsGatewayFetchOptions {
-            taikai_cache: Some(invalid),
-            ..Default::default()
-        };
-        let err =
-            apply_gateway_options(&mut config, &opts).expect_err("burst multiplier validation");
-        assert!(
-            err.to_string().contains("burstMultiplier"),
-            "unexpected error: {err}"
-        );
-    }
-
     fn make_stream_token_b64(
         manifest_id_hex: &str,
         provider_id_hex: &str,
@@ -10080,41 +9969,45 @@ mod tests {
         let mut provider_id = [0u8; 32];
         provider_id
             .copy_from_slice(&hex::decode(provider_id_hex).expect("decode provider identifier"));
-        let token = StreamTokenV1 {
-            body: StreamTokenBodyV1 {
-                token_id: "01TESTTOKEN0000000000000000".to_string(),
-                manifest_cid: hex::decode(manifest_id_hex).expect("decode manifest id"),
-                provider_id,
-                profile_handle: profile.to_string(),
-                max_streams,
-                ttl_epoch: 9_999_999_999,
-                rate_limit_bytes: 8 * 1024 * 1024,
-                issued_at: 1_735_000_000,
-                requests_per_minute: 120,
-                token_pk_version: 1,
-            },
-            signature: vec![0; 64],
+        let body = StreamTokenBodyV1 {
+            token_id: "01TESTTOKEN0000000000000000".to_string(),
+            manifest_cid: hex::decode(manifest_id_hex).expect("decode manifest id"),
+            provider_id,
+            profile_handle: profile.to_string(),
+            max_streams,
+            ttl_epoch: 9_999_999_999,
+            rate_limit_bytes: 8 * 1024 * 1024,
+            issued_at: 1_735_000_000,
+            requests_per_minute: 120,
+            token_pk_version: 1,
         };
-        let bytes = norito::to_bytes(&token).expect("encode stream token");
+        let signing_key = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519)
+            .expect("derive deterministic stream-token signing key");
+        let signing_payload = body
+            .signing_payload_bytes()
+            .expect("encode stream-token signing payload");
+        let signature = Signature::try_new(signing_key.private_key(), &signing_payload)
+            .expect("sign stream token");
+        let token = StreamTokenV1 {
+            body,
+            signature: signature.payload().to_vec(),
+        };
+        let bytes = norito::encode_canonical(&token).expect("encode stream token");
         BASE64.encode(bytes)
     }
-
     fn da_fixture_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/da/reconstruct/rs_parity_v1")
             .join(name)
     }
-
     fn load_da_manifest_fixture() -> Vec<u8> {
         let hex_str =
             fs::read_to_string(da_fixture_path("manifest.norito.hex")).expect("read manifest hex");
         hex::decode(hex_str.trim()).expect("decode manifest hex")
     }
-
     fn load_da_payload_fixture() -> Vec<u8> {
         fs::read(da_fixture_path("payload.bin")).expect("read payload fixture")
     }
-
     #[test]
     fn da_fixtures_are_readable() {
         let manifest = load_da_manifest_fixture();
@@ -10128,13 +10021,11 @@ mod tests {
             "DA payload fixture should not be empty"
         );
     }
-
     fn empty_gateway_options() -> JsGatewayFetchOptions {
         JsGatewayFetchOptions {
             manifest_envelope_b64: None,
             manifest_cid_hex: None,
             cache_version: None,
-            moderation_token_key: None,
             client_id: None,
             telemetry_region: None,
             rollout_phase: None,
@@ -10144,7 +10035,6 @@ mod tests {
             anonymity_policy: None,
             write_mode: None,
             local_proxy: None,
-            taikai_cache: None,
             scoreboard_out_path: None,
             scoreboard_now_unix_secs: None,
             scoreboard_telemetry_label: None,
@@ -10152,7 +10042,6 @@ mod tests {
             allow_single_source_fallback: None,
         }
     }
-
     #[test]
     fn gateway_rollout_phase_updates_default_anonymity() {
         let mut config = OrchestratorConfig {
@@ -10160,11 +10049,9 @@ mod tests {
             ..OrchestratorConfig::default()
         };
         assert!(config.anonymity_policy_override.is_none());
-
         let mut opts = empty_gateway_options();
         opts.rollout_phase = Some("ramp".to_string());
         apply_gateway_options(&mut config, &opts).expect("apply rollout phase");
-
         assert_eq!(config.rollout_phase, RolloutPhase::Ramp);
         assert_eq!(
             config.anonymity_policy,
@@ -10172,7 +10059,6 @@ mod tests {
         );
         assert!(config.anonymity_policy_override.is_none());
     }
-
     #[test]
     fn gateway_rollout_phase_respects_anonymity_override() {
         let mut config = OrchestratorConfig {
@@ -10180,11 +10066,9 @@ mod tests {
             anonymity_policy_override: Some(AnonymityPolicy::StrictPq),
             ..OrchestratorConfig::default()
         };
-
         let mut opts = empty_gateway_options();
         opts.rollout_phase = Some("canary".to_string());
         apply_gateway_options(&mut config, &opts).expect("apply rollout phase");
-
         assert_eq!(config.rollout_phase, RolloutPhase::Canary);
         assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq);
         assert_eq!(
@@ -10192,17 +10076,14 @@ mod tests {
             Some(AnonymityPolicy::StrictPq)
         );
     }
-
     #[test]
     fn gateway_retry_budget_zero_disables_cap() {
         let mut config = OrchestratorConfig::default();
         let mut opts = empty_gateway_options();
         opts.retry_budget = Some(0);
         apply_gateway_options(&mut config, &opts).expect("apply retry budget");
-
         assert!(config.fetch.per_chunk_retry_limit.is_none());
     }
-
     #[test]
     fn gateway_retry_budget_sets_positive_limit() {
         let mut config = OrchestratorConfig::default();
@@ -10211,7 +10092,6 @@ mod tests {
         apply_gateway_options(&mut config, &opts).expect("apply retry budget");
         assert_eq!(config.fetch.per_chunk_retry_limit, Some(3));
     }
-
     #[test]
     fn gateway_write_mode_parses_upload_hint() {
         let mut config = OrchestratorConfig::default();
@@ -10220,7 +10100,116 @@ mod tests {
         apply_gateway_options(&mut config, &opts).expect("apply write mode");
         assert_eq!(config.write_mode, WriteModeHint::UploadPqOnly);
     }
-
+    #[test]
+    fn gateway_policy_options_accept_exact_v1_labels() {
+        let mut config = OrchestratorConfig::default();
+        let mut opts = empty_gateway_options();
+        opts.rollout_phase = Some("default".to_string());
+        opts.transport_policy = Some("direct-only".to_string());
+        opts.anonymity_policy = Some("anon-strict-pq".to_string());
+        opts.write_mode = Some("read-only".to_string());
+        apply_gateway_options(&mut config, &opts).expect("apply exact V1 policy labels");
+        assert_eq!(config.rollout_phase, RolloutPhase::Default);
+        assert_eq!(config.transport_policy, TransportPolicy::DirectOnly);
+        assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq);
+        assert_eq!(
+            config.anonymity_policy_override,
+            Some(AnonymityPolicy::StrictPq)
+        );
+        assert_eq!(config.write_mode, WriteModeHint::ReadOnly);
+    }
+    #[test]
+    fn gateway_policy_options_reject_all_noncanonical_labels() {
+        for alias in [
+            "stage_a", "stage-a", "stagea", "stage_b", "stage-b", "stageb", "stage_c", "stage-c",
+            "stagec", "ga", "CANARY", "Ramp", "DEFAULT", " canary", "canary ", "", "unknown",
+        ] {
+            let mut config = OrchestratorConfig::default();
+            let mut opts = empty_gateway_options();
+            opts.rollout_phase = Some(alias.to_string());
+            let error = apply_gateway_options(&mut config, &opts)
+                .expect_err("rollout aliases must fail closed");
+            assert!(
+                error.to_string().contains("rolloutPhase must be one of"),
+                "unexpected rejection for {alias:?}: {error}"
+            );
+        }
+        for alias in [
+            "soranet_first",
+            "soranet_strict",
+            "soranet_only",
+            "soranet-only",
+            "direct_only",
+            "SORANET-FIRST",
+            "Soranet-Strict",
+            "DIRECT-ONLY",
+            " soranet-first",
+            "soranet-first ",
+            "",
+            "unknown",
+        ] {
+            let mut config = OrchestratorConfig::default();
+            let mut opts = empty_gateway_options();
+            opts.transport_policy = Some(alias.to_string());
+            let error = apply_gateway_options(&mut config, &opts)
+                .expect_err("transport aliases must fail closed");
+            assert!(
+                error.to_string().contains("transportPolicy must be one of"),
+                "unexpected rejection for {alias:?}: {error}"
+            );
+        }
+        for alias in [
+            "anon_guard_pq",
+            "anon_majority_pq",
+            "anon_strict_pq",
+            "stage_a",
+            "stage-a",
+            "stagea",
+            "stage_b",
+            "stage-b",
+            "stageb",
+            "stage_c",
+            "stage-c",
+            "stagec",
+            "ANON-GUARD-PQ",
+            "Anon-Majority-Pq",
+            "ANON-STRICT-PQ",
+            " anon-guard-pq",
+            "anon-guard-pq ",
+            "",
+            "unknown",
+        ] {
+            let mut config = OrchestratorConfig::default();
+            let mut opts = empty_gateway_options();
+            opts.anonymity_policy = Some(alias.to_string());
+            let error = apply_gateway_options(&mut config, &opts)
+                .expect_err("anonymity aliases must fail closed");
+            assert!(
+                error.to_string().contains("anonymityPolicy must be one of"),
+                "unexpected rejection for {alias:?}: {error}"
+            );
+        }
+        for alias in [
+            "read_only",
+            "upload_pq_only",
+            "READ-ONLY",
+            "Upload-Pq-Only",
+            " read-only",
+            "read-only ",
+            "",
+            "unknown",
+        ] {
+            let mut config = OrchestratorConfig::default();
+            let mut opts = empty_gateway_options();
+            opts.write_mode = Some(alias.to_string());
+            let error = apply_gateway_options(&mut config, &opts)
+                .expect_err("write-mode aliases must fail closed");
+            assert!(
+                error.to_string().contains("writeMode must be one of"),
+                "unexpected rejection for {alias:?}: {error}"
+            );
+        }
+    }
     #[test]
     fn scoreboard_metadata_records_effective_policy_labels() {
         let config = OrchestratorConfig {
@@ -10293,7 +10282,6 @@ mod tests {
             Some("iad-prod")
         );
     }
-
     #[test]
     fn scoreboard_metadata_records_policy_overrides() {
         let config = OrchestratorConfig {
@@ -10361,74 +10349,359 @@ mod tests {
         assert!(map.get("gateway_manifest_cid").is_some_and(Value::is_null));
         assert!(map.get("telemetry_region").is_some_and(Value::is_null));
     }
-
     #[test]
     fn mint_asset_instruction_json_roundtrip() {
         let account_id = sample_account("wonderland");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::new(
+        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "rose".parse().unwrap(),
         );
         let asset_id = AssetId::new(asset_definition, account_id.clone());
-
         let mint_box: MintBox =
-            Mint::asset_numeric(Numeric::from_str("10").expect("valid numeric"), asset_id).into();
+            Mint::asset_quantity("10".parse::<Quantity>().expect("valid quantity"), asset_id)
+                .into();
         let instruction = InstructionBox::from(mint_box);
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize instruction to json");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Mint"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
         assert_eq!(reconstructed, instruction);
     }
-
+    #[test]
+    fn asset_transfer_blacklist_instruction_json_roundtrip() {
+        let account_id = sample_account("wonderland");
+        let asset_definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("valid domain"),
+            "rose".parse().expect("valid asset name"),
+        );
+        let instruction: InstructionBox =
+            SetAssetTransferBlacklist::new(account_id.clone(), asset_definition.clone(), true)
+                .into();
+        let json_value = instruction_to_json_value(&instruction)
+            .expect("serialize SetAssetTransferBlacklist instruction");
+        assert_eq!(
+            json_value,
+            norito_json!({
+                "SetAssetTransferBlacklist": norito_json!({
+                    "account_id": json::to_value(&account_id).expect("serialize account"),
+                    "asset_definition_id": json::to_value(&asset_definition)
+                        .expect("serialize asset definition"),
+                    "blacklisted": true,
+                }),
+            })
+        );
+        let reconstructed = value_to_instruction(json_value)
+            .expect("deserialize SetAssetTransferBlacklist instruction");
+        assert_eq!(reconstructed, instruction);
+    }
+    #[test]
+    fn asset_transfer_control_instruction_json_roundtrip() {
+        let account_id = sample_account("wonderland");
+        let asset_definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("valid domain"),
+            "rose".parse().expect("valid asset name"),
+        );
+        let instruction: InstructionBox = SetAssetTransferControl::new(
+            account_id.clone(),
+            asset_definition.clone(),
+            vec![
+                AssetTransferLimit {
+                    window: AssetTransferControlWindow::Day,
+                    cap_amount: Some(Quantity::from_str("10.5").expect("valid quantity")),
+                },
+                AssetTransferLimit {
+                    window: AssetTransferControlWindow::Month,
+                    cap_amount: None,
+                },
+            ],
+        )
+        .into();
+        let json_value = instruction_to_json_value(&instruction)
+            .expect("serialize SetAssetTransferControl instruction");
+        assert_eq!(
+            json_value,
+            norito_json!({
+                "SetAssetTransferControl": norito_json!({
+                    "account_id": json::to_value(&account_id).expect("serialize account"),
+                    "asset_definition_id": json::to_value(&asset_definition)
+                        .expect("serialize asset definition"),
+                    "limits": vec![
+                        norito_json!({"window": "Day", "cap_amount": "10.5"}),
+                        norito_json!({"window": "Month", "cap_amount": json::Value::Null}),
+                    ],
+                }),
+            })
+        );
+        let reconstructed = value_to_instruction(json_value)
+            .expect("deserialize SetAssetTransferControl instruction");
+        assert_eq!(reconstructed, instruction);
+    }
+    #[test]
+    fn asset_transfer_control_instruction_json_rejects_noncanonical_payloads() {
+        let account_id = sample_account("wonderland");
+        let asset_definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("valid domain"),
+            "rose".parse().expect("valid asset name"),
+        );
+        let account_value = json::to_value(&account_id).expect("serialize account");
+        let asset_definition_value = json::Value::String(asset_definition.to_string());
+        let invalid = [
+            (
+                "blacklist type",
+                norito_json!({
+                    "SetAssetTransferBlacklist": norito_json!({
+                        "account_id": account_value.clone(),
+                        "asset_definition_id": asset_definition_value.clone(),
+                        "blacklisted": "true",
+                    }),
+                }),
+                "blacklisted must be a boolean",
+            ),
+            (
+                "blacklist extra field",
+                norito_json!({
+                    "SetAssetTransferBlacklist": norito_json!({
+                        "account_id": account_value.clone(),
+                        "asset_definition_id": asset_definition_value.clone(),
+                        "blacklisted": true,
+                        "reason": "not on the wire",
+                    }),
+                }),
+                "must contain exactly",
+            ),
+            (
+                "window spelling",
+                norito_json!({
+                    "SetAssetTransferControl": norito_json!({
+                        "account_id": account_value.clone(),
+                        "asset_definition_id": asset_definition_value.clone(),
+                        "limits": vec![norito_json!({
+                            "window": "DAY",
+                            "cap_amount": "1",
+                        })],
+                    }),
+                }),
+                "must be exactly",
+            ),
+            (
+                "duplicate window",
+                norito_json!({
+                    "SetAssetTransferControl": norito_json!({
+                        "account_id": account_value.clone(),
+                        "asset_definition_id": asset_definition_value.clone(),
+                        "limits": vec![
+                            norito_json!({"window": "Day", "cap_amount": "1"}),
+                            norito_json!({"window": "Day", "cap_amount": json::Value::Null}),
+                        ],
+                    }),
+                }),
+                "duplicates DAY",
+            ),
+            (
+                "quantity spelling",
+                norito_json!({
+                    "SetAssetTransferControl": norito_json!({
+                        "account_id": account_value.clone(),
+                        "asset_definition_id": asset_definition_value.clone(),
+                        "limits": vec![norito_json!({
+                            "window": "Week",
+                            "cap_amount": "01",
+                        })],
+                    }),
+                }),
+                "canonical Quantity text",
+            ),
+            (
+                "limit extra field",
+                norito_json!({
+                    "SetAssetTransferControl": norito_json!({
+                        "account_id": account_value,
+                        "asset_definition_id": asset_definition_value,
+                        "limits": vec![norito_json!({
+                            "window": "Month",
+                            "cap_amount": json::Value::Null,
+                            "reset": true,
+                        })],
+                    }),
+                }),
+                "must contain exactly",
+            ),
+        ];
+        for (label, value, expected) in invalid {
+            let error = value_to_instruction(value)
+                .expect_err("noncanonical asset-transfer control JSON must fail closed");
+            assert!(
+                error.reason.contains(expected),
+                "{label} produced unexpected error: {}",
+                error.reason
+            );
+        }
+    }
+    #[test]
+    fn transfer_asset_batch_instruction_json_roundtrip() {
+        let source = sample_account("wonderland");
+        let destination = sample_account("looking_glass");
+        let asset_definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("valid domain"),
+            "rose".parse().expect("valid asset name"),
+        );
+        let batch =
+            TransferAssetBatch::new(vec![iroha_data_model::isi::TransferAssetBatchEntry::new(
+                source,
+                destination,
+                asset_definition,
+                "1.25".parse::<Quantity>().expect("valid quantity"),
+            )]);
+        let instruction = InstructionBox::from(batch);
+        let mut json_value =
+            instruction_to_json_value(&instruction).expect("serialize batch instruction to json");
+        assert!(
+            json_value.get("TransferAssetBatch").is_some(),
+            "batch instruction JSON must retain its native variant"
+        );
+        let reconstructed = value_to_instruction(json_value.clone())
+            .expect("deserialize batch instruction from native JSON");
+        assert_eq!(reconstructed, instruction);
+        let malformed = json_value
+            .get_mut("TransferAssetBatch")
+            .and_then(json::Value::as_object_mut)
+            .expect("batch payload object");
+        malformed.insert("redirect".to_owned(), json::Value::Bool(true));
+        assert!(
+            value_to_instruction(json_value).is_err(),
+            "batch decoder must reject fields outside the native batch schema"
+        );
+    }
+    #[test]
+    fn kaigi_final_scalar_wire_matches_javascript_fixture() {
+        let fixtures: json::Value = json::from_str(include_str!(
+            "../../../javascript/iroha_js/test/fixtures/kaigi_authorization_scalar_wire_v1.json"
+        ))
+        .unwrap();
+        let rows = fixtures.as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let value = row.get("instruction").unwrap().clone();
+            let encoded = STANDARD
+                .decode(row.get("wire_base64").unwrap().as_str().unwrap())
+                .unwrap();
+            let instruction = value_to_instruction(value.clone()).unwrap();
+            let native = norito_encode_instruction(
+                json::to_json(&value).unwrap(),
+                f64::from(iroha_data_model::account::address::chain_discriminant()),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                native.as_ref(),
+                encoded.as_slice(),
+                "exact JS/native Kaigi instruction wire"
+            );
+            let decoded: InstructionBox = decode_from_bytes(&encoded).unwrap();
+            assert_eq!(decoded, instruction);
+            assert_eq!(instruction_to_json_value(&decoded).unwrap(), value);
+        }
+    }
+    #[test]
+    fn kaigi_scalar_json_rejects_retired_fields_and_noncanonical_bytes() {
+        let scalar = KaigiAuthorizationScalarV1::from_le_bytes([0x12; 32]).unwrap();
+        let commitment = KaigiParticipantCommitment { commitment: scalar };
+        let nullifier = KaigiParticipantNullifier { digest: scalar };
+        let c = optional_commitment_to_json(Some(&commitment));
+        let n = optional_nullifier_to_json(Some(&nullifier));
+        assert_eq!(
+            parse_optional_commitment(Some(c.clone()), "test").unwrap(),
+            Some(commitment)
+        );
+        assert_eq!(
+            parse_optional_nullifier(Some(n.clone()), "test").unwrap(),
+            Some(nullifier)
+        );
+        assert_eq!(
+            parse_optional_kaigi_scalar(Some(optional_kaigi_scalar_to_json(Some(&scalar))), "test")
+                .unwrap(),
+            Some(scalar)
+        );
+        assert_eq!(parse_optional_commitment(None, "test").unwrap(), None);
+        assert_eq!(
+            parse_optional_nullifier(Some(json::Value::Null), "test").unwrap(),
+            None
+        );
+        assert_eq!(parse_optional_kaigi_scalar(None, "test").unwrap(), None);
+        for field in ["alias_tag", "aliasTag", "unknown"] {
+            let mut value = c.clone();
+            value
+                .as_object_mut()
+                .unwrap()
+                .insert(field.into(), json::Value::Null);
+            assert!(parse_optional_commitment(Some(value), "test").is_err());
+        }
+        for field in ["issued_at_ms", "issuedAtMs", "issuedAt", "hash"] {
+            let mut value = n.clone();
+            value
+                .as_object_mut()
+                .unwrap()
+                .insert(field.into(), json::to_value(&0_u64).unwrap());
+            assert!(parse_optional_nullifier(Some(value), "test").is_err());
+        }
+        for value in [
+            json::Value::Array(vec![json::Value::Number(json::Number::U64(255)); 32]),
+            json::Value::Array(vec![json::Value::Number(json::Number::U64(0)); 31]),
+            json::Value::String(hash_literal(0x12)),
+        ] {
+            assert!(parse_optional_kaigi_scalar(Some(value.clone()), "test").is_err());
+            let mut changed_c = c.clone();
+            changed_c
+                .as_object_mut()
+                .unwrap()
+                .insert("commitment".into(), value.clone());
+            assert!(parse_optional_commitment(Some(changed_c), "test").is_err());
+            let mut changed_n = n.clone();
+            changed_n
+                .as_object_mut()
+                .unwrap()
+                .insert("digest".into(), value);
+            assert!(parse_optional_nullifier(Some(changed_n), "test").is_err());
+        }
+    }
     #[test]
     fn kaigi_commitment_option_roundtrip() {
-        disable_packed_struct_once();
-        let mut buf = [0x11u8; Hash::LENGTH];
-        buf[buf.len() - 1] |= 1;
+        let buf = [0x11u8; 32];
         let commitment = KaigiParticipantCommitment {
-            commitment: Hash::prehashed(buf),
-            alias_tag: Some("alice".to_owned()),
+            commitment: KaigiAuthorizationScalarV1::from_le_bytes(buf).unwrap(),
         };
-        let option = Some(commitment.clone());
+        let option = Some(commitment);
         let bytes = option.encode();
         let mut cursor = Cursor::new(bytes.as_slice());
         let decoded: Option<KaigiParticipantCommitment> =
             NoritoDecode::decode(&mut cursor).expect("decode option bytes");
         assert_eq!(decoded, Some(commitment));
     }
-
     #[test]
     fn burn_asset_instruction_json_roundtrip() {
         let account_id = sample_account("wonderland");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::new(
+        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "rose".parse().unwrap(),
         );
         let asset_id = AssetId::new(asset_definition, account_id.clone());
-
         let burn_box: BurnBox =
-            Burn::asset_numeric(Numeric::from_str("5").expect("valid numeric"), asset_id).into();
+            Burn::asset_quantity("5".parse::<Quantity>().expect("valid quantity"), asset_id).into();
         let instruction = InstructionBox::from(burn_box);
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize instruction to json");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Burn"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn custom_instruction_json_roundtrip() {
         let account = sample_account("wonderland");
@@ -10450,7 +10723,6 @@ mod tests {
         let mut payload = json::Map::new();
         payload.insert("Propose".to_owned(), json::Value::Object(propose));
         let instruction_json = custom_json_value(json::Value::Object(payload));
-
         let instruction =
             value_to_instruction(instruction_json.clone()).expect("parse Custom instruction");
         assert!(
@@ -10460,17 +10732,14 @@ mod tests {
                 .is_some(),
             "instruction must decode as CustomInstruction"
         );
-
         let rendered =
             instruction_to_json_value(&instruction).expect("render custom instruction to JSON");
         assert_eq!(rendered, instruction_json);
     }
-
     #[test]
     fn multisig_alias_payloads_decode_as_custom_instruction() {
         let account = sample_account("wonderland");
         let account_literal = account_json_literal(&account);
-
         let mut propose_fields = json::Map::new();
         propose_fields.insert(
             "account".to_owned(),
@@ -10499,7 +10768,6 @@ mod tests {
                 .is_some(),
             "MultisigPropose alias must map to Custom.payload.Propose"
         );
-
         let mut cancel_fields = json::Map::new();
         cancel_fields.insert(
             "account".to_owned(),
@@ -10527,7 +10795,6 @@ mod tests {
                 .is_some(),
             "MultisigCancel alias must map to Custom.payload.Cancel"
         );
-
         let mut approve_fields = json::Map::new();
         approve_fields.insert("account".to_owned(), json::Value::String(account_literal));
         approve_fields.insert(
@@ -10551,7 +10818,6 @@ mod tests {
             "Multisig alias must map to Custom.payload.Approve"
         );
     }
-
     #[test]
     fn sorafs_multi_fetch_local_executes_plan() {
         let tempdir = tempdir().expect("tempdir");
@@ -10562,13 +10828,9 @@ mod tests {
         let beta_path = tempdir.path().join("beta.bin");
         fs::write(&alpha_path, &payload).expect("write alpha payload");
         fs::write(&beta_path, &payload).expect("write beta payload");
-
         let plan =
             CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json =
-            sorafs_car::fetch_plan::chunk_fetch_specs_to_string(&plan.chunk_fetch_specs())
-                .expect("serialize plan");
-
+        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
         let providers = vec![
             JsLocalProviderSpec {
                 name: "alpha".to_owned(),
@@ -10585,7 +10847,6 @@ mod tests {
                 metadata: None,
             },
         ];
-
         let result = sorafs_multi_fetch_local(
             plan_json,
             providers,
@@ -10595,37 +10856,35 @@ mod tests {
             }),
         )
         .expect("multi-fetch succeeds");
-
-        assert_eq!(result.chunk_count as usize, plan.chunk_fetch_specs().len());
+        assert_eq!(
+            result.chunk_count as usize,
+            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
+        );
         assert_eq!(result.provider_reports.len(), 1);
         assert_eq!(result.provider_reports[0].provider, "alpha");
         assert_eq!(result.provider_reports[0].failures, 0);
         assert!(!result.provider_reports[0].disabled);
-
-        assert_eq!(result.chunk_receipts.len(), plan.chunk_fetch_specs().len());
+        assert_eq!(
+            result.chunk_receipts.len(),
+            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
+        );
         assert!(
             result
                 .chunk_receipts
                 .iter()
                 .all(|receipt| receipt.provider == "alpha")
         );
-
         let payload_bytes = result.payload.to_vec();
         assert_eq!(payload_bytes, payload);
     }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn sorafs_gateway_fetch_returns_manifest_and_car_verification() {
         use sorafs_car::multi_fetch::{ChunkReceipt, FetchOutcome, FetchProvider, ProviderReport};
-
-        ensure_packed_struct_disabled();
-
         let payload_len = 32 * 1024;
         let payload: Vec<u8> = (0..payload_len)
             .map(|idx| u8::try_from(idx % 251).expect("payload byte fits in u8"))
             .collect();
-
         let plan =
             CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
         let descriptor = chunker_registry::lookup_by_profile(
@@ -10637,10 +10896,8 @@ mod tests {
             "{}.{}@{}",
             descriptor.namespace, descriptor.name, descriptor.semver
         );
-
         let writer = CarWriter::new(&plan, &payload).expect("car writer");
         let car_stats = writer.write_to(std::io::sink()).expect("write car bytes");
-
         let manifest = ManifestBuilder::new()
             .root_cid(car_stats.root_cids[0].clone())
             .dag_codec(sorafs_manifest::DagCodecId(car_stats.dag_codec))
@@ -10648,6 +10905,11 @@ mod tests {
                 plan.chunk_profile,
                 chunker_registry::DEFAULT_MULTIHASH_CODE,
             ))
+            .chunk_digest_sha3_256(sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks))
+            .por_root(
+                sorafs_car::compute_por_root(&payload, &plan)
+                    .expect("derive canonical fixture PoR root"),
+            )
             .content_length(plan.content_length)
             .car_digest(car_stats.car_archive_digest.into())
             .car_size(car_stats.car_size)
@@ -10669,7 +10931,6 @@ mod tests {
         let manifest_id_hex = hex::encode(manifest_digest.as_bytes());
         let manifest_governance = manifest.governance.clone();
         let manifest_digest_copy = manifest_digest;
-
         let provider_id_hex = "aa".repeat(32);
         let stream_token_b64 = make_stream_token_b64(
             &manifest_id_hex,
@@ -10677,21 +10938,17 @@ mod tests {
             &chunker_handle,
             u16::try_from(plan.chunks.len()).expect("chunk count fits in u16"),
         );
-
-        let plan_json =
-            chunk_fetch_specs_to_string(&plan.chunk_fetch_specs()).expect("serialize plan");
+        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
         let tempdir = tempdir().expect("tempdir");
         let norito_dir = tempdir.path().join("norito");
         let car_dir = tempdir.path().join("car");
         let scoreboard_path = tempdir.path().join("scoreboard").join("scoreboard.json");
         fs::create_dir_all(&norito_dir).expect("create norito directory");
         fs::create_dir_all(&car_dir).expect("create car directory");
-
         let options = JsGatewayFetchOptions {
             manifest_envelope_b64: None,
             manifest_cid_hex: None,
             cache_version: None,
-            moderation_token_key: None,
             client_id: Some("ci-test".into()),
             telemetry_region: Some("ci-region".into()),
             rollout_phase: Some("canary".into()),
@@ -10720,22 +10977,21 @@ mod tests {
                 }),
                 kaigi_bridge: None,
             }),
-            taikai_cache: None,
             scoreboard_out_path: Some(scoreboard_path.to_string_lossy().into_owned()),
             scoreboard_now_unix_secs: Some(JsU64(1_700_000_000)),
             scoreboard_telemetry_label: Some("ci-gateway".into()),
             scoreboard_allow_implicit_metadata: Some(true),
             allow_single_source_fallback: Some(false),
         };
-
         let manifest_bytes_clone = manifest_bytes.clone();
         let car_stats_clone = car_stats.clone();
         let payload_clone = payload.clone();
         let chunker_handle_clone = chunker_handle.clone();
         let override_guard = set_fetch_via_gateway_override(move |_, plan_override, _, _, _, _| {
             let provider = Arc::new(FetchProvider::new("alpha"));
-
-            let chunk_specs = plan_override.chunk_fetch_specs();
+            let chunk_specs = plan_override
+                .try_chunk_fetch_specs()
+                .expect("valid CAR plan");
             let mut chunks = Vec::with_capacity(chunk_specs.len());
             let mut receipts = Vec::with_capacity(chunk_specs.len());
             for spec in &chunk_specs {
@@ -10758,7 +11014,6 @@ mod tests {
                     bytes: spec.length,
                 });
             }
-
             let outcome = FetchOutcome {
                 chunks,
                 chunk_receipts: receipts,
@@ -10769,7 +11024,6 @@ mod tests {
                     disabled: false,
                 }],
             };
-
             let policy_report = PolicyReport {
                 policy: AnonymityPolicy::GuardPq,
                 effective_policy: AnonymityPolicy::GuardPq,
@@ -10780,13 +11034,11 @@ mod tests {
                 status: PolicyStatus::Met,
                 fallback_reason: None,
             };
-
             let mut manifest_car_digest = [0u8; 32];
             manifest_car_digest.copy_from_slice(car_stats_clone.car_archive_digest.as_bytes());
-
             let car_verification = GatewayCarVerification {
                 manifest_digest: manifest_digest_copy,
-                manifest_payload_digest: car_stats_clone.car_payload_digest,
+                manifest_payload_digest: plan_override.payload_digest,
                 manifest_content_length: plan_override.content_length,
                 manifest_chunk_count: u64::try_from(chunk_specs.len())
                     .expect("chunk count fits in u64"),
@@ -10796,7 +11048,6 @@ mod tests {
                 car_stats: car_stats_clone.clone(),
                 por_leaf_count: 0,
             };
-
             let manifest_stub = BrowserExtensionManifest {
                 version: 1,
                 authority: "127.0.0.1:9000".into(),
@@ -10807,24 +11058,20 @@ mod tests {
                 proxy_mode: ProxyMode::Bridge,
                 session_id: Some("session".into()),
                 telemetry_label: Some("test-proxy".into()),
-                guard_cache_key_hex: None,
+                client_capability_hex: None,
                 circuit: None,
                 guard_selection: None,
                 route_hints: Vec::new(),
                 cache_tagging: None,
                 telemetry_v2: None,
             };
-
             Ok(FetchSession {
                 outcome,
                 policy_report,
                 local_proxy_manifest: Some(manifest_stub),
                 car_verification: Some(car_verification),
-                taikai_cache_stats: None,
-                taikai_cache_queue: None,
             })
         });
-
         let result = sorafs_gateway_fetch(
             manifest_id_hex.clone(),
             chunker_handle.clone(),
@@ -10832,6 +11079,8 @@ mod tests {
             vec![JsGatewayProviderSpec {
                 name: "alpha".to_string(),
                 provider_id_hex: provider_id_hex.clone(),
+                gateway_public_key_hex:
+                    "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12".to_owned(),
                 base_url: "https://stub".into(),
                 stream_token_b64,
                 privacy_events_url: None,
@@ -10840,7 +11089,6 @@ mod tests {
         )
         .expect("gateway fetch result");
         drop(override_guard);
-
         assert_eq!(result.manifest_id_hex, manifest_id_hex);
         assert_eq!(result.chunker_handle, chunker_handle);
         assert_eq!(
@@ -10850,7 +11098,6 @@ mod tests {
         assert_eq!(result.payload.len(), payload.len());
         assert_eq!(result.payload.as_ref(), payload.as_slice());
         assert_eq!(result.telemetry_region.as_deref(), Some("ci-region"));
-
         let manifest_json = result
             .local_proxy_manifest_json
             .as_ref()
@@ -10864,13 +11111,16 @@ mod tests {
             authority.starts_with("127.0.0.1:"),
             "expected loopback authority, got {authority}"
         );
-
         let verification = result
             .car_verification
             .expect("car verification should be present");
         assert_eq!(
             verification.manifest_digest_hex,
             hex::encode_upper(manifest_digest.as_bytes())
+        );
+        assert_eq!(
+            verification.manifest_payload_digest_hex,
+            hex::encode_upper(plan.payload_digest.as_bytes())
         );
         assert_eq!(verification.manifest_content_length.0, plan.content_length);
         assert_eq!(
@@ -10884,7 +11134,6 @@ mod tests {
         );
         assert_eq!(verification.car_archive.size.0, car_stats.car_size);
     }
-
     fn sample_js_range_capability() -> JsRangeCapability {
         let profile = ChunkProfile::DEFAULT;
         JsRangeCapability {
@@ -10895,7 +11144,6 @@ mod tests {
             supports_merkle_proof: Some(true),
         }
     }
-
     fn sample_js_stream_budget() -> JsStreamBudget {
         JsStreamBudget {
             max_in_flight: 4,
@@ -10903,7 +11151,6 @@ mod tests {
             burst_bytes: Some(JsU64(5_000_000)),
         }
     }
-
     fn sample_provider_metadata(name: &str, issued_at: u64) -> JsProviderMetadata {
         JsProviderMetadata {
             provider_id: Some(name.to_string()),
@@ -10924,7 +11171,6 @@ mod tests {
             transport_hints: None,
         }
     }
-
     struct DaManifestFixture {
         manifest_bytes: Vec<u8>,
         payload: Vec<u8>,
@@ -10932,120 +11178,41 @@ mod tests {
         chunk_root: [u8; 32],
         leaf_count: usize,
     }
-
-    #[allow(clippy::too_many_lines)]
     fn build_da_manifest_fixture() -> DaManifestFixture {
-        let payload: Vec<u8> = (0..16 * 1024)
-            .map(|idx| u8::try_from(idx % 197).expect("payload byte fits in u8"))
-            .collect();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
+        let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixture_root = crate_root
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("fixtures/da/reconstruct/rs_parity_v1");
+        let manifest_hex = fs::read_to_string(fixture_root.join("manifest.norito.hex"))
+            .expect("read shared DA manifest fixture");
+        let manifest_bytes = hex::decode(manifest_hex).expect("decode shared DA manifest fixture");
+        let manifest: DaManifestV1 =
+            decode_from_bytes(&manifest_bytes).expect("decode shared DA manifest");
+        let payload =
+            fs::read(fixture_root.join("payload.bin")).expect("read shared DA payload fixture");
+        let plan = sorafs_car::build_plan_from_da_manifest(&manifest)
+            .expect("build shared DA manifest plan");
         let mut store = ChunkStore::with_profile(plan.chunk_profile);
         let mut source = InMemoryPayload::new(&payload);
         store
             .ingest_plan_source(&plan, &mut source)
             .expect("ingest payload");
-        let chunk_root = *store.por_tree().root();
-        let blob_hash = *store.payload_digest().as_bytes();
-        let shard_span = usize::from(
-            ErasureProfile::default()
-                .data_shards
-                .saturating_add(ErasureProfile::default().parity_shards),
-        );
-        let chunk_commitments = plan
-            .chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let chunk_index =
-                    u32::try_from(index).expect("chunk index must fit within u32 range");
-                let stripe_id =
-                    u32::try_from(index / shard_span).expect("stripe index fits in u32");
-                ChunkCommitment::new_with_role(
-                    chunk_index,
-                    chunk.offset,
-                    chunk.length,
-                    BlobDigest::new(chunk.digest),
-                    ChunkRole::Data,
-                    stripe_id,
-                )
-            })
-            .collect();
-        let manifest = DaManifestV1 {
-            version: DaManifestV1::VERSION,
-            client_blob_id: BlobDigest::from_hash(blake3::hash(b"client")),
-            lane_id: LaneId::new(0),
-            epoch: 0,
-            blob_class: BlobClass::TaikaiSegment,
-            codec: BlobCodec("application/octet-stream".into()),
-            blob_hash: BlobDigest::new(blob_hash),
-            chunk_root: BlobDigest::new(chunk_root),
-            storage_ticket: StorageTicketId::from_hash(blake3::hash(b"ticket")),
-            total_size: payload.len() as u64,
-            chunk_size: plan
-                .chunks
-                .first()
-                .map(|chunk| chunk.length)
-                .expect("chunks present"),
-            total_stripes: u32::try_from(
-                plan.chunks
-                    .len()
-                    .div_ceil(usize::from(ErasureProfile::default().data_shards)),
-            )
-            .expect("stripe count fits in u32"),
-            shards_per_stripe: u32::from(
-                ErasureProfile::default()
-                    .data_shards
-                    .saturating_add(ErasureProfile::default().parity_shards),
-            ),
-            erasure_profile: ErasureProfile::default(),
-            retention_policy: RetentionPolicy::default(),
-            rent_quote: DaRentQuote::default(),
-            chunks: chunk_commitments,
-            ipa_commitment: BlobDigest::new(chunk_root),
-            metadata: ExtraMetadata {
-                items: vec![
-                    MetadataEntry::new(
-                        "taikai.event_id",
-                        b"demo-event".to_vec(),
-                        MetadataVisibility::Public,
-                    ),
-                    MetadataEntry::new(
-                        "taikai.stream_id",
-                        b"demo-stream".to_vec(),
-                        MetadataVisibility::Public,
-                    ),
-                    MetadataEntry::new(
-                        "taikai.rendition_id",
-                        b"demo-rendition".to_vec(),
-                        MetadataVisibility::Public,
-                    ),
-                    MetadataEntry::new(
-                        "taikai.segment.sequence",
-                        b"1".to_vec(),
-                        MetadataVisibility::Public,
-                    ),
-                ],
-            },
-            issued_at_unix: 0,
-        };
-        let manifest_bytes = norito::to_bytes(&manifest).expect("encode manifest");
         DaManifestFixture {
             manifest_bytes,
             payload,
-            blob_hash,
-            chunk_root,
+            blob_hash: *manifest.blob_hash.as_ref(),
+            chunk_root: *manifest.chunk_root.as_ref(),
             leaf_count: store.por_tree().leaf_count(),
         }
     }
-
     fn unix_time_now() -> Option<u64> {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(|duration| duration.as_secs())
     }
-
     #[test]
     fn sorafs_multi_fetch_local_scoreboard_prefers_eligible_provider() {
         let tempdir = tempdir().expect("tempdir");
@@ -11056,13 +11223,9 @@ mod tests {
         let beta_path = tempdir.path().join("beta.bin");
         fs::write(&alpha_path, &payload).expect("write alpha payload");
         fs::write(&beta_path, &payload).expect("write beta payload");
-
         let plan =
             CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json =
-            sorafs_car::fetch_plan::chunk_fetch_specs_to_string(&plan.chunk_fetch_specs())
-                .expect("serialize plan");
-
+        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
         let issued_at = unix_time_now().unwrap_or(1_700_000_000);
         let providers = vec![
             JsLocalProviderSpec {
@@ -11080,7 +11243,6 @@ mod tests {
                 metadata: Some(sample_provider_metadata("beta", issued_at)),
             },
         ];
-
         let telemetry = vec![
             JsTelemetryEntry {
                 provider_id: "alpha".into(),
@@ -11089,6 +11251,7 @@ mod tests {
                 failure_rate_ewma: Some(0.3),
                 token_health: Some(0.6),
                 staking_weight: Some(0.8),
+                reputation_score_bps: Some(3_500),
                 penalty: Some(true),
                 last_updated_unix: Some(JsU64(issued_at)),
             },
@@ -11099,11 +11262,11 @@ mod tests {
                 failure_rate_ewma: Some(0.05),
                 token_health: Some(0.98),
                 staking_weight: Some(1.2),
+                reputation_score_bps: Some(9_200),
                 penalty: Some(false),
                 last_updated_unix: Some(JsU64(issued_at)),
             },
         ];
-
         let result = sorafs_multi_fetch_local(
             plan_json,
             providers,
@@ -11115,8 +11278,10 @@ mod tests {
             }),
         )
         .expect("multi-fetch succeeds with scoreboard");
-
-        assert_eq!(result.chunk_count as usize, plan.chunk_fetch_specs().len());
+        assert_eq!(
+            result.chunk_count as usize,
+            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
+        );
         assert_eq!(result.provider_reports.len(), 1);
         let beta_report = &result.provider_reports[0];
         assert_eq!(beta_report.provider, "beta");
@@ -11127,7 +11292,6 @@ mod tests {
                 .iter()
                 .all(|receipt| receipt.provider == "beta")
         );
-
         let scoreboard = result
             .scoreboard
             .expect("scoreboard entries should be returned");
@@ -11139,7 +11303,6 @@ mod tests {
         assert!(scoreboard.iter().any(|entry| entry.alias == "alpha"
             && entry.eligibility.to_ascii_lowercase().contains("penalty")));
     }
-
     #[test]
     fn sorafs_multi_fetch_local_policy_denies_provider() {
         let tempdir = tempdir().expect("tempdir");
@@ -11150,13 +11313,9 @@ mod tests {
         let beta_path = tempdir.path().join("beta.bin");
         fs::write(&alpha_path, &payload).expect("write alpha payload");
         fs::write(&beta_path, &payload).expect("write beta payload");
-
         let plan =
             CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json =
-            sorafs_car::fetch_plan::chunk_fetch_specs_to_string(&plan.chunk_fetch_specs())
-                .expect("serialize plan");
-
+        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
         let providers = vec![
             JsLocalProviderSpec {
                 name: "alpha".to_owned(),
@@ -11173,7 +11332,6 @@ mod tests {
                 metadata: None,
             },
         ];
-
         let result = sorafs_multi_fetch_local(
             plan_json,
             providers,
@@ -11183,7 +11341,6 @@ mod tests {
             }),
         )
         .expect("multi-fetch succeeds with deny policy");
-
         assert_eq!(result.provider_reports.len(), 2);
         let alpha_report = result
             .provider_reports
@@ -11199,7 +11356,7 @@ mod tests {
             .expect("beta report present");
         assert_eq!(
             beta_report.successes as usize,
-            plan.chunk_fetch_specs().len()
+            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
         );
         assert!(!beta_report.disabled);
         assert!(
@@ -11209,47 +11366,41 @@ mod tests {
                 .all(|receipt| receipt.provider == "beta")
         );
     }
-
     #[test]
     fn transfer_asset_instruction_json_roundtrip() {
         let source_account = sample_account("wonderland");
         let destination = sample_account("wonderland");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::new(
+        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "rose".parse().unwrap(),
         );
         let asset_id = AssetId::new(asset_definition, source_account.clone());
-
-        let transfer_box: TransferBox = Transfer::asset_numeric(
+        let transfer_box: TransferBox = Transfer::asset_quantity(
             asset_id,
-            Numeric::from_str("25").expect("valid numeric"),
+            Quantity::from_str("25").expect("valid quantity"),
             destination,
         )
         .into();
         let instruction = InstructionBox::from(transfer_box);
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize instruction to json");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Transfer"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     #[allow(clippy::too_many_lines)] // End-to-end JSON roundtrip coverage is easier to read as one consolidated case table.
     fn rwa_instruction_json_roundtrip() {
-        disable_packed_struct_once();
         let source_account = sample_account("wonderland");
         let destination = sample_account("wonderland");
         let rwa_id = sample_rwa_id("commodities", 0x31);
         let parent = RwaParentRef::new(
             sample_rwa_id("commodities", 0x32),
-            Numeric::from_str("1.25").expect("valid numeric"),
+            Quantity::from_str("1.25").expect("valid quantity"),
         );
         let controls = RwaControlPolicy {
             controller_accounts: vec![source_account.clone()],
@@ -11261,7 +11412,7 @@ mod tests {
         };
         let new_rwa = NewRwa::new(
             DomainId::try_new("commodities", "universal").expect("valid domain id"),
-            Numeric::from_str("10.5").expect("valid numeric"),
+            Quantity::from_str("10.5").expect("valid quantity"),
             iroha_primitives::numeric::NumericSpec::fractional(1),
             "vault-cert-001".to_owned(),
             Some(Name::from_str("Active").expect("valid status")),
@@ -11279,7 +11430,7 @@ mod tests {
                 "TransferRwa": norito_json!({
                     "source": source_account.canonical_i105().expect("canonical I105 source"),
                     "rwa": rwa_id.to_string(),
-                    "quantity": Numeric::from_str("2.5").expect("valid numeric"),
+                    "quantity": Quantity::from_str("2.5").expect("valid quantity"),
                     "destination": destination
                         .canonical_i105()
                         .expect("canonical I105 destination"),
@@ -11296,7 +11447,7 @@ mod tests {
             norito_json!({
                 "RedeemRwa": norito_json!({
                     "rwa": rwa_id.to_string(),
-                    "quantity": Numeric::from_str("1").expect("valid numeric"),
+                    "quantity": Quantity::from_str("1").expect("valid quantity"),
                 })
             }),
             norito_json!({ "FreezeRwa": norito_json!({ "rwa": rwa_id.to_string() }) }),
@@ -11304,19 +11455,19 @@ mod tests {
             norito_json!({
                 "HoldRwa": norito_json!({
                     "rwa": rwa_id.to_string(),
-                    "quantity": Numeric::from_str("0.5").expect("valid numeric"),
+                    "quantity": Quantity::from_str("0.5").expect("valid quantity"),
                 })
             }),
             norito_json!({
                 "ReleaseRwa": norito_json!({
                     "rwa": rwa_id.to_string(),
-                    "quantity": Numeric::from_str("0.25").expect("valid numeric"),
+                    "quantity": Quantity::from_str("0.25").expect("valid quantity"),
                 })
             }),
             norito_json!({
                 "ForceTransferRwa": norito_json!({
                     "rwa": rwa_id.to_string(),
-                    "quantity": Numeric::from_str("1.5").expect("valid numeric"),
+                    "quantity": Quantity::from_str("1.5").expect("valid quantity"),
                     "destination": destination
                         .canonical_i105()
                         .expect("canonical I105 destination"),
@@ -11345,7 +11496,6 @@ mod tests {
                 })
             }),
         ];
-
         for json_value in cases {
             let instruction =
                 value_to_instruction(json_value.clone()).expect("deserialize RWA instruction");
@@ -11353,25 +11503,75 @@ mod tests {
                 instruction_to_json_value(&instruction).expect("serialize RWA instruction");
             assert_eq!(rendered, json_value);
         }
+        let negative = norito_json!({
+            "TransferRwa": norito_json!({
+                "source": source_account.canonical_i105().expect("canonical I105 source"),
+                "rwa": rwa_id.to_string(),
+                "quantity": "-1",
+                "destination": destination
+                    .canonical_i105()
+                    .expect("canonical I105 destination"),
+            })
+        });
+        assert!(
+            value_to_instruction(negative).is_err(),
+            "RWA instructions must reject negative signed quantity payloads"
+        );
     }
-
+    #[test]
+    fn rwa_instruction_json_rejects_non_quantity_spellings() {
+        let rwa_id = sample_rwa_id("commodities", 0x41);
+        let parent_rwa_id = sample_rwa_id("commodities", 0x42);
+        let invalid_quantities = [
+            "-1".to_owned(),
+            "1.0".to_owned(),
+            "+1".to_owned(),
+            "01".to_owned(),
+            format!("0.{}1", "0".repeat(28)),
+        ];
+        for quantity in invalid_quantities {
+            let instruction = norito_json!({
+                "RedeemRwa": norito_json!({
+                    "rwa": rwa_id.to_string(),
+                    "quantity": quantity.clone(),
+                })
+            });
+            assert!(
+                value_to_instruction(instruction).is_err(),
+                "RWA instruction must reject invalid quantity spelling {quantity:?}",
+            );
+            let parent = norito_json!({
+                "rwa": parent_rwa_id.to_string(),
+                "quantity": quantity.clone(),
+            });
+            assert!(
+                parse_rwa_parent_refs_value(
+                    json::Value::Array(vec![parent]),
+                    "RegisterRwa.rwa.parents",
+                )
+                .is_err(),
+                "RWA parent must reject invalid quantity spelling {quantity:?}",
+            );
+        }
+    }
     #[test]
     fn kaigi_join_instruction_json_roundtrip() {
-        disable_packed_struct_once();
         let mut call_id = json::Map::new();
         call_id.insert("domain_id".into(), Value::String("wonderland.sora".into()));
         call_id.insert("call_name".into(), Value::String("weekly-sync".into()));
-
         let mut commitment = json::Map::new();
-        commitment.insert("commitment".into(), Value::String(hash_literal(0x11)));
-        commitment.insert("alias_tag".into(), Value::String("alice".into()));
-
+        commitment.insert(
+            "commitment".into(),
+            json::to_value(&KaigiAuthorizationScalarV1::from_le_bytes([0x11; 32]).unwrap())
+                .unwrap(),
+        );
         let mut nullifier = json::Map::new();
-        nullifier.insert("digest".into(), Value::String(hash_literal(0x22)));
-        nullifier.insert("issued_at_ms".into(), Value::Number(json::Number::U64(99)));
-
+        nullifier.insert(
+            "digest".into(),
+            json::to_value(&KaigiAuthorizationScalarV1::from_le_bytes([0x22; 32]).unwrap())
+                .unwrap(),
+        );
         let participant = sample_account("wonderland");
-
         let mut join = json::Map::new();
         join.insert("call_id".into(), Value::Object(call_id));
         join.insert(
@@ -11382,47 +11582,38 @@ mod tests {
         join.insert("nullifier".into(), Value::Object(nullifier));
         join.insert("roster_root".into(), Value::String(hash_literal(0x33)));
         join.insert("proof".into(), Value::String("qrvM".into()));
-
         let mut kaigi = json::Map::new();
         kaigi.insert("JoinKaigi".into(), Value::Object(join));
-
         let mut outer = json::Map::new();
         outer.insert("Kaigi".into(), Value::Object(kaigi));
         let json_value = Value::Object(outer);
-
         let instruction = value_to_instruction(json_value.clone()).expect("parse join json");
         let bytes = norito::to_bytes(&instruction).expect("encode join json");
         let decoded: InstructionBox = decode_from_bytes(&bytes).expect("decode join instruction");
         let rendered = instruction_to_json_value(&decoded).expect("render join json");
         assert_eq!(rendered, json_value);
     }
-
     #[test]
     fn mint_trigger_instruction_json_roundtrip() {
         let trigger_id: TriggerId = "notify-users".parse().expect("valid trigger id");
-
         let mint_box: MintBox = Mint::trigger_repetitions(3, trigger_id.clone()).into();
         let instruction = InstructionBox::from(mint_box);
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize instruction to json");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Mint"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn transfer_domain_instruction_json_roundtrip() {
         let source_account = sample_account("wonderland");
         let destination = sample_account("wonderland");
         let domain_id: DomainId =
             DomainId::try_new("wonderland", "universal").expect("valid domain id");
-
         let transfer_box: TransferBox = Transfer::domain(
             source_account.clone(),
             domain_id.clone(),
@@ -11430,41 +11621,34 @@ mod tests {
         )
         .into();
         let instruction = InstructionBox::from(transfer_box);
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize instruction to json");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Transfer"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn register_peer_instruction_json_roundtrip() {
         let keypair = KeyPair::random();
         let peer_id = PeerId::from(keypair.public_key().clone());
         let register = RegisterPeerWithPop::new(peer_id.clone(), vec![0xAA, 0xBB]);
         let instruction = InstructionBox::from(RegisterBox::Peer(register));
-
         let json_value = instruction_to_json_value(&instruction).expect("serialize register peer");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Register"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize register peer");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn register_nft_instruction_json_roundtrip() {
         let nft_id: NftId = "collectible$wonderland".parse().expect("valid nft id");
-
         let mut nft_fields = json::Map::new();
         nft_fields.insert(
             "id".to_owned(),
@@ -11476,59 +11660,49 @@ mod tests {
         );
         let mut register_map = json::Map::new();
         register_map.insert("Nft".to_owned(), json::Value::Object(nft_fields));
-
         let mut outer = json::Map::new();
         outer.insert("Register".to_owned(), json::Value::Object(register_map));
         let json_value = json::Value::Object(outer);
-
         let instruction =
             value_to_instruction(json_value.clone()).expect("parse register nft instruction");
         let rendered =
             instruction_to_json_value(&instruction).expect("render register nft instruction");
         assert_eq!(rendered, json_value);
     }
-
     #[test]
     fn unregister_peer_instruction_json_roundtrip() {
         let keypair = KeyPair::random();
         let peer_id = PeerId::from(keypair.public_key().clone());
         let unregister = Unregister::<Peer>::peer(peer_id);
         let instruction = InstructionBox::from(UnregisterBox::Peer(unregister));
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize unregister peer");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Unregister"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize unregister peer");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn transfer_nft_instruction_json_roundtrip() {
         let source_account = sample_account("wonderland");
         let destination = sample_account("wonderland");
         let nft_id: NftId = "dragon$wonderland".parse().expect("valid nft id");
-
         let transfer_box: TransferBox =
             Transfer::nft(source_account.clone(), nft_id.clone(), destination.clone()).into();
         let instruction = InstructionBox::from(transfer_box);
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize instruction to json");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Transfer"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn create_kaigi_instruction_json_roundtrip() {
         let host = sample_account("wonderland");
@@ -11557,12 +11731,10 @@ mod tests {
             relay_manifest: Some(manifest),
         };
         let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::host"),
-            alias_tag: Some("host".to_owned()),
+            commitment: KaigiAuthorizationScalarV1::from_le_bytes([0x11; 32]).unwrap(),
         };
         let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::host"),
-            issued_at_ms: 7,
+            digest: KaigiAuthorizationScalarV1::from_le_bytes([0x22; 32]).unwrap(),
         };
         let instruction: InstructionBox = Box::new(CreateKaigi {
             call,
@@ -11572,31 +11744,25 @@ mod tests {
             proof: Some(vec![0xFA, 0xCE]),
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize Kaigi instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn join_kaigi_instruction_json_roundtrip() {
-        disable_packed_struct_once();
         let call_id = sample_kaigi_id("wonderland", "weekly-sync");
         let participant = sample_account("wonderland");
         let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::alice"),
-            alias_tag: Some("alice".to_owned()),
+            commitment: KaigiAuthorizationScalarV1::from_le_bytes([0x11; 32]).unwrap(),
         };
         let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::alice"),
-            issued_at_ms: 42,
+            digest: KaigiAuthorizationScalarV1::from_le_bytes([0x22; 32]).unwrap(),
         };
         let roster_root = Hash::new(b"roster-root");
         let proof = vec![0xCA, 0xFE, 0xBA, 0xBE];
@@ -11609,22 +11775,18 @@ mod tests {
             proof: Some(proof),
         };
         let instruction: InstructionBox = Box::new(join).into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi join instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize Kaigi join instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn join_kaigi_instruction_norito_roundtrip_from_json() {
-        disable_packed_struct_once();
         let participant = account_json_literal(&sample_account("wonderland"));
         let payload = r#"{
             "Kaigi": {
@@ -11635,12 +11797,10 @@ mod tests {
                     },
                     "participant": "__PARTICIPANT__",
                     "commitment": {
-                        "commitment": "hash:1111111111111111111111111111111111111111111111111111111111111111#4667",
-                        "alias_tag": null
+                        "commitment": [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17]
                     },
                     "nullifier": {
-                        "digest": "hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF",
-                        "issued_at_ms": 1700000000000
+                        "digest": [34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34]
                     },
                     "roster_root": "hash:3333333333333333333333333333333333333333333333333333333333333333#70D6",
                     "proof": "qrvM"
@@ -11648,7 +11808,6 @@ mod tests {
             }
         }"#;
         let payload = payload.replace("__PARTICIPANT__", &participant);
-
         let instruction =
             instruction_from_json(&payload).expect("builder JSON must translate into instruction");
         if let Some(join) = instruction.as_any().downcast_ref::<JoinKaigi>() {
@@ -11673,18 +11832,15 @@ mod tests {
             decode_from_bytes(&encoded).expect("deserialize JoinKaigi instruction");
         assert_eq!(decoded, instruction);
     }
-
     #[test]
     fn leave_kaigi_instruction_json_roundtrip() {
         let call_id = sample_kaigi_id("wonderland", "weekly-sync");
         let participant = sample_account("wonderland");
         let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::leave"),
-            alias_tag: None,
+            commitment: KaigiAuthorizationScalarV1::from_le_bytes([0x11; 32]).unwrap(),
         };
         let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::leave"),
-            issued_at_ms: 84,
+            digest: KaigiAuthorizationScalarV1::from_le_bytes([0x22; 32]).unwrap(),
         };
         let roster_root = Hash::new(b"leave-root");
         let proof = vec![0xDE, 0xAD];
@@ -11697,29 +11853,24 @@ mod tests {
             proof: Some(proof),
         };
         let instruction: InstructionBox = Box::new(leave).into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi leave instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize Kaigi leave instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn end_kaigi_instruction_json_roundtrip() {
         let call_id = sample_kaigi_id("wonderland", "weekly-sync");
         let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::host"),
-            alias_tag: Some("host".to_owned()),
+            commitment: KaigiAuthorizationScalarV1::from_le_bytes([0x11; 32]).unwrap(),
         };
         let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::end"),
-            issued_at_ms: 99,
+            digest: KaigiAuthorizationScalarV1::from_le_bytes([0x22; 32]).unwrap(),
         };
         let end = EndKaigi {
             call_id: call_id.clone(),
@@ -11730,23 +11881,20 @@ mod tests {
             proof: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
         };
         let instruction: InstructionBox = Box::new(end).into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi end instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize Kaigi end instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn record_kaigi_usage_instruction_json_roundtrip() {
         let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let usage_commitment = Hash::new(b"usage::commitment");
+        let usage_commitment = KaigiAuthorizationScalarV1::from_le_bytes([0x33; 32]).unwrap();
         let proof = vec![0xAB, 0xCD];
         let usage = RecordKaigiUsage {
             call_id: call_id.clone(),
@@ -11756,19 +11904,16 @@ mod tests {
             proof: Some(proof),
         };
         let instruction: InstructionBox = Box::new(usage).into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi usage instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize Kaigi usage instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn report_kaigi_relay_health_instruction_json_roundtrip() {
         let call_id = sample_kaigi_id("wonderland", "weekly-sync");
@@ -11781,19 +11926,16 @@ mod tests {
             notes: Some("latency spike observed".to_owned()),
         };
         let instruction: InstructionBox = Box::new(report).into_instruction_box();
-
         let json_value = instruction_to_json_value(&instruction)
             .expect("serialize Kaigi relay health instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed = value_to_instruction(json_value.clone())
             .expect("deserialize Kaigi relay health instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn set_kaigi_relay_manifest_instruction_json_roundtrip() {
         let call_id = sample_kaigi_id("wonderland", "weekly-sync");
@@ -11811,19 +11953,16 @@ mod tests {
             relay_manifest: Some(manifest),
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi manifest instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed = value_to_instruction(json_value.clone())
             .expect("deserialize Kaigi manifest instruction");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn register_kaigi_relay_instruction_json_roundtrip() {
         let relay = sample_account("wonderland");
@@ -11835,37 +11974,43 @@ mod tests {
             },
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize Kaigi relay instruction");
         let outer = json_value
             .as_object()
             .expect("instruction JSON should be an object");
         assert!(outer.contains_key("Kaigi"));
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize Kaigi relay instruction");
         assert_eq!(reconstructed, instruction);
     }
-
+    #[test]
+    fn unregister_kaigi_relay_instruction_json_roundtrip() {
+        let relay_id = sample_account("wonderland");
+        let instruction: InstructionBox =
+            Box::new(UnregisterKaigiRelay { relay_id }).into_instruction_box();
+        let json_value = instruction_to_json_value(&instruction)
+            .expect("serialize Kaigi relay unregistration instruction");
+        let outer = json_value
+            .as_object()
+            .expect("instruction JSON should be an object");
+        assert!(outer.contains_key("Kaigi"));
+        let reconstructed = value_to_instruction(json_value)
+            .expect("deserialize Kaigi relay unregistration instruction");
+        assert_eq!(reconstructed, instruction);
+    }
     #[test]
     fn governance_propose_deploy_contract_instruction_json_roundtrip() {
         let instruction: InstructionBox = Box::new(ProposeDeployContract {
-            contract_address: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7"
+            contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
                 .parse()
                 .expect("contract address"),
-            code_hash_hex: "aa".repeat(32),
-            abi_hash_hex: "bb".repeat(32),
-            abi_version: "1".to_owned(),
-            window: Some(AtWindow {
-                lower: 10,
-                upper: 20,
-            }),
-            mode: Some(VotingMode::Plain),
+            code_hash: ContractCodeHash::new([0xaa; 32]),
+            abi_hash: ContractAbiHash::new([0xbb; 32]),
+            abi_version: AbiVersion::new(1),
             manifest_provenance: None,
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize governance instruction");
         assert!(
@@ -11874,12 +12019,73 @@ mod tests {
                 .and_then(|map| map.get("ProposeDeployContract"))
                 .is_some()
         );
-
+        let fields = json_value
+            .as_object()
+            .and_then(|map| map.get("ProposeDeployContract"))
+            .and_then(json::Value::as_object)
+            .expect("typed deploy proposal fields");
+        assert!(fields.contains_key("code_hash"));
+        assert!(fields.contains_key("abi_hash"));
+        assert_eq!(fields.get("abi_version"), Some(&json::Value::from(1_u64)));
+        for retired in ["code_hash_hex", "abi_hash_hex", "window", "mode"] {
+            let mut legacy = json_value.clone();
+            legacy
+                .as_object_mut()
+                .and_then(|map| map.get_mut("ProposeDeployContract"))
+                .and_then(json::Value::as_object_mut)
+                .expect("legacy deploy proposal fields")
+                .insert(retired.to_owned(), json::Value::Null);
+            let error = value_to_instruction(legacy)
+                .expect_err("retired deploy proposal field must fail closed");
+            assert!(
+                error.reason.contains(retired),
+                "{retired}: {}",
+                error.reason
+            );
+        }
+        let mut string_abi = json_value.clone();
+        string_abi
+            .as_object_mut()
+            .and_then(|map| map.get_mut("ProposeDeployContract"))
+            .and_then(json::Value::as_object_mut)
+            .expect("string ABI deploy proposal fields")
+            .insert(
+                "abi_version".to_owned(),
+                json::Value::String("1".to_owned()),
+            );
+        assert!(
+            value_to_instruction(string_abi).is_err(),
+            "string ABI version must fail closed"
+        );
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize governance instruction");
         assert_eq!(reconstructed, instruction);
     }
-
+    // Validation-fee wire, fingerprint, and rejection cases live in one bounded fragment.
+    include!("validation_fee_tests.rs");
+    #[test]
+    fn retired_sns_mutation_instructions_are_rejected() {
+        for retired in [
+            "RegisterSnsName",
+            "RenewSnsName",
+            "TransferSnsName",
+            "UpdateSnsNameControllers",
+            "FreezeSnsName",
+            "UnfreezeSnsName",
+        ] {
+            let value = json::Value::Object(json::Map::from_iter([(
+                retired.to_owned(),
+                json::Value::Object(json::Map::new()),
+            )]));
+            let error = value_to_instruction(value)
+                .expect_err("retired SNS mutation instruction must not decode");
+            assert!(
+                error.reason.contains("unsupported instruction"),
+                "unexpected rejection for {retired}: {}",
+                error.reason
+            );
+        }
+    }
     #[test]
     fn governance_cast_zk_ballot_instruction_json_roundtrip() {
         let instruction: InstructionBox = Box::new(CastZkBallot {
@@ -11888,7 +12094,6 @@ mod tests {
             public_inputs_json: r#"{"tally":"aye"}"#.to_owned(),
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize CastZkBallot instruction");
         assert!(
@@ -11897,11 +12102,60 @@ mod tests {
                 .and_then(|map| map.get("CastZkBallot"))
                 .is_some()
         );
-
         let reconstructed = value_to_instruction(json_value).expect("deserialize CastZkBallot");
         assert_eq!(reconstructed, instruction);
     }
-
+    #[test]
+    fn governance_selectors_are_canonical_at_instruction_construction() {
+        const VARIANTS: [&str; 5] = [
+            "CastZkBallot",
+            "CastPlainBallot",
+            "CreateElection",
+            "SubmitBallot",
+            "FinalizeElection",
+        ];
+        let maximum = "a".repeat(128);
+        for selector in ["a", maximum.as_str()] {
+            for variant in VARIANTS {
+                let value = governance_selector_instruction_json(variant, selector);
+                validate_governance_instruction_selectors(&value).unwrap_or_else(|error| {
+                    panic!(
+                        "valid {variant} selector of length {} was rejected: {}",
+                        selector.len(),
+                        error.reason
+                    )
+                });
+            }
+        }
+        let overlong = "a".repeat(129);
+        for (case, selector) in [
+            ("empty", ""),
+            ("dot", "."),
+            ("leading dot", ".hidden"),
+            ("slash", "a/b"),
+            ("percent", "a%2Fb"),
+            ("whitespace", "a b"),
+            ("control", "a\0b"),
+            ("Unicode", "投票"),
+            ("129 bytes", overlong.as_str()),
+        ] {
+            for variant in VARIANTS {
+                let error =
+                    value_to_instruction(governance_selector_instruction_json(variant, selector))
+                        .expect_err(
+                            "noncanonical selector must fail before instruction construction",
+                        );
+                assert_eq!(error.status, napi::Status::InvalidArg);
+                assert!(
+                    error
+                        .reason
+                        .contains("must be 1-128 RFC 3986 unreserved ASCII characters"),
+                    "unexpected {variant} {case} rejection: {}",
+                    error.reason
+                );
+            }
+        }
+    }
     #[test]
     fn governance_cast_zk_ballot_public_inputs_rejects_deprecated_keys() {
         let mut inner = json::Map::new();
@@ -11922,10 +12176,8 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         assert!(value_to_instruction(json::Value::Object(outer)).is_err());
     }
-
     #[test]
     fn governance_cast_zk_ballot_public_inputs_canonicalizes_hex_hints() {
         let mut inner = json::Map::new();
@@ -11950,7 +12202,6 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         let instruction =
             value_to_instruction(json::Value::Object(outer)).expect("deserialize CastZkBallot");
         let ballot = instruction
@@ -11970,7 +12221,6 @@ mod tests {
         assert_eq!(root_hint, "aa".repeat(32));
         assert_eq!(nullifier, "bb".repeat(32));
     }
-
     #[test]
     fn governance_cast_zk_ballot_public_inputs_rejects_noncanonical_owner() {
         let mut inner = json::Map::new();
@@ -11991,10 +12241,69 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         assert!(value_to_instruction(json::Value::Object(outer)).is_err());
     }
-
+    #[test]
+    fn governance_cast_zk_ballot_public_inputs_accepts_fractional_and_wide_quantity_hints() {
+        let owner = canonical_owner_literal("wonderland");
+        let wide = "340282366920938463463374607431768211456.25";
+        for amount in ["1.25", wide] {
+            let mut value = norito_json!({
+                "owner": owner,
+                "amount": amount,
+                "duration_blocks": 64,
+            });
+            normalize_zk_ballot_public_inputs(&mut value, "CastZkBallot.public_inputs_json")
+                .expect("canonical Quantity lock hint must normalize");
+            assert_eq!(
+                value.get("amount").and_then(json::Value::as_str),
+                Some(amount)
+            );
+        }
+    }
+    #[test]
+    fn governance_cast_zk_ballot_public_inputs_rejects_invalid_quantity_hints() {
+        let owner = canonical_owner_literal("wonderland");
+        let oversized = format!("1{}", "0".repeat(200));
+        let invalid = [
+            ("negative", json::Value::String("-1".to_owned())),
+            ("leading zero", json::Value::String("01".to_owned())),
+            (
+                "trailing fractional zero",
+                json::Value::String("1.0".to_owned()),
+            ),
+            ("explicit plus", json::Value::String("+1".to_owned())),
+            ("leading whitespace", json::Value::String(" 1".to_owned())),
+            ("trailing whitespace", json::Value::String("1 ".to_owned())),
+            ("exponent", json::Value::String("1e3".to_owned())),
+            ("overflow", json::Value::String(oversized)),
+            (
+                "number",
+                json::from_str::<json::Value>("1").expect("JSON number"),
+            ),
+            ("boolean", json::Value::Bool(true)),
+            ("array", json::Value::Array(Vec::new())),
+            ("object", json::Value::Object(json::Map::new())),
+        ];
+        for (case, amount) in invalid {
+            let mut map = json::Map::new();
+            map.insert("owner".to_owned(), json::Value::String(owner.clone()));
+            map.insert("amount".to_owned(), amount);
+            map.insert(
+                "duration_blocks".to_owned(),
+                json::from_str::<json::Value>("64").expect("JSON number"),
+            );
+            let mut value = json::Value::Object(map);
+            let error =
+                normalize_zk_ballot_public_inputs(&mut value, "CastZkBallot.public_inputs_json")
+                    .expect_err("invalid Quantity lock hint must be rejected");
+            assert!(
+                error.reason.contains(".amount"),
+                "unexpected {case} rejection: {}",
+                error.reason
+            );
+        }
+    }
     #[test]
     fn governance_cast_zk_ballot_public_inputs_rejects_partial_hints() {
         let mut inner = json::Map::new();
@@ -12013,10 +12322,8 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         assert!(value_to_instruction(json::Value::Object(outer)).is_err());
     }
-
     #[test]
     fn governance_cast_zk_ballot_public_inputs_rejects_deprecated_aliases() {
         let mut inner = json::Map::new();
@@ -12037,10 +12344,8 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         assert!(value_to_instruction(json::Value::Object(outer)).is_err());
     }
-
     #[test]
     fn governance_cast_zk_ballot_public_inputs_rejects_invalid_hex() {
         let mut inner = json::Map::new();
@@ -12061,10 +12366,8 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         assert!(value_to_instruction(json::Value::Object(outer)).is_err());
     }
-
     #[test]
     fn governance_cast_zk_ballot_public_inputs_rejects_non_object_json() {
         let mut inner = json::Map::new();
@@ -12082,22 +12385,19 @@ mod tests {
         );
         let mut outer = json::Map::new();
         outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
         assert!(value_to_instruction(json::Value::Object(outer)).is_err());
     }
-
     #[test]
     fn governance_cast_plain_ballot_instruction_json_roundtrip() {
         let owner = sample_account("wonderland");
         let instruction: InstructionBox = Box::new(CastPlainBallot {
             referendum_id: "ref-plain".to_owned(),
             owner: owner.clone(),
-            amount: 1_000,
+            amount: 1_000_u64.into(),
             duration_blocks: 42,
             direction: 1,
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize CastPlainBallot instruction");
         assert!(
@@ -12106,11 +12406,9 @@ mod tests {
                 .and_then(|map| map.get("CastPlainBallot"))
                 .is_some()
         );
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize CastPlainBallot");
         assert_eq!(reconstructed, instruction);
-
         // Ensure owner round-tripped correctly.
         let owner_json = json_value
             .as_object()
@@ -12121,16 +12419,71 @@ mod tests {
             .expect("owner string present");
         assert_eq!(owner_json, account_json_literal(&owner));
     }
-
+    #[test]
+    fn governance_cast_plain_ballot_accepts_fractional_and_wide_quantities() {
+        let owner = sample_account("wonderland");
+        let wide = "340282366920938463463374607431768211456.25";
+        for amount in ["1.25", wide] {
+            let instruction = value_to_instruction(cast_plain_ballot_json(
+                &owner,
+                json::Value::String(amount.to_owned()),
+            ))
+            .expect("canonical plain-ballot Quantity must deserialize");
+            let ballot = instruction
+                .as_any()
+                .downcast_ref::<CastPlainBallot>()
+                .expect("CastPlainBallot");
+            assert_eq!(ballot.amount.to_string(), amount);
+            let encoded =
+                instruction_to_json_value(&instruction).expect("serialize CastPlainBallot");
+            assert_eq!(
+                encoded
+                    .get("CastPlainBallot")
+                    .and_then(|value| value.get("amount"))
+                    .and_then(json::Value::as_str),
+                Some(amount)
+            );
+        }
+    }
+    #[test]
+    fn governance_cast_plain_ballot_rejects_invalid_quantity_shapes_and_text() {
+        let owner = sample_account("wonderland");
+        let invalid = [
+            ("negative", json::Value::String("-1".to_owned())),
+            ("leading zero", json::Value::String("01".to_owned())),
+            (
+                "trailing fractional zero",
+                json::Value::String("1.0".to_owned()),
+            ),
+            ("explicit plus", json::Value::String("+1".to_owned())),
+            ("whitespace", json::Value::String(" 1".to_owned())),
+            (
+                "number",
+                json::from_str::<json::Value>("1").expect("JSON number"),
+            ),
+            ("null", json::Value::Null),
+            ("boolean", json::Value::Bool(true)),
+            ("array", json::Value::Array(Vec::new())),
+            ("object", json::Value::Object(json::Map::new())),
+        ];
+        for (case, amount) in invalid {
+            let error = value_to_instruction(cast_plain_ballot_json(&owner, amount))
+                .expect_err("invalid plain-ballot Quantity must be rejected");
+            assert!(
+                error.reason.contains("CastPlainBallot.amount"),
+                "unexpected {case} rejection: {}",
+                error.reason
+            );
+        }
+    }
     #[test]
     fn governance_register_citizen_instruction_json_roundtrip() {
         let owner = sample_account("wonderland");
         let instruction: InstructionBox = Box::new(RegisterCitizen {
             owner: owner.clone(),
-            amount: 10_000,
+            amount: "10000.25".parse().expect("canonical Quantity"),
         })
         .into_instruction_box();
-
         let json_value =
             instruction_to_json_value(&instruction).expect("serialize RegisterCitizen instruction");
         assert!(
@@ -12139,11 +12492,9 @@ mod tests {
                 .and_then(|map| map.get("RegisterCitizen"))
                 .is_some()
         );
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize RegisterCitizen");
         assert_eq!(reconstructed, instruction);
-
         let owner_json = json_value
             .as_object()
             .unwrap()
@@ -12153,108 +12504,62 @@ mod tests {
             .expect("owner string present");
         assert_eq!(owner_json, account_json_literal(&owner));
     }
-
     #[test]
-    fn governance_enact_referendum_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(EnactReferendum {
-            referendum_id: sample_hash(0x11),
-            preimage_hash: sample_hash(0x22),
-            at_window: AtWindow {
-                lower: 0,
-                upper: 100,
-            },
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize EnactReferendum");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("EnactReferendum"))
-                .is_some()
-        );
-
-        let reconstructed = value_to_instruction(json_value).expect("deserialize EnactReferendum");
-        assert_eq!(reconstructed, instruction);
+    fn governance_register_citizen_accepts_fractional_and_wide_quantities() {
+        let owner = sample_account("wonderland");
+        let wide = "340282366920938463463374607431768211456.25";
+        for amount in ["1.25", wide] {
+            let instruction = value_to_instruction(register_citizen_json(
+                &owner,
+                json::Value::String(amount.to_owned()),
+            ))
+            .expect("canonical citizen-bond Quantity must deserialize");
+            let register = instruction
+                .as_any()
+                .downcast_ref::<RegisterCitizen>()
+                .expect("RegisterCitizen");
+            assert_eq!(register.amount.to_string(), amount);
+        }
     }
-
     #[test]
-    fn governance_finalize_referendum_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(FinalizeReferendum {
-            referendum_id: "ref-final".to_owned(),
-            proposal_id: sample_hash(0x33),
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize FinalizeReferendum");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("FinalizeReferendum"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value).expect("deserialize FinalizeReferendum");
-        assert_eq!(reconstructed, instruction);
+    fn governance_register_citizen_rejects_invalid_quantity_shapes_and_text() {
+        let owner = sample_account("wonderland");
+        let invalid = [
+            ("negative", json::Value::String("-1".to_owned())),
+            ("leading zero", json::Value::String("01".to_owned())),
+            (
+                "trailing fractional zero",
+                json::Value::String("1.0".to_owned()),
+            ),
+            ("explicit plus", json::Value::String("+1".to_owned())),
+            ("leading whitespace", json::Value::String(" 1".to_owned())),
+            ("trailing whitespace", json::Value::String("1 ".to_owned())),
+            ("exponent", json::Value::String("1e3".to_owned())),
+            (
+                "number",
+                json::from_str::<json::Value>("1").expect("JSON number"),
+            ),
+            ("null", json::Value::Null),
+            ("boolean", json::Value::Bool(true)),
+            ("array", json::Value::Array(Vec::new())),
+            ("object", json::Value::Object(json::Map::new())),
+        ];
+        for (case, amount) in invalid {
+            let error = value_to_instruction(register_citizen_json(&owner, amount))
+                .expect_err("invalid citizen-bond Quantity must be rejected");
+            assert!(
+                error.reason.contains("RegisterCitizen.amount"),
+                "unexpected {case} rejection: {}",
+                error.reason
+            );
+        }
     }
-
-    #[test]
-    fn governance_persist_council_instruction_json_roundtrip() {
-        let member = sample_account("wonderland");
-        let instruction: InstructionBox = Box::new(PersistCouncilForEpoch {
-            epoch: 10,
-            members: vec![member.clone()],
-            alternates: vec![member.clone()],
-            verified: 2,
-            candidates_count: 5,
-            derived_by: CouncilDerivationKind::Fallback,
-        })
-        .into_instruction_box();
-
-        let json_value = instruction_to_json_value(&instruction)
-            .expect("serialize PersistCouncilForEpoch instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("PersistCouncilForEpoch"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize PersistCouncilForEpoch");
-        assert_eq!(reconstructed, instruction);
-
-        let derived = json_value
-            .as_object()
-            .unwrap()
-            .get("PersistCouncilForEpoch")
-            .and_then(|value| value.get("derived_by"))
-            .and_then(|value| value.as_str())
-            .expect("derived_by string present");
-        assert_eq!(derived, "Fallback");
-
-        let member_json = json_value
-            .as_object()
-            .unwrap()
-            .get("PersistCouncilForEpoch")
-            .and_then(|value| value.get("members"))
-            .and_then(|value| value.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|value| value.as_str())
-            .expect("member string present");
-        assert_eq!(member_json, account_json_literal(&member));
-    }
-
     #[test]
     fn governance_submit_agenda_proposal_instruction_json_roundtrip() {
         let instruction: InstructionBox = Box::new(SubmitAgendaProposal {
             proposal: sample_agenda_proposal(),
         })
         .into_instruction_box();
-
         let json_value = instruction_to_json_value(&instruction)
             .expect("serialize SubmitAgendaProposal instruction");
         assert!(
@@ -12263,11 +12568,9 @@ mod tests {
                 .and_then(|map| map.get("SubmitAgendaProposal"))
                 .is_some()
         );
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize SubmitAgendaProposal");
         assert_eq!(reconstructed, instruction);
-
         let proposal_id = json_value
             .as_object()
             .unwrap()
@@ -12278,11 +12581,45 @@ mod tests {
             .expect("proposal id present");
         assert_eq!(proposal_id, "AC-2026-001");
     }
-
     #[test]
     fn smart_contract_code_instruction_json_roundtrip() {
-        let signing_key = KeyPair::from_seed(vec![0x33; 32], Algorithm::Ed25519);
+        let signing_key = KeyPair::try_from_seed(vec![0x33; 32], Algorithm::Ed25519)
+            .expect("fixture seed keypair");
+        let max_frame_bytes = usize::try_from(
+            iroha_data_model::parameter::system::TransactionParameters::default()
+                .max_tx_bytes
+                .get(),
+        )
+        .expect("canonical transaction byte ceiling");
+        let signer_bytes = signing_key.public_key().retained_allocation_layout().size();
+        let cumulative_bytes = max_frame_bytes
+            .checked_add(signer_bytes)
+            .expect("finite manifest allocation allowance");
+        let physical_bytes = cumulative_bytes
+            .checked_add(norito::core::DecodeBudgetContext::allocation_layout().size())
+            .expect("finite manifest physical allowance");
+        let pool = iroha_allocation::AllocationBudget::new(physical_bytes);
+        let mut grant = pool
+            .try_reserve_bytes(physical_bytes)
+            .expect("fund original manifest codec allowance");
+        let context = norito::core::DecodeBudgetContext::from_reservation(
+            norito::DecodeLimits::new(
+                max_frame_bytes,
+                max_frame_bytes,
+                max_frame_bytes,
+                cumulative_bytes,
+                norito::core::MAX_VALUE_NESTING_DEPTH,
+            ),
+            &mut grant,
+        )
+        .expect("retain original manifest accounting");
+        let _signer_backing = grant
+            .try_partition_bytes(signer_bytes)
+            .expect("retain original compact signer backing");
         let manifest = ContractManifest {
+            permissions: Vec::new(),
+            events: Vec::new(),
+            seiyaku_name: None,
             code_hash: Some(Hash::prehashed(sample_hash(0xAA))),
             abi_hash: Some(Hash::prehashed(sample_hash(0xBB))),
             compiler_fingerprint: Some("rustc-1.79".to_owned()),
@@ -12290,22 +12627,44 @@ mod tests {
             access_set_hints: Some(AccessSetHints {
                 read_keys: vec!["account:alice".to_owned()],
                 write_keys: vec!["contract:foo".to_owned()],
+                dynamic_reads: Vec::new(),
+                dynamic_writes: Vec::new(),
             }),
             entrypoints: Some(vec![EntrypointDescriptor {
-                name: "upgrade_ledger".to_owned(),
+                name: "kaizen".to_owned(),
                 kind: EntryPointKind::Kaizen,
                 params: vec![EntrypointParamDescriptor {
                     name: "reason".to_owned(),
-                    type_name: "String".to_owned(),
+                    type_name: "string".to_owned(),
                 }],
+                argument_schema: Some(
+                    iroha_data_model::smart_contract::entrypoint::EntrypointArgumentSchemaV1 {
+                        fields: vec![iroha_data_model::smart_contract::entrypoint::EntrypointArgumentFieldV1 {
+                            name: "reason".to_owned(),
+                            ty: iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1 {
+                                nodes: vec![iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeNodeV1::Leaf(
+                                    iroha_data_model::smart_contract::entrypoint::EntrypointValueKindV1::String,
+                                )],
+                            },
+                        }],
+                    },
+                ),
                 return_type: Some("bool".to_owned()),
-                permission: Some("can_upgrade".to_owned()),
+                return_schema: Some(
+                    iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1 {
+                        nodes: vec![iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeNodeV1::Leaf(
+                            iroha_data_model::smart_contract::entrypoint::EntrypointValueKindV1::Bool,
+                        )],
+                    },
+                ),
+                authorization: iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::RuntimeLifecycle,
                 read_keys: vec!["contract:ledger".to_owned()],
                 write_keys: vec!["contract:ledger".to_owned()],
                 access_hints_complete: Some(true),
                 access_hints_skipped: Vec::new(),
                 triggers: Vec::new(),
             }]),
+            states: None,
             kotoba: Some(vec![KotobaTranslationEntry {
                 msg_id: "contract.title".to_owned(),
                 translations: vec![KotobaTranslation {
@@ -12313,14 +12672,36 @@ mod tests {
                     text: "Ledger Contract".to_owned(),
                 }],
             }]),
+            error_messages: None,
+            error_types: None,
+            enum_types: Vec::new(),
             provenance: None,
-        }
-        .signed(&signing_key);
+        };
+        let frame_bytes = context
+            .with(|| {
+                let _canonical =
+                    norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+                norito::core::encoded_frame_len_bounded(
+                    &manifest.signature_payload(),
+                    max_frame_bytes,
+                )
+            })
+            .expect("count canonical manifest payload");
+        let frame = grant
+            .try_partition_bytes(frame_bytes)
+            .expect("admit exact canonical manifest payload");
+        let manifest = manifest
+            .try_signed(&context, frame_bytes, &signing_key)
+            .expect("sign fixture manifest");
+        drop(frame);
         let instruction: InstructionBox = Box::new(RegisterSmartContractCode {
-            manifest: manifest.clone(),
+            artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
+                DataSpaceId::new(u64::MAX),
+                manifest.code_hash.expect("fixture manifest hash"),
+            ),
+            manifest,
         })
         .into_instruction_box();
-
         let json_value = instruction_to_json_value(&instruction)
             .expect("serialize RegisterSmartContractCode instruction");
         assert!(
@@ -12329,40 +12710,49 @@ mod tests {
                 .and_then(|map| map.get("RegisterSmartContractCode"))
                 .is_some()
         );
-
+        let payload = json_value
+            .get("RegisterSmartContractCode")
+            .expect("manifest instruction payload present");
+        let artifact = payload
+            .get("artifact_id")
+            .expect("manifest artifact identity present");
+        assert_eq!(
+            artifact.get("dataspace_id"),
+            Some(&json::Value::String(u64::MAX.to_string()))
+        );
+        assert_eq!(
+            artifact.get("code_hash"),
+            Some(&json::Value::String(hash_literal(0xAA)))
+        );
+        assert!(payload.get("code_hash").is_none());
         let reconstructed = value_to_instruction(json_value.clone())
             .expect("deserialize RegisterSmartContractCode");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
-    fn decode_signed_transaction_accepts_supported_norito_rpc_fixture_subset() {
+    fn canonical_signed_transaction_decoder_rejects_framed_rpc_fixture() {
         let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/norito_rpc/transaction_fixtures.manifest.json");
         let manifest_bytes = fs::read(&manifest_path)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", manifest_path.display()));
         let manifest: Value = json::from_slice(&manifest_bytes)
             .unwrap_or_else(|err| panic!("failed to parse {}: {err}", manifest_path.display()));
-        let names = [
-            "ivm_transfer",
-            "grant_revoke_role_permission",
-            "set_parameter_next_mode",
-            "executor_upgrade_demo",
-            "register_peer_with_pop_demo",
-            "register_nft_demo",
-            "trigger_repetitions_demo",
-        ];
-
+        let names = ["typed_fee_payment_gas_limit"];
+        let fixtures = manifest
+            .get("fixtures")
+            .and_then(Value::as_array)
+            .expect("norito fixture manifest fixtures array");
         for name in names {
-            let fixture = manifest
-                .get("fixtures")
-                .and_then(Value::as_array)
-                .and_then(|fixtures| {
-                    fixtures
-                        .iter()
-                        .find(|fixture| fixture.get("name").and_then(Value::as_str) == Some(name))
-                })
-                .unwrap_or_else(|| panic!("fixture {name} missing from norito fixture manifest"));
+            let matches: Vec<_> = fixtures
+                .iter()
+                .filter(|fixture| fixture.get("name").and_then(Value::as_str) == Some(name))
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "fixture {name} must occur exactly once in norito fixture manifest"
+            );
+            let fixture = matches[0];
             let signed_base64 = fixture
                 .get("signed_base64")
                 .and_then(Value::as_str)
@@ -12370,37 +12760,781 @@ mod tests {
             let signed_bytes = BASE64
                 .decode(signed_base64)
                 .unwrap_or_else(|err| panic!("failed to decode {name} signed payload: {err}"));
-            decode_signed_transaction(&signed_bytes)
-                .unwrap_or_else(|err| panic!("failed to decode fixture {name}: {err}"));
+            assert_eq!(
+                BASE64.encode(&signed_bytes),
+                signed_base64,
+                "fixture {name} signed_base64 must be canonical"
+            );
+            assert_eq!(&signed_bytes[..4], b"NRT0");
+            let error = decode_canonical_signed_transaction_v1(&signed_bytes)
+                .expect_err("framed signed-transaction fixtures are not the V1 submission wire");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains("VersionedSignedTransaction V1"));
         }
     }
-
     #[test]
-    fn decode_signed_transaction_accepts_versioned_bytes() {
+    fn external_transfer_quantity_parser_enforces_nominal_positive_domain() {
+        let quantity =
+            parse_positive_transfer_quantity("1.25").expect("positive quantity must parse");
+        assert_eq!(
+            quantity,
+            Quantity::from_str("1.25").expect("canonical quantity")
+        );
+        let zero = parse_positive_transfer_quantity("0").expect_err("zero must be rejected");
+        assert_eq!(zero.status, napi::Status::InvalidArg);
+        assert_eq!(zero.reason, "transfer quantity must be greater than zero");
+        for source in ["-1", "1e3", "0.00000000000000000000000000001"] {
+            let error = parse_positive_transfer_quantity(source)
+                .expect_err("non-quantity input must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(
+                error.reason.starts_with("invalid transfer quantity:"),
+                "unexpected error for {source}: {}",
+                error.reason
+            );
+        }
+    }
+    fn authority_fee_payment_json() -> String {
+        norito::json::to_json(&FeePaymentIntent::authority(Vec::new(), None))
+            .expect("serialize authority fee payment")
+    }
+    fn authority_fee_payment_json_with_gas(gas_limit: u64) -> String {
+        norito::json::to_json(&FeePaymentIntent::authority(
+            Vec::new(),
+            NonZeroU64::new(gas_limit),
+        ))
+        .expect("serialize authority fee payment with gas")
+    }
+    #[test]
+    fn quoted_payload_signer_changes_only_fee_limits_and_rejects_payer_substitution() {
+        let _outer = ChainDiscriminantGuard::enter(42);
+        let keypair =
+            KeyPair::try_from_seed(vec![0x6A; 32], Algorithm::Ed25519).expect("authority key");
+        let authority = AccountId::new(keypair.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("authority address")
+            .to_i105_for_discriminant(369)
+            .expect("authority I105");
+        let instruction: InstructionBox = Register::<Domain>::domain(Domain::new(
+            DomainId::try_new("quote-flow", "universal").expect("domain id"),
+        ))
+        .into();
+        let instruction_json = json::to_json(
+            &instruction_to_json_value(&instruction).expect("instruction JSON value"),
+        )
+        .expect("instruction JSON");
+        let network_id = test_network_id(b"quote-flow-network");
+        let draft = build_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            authority_i105,
+            vec![instruction_json],
+            authority_fee_payment_json(),
+            None,
+            Some(1_700_000_000_000),
+            Some(60_000),
+            Some(7),
+            None,
+        )
+        .expect("unsigned transaction draft");
+        let mut expected: TransactionPayload = {
+            let _selected = ChainDiscriminantGuard::enter(369);
+            json::from_json(&draft.payload_json).expect("decode exact draft JSON")
+        };
+        let fee_asset = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("fees", "universal").expect("fee domain"),
+            "xor".parse().expect("asset name"),
+        );
+        let quoted_intent = FeePaymentIntent::authority(
+            vec![iroha_data_model::transaction::FeeChargeLimit::new(
+                iroha_data_model::transaction::FeeChargeKind::Nexus,
+                fee_asset,
+                "42".parse().expect("fee quantity"),
+            )],
+            None,
+        );
+        let quoted_intent_json = json::to_json(&quoted_intent).expect("quote intent JSON");
+        let (_, secret) = keypair.private_key().to_bytes();
+        let result = sign_quoted_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            draft.payload_json.clone(),
+            quoted_intent_json.clone(),
+            Uint8Array::from(secret.clone()),
+            Some("ed25519".to_owned()),
+            None,
+            None,
+        )
+        .expect("sign quoted payload");
+        assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
+        let signed = decode_canonical_signed_transaction_v1(result.signed_transaction.as_ref())
+            .expect("decode signed transaction");
+        expected.fee_payment = quoted_intent;
+        assert_eq!(signed.payload(), &expected);
+        signed
+            .verify_signature()
+            .expect("quoted signature verifies");
+        let foreign_error = sign_quoted_transaction_payload(
+            test_network_id_bytes(b"foreign-quote-flow-network"),
+            draft.payload_json.clone(),
+            quoted_intent_json,
+            Uint8Array::from(secret.clone()),
+            Some("ed25519".to_owned()),
+            None,
+            None,
+        )
+        .err()
+        .expect("quoted signer must reject a foreign NetworkId");
+        assert!(foreign_error.reason.contains("does not match"));
+        let genesis_payload = TransactionBuilder::new_genesis(
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        );
+        let genesis_error = sign_quoted_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            json::to_json(genesis_payload.payload()).expect("genesis payload JSON"),
+            authority_fee_payment_json(),
+            Uint8Array::from(secret.clone()),
+            Some("ed25519".to_owned()),
+            None,
+            None,
+        )
+        .err()
+        .expect("quoted signer must reject the genesis domain");
+        assert!(genesis_error.reason.contains("genesis-domain"));
+        let gas_error = sign_quoted_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            draft.payload_json.clone(),
+            authority_fee_payment_json_with_gas(1),
+            Uint8Array::from(secret.clone()),
+            Some("ed25519".to_owned()),
+            None,
+            None,
+        )
+        .err()
+        .expect("quote must not substitute the signed gas bound");
+        assert!(gas_error.reason.contains("gas bound"));
+        let substituted = FeePaymentIntent::sponsor(
+            iroha_data_model::nexus::FeeSponsorProgramId::new(
+                authority,
+                "substituted".parse().expect("program name"),
+            ),
+            1,
+            Vec::new(),
+            None,
+        );
+        let error = sign_quoted_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            draft.payload_json,
+            {
+                let _selected = ChainDiscriminantGuard::enter(369);
+                json::to_json(&substituted).expect("substituted intent JSON")
+            },
+            Uint8Array::from(secret),
+            Some("ed25519".to_owned()),
+            None,
+            None,
+        )
+        .err()
+        .expect("quote must not substitute the selected payer");
+        assert!(error.reason.contains("changed the selected payer"));
+        assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
+    }
+    #[test]
+    fn external_transfer_payload_builder_and_finalizer_match_native_transaction_model() {
+        let _outer = ChainDiscriminantGuard::enter(42);
+        let authority_key =
+            KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519).expect("authority key");
+        let destination_key =
+            KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519).expect("destination key");
+        let authority = AccountId::new(authority_key.public_key().clone());
+        let destination = AccountId::new(destination_key.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("authority address")
+            .to_i105_for_discriminant(369)
+            .expect("authority I105");
+        let destination_i105 = AccountAddress::from_account_id(&destination)
+            .expect("destination address")
+            .to_i105_for_discriminant(369)
+            .expect("destination I105");
+        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+            .parse()
+            .expect("asset definition address");
+        let source = {
+            let _selected = ChainDiscriminantGuard::enter(369);
+            AssetId::new(definition, authority.clone()).canonical_literal()
+        };
+        let network_id = test_network_id(b"browser-native-parity");
+        let built = build_transfer_asset_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            authority_i105.clone(),
+            source,
+            "1.25".to_owned(),
+            destination_i105,
+            authority_fee_payment_json(),
+            Some(r#"{"memo":"native","order":2}"#.to_owned()),
+            Some(1_700_000_000_000),
+            Some(5_000),
+            Some(42),
+            None,
+        )
+        .expect("build external transfer payload");
+        assert!(!built.payload_bytes.is_empty());
+        assert_eq!(built.payload_hash.len(), Hash::LENGTH);
+        let builder = TransactionBuilder::decode_payload(built.payload_bytes.as_ref())
+            .expect("native payload builder must emit canonical bytes");
+
+        assert_eq!(builder.encode_payload(), built.payload_bytes.as_ref());
+        assert_eq!(
+            builder.payload_hash_bytes().as_slice(),
+            built.payload_hash.as_ref()
+        );
+        let signature =
+            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
+                .expect("external payload signature");
+        let (_, public_key_bytes) = authority_key
+            .public_key()
+            .try_to_bytes()
+            .expect("raw Ed25519 public key");
+        let finalized = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+                payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+                signature: Buffer::from(signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: authority_i105,
+            },
+            None,
+            None,
+        )
+        .expect("finalize externally signed transaction");
+        assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
+        let transaction =
+            decode_canonical_signed_transaction_v1(finalized.signed_transaction.as_ref())
+                .expect("finalized versioned transaction must decode");
+        transaction
+            .verify_signature()
+            .expect("finalized transaction signature must verify");
+        assert_eq!(transaction.authority(), &authority);
+        assert_eq!(
+            finalized.signed_transaction.as_ref(),
+            transaction.encode_wire_v1().expect("canonical V1 wire")
+        );
+        assert_eq!(finalized.hash.as_ref(), transaction.hash().as_ref());
+    }
+    #[test]
+    fn external_transfer_and_finalizer_require_a_single_key_ed25519_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let authority_key =
+            KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
+        let destination = AccountId::new(
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+                .expect("destination key")
+                .public_key()
+                .clone(),
+        );
+        let i105 = |account: &AccountId| {
+            AccountAddress::from_account_id(account)
+                .expect("account address")
+                .to_i105_for_discriminant(0x02F1)
+                .expect("account I105")
+        };
+        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+            .parse()
+            .expect("asset definition address");
+        let network_id = test_network_id(b"browser-native-authority-class");
+        let build = |authority: &AccountId| {
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                i105(authority),
+                AssetId::new(definition.clone(), authority.clone()).canonical_literal(),
+                "1".to_owned(),
+                i105(&destination),
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            )
+        };
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(authority_key.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        let secp256k1 = AccountId::new(
+            KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Secp256k1)
+                .expect("secp256k1 key")
+                .public_key()
+                .clone(),
+        );
+        for (authority, reason) in [
+            (
+                &multisig,
+                "transparent browser transfer requires a single-key authority",
+            ),
+            (
+                &secp256k1,
+                "transparent browser transfer supports only Ed25519 authorities",
+            ),
+        ] {
+            let error = build(authority)
+                .err()
+                .expect("the authority class must reject");
+            assert_eq!(error.reason, reason);
+        }
+        let authority = AccountId::new(authority_key.public_key().clone());
+        let built = build(&authority).expect("single-key Ed25519 baseline payload");
+        let signature =
+            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
+                .expect("baseline signature");
+        let (_, public_key_bytes) = authority_key
+            .public_key()
+            .try_to_bytes()
+            .expect("authority public key bytes");
+        let error = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+                payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+                signature: Buffer::from(signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: i105(&multisig),
+            },
+            None,
+            None,
+        )
+        .err()
+        .expect("a multisig asserted authority must reject");
+        assert_eq!(error.reason, "expected a single-key transaction authority");
+    }
+    #[test]
+    fn external_transfer_builder_and_finalizer_reject_adversarial_inputs() {
+        let authority_key =
+            KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
+        let other_key =
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("other key");
+        let authority = AccountId::new(authority_key.public_key().clone());
+        let other = AccountId::new(other_key.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("authority address")
+            .to_i105_for_discriminant(0x02F1)
+            .expect("authority I105");
+        let other_i105 = AccountAddress::from_account_id(&other)
+            .expect("other address")
+            .to_i105_for_discriminant(0x02F1)
+            .expect("other I105");
+        let wrong_network_i105 = AccountAddress::from_account_id(&other)
+            .expect("other address")
+            .to_i105_for_discriminant(42)
+            .expect("other-network I105");
+        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+            .parse()
+            .expect("asset definition address");
+        let source = AssetId::new(definition.clone(), authority.clone()).canonical_literal();
+        let other_source = AssetId::new(definition, other.clone()).canonical_literal();
+        let network_id = test_network_id(b"browser-native-adversarial");
+        assert!(
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                authority_i105.clone(),
+                source.clone(),
+                "1".to_owned(),
+                wrong_network_i105,
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        for invalid_quantity in [
+            "-1".to_owned(),
+            "1.0".to_owned(),
+            "+1".to_owned(),
+            "01".to_owned(),
+            format!("0.{}1", "0".repeat(28)),
+        ] {
+            assert!(
+                build_transfer_asset_payload(
+                    Uint8Array::from(network_id.as_bytes().to_vec()),
+                    authority_i105.clone(),
+                    source.clone(),
+                    invalid_quantity.clone(),
+                    other_i105.clone(),
+                    authority_fee_payment_json(),
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None
+                )
+                .is_err(),
+                "external transfer must reject invalid quantity spelling {invalid_quantity:?}",
+            );
+        }
+        assert!(
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                authority_i105.clone(),
+                other_source,
+                "1".to_owned(),
+                other_i105.clone(),
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                authority_i105.clone(),
+                source.clone(),
+                "0".to_owned(),
+                other_i105.clone(),
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        let built = build_transfer_asset_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            authority_i105.clone(),
+            source,
+            "1".to_owned(),
+            other_i105,
+            authority_fee_payment_json(),
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+        )
+        .expect("valid adversarial baseline payload");
+        let signature =
+            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
+                .expect("baseline signature");
+        let (_, public_key_bytes) = authority_key
+            .public_key()
+            .try_to_bytes()
+            .expect("authority public key bytes");
+        let (_, other_public_key_bytes) = other_key
+            .public_key()
+            .try_to_bytes()
+            .expect("other public key bytes");
+        let valid_input = || JsExternalTransactionSignature {
+            network_id: Buffer::from(network_id.as_bytes().to_vec()),
+            payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+            payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+            signature: Buffer::from(signature.payload().to_vec()),
+            public_key: Buffer::from(public_key_bytes.to_vec()),
+            authority: authority_i105.clone(),
+        };
+        // The retired layout carried an admission-intent field after fee payment.
+        // Insert that actual extra field; an unchanged current payload is valid.
+        let flags = norito::core::default_encode_flags();
+        let canonical = built.payload_bytes.as_ref();
+        let mut after_fee = 0;
+        for _ in 0..7 {
+            let (len, prefix) =
+                norito::core::read_len_from_slice_with_flags(&canonical[after_fee..], flags)
+                    .expect("canonical transaction field length");
+            after_fee += prefix + len;
+        }
+        let mut retired_bytes = canonical[..after_fee].to_vec();
+        norito::core::write_len_to_vec_with_flags(&mut retired_bytes, 4, flags);
+        retired_bytes.extend_from_slice(&0_u32.to_le_bytes());
+        retired_bytes.extend_from_slice(&canonical[after_fee..]);
+        let retired_hash = Hash::new(&retired_bytes);
+        let retired_signature =
+            Signature::try_new(authority_key.private_key(), retired_hash.as_ref())
+                .expect("sign exact retired layout");
+        let mut retired = valid_input();
+        retired.payload_bytes = Buffer::from(retired_bytes);
+        retired.payload_hash_hex = Some(hex::encode(retired_hash.as_ref()));
+        retired.signature = Buffer::from(retired_signature.payload().to_vec());
+        let error = finalize_signed_transaction(retired, None, None)
+            .err()
+            .expect("retired transaction layout must reject");
+        assert!(
+            error
+                .reason
+                .contains("invalid canonical transaction payload")
+        );
+        let mut missing_authority = valid_input();
+        missing_authority.authority.clear();
+        assert!(finalize_signed_transaction(missing_authority, None, None).is_err());
+        let mut different_authority = valid_input();
+        different_authority.authority = other.to_i105_for_discriminant(0x02F1).unwrap();
+        assert!(finalize_signed_transaction(different_authority, None, None).is_err());
+        let mut mismatched_hash = valid_input();
+        mismatched_hash.payload_hash_hex = Some("00".repeat(Hash::LENGTH));
+        assert!(finalize_signed_transaction(mismatched_hash, None, None).is_err());
+        let mut wrong_public_key = valid_input();
+        wrong_public_key.public_key = Buffer::from(other_public_key_bytes.to_vec());
+        let mut short_public_key = valid_input();
+        short_public_key.public_key = Buffer::from(public_key_bytes[..31].to_vec());
+        for input in [wrong_public_key, short_public_key] {
+            let error = finalize_signed_transaction(input, None, None)
+                .err()
+                .expect("a key that does not bind the authority must reject");
+            assert_eq!(
+                error.reason,
+                "publicKey does not control the transaction authority"
+            );
+        }
+        let mut bad_signature = valid_input();
+        bad_signature.signature[0] ^= 0x80;
+        assert!(finalize_signed_transaction(bad_signature, None, None).is_err());
+        let mut overlong_payload = valid_input();
+        let canonical = overlong_payload.payload_bytes.as_ref();
+        assert!(
+            canonical[0] < 0x80,
+            "fixture begins with a one-byte field length"
+        );
+        let mut overlong = Vec::with_capacity(canonical.len() + 1);
+        overlong.extend_from_slice(&[canonical[0] | 0x80, 0]);
+        overlong.extend_from_slice(&canonical[1..]);
+        overlong_payload.payload_bytes = Buffer::from(overlong);
+        overlong_payload.payload_hash_hex = None;
+        assert!(finalize_signed_transaction(overlong_payload, None, None).is_err());
+        let mut foreign_network = valid_input();
+        foreign_network.network_id = Buffer::from(
+            test_network_id(b"foreign-browser-network")
+                .as_bytes()
+                .to_vec(),
+        );
+        let error = finalize_signed_transaction(foreign_network, None, None)
+            .err()
+            .expect("external finalizer must reject a foreign NetworkId");
+        assert!(error.reason.contains("does not match"));
+        let genesis_builder = TransactionBuilder::new_genesis(
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        );
+        let genesis_payload_hash = genesis_builder.payload_hash_bytes();
+        let genesis_signature =
+            Signature::try_new(authority_key.private_key(), genesis_payload_hash.as_slice())
+                .expect("genesis payload signature");
+        let result = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(genesis_builder.encode_payload()),
+                payload_hash_hex: Some(hex::encode(genesis_payload_hash)),
+                signature: Buffer::from(genesis_signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: authority_i105.clone(),
+            },
+            None,
+            None,
+        );
+        let error = result.err().expect("genesis domain must fail");
+        assert!(
+            error.reason.contains(
+                "genesis transaction domain is restricted to explicit genesis construction"
+            ),
+            "ordinary payload decoding must reject the genesis domain: {}",
+            error.reason
+        );
+        assert!(finalize_signed_transaction(valid_input(), None, None).is_ok());
+    }
+    #[test]
+    fn signed_transaction_codec_accepts_only_exact_canonical_v1_bytes() {
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let authority = AccountId::new(keypair.public_key().clone());
-        let chain_id: ChainId = "test-chain".parse().expect("valid chain id");
-        let mut builder = TransactionBuilder::new(chain_id, authority);
+        let network_id = test_network_id(b"versioned-transaction");
+        let mut builder = TransactionBuilder::new(
+            network_id,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
         builder.set_creation_time(Duration::from_millis(1));
         let signed = builder.sign(keypair.private_key());
-        let mut versioned = vec![1];
-        versioned.extend(norito::codec::encode_adaptive(&signed));
-
-        let decoded = decode_signed_transaction(&versioned)
-            .expect("versioned signed transaction must decode");
-
+        let versioned = encode_canonical_signed_transaction_v1(&signed)
+            .expect("canonical signed transaction must encode");
+        let decoded = decode_canonical_signed_transaction_v1(&versioned)
+            .expect("canonical V1 signed transaction must decode");
         assert_eq!(decoded, signed);
-    }
+        assert_eq!(
+            encode_signed_transaction_versioned(Uint8Array::from(versioned.clone()))
+                .expect("public canonical V1 validator must accept exact bytes")
+                .as_ref(),
+            versioned.as_slice()
+        );
 
+        let bare = NoritoEncode::encode(&signed);
+        let framed = norito::to_bytes(&signed).expect("framed signed transaction");
+        let headerless = versioned[1..].to_vec();
+        let alternate_layout = {
+            let alternate_flags =
+                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+            let _alternate_flags = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+            let mut bytes = vec![1];
+            norito::core::serialize_to_buffer(&signed, &mut bytes)
+                .expect("alternate-layout signed transaction");
+            bytes
+        };
+        assert_ne!(alternate_layout, versioned);
+        let mut unsupported = versioned.clone();
+        unsupported[0] = 2;
+        let mut trailing = versioned.clone();
+        trailing.push(0);
+        for (label, rejected) in [
+            ("bare", bare),
+            ("framed", framed),
+            ("headerless", headerless),
+            ("alternate-layout", alternate_layout),
+            ("unsupported", unsupported),
+            ("trailing", trailing),
+        ] {
+            let error = decode_canonical_signed_transaction_v1(&rejected)
+                .expect_err("noncanonical signed transaction must fail closed");
+            assert_eq!(error.status, napi::Status::InvalidArg, "{label}");
+            let public_error = encode_signed_transaction_versioned(Uint8Array::from(rejected))
+                .err()
+                .expect("public canonical V1 validator must reject noncanonical bytes");
+            assert_eq!(public_error.status, napi::Status::InvalidArg, "{label}");
+        }
+    }
+    #[test]
+    fn sign_js_transaction_checked_signing_verifies() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let network_id = test_network_id(b"checked-js-signing");
+        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        let asset_id = AssetId::new(asset_definition, authority.clone());
+        let instruction: InstructionBox =
+            Mint::asset_quantity("10".parse::<Quantity>().expect("valid quantity"), asset_id)
+                .into();
+        let tx = transaction_codec::sign(
+            TransactionBuilder::new(
+                network_id,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([instruction]),
+            keypair.private_key(),
+            norito::core::WireLayout::Compact,
+        )
+        .expect("checked signing should succeed");
+        assert_eq!(tx.authority(), &authority);
+        tx.verify_signature()
+            .expect("checked signed JS transaction should verify");
+    }
+    #[test]
+    fn sign_transaction_preserves_exact_fee_payment_intent() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let network_id = test_network_id(b"fee-intent-preservation");
+        let fee_asset = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("fees", "universal").expect("fee domain"),
+            "xor".parse().expect("fee asset name"),
+        );
+        let intent = FeePaymentIntent::authority(
+            vec![iroha_data_model::transaction::FeeChargeLimit::new(
+                iroha_data_model::transaction::FeeChargeKind::Nexus,
+                fee_asset,
+                Quantity::from(42_u32),
+            )],
+            NonZeroU64::new(9_000),
+        );
+        let mut builder = TransactionBuilder::new(network_id, authority, intent.clone());
+        builder.set_creation_time(Duration::from_millis(1));
+        let original = builder.sign(keypair.private_key());
+        let (_, secret) = keypair.private_key().to_bytes();
+        let resigned = sign_transaction(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            Uint8Array::from(
+                encode_canonical_signed_transaction_v1(&original)
+                    .expect("canonical original transaction"),
+            ),
+            Uint8Array::from(secret),
+            None,
+            None,
+        )
+        .expect("re-sign transaction");
+        let decoded = decode_canonical_signed_transaction_v1(resigned.as_ref())
+            .expect("decode re-signed transaction");
+        assert_eq!(decoded.fee_payment_intent(), &intent);
+        decoded
+            .verify_signature()
+            .expect("re-signed transaction verifies");
+    }
+    #[test]
+    fn sign_transaction_rejects_foreign_and_genesis_domains() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let network_id = test_network_id(b"sign-transaction-network");
+        let foreign = TransactionBuilder::new(
+            test_network_id(b"foreign-sign-transaction-network"),
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .sign(keypair.private_key());
+        let transaction = TransactionBuilder::new_genesis(
+            authority,
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .sign(keypair.private_key());
+        let (_, secret) = keypair.private_key().to_bytes();
+        let foreign_error = sign_transaction(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            Uint8Array::from(
+                encode_canonical_signed_transaction_v1(&foreign)
+                    .expect("canonical foreign transaction"),
+            ),
+            Uint8Array::from(secret.clone()),
+            None,
+            None,
+        )
+        .err()
+        .expect("JavaScript host must reject a foreign NetworkId");
+        assert_eq!(foreign_error.status, napi::Status::InvalidArg);
+        assert!(foreign_error.reason.contains("does not match"));
+        let error = sign_transaction(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            Uint8Array::from(
+                encode_canonical_signed_transaction_v1(&transaction)
+                    .expect("canonical genesis transaction"),
+            ),
+            Uint8Array::from(secret),
+            None,
+            None,
+        )
+        .err()
+        .expect("JavaScript host must reject the genesis transaction domain");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert_eq!(
+            error.reason,
+            "JavaScript transaction re-signer cannot accept a genesis-domain transaction"
+        );
+    }
     #[test]
     fn smart_contract_bytes_instruction_json_roundtrip() {
         let code_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
         let instruction: InstructionBox = Box::new(RegisterSmartContractBytes {
-            code_hash: Hash::prehashed(sample_hash(0xCC)),
+            artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
+                DataSpaceId::new(u64::MAX),
+                Hash::prehashed(sample_hash(0xCC)),
+            ),
             code: code_bytes.clone(),
         })
         .into_instruction_box();
-
         let json_value = instruction_to_json_value(&instruction)
             .expect("serialize RegisterSmartContractBytes instruction");
         let payload = json_value
@@ -12408,50 +13542,87 @@ mod tests {
             .and_then(|map| map.get("RegisterSmartContractBytes"))
             .and_then(|value| value.as_object())
             .expect("bytes payload present");
+        let artifact = payload
+            .get("artifact_id")
+            .and_then(json::Value::as_object)
+            .expect("exact artifact scope present");
         assert_eq!(
-            payload.get("code_hash"),
+            artifact.get("code_hash"),
             Some(&json::Value::String(hash_literal(0xCC))),
         );
+        assert_eq!(
+            artifact.get("dataspace_id"),
+            Some(&json::Value::String(u64::MAX.to_string())),
+        );
+        assert!(payload.get("code_hash").is_none());
         assert_eq!(
             payload.get("code"),
             Some(&json::Value::String(STANDARD.encode(&code_bytes))),
         );
-
         let reconstructed = value_to_instruction(json_value.clone())
             .expect("deserialize RegisterSmartContractBytes");
         assert_eq!(reconstructed, instruction);
     }
-
     #[test]
     fn activate_contract_instance_instruction_json_roundtrip() {
         let authority = AccountId::new(KeyPair::random().public_key().clone());
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            0,
+            &test_network_id(b"activate-contract-instance"),
             &authority,
             1,
-            iroha_data_model::nexus::DataSpaceId::new(0),
+            iroha_model_base::topology::DataSpaceId::new(0),
         )
         .expect("contract address");
         let instruction: InstructionBox = Box::new(ActivateContractInstance {
             contract_address,
+            expected_revision: 7,
             code_hash: Hash::prehashed(sample_hash(0x44)),
         })
         .into_instruction_box();
-
         let json_value = instruction_to_json_value(&instruction)
             .expect("serialize ActivateContractInstance instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("ActivateContractInstance"))
-                .is_some()
+        let payload = json_value
+            .as_object()
+            .and_then(|map| map.get("ActivateContractInstance"))
+            .and_then(json::Value::as_object)
+            .expect("activation JSON payload");
+        assert_eq!(
+            payload.get("expected_revision"),
+            Some(&json::Value::String("7".to_owned()))
         );
-
         let reconstructed =
             value_to_instruction(json_value.clone()).expect("deserialize ActivateContractInstance");
         assert_eq!(reconstructed, instruction);
     }
-
+    #[test]
+    fn contract_lifecycle_instruction_json_requires_expected_revision() {
+        let authority = AccountId::new(KeyPair::random().public_key().clone());
+        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
+            &test_network_id(b"contract-lifecycle-cas"),
+            &authority,
+            1,
+            iroha_model_base::topology::DataSpaceId::new(0),
+        )
+        .expect("contract address");
+        for value in [
+            norito_json!({
+                "ActivateContractInstance": norito_json!({
+                    "contract_address": contract_address.to_string(),
+                    "code_hash": hash_literal(0x45),
+                }),
+            }),
+            norito_json!({
+                "DeactivateContractInstance": norito_json!({
+                    "contract_address": contract_address.to_string(),
+                    "reason": Value::Null,
+                }),
+            }),
+        ] {
+            let error = value_to_instruction(value)
+                .expect_err("lifecycle CAS revision must not be inferred by the host");
+            assert!(error.to_string().contains("expected_revision"));
+        }
+    }
     #[test]
     fn js_builder_create_kaigi_payload_matches() {
         // Mirrors the payload assembled by the JavaScript builders/tests.
@@ -12480,6 +13651,10 @@ mod tests {
                             "mode": "ZkRosterV1",
                             "state": json::Value::Null
                         }),
+                        "room_policy": norito_json!({
+                            "policy": "Authenticated",
+                            "state": json::Value::Null
+                        }),
                         "relay_manifest": norito_json!({
                             "hops": vec![norito_json!({
                                 "relay_id": relay_id,
@@ -12493,7 +13668,6 @@ mod tests {
             })
         });
         let json_payload = json::to_json(&payload).expect("serialize payload to json");
-
         let value: json::Value =
             norito::json::from_json(&json_payload).expect("parse builder json into Value");
         if let Some(host) = value
@@ -12503,9 +13677,7 @@ mod tests {
             .and_then(|v| v.get("host"))
             .and_then(|v| v.as_str())
         {
-            AccountId::parse_encoded(host)
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("host account id");
+            AccountId::parse_encoded(host).expect("host account id");
         }
         if let Some(billing) = value
             .get("Kaigi")
@@ -12514,9 +13686,7 @@ mod tests {
             .and_then(|v| v.get("billing_account"))
             .and_then(|v| v.as_str())
         {
-            AccountId::parse_encoded(billing)
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("billing account id");
+            AccountId::parse_encoded(billing).expect("billing account id");
         }
         if let Some(relay_id) = value
             .get("Kaigi")
@@ -12528,53 +13698,92 @@ mod tests {
             .and_then(|v| v.get("relay_id"))
             .and_then(|v| v.as_str())
         {
-            AccountId::parse_encoded(relay_id)
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("relay account id");
+            AccountId::parse_encoded(relay_id).expect("relay account id");
         }
-
         instruction_from_json(&json_payload).expect("JS builder payload must be parsable");
     }
-
+    #[test]
+    fn decode_signed_contract_call_json_exposes_expected_code_hash() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let network_id = test_network_id(b"js-contract-call");
+        let expected_code_hash = Hash::new(b"js-decoder-contract-code");
+        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
+            &network_id,
+            &authority,
+            3,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address");
+        let transaction = TransactionBuilder::new(
+            network_id,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_executable(Executable::ContractCall(
+            iroha_data_model::transaction::executable::ContractInvocation {
+                contract_address,
+                expected_code_hash,
+                entrypoint: "run".to_owned(),
+                arguments: None,
+            },
+        ))
+        .sign(keypair.private_key());
+        let bytes = encode_canonical_signed_transaction_v1(&transaction)
+            .expect("encode canonical signed transaction V1");
+        let decoded = decode_signed_transaction_json(Uint8Array::from(bytes), 369.0, None, None)
+            .expect("decode signed transaction JSON");
+        let value: json::Value = json::from_str(&decoded).expect("parse decoder JSON");
+        let expected_code_hash_literal =
+            json::to_value(&expected_code_hash).expect("serialize expected code hash");
+        assert_eq!(
+            value
+                .get("payload")
+                .and_then(|payload| payload.get("instructions"))
+                .and_then(|instructions| instructions.get("ContractCall"))
+                .and_then(|call| call.get("expected_code_hash"))
+                .and_then(json::Value::as_str),
+            expected_code_hash_literal.as_str()
+        );
+    }
     #[test]
     fn build_transaction_from_instructions_json_roundtrip() {
-        disable_packed_struct_once();
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let chain_id: ChainId = "test-chain".parse().expect("valid chain id");
+        let network_id = test_network_id(b"instruction-json-roundtrip");
         let authority = AccountId::new(keypair.public_key().clone());
-
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::new(
+        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "rose".parse().unwrap(),
         );
         let asset_id = AssetId::new(asset_definition, authority.clone());
-
-        let instruction_box: InstructionBox = Mint::asset_numeric(
-            Numeric::from_str("10").expect("valid numeric"),
+        let instruction_box: InstructionBox = Mint::asset_quantity(
+            Quantity::from_str("10").expect("valid quantity"),
             asset_id.clone(),
         )
         .into();
-
         let instruction_json = json::to_json(&instruction_to_json_value(&instruction_box).unwrap())
             .expect("instruction json");
-
         let (_, secret_bytes) = keypair.private_key().to_bytes();
-
         let result = build_transaction_from_instructions_json(
-            chain_id.clone(),
+            network_id,
             authority.clone(),
             vec![instruction_json],
+            authority_fee_payment_json(),
             None,
             Some(1_700_000_000_000),
             Some(5_000),
             Some(42),
             &secret_bytes,
+            None,
+            TransactionCodecOptions::signed(None, None).unwrap(),
         )
         .expect("transaction built");
-
-        let tx = decode_signed_transaction(result.signed_transaction.as_ref()).expect("decode");
+        let tx = decode_canonical_signed_transaction_v1(result.signed_transaction.as_ref())
+            .expect("decode");
         assert_eq!(tx.authority(), &authority);
-        assert_eq!(tx.chain(), &chain_id);
+        assert_eq!(tx.network_id(), Some(&network_id));
+        tx.verify_signature()
+            .expect("assembled transaction signature should verify");
         match tx.instructions() {
             Executable::Instructions(batch) => {
                 assert_eq!(batch.len(), 1);
@@ -12588,130 +13797,711 @@ mod tests {
             "hash must match signed transaction hash"
         );
     }
-
     #[test]
-    fn parse_account_id_accepts_taira_i105_literals() {
+    fn build_executable_batch_transaction_preserves_mixed_order_and_tag() {
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let authority = AccountId::new(keypair.public_key().clone());
-        let authority_i105 = AccountAddress::from_account_id(&authority)
-            .expect("account address")
-            .to_i105_for_discriminant(369)
-            .expect("taira i105");
-
-        let parsed = parse_account_id(&authority_i105, "authority account id")
-            .expect("parse Taira I105 account id");
-
-        assert_eq!(parsed, authority);
+        let network_id = test_network_id(b"mixed-batch-network");
+        let contract_address =
+            ContractAddress::derive(&network_id, &authority, 9, DataSpaceId::UNIVERSAL)
+                .expect("contract address");
+        let expected_code_hash = Hash::new(b"js-host-mixed-batch-code");
+        let instruction: InstructionBox = Register::<Domain>::domain(Domain::new(
+            DomainId::try_new("mixed-batch", "universal").expect("domain id"),
+        ))
+        .into();
+        let instruction_value =
+            instruction_to_json_value(&instruction).expect("instruction JSON value");
+        let instruction_entry = json::to_json(&norito_json!({
+            "kind": "instruction",
+            "instruction": instruction_value
+        }))
+        .expect("instruction entry JSON");
+        let call_entry = json::to_json(&norito_json!({
+            "kind": "contractCall",
+            "contractAddress": contract_address.to_string(),
+            "expectedCodeHash": hex::encode_upper(expected_code_hash.as_ref()),
+            "entrypoint": "run",
+            "arguments": vec![0x4b_u8, 0x4f, 0x54, 0x4f]
+        }))
+        .expect("contract-call entry JSON");
+        let (_, secret) = keypair.private_key().to_bytes();
+        let result = build_executable_batch_transaction(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            account_json_literal(&authority),
+            vec![instruction_entry.clone(), call_entry, instruction_entry],
+            authority_fee_payment_json_with_gas(10_000),
+            None,
+            Some(1_700_000_000_000),
+            Some(5_000),
+            Some(42),
+            Uint8Array::from(secret),
+            Some("ed25519".to_owned()),
+            None,
+            None,
+        )
+        .expect("mixed batch transaction");
+        let tx = decode_canonical_signed_transaction_v1(result.signed_transaction.as_ref())
+            .expect("decode");
+        assert_eq!(&tx.instructions().encode()[..4], &4_u32.to_le_bytes());
+        let Executable::Batch(entries) = tx.instructions() else {
+            panic!("expected batch executable")
+        };
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(entries[0], ExecutableBatchItem::Instruction(_)));
+        let ExecutableBatchItem::ContractCall(invocation) = &entries[1] else {
+            panic!("expected contract call in the middle")
+        };
+        assert_eq!(invocation.contract_address, contract_address);
+        assert_eq!(invocation.expected_code_hash, expected_code_hash);
+        assert_eq!(invocation.entrypoint, "run");
+        assert_eq!(
+            invocation.arguments.as_deref(),
+            Some(&[0x4b, 0x4f, 0x54, 0x4f][..])
+        );
+        assert!(matches!(entries[2], ExecutableBatchItem::Instruction(_)));
     }
-
     #[test]
-    fn build_transaction_accepts_taira_i105_shield_fields() {
-        disable_packed_struct_once();
+    fn executable_batch_parser_requires_gas_for_contract_calls() {
+        let fee_payment = FeePaymentIntent::authority(Vec::new(), None);
+        let error = checked_batch_executable(
+            vec![ExecutableBatchItem::ContractCall(ContractInvocation {
+                contract_address: "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
+                    .parse()
+                    .expect("contract address"),
+                expected_code_hash: Hash::new(b"js-host-missing-gas"),
+                entrypoint: "run".to_owned(),
+                arguments: None,
+            })],
+            &fee_payment,
+        )
+        .expect_err("contract call requires gas");
+        assert!(error.reason.contains("gas limit is required"));
+    }
+    #[test]
+    fn build_ivm_proved_transaction_roundtrip() {
+        let _outer = ChainDiscriminantGuard::enter(42);
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let network_id = test_network_id(b"ivm-proved-roundtrip");
         let authority = AccountId::new(keypair.public_key().clone());
-        let authority_i105 = AccountAddress::from_account_id(&authority)
-            .expect("account address")
-            .to_i105_for_discriminant(369)
-            .expect("taira i105");
-        let chain_id: ChainId = "test-chain".parse().expect("valid chain id");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        );
-        let instruction = Shield::new(
-            asset_definition,
-            authority.clone(),
-            7,
-            [0x11; 32],
-            iroha_data_model::confidential::ConfidentialEncryptedPayload::new(
-                [0x22; 32],
-                [0x33; 24],
-                b"ciphertext".to_vec(),
+        let proved = IvmProved {
+            bytecode: IvmBytecode::from_compiled(vec![0x4e, 0x52, 0x54, 0x30]),
+            overlay: Vec::<InstructionBox>::new().into(),
+            events_commitment: Hash::new(b"events"),
+            gas_policy_commitment: Hash::new(b"gas-policy"),
+        };
+        let attachment = ProofAttachment::new_ref(
+            "pipa-r/pasta".parse().expect("backend ident"),
+            ProofBox::new(
+                "pipa-r/pasta".parse().expect("proof backend ident"),
+                vec![0xAA, 0xBB, 0xCC],
             ),
+            VerifyingKeyId::new("pipa-r/pasta", "ivm-exec-v1"),
         );
-        let instruction_box: InstructionBox = instruction.into();
-        let mut instruction_json =
-            instruction_to_json_value(&instruction_box).expect("instruction json");
-        instruction_json
-            .get_mut("zk")
-            .and_then(json::Value::as_object_mut)
-            .and_then(|zk| zk.get_mut("Shield"))
-            .and_then(json::Value::as_object_mut)
-            .expect("shield payload")
-            .insert(
-                "from".to_owned(),
-                json::Value::String(authority_i105.clone()),
-            );
-        let instruction_json =
-            json::to_json(&instruction_json).expect("serialized instruction json");
+        let proved_json = json::to_json(&proved).expect("proved json");
+        let attachment_json = json::to_json(&attachment).expect("attachment json");
         let (_, secret_bytes) = keypair.private_key().to_bytes();
-
-        let result = build_transaction(
-            chain_id.to_string(),
-            authority_i105,
-            vec![instruction_json],
+        let draft = build_ivm_proved_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            authority.to_i105_for_discriminant(369).unwrap(),
+            proved_json.clone(),
+            attachment_json.clone(),
+            authority_fee_payment_json_with_gas(1_000),
+            None,
+            Some(1_700_000_000_000),
+            Some(5_000),
+            Some(42),
+            None,
+        )
+        .expect("unsigned transaction built");
+        let draft_payload: TransactionPayload = {
+            let _selected = ChainDiscriminantGuard::enter(369);
+            json::from_json(&draft.payload_json).expect("decode unsigned payload")
+        };
+        assert_eq!(draft.payload_bytes.as_ref(), draft_payload.encode());
+        assert_eq!(
+            draft.payload_hash.as_ref(),
+            TransactionBuilder::from_payload(draft_payload.clone())
+                .expect("valid payload")
+                .payload_hash_bytes()
+        );
+        assert_eq!(
+            draft_payload.instructions,
+            Executable::IvmProved(proved.clone())
+        );
+        let quoted = FeePaymentIntent::authority(
+            vec![iroha_data_model::transaction::FeeChargeLimit::new(
+                iroha_data_model::transaction::FeeChargeKind::PipelineGas,
+                AssetDefinitionId::derive_from_components(
+                    DomainId::try_new("fees", "universal").expect("fee domain"),
+                    "xor".parse().expect("asset name"),
+                ),
+                "5".parse().expect("fee amount"),
+            )],
+            NonZeroU64::new(1_000),
+        );
+        let foreign_error = sign_quoted_ivm_proved_transaction_payload(
+            test_network_id_bytes(b"foreign-ivm-proved-network"),
+            draft.payload_json.clone(),
+            attachment_json.clone(),
+            json::to_json(&quoted).expect("quote json"),
+            Uint8Array::from(secret_bytes.clone()),
             None,
             None,
             None,
+        )
+        .err()
+        .expect("proved-IVM signer must reject a foreign NetworkId");
+        assert!(foreign_error.reason.contains("does not match"));
+        let mut genesis_payload = draft_payload.clone();
+        genesis_payload.domain = iroha_data_model::transaction::TransactionDomain::Genesis;
+        let genesis_error = sign_quoted_ivm_proved_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            json::to_json(&genesis_payload).expect("genesis proved-IVM payload JSON"),
+            attachment_json.clone(),
+            json::to_json(&quoted).expect("quote json"),
+            Uint8Array::from(secret_bytes.clone()),
             None,
+            None,
+            None,
+        )
+        .err()
+        .expect("proved-IVM signer must reject the genesis domain");
+        assert!(genesis_error.reason.contains("genesis-domain"));
+        let quoted_result = sign_quoted_ivm_proved_transaction_payload(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            draft.payload_json,
+            attachment_json.clone(),
+            json::to_json(&quoted).expect("quote json"),
+            Uint8Array::from(secret_bytes.clone()),
+            None,
+            None,
+            None,
+        )
+        .expect("quoted transaction signed");
+        assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
+        let quoted_tx =
+            decode_canonical_signed_transaction_v1(quoted_result.signed_transaction.as_ref())
+                .expect("decode");
+        assert_eq!(quoted_tx.fee_payment_intent(), &quoted);
+        assert_eq!(
+            quoted_tx.proof_attachments_v1().expect("execution carrier"),
+            vec![attachment.clone()]
+        );
+        assert_eq!(
+            quoted_tx.attachments().expect("attachments").actions()[0].operation,
+            iroha_data_model::transaction::ActionOperationV1::IvmProvedExecution
+        );
+        quoted_tx
+            .validate_signed_attachments_v1()
+            .expect("statements are bound to the quoted payload");
+        quoted_tx
+            .verify_signature()
+            .expect("quoted transaction signature verifies");
+        let result = build_ivm_proved_transaction(
+            Uint8Array::from(network_id.as_bytes().to_vec()),
+            account_json_literal(&authority),
+            proved_json,
+            attachment_json,
+            authority_fee_payment_json_with_gas(1_000),
+            None,
+            Some(1_700_000_000_000),
+            Some(5_000),
+            Some(42),
             Uint8Array::from(secret_bytes.to_vec()),
+            None,
+            None,
+            None,
         )
         .expect("transaction built");
-
-        let tx = decode_signed_transaction(result.signed_transaction.as_ref()).expect("decode");
+        let tx = decode_canonical_signed_transaction_v1(result.signed_transaction.as_ref())
+            .expect("decode");
         assert_eq!(tx.authority(), &authority);
+        assert_eq!(tx.network_id(), Some(&network_id));
         match tx.instructions() {
-            Executable::Instructions(batch) => {
-                assert_eq!(batch.len(), 1);
-                let first = batch.iter().next().expect("shield instruction");
-                let shield = first
-                    .as_any()
-                    .downcast_ref::<Shield>()
-                    .expect("shield instruction");
-                assert_eq!(shield.from, authority);
+            Executable::IvmProved(decoded) => {
+                assert_eq!(decoded, &proved);
             }
-            other => panic!("expected instruction batch, got {other:?}"),
+            other => panic!("expected IvmProved executable, got {other:?}"),
+        }
+        assert_eq!(
+            tx.proof_attachments_v1().expect("execution carrier"),
+            vec![attachment]
+        );
+        assert_eq!(
+            result.hash.as_ref(),
+            tx.hash().as_ref(),
+            "hash must match signed transaction hash"
+        );
+    }
+    #[test]
+    fn parse_account_id_accepts_taira_i105_literals() {
+        let _chain_guard = ChainDiscriminantGuard::enter(369);
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("account address")
+            .to_i105_for_discriminant(369)
+            .expect("taira i105");
+        let parsed = parse_account_id(&authority_i105, "authority account id")
+            .expect("parse Taira I105 account id");
+        assert_eq!(parsed, authority);
+    }
+    #[test]
+    fn i105_discriminant_hint_decodes_valid_literals_only() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("account address")
+            .to_i105_for_discriminant(42)
+            .expect("custom i105");
+        assert_eq!(i105_discriminant_hint(&authority_i105), Some(42));
+        assert_eq!(
+            i105_discriminant_hint(&authority_i105.replacen("n42", "n00042", 1)),
+            None
+        );
+        let mut chars = authority_i105.chars().collect::<Vec<_>>();
+        let last = chars.len().saturating_sub(1);
+        chars[last] = if chars[last] == '1' { '2' } else { '1' };
+        let tampered = chars.into_iter().collect::<String>();
+        assert_eq!(i105_discriminant_hint(&tampered), None);
+        assert_eq!(i105_discriminant_hint("n"), None);
+        assert_eq!(i105_discriminant_hint("nabc"), None);
+        assert_eq!(i105_discriminant_hint("n65536payload"), None);
+    }
+    #[test]
+    fn account_public_key_admit_keeps_the_address_error_prefix() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let (_, key) = keypair.public_key().to_bytes();
+        account_public_key_admit(1, Uint8Array::from(key.to_vec())).expect("admitted key");
+        for (curve_id, bytes, code) in [
+            (255, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (256, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (1, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+        ] {
+            let error = account_public_key_admit(curve_id, Uint8Array::from(bytes)).unwrap_err();
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.starts_with(code), "{}", error.reason);
         }
     }
-
+    #[test]
+    fn account_address_parse_encoded_reports_embedded_numeric_prefix() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("account address")
+            .to_i105_for_discriminant(42)
+            .expect("custom i105");
+        let inferred = account_address_parse_encoded(authority_i105.clone(), None)
+            .expect("parse custom I105 address");
+        assert_eq!(inferred.network_prefix, Some(42));
+        let explicit =
+            account_address_parse_encoded(authority_i105, Some(42)).expect("parse explicit I105");
+        assert_eq!(explicit.network_prefix, Some(42));
+    }
+    #[test]
+    fn parse_account_id_accepts_numeric_custom_i105_literals() {
+        let _chain_guard = ChainDiscriminantGuard::enter(42);
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("account address")
+            .to_i105_for_discriminant(42)
+            .expect("custom i105");
+        assert!(
+            authority_i105.starts_with("n42"),
+            "custom I105 account must use the numeric sentinel"
+        );
+        let parsed = parse_account_id(&authority_i105, "authority account id")
+            .expect("parse custom I105 account id");
+        assert_eq!(parsed, authority);
+    }
+    #[test]
+    fn parse_account_id_rejects_noncanonical_and_tampered_numeric_custom_i105_literals() {
+        let _chain_guard = ChainDiscriminantGuard::enter(42);
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let authority_i105 = AccountAddress::from_account_id(&authority)
+            .expect("account address")
+            .to_i105_for_discriminant(42)
+            .expect("custom i105");
+        let noncanonical = authority_i105.replacen("n42", "n00042", 1);
+        assert!(
+            parse_account_id(&noncanonical, "authority account id").is_err(),
+            "noncanonical numeric sentinel must be rejected"
+        );
+        let mut chars = authority_i105.chars().collect::<Vec<_>>();
+        let last = chars.len().saturating_sub(1);
+        chars[last] = if chars[last] == '1' { '2' } else { '1' };
+        let tampered = chars.into_iter().collect::<String>();
+        assert!(
+            parse_account_id(&tampered, "authority account id").is_err(),
+            "payload/checksum tampering must be rejected"
+        );
+    }
     #[test]
     fn decode_transaction_receipt_json_roundtrip() {
         let key_pair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let payload = TransactionSubmissionReceiptPayload {
-            tx_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0xA5; 32])),
+            entrypoint_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0xA5; 32])),
+            signed_transaction_hash: None,
             submitted_at_ms: 42,
             submitted_at_height: 7,
             signer: key_pair.public_key().clone(),
         };
         let receipt = TransactionSubmissionReceipt::sign(payload, &key_pair);
         let bytes = to_bytes(&receipt).expect("encode receipt");
-        let decoded =
-            decode_transaction_receipt_json(bytes.into()).expect("decode receipt into json");
+        let decoded = sorafs_orderbook_submission::decode_transaction_receipt_json(bytes.into())
+            .expect("decode receipt into json");
         let expected = json::to_json(&receipt).expect("serialize receipt json");
         assert_eq!(decoded, expected);
     }
-
     #[test]
     fn build_transaction_with_empty_instructions_fails() {
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let authority = AccountId::new(keypair.public_key().clone());
-        let chain_id: ChainId = "test-chain".parse().expect("valid chain id");
+        let network_id = test_network_id(b"empty-instructions");
         let (_, secret_bytes) = keypair.private_key().to_bytes();
-
         let result = build_transaction_from_instructions_json(
-            chain_id,
+            network_id,
             authority,
             Vec::new(),
+            authority_fee_payment_json(),
             None,
             None,
             None,
             None,
             &secret_bytes,
+            None,
+            TransactionCodecOptions::signed(None, None).unwrap(),
         );
-
         assert!(result.is_err());
     }
-
+    #[test]
+    fn instruction_batch_hash_binds_every_authorized_instruction() {
+        let first = hash_instruction_batch(
+            vec![
+            "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}"
+                .to_owned(),
+        ],
+            369.0,
+        )
+        .expect("hash first instruction batch");
+        let second = hash_instruction_batch(
+            vec![
+            "{\"Mint\":{\"TriggerRepetitions\":{\"object\":2,\"destination\":\"demo::trigger\"}}}"
+                .to_owned(),
+        ],
+            369.0,
+        )
+        .expect("hash second instruction batch");
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert_ne!(first.as_ref(), second.as_ref());
+    }
+    #[test]
+    fn cancel_asset_lock_json_uses_exact_compare_and_cancel_shape() {
+        let cancel = CancelAssetLock::new(
+            EscrowId::new(Hash::new(b"js-host-cancel-asset-lock")),
+            Quantity::from(15_u32),
+        );
+        let input = norito_json!({
+            "CancelAssetLock": json::to_value(&cancel).expect("cancel JSON")
+        });
+        let instruction = value_to_instruction(input.clone()).expect("parse CancelAssetLock");
+        assert_eq!(
+            instruction
+                .as_any()
+                .downcast_ref::<CancelAssetLock>()
+                .expect("typed CancelAssetLock"),
+            &cancel
+        );
+        assert_eq!(
+            instruction_to_json_value(&instruction).expect("render CancelAssetLock"),
+            input
+        );
+        let bytes = norito::to_bytes(&InstructionBox::from(cancel))
+            .expect("encode CancelAssetLock instruction");
+        let decoded =
+            decode_instruction_aligned(&bytes).expect("decode CancelAssetLock instruction");
+        assert!(
+            decoded.as_any().downcast_ref::<CancelAssetLock>().is_some(),
+            "native decoder must preserve the typed CancelAssetLock"
+        );
+    }
+    #[test]
+    fn cancel_asset_lock_json_rejects_legacy_zero_and_noncanonical_inputs() {
+        let cancel = CancelAssetLock::new(
+            EscrowId::new(Hash::new(b"js-host-cancel-asset-lock-strict")),
+            Quantity::from(15_u32),
+        );
+        let canonical_payload = json::to_value(&cancel).expect("cancel JSON");
+        for missing in ["escrow_id", "expected_remaining_amount"] {
+            let mut payload = canonical_payload.clone();
+            payload
+                .as_object_mut()
+                .expect("cancel payload object")
+                .remove(missing);
+            let error = value_to_instruction(norito_json!({
+                "CancelAssetLock": payload
+            }))
+            .expect_err("missing CancelAssetLock field must be rejected");
+            assert!(
+                error.reason.contains("missing field"),
+                "unexpected missing-{missing} error: {}",
+                error.reason
+            );
+        }
+        for amount in [
+            json::Value::String("0".to_owned()),
+            json::Value::String("-1".to_owned()),
+            json::Value::String("01".to_owned()),
+            json::Value::String("1.0".to_owned()),
+            json::Value::Number(json::Number::from(1_u64)),
+        ] {
+            let mut payload = canonical_payload.clone();
+            payload
+                .as_object_mut()
+                .expect("cancel payload object")
+                .insert("expected_remaining_amount".to_owned(), amount);
+            value_to_instruction(norito_json!({
+                "CancelAssetLock": payload
+            }))
+            .expect_err("invalid CancelAssetLock quantity must be rejected");
+        }
+        let mut payload = canonical_payload.clone();
+        payload
+            .as_object_mut()
+            .expect("cancel payload object")
+            .insert("compatibility".to_owned(), json::Value::Bool(true));
+        let error = value_to_instruction(norito_json!({
+            "CancelAssetLock": payload
+        }))
+        .expect_err("CancelAssetLock must reject compatibility fields");
+        assert!(error.reason.contains("unexpected field"));
+        let canonical_escrow = canonical_payload
+            .as_object()
+            .and_then(|payload| payload.get("escrow_id"))
+            .and_then(json::Value::as_str)
+            .expect("canonical CancelAssetLock escrow id")
+            .to_owned();
+        let bare_escrow = canonical_escrow
+            .strip_prefix("hash:")
+            .and_then(|literal| literal.split_once('#'))
+            .map(|(body, _)| body.to_owned())
+            .expect("canonical hash literal");
+        for escrow_id in [bare_escrow, canonical_escrow.to_lowercase()] {
+            let mut payload = canonical_payload.clone();
+            payload
+                .as_object_mut()
+                .expect("cancel payload object")
+                .insert("escrow_id".to_owned(), json::Value::String(escrow_id));
+            let error = value_to_instruction(norito_json!({
+                "CancelAssetLock": payload
+            }))
+            .expect_err("noncanonical CancelAssetLock escrow id must be rejected");
+            assert!(
+                error
+                    .reason
+                    .contains("canonical uppercase checksummed hash literal"),
+                "unexpected noncanonical escrow-id error: {}",
+                error.reason
+            );
+        }
+        let error = value_to_instruction(norito_json!({
+            "CancelAssetLock": canonical_payload,
+            "compatibility": true
+        }))
+        .expect_err("CancelAssetLock envelope must contain one instruction");
+        assert!(error.reason.contains("envelope contains unexpected field"));
+        let zero: InstructionBox = CancelAssetLock::new(
+            EscrowId::new(Hash::new(b"js-host-zero-cancel-asset-lock")),
+            Quantity::from(0_u32),
+        )
+        .into();
+        let error = instruction_to_json_value(&zero)
+            .expect_err("native renderer must reject a zero precondition");
+        assert!(error.reason.contains("must be positive"));
+    }
+    #[test]
+    fn settlement_instruction_json_is_explicit_and_canonical() {
+        let request_hash = Hash::new(b"js-host-fx-oracle-request");
+        let oracle_event = iroha_data_model::oracle::FeedEvent {
+            feed_id: "aed_pkr_rate".parse().expect("feed id"),
+            feed_config_version: iroha_data_model::oracle::FeedConfigVersion(1),
+            slot: 7,
+            request_hash,
+            outcome: iroha_data_model::oracle::FeedEventOutcome::Success(
+                iroha_data_model::oracle::FeedSuccess {
+                    value: iroha_data_model::oracle::ObservationValue::new(76, 0),
+                    entries: Vec::new(),
+                },
+            ),
+        };
+        let settle = SettleFxCorridor {
+            policy_id: "aed_pkr".parse().expect("policy name"),
+            expected_policy_revision: 3,
+            source_asset_definition_id: AssetDefinitionId::derive_from_components(
+                DomainId::try_new("cbuae", "universal").expect("source asset domain"),
+                "aed".parse().expect("source asset name"),
+            ),
+            destination_asset_definition_id: AssetDefinitionId::derive_from_components(
+                DomainId::try_new("sbp", "universal").expect("destination asset domain"),
+                "pkr".parse().expect("destination asset name"),
+            ),
+            settlement_id: iroha_data_model::isi::SettlementId::new(
+                sample_account("payer"),
+                "fx_1".parse().expect("settlement reference"),
+            ),
+            recipient: AccountId::new(
+                KeyPair::random_with_algorithm(Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            ),
+            source_amount: Quantity::from(5_u32),
+            expected_destination_amount: Quantity::from(380_u32),
+            oracle_evidence: FxCorridorOracleEvidence {
+                feed_id: oracle_event.feed_id.clone(),
+                feed_config_version: oracle_event.feed_config_version,
+                slot: oracle_event.slot,
+                request_hash: oracle_event.request_hash,
+                event_hash: HashOf::new(&oracle_event),
+            },
+        };
+        let input = norito_json!({
+            "Settlement": norito_json!({
+                "SettleFxCorridor": json::to_value(&settle).expect("settle JSON")
+            })
+        });
+        let instruction = value_to_instruction(input.clone()).expect("parse settlement");
+        assert!(
+            instruction
+                .as_any()
+                .downcast_ref::<SettlementInstructionBox>()
+                .is_some()
+        );
+        assert_eq!(
+            instruction_to_json_value(&instruction).expect("render settlement"),
+            input
+        );
+        let multiple = norito_json!({
+            "Settlement": norito_json!({
+                "SettleFxCorridor": json::to_value(&settle).expect("settle JSON"),
+                "Dvp": Value::Object(Map::new())
+            })
+        });
+        assert!(value_to_instruction(multiple).is_err());
+        let mut invalid = json::to_value(&settle).expect("settle JSON");
+        invalid
+            .as_object_mut()
+            .expect("settlement payload object")
+            .insert("source_amount".into(), Value::String("-1".into()));
+        let negative = norito_json!({
+            "Settlement": norito_json!({
+                "SettleFxCorridor": invalid
+            })
+        });
+        assert!(value_to_instruction(negative).is_err());
+        let mut unknown_payload = json::to_value(&settle).expect("settle JSON");
+        unknown_payload
+            .as_object_mut()
+            .expect("settlement payload object")
+            .insert("compatibility".to_owned(), Value::Bool(true));
+        let unknown_field = norito_json!({
+            "Settlement": norito_json!({
+                "SettleFxCorridor": unknown_payload
+            })
+        });
+        let error = value_to_instruction(unknown_field)
+            .expect_err("SettleFxCorridor must reject unknown fields");
+        assert!(error.reason.contains("unexpected field"));
+        let mut missing_payload = json::to_value(&settle).expect("settle JSON");
+        missing_payload
+            .as_object_mut()
+            .expect("settlement payload object")
+            .remove("expected_policy_revision");
+        let missing_field = norito_json!({
+            "Settlement": norito_json!({
+                "SettleFxCorridor": missing_payload
+            })
+        });
+        let error = value_to_instruction(missing_field)
+            .expect_err("SettleFxCorridor must reject missing fields");
+        assert!(error.reason.contains("missing field"));
+        let extra_envelope = norito_json!({
+            "Settlement": norito_json!({
+                "SettleFxCorridor": json::to_value(&settle).expect("settle JSON")
+            }),
+            "compatibility": true
+        });
+        let error = value_to_instruction(extra_envelope)
+            .expect_err("Settlement must use the explicit envelope parser");
+        assert!(error.reason.contains("envelope contains unexpected field"));
+    }
+    #[test]
+    fn embedded_source_revision_reports_the_build_marker() {
+        assert_eq!(
+            embedded_source_revision(),
+            option_env!("IROHA_GIT_COMMIT_HASH").unwrap_or("unknown")
+        );
+    }
+    #[test]
+    fn register_account_json_uses_the_explicit_strict_envelope_parser() {
+        let account = NewAccount::new(AccountId::new(
+            KeyPair::random_with_algorithm(Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        ));
+        let account_json = json::to_value(&account).expect("serialize new account");
+        let canonical = norito_json!({
+            "Register": norito_json!({
+                "Account": account_json.clone()
+            })
+        });
+        value_to_instruction(canonical).expect("parse canonical account registration");
+        let account_id = account_json
+            .get("id")
+            .cloned()
+            .expect("serialized account id");
+        let defaults = norito_json!({
+            "Register": norito_json!({
+                "Account": norito_json!({
+                    "id": account_id
+                })
+            })
+        });
+        let error = value_to_instruction(defaults).expect_err("native account requires metadata");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("metadata"));
+        let mut unknown_account_json = account_json.clone();
+        unknown_account_json
+            .as_object_mut()
+            .expect("account JSON object")
+            .insert("compatibility".to_owned(), json::Value::Bool(true));
+        let unknown_field = norito_json!({
+            "Register": norito_json!({
+                "Account": unknown_account_json
+            })
+        });
+        assert!(value_to_instruction(unknown_field).is_err());
+        let extra_variant = norito_json!({
+            "Register": norito_json!({
+                "Account": account_json.clone(),
+                "Compatibility": norito::json::Value::Object(norito::json::Map::new())
+            })
+        });
+        assert!(value_to_instruction(extra_variant).is_err());
+        let extra_envelope = norito_json!({
+            "Register": norito_json!({
+                "Account": account_json
+            }),
+            "SetParameter": norito::json::Value::Object(norito::json::Map::new())
+        });
+        let error = value_to_instruction(extra_envelope)
+            .expect_err("Register envelope must reject sibling instructions");
+        assert!(error.reason.contains("envelope contains unexpected field"));
+        assert!(value_to_instruction(norito_json!({"Register": json::Value::Null})).is_err());
+    }
     #[test]
     fn build_time_trigger_action_encodes_expected_schedule() {
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
@@ -12730,7 +14520,7 @@ mod tests {
         .expect("time trigger action");
         let bytes = STANDARD.decode(encoded).expect("base64");
         let archived = from_bytes::<Action>(&bytes).expect("decode action");
-        let action = Action::try_deserialize(archived).expect("action value");
+        let action = archived.try_deserialize().expect("action value");
         assert_eq!(action.authority(), &authority_id);
         assert!(matches!(action.repeats(), Repeats::Exactly(2)));
         match action.filter() {
@@ -12746,7 +14536,6 @@ mod tests {
                 .contains(&"label".parse().expect("label key"))
         );
     }
-
     #[test]
     fn build_precommit_trigger_action_encodes_filter() {
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
@@ -12763,7 +14552,7 @@ mod tests {
         .expect("pre-commit action");
         let bytes = STANDARD.decode(encoded).expect("base64");
         let archived = from_bytes::<Action>(&bytes).expect("decode action");
-        let action = Action::try_deserialize(archived).expect("action value");
+        let action = archived.try_deserialize().expect("action value");
         assert_eq!(action.authority(), &authority_id);
         assert!(matches!(action.repeats(), Repeats::Indefinitely));
         match action.filter() {
@@ -12771,20 +14560,9 @@ mod tests {
             other => panic!("unexpected filter: {other:?}"),
         }
     }
-
-    #[test]
-    fn da_manifest_chunker_handle_binding_resolves_profile() {
-        ensure_packed_struct_disabled();
-        let fixture = build_da_manifest_fixture();
-        let handle =
-            da_manifest_chunker_handle(Buffer::from(fixture.manifest_bytes.clone()).into())
-                .expect("chunker handle");
-        assert_eq!(handle, "sorafs.sf1@1.0.0");
-    }
-
+    include!("sorafs_profile_and_integrity_tests.rs");
     #[test]
     fn da_proof_summary_binding_verifies_payload() {
-        ensure_packed_struct_disabled();
         let fixture = build_da_manifest_fixture();
         let summary = da_generate_proof_summary(
             Buffer::from(fixture.manifest_bytes.clone()),
@@ -12803,72 +14581,21 @@ mod tests {
         assert!(!summary.proofs.is_empty());
         assert!(summary.proofs.iter().all(|proof| proof.verified));
     }
+}
 
-    #[test]
-    fn taikai_cache_stats_conversion_populates_js_struct() {
-        let mut evictions = EvictionStats::default();
-        evictions.hot.expired = 1;
-        evictions.hot.capacity = 2;
-        evictions.warm.expired = 3;
-        evictions.warm.capacity = 4;
-        evictions.cold.expired = 5;
-        evictions.cold.capacity = 6;
+/// Pure shared native construction of exact contract-multisig material.
+#[napi]
+pub fn build_canonical_multisig_contract_call_json(
+    input: String,
+    network_prefix: f64,
+) -> napi::Result<String> {
+    let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
+    iroha_js_codec::build_canonical_multisig_contract_call_json(&input, prefix)
+        .map_err(codec_to_napi)
+}
 
-        let stats = TaikaiCacheStatsSnapshot {
-            hits: TierStats {
-                hot: 7,
-                warm: 8,
-                cold: 9,
-            },
-            misses: 10,
-            inserts: TierStats {
-                hot: 11,
-                warm: 12,
-                cold: 13,
-            },
-            evictions,
-            promotions: PromotionStats {
-                warm_to_hot: 14,
-                cold_to_warm: 15,
-                cold_to_hot: 16,
-            },
-            qos_denials: QosStats {
-                priority: 17,
-                standard: 18,
-                bulk: 19,
-            },
-        };
-
-        let js = JsTaikaiCacheStats::from(stats);
-        assert_eq!(js.hits.hot.0, 7);
-        assert_eq!(js.evictions.warm.capacity.0, 4);
-        assert_eq!(js.promotions.cold_to_hot.0, 16);
-        assert_eq!(js.qos_denials.standard.0, 18);
-        assert_eq!(js.misses.0, 10);
-    }
-
-    #[test]
-    fn taikai_queue_stats_conversion_populates_js_struct() {
-        let queue = TaikaiPullQueueStats {
-            pending_segments: 2,
-            pending_bytes: 3,
-            pending_batches: 4,
-            in_flight_batches: 5,
-            hedged_batches: 6,
-            shaper_denials: QosStats {
-                priority: 1,
-                standard: 2,
-                bulk: 3,
-            },
-            dropped_segments: 7,
-            failovers: 8,
-            open_circuits: 9,
-        };
-
-        let js = JsTaikaiQueueStats::from(queue);
-        assert_eq!(js.pending_segments.0, 2);
-        assert_eq!(js.shaper_denials.bulk.0, 3);
-        assert_eq!(js.hedged_batches.0, 6);
-        assert_eq!(js.open_circuits.0, 9);
-    }
+/// Derive a proposal occurrence through the canonical native model.
+#[napi]
+pub fn derive_multisig_proposal_id_json(input: String) -> napi::Result<String> {
+    iroha_js_codec::derive_multisig_proposal_id_json(&input).map_err(codec_to_napi)
 }

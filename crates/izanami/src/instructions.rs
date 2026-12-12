@@ -1,19 +1,15 @@
 //! Workload generation utilities for Izanami, covering diverse ISI mixes and trigger flavours.
-
-#[cfg(test)]
-use std::sync::Mutex as StdMutex;
-use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+use crate::config::NexusProfile;
+use color_eyre::{
+    Result,
+    eyre::{ensure, eyre},
 };
-
-use color_eyre::{Result, eyre::eyre};
-use iroha_config::parameters::defaults as config_defaults;
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::AccountId,
     account::NewAccount,
     account::rekey::{AccountAlias, AccountAliasDomain},
+    block::consensus::PublicLaneStakingPolicy,
     events::{
         EventFilterBox,
         execute_trigger::ExecuteTriggerEventFilter,
@@ -27,30 +23,27 @@ use iroha_data_model::{
             DvpIsi, SettlementId, SettlementInstructionBox, SettlementLeg, SettlementPlan,
         },
         sorafs::{
-            ApprovePinManifest, CompleteReplicationOrder, IssueReplicationOrder,
-            RegisterPinManifest, RegisterProviderOwner,
+            ApprovePinManifest, IssueReplicationOrder, RegisterPinManifest,
+            SetProviderIngestCompletionAuthority,
         },
         space_directory::{
             ExpireSpaceDirectoryManifest, PublishSpaceDirectoryManifest,
             RevokeSpaceDirectoryManifest,
         },
-        staking::{
-            ActivatePublicLaneValidator, BondPublicLaneStake, FinalizePublicLaneUnbond,
-            RecordPublicLaneRewards, RegisterPublicLaneValidator, SchedulePublicLaneUnbond,
-            SlashPublicLaneValidator,
-        },
+        staking::{ActivatePublicLaneValidator, RegisterPublicLaneValidator},
     },
-    metadata::Metadata,
     nexus::{
-        Allowance, AllowanceWindow, AssetPermissionManifest, CapabilityScope, DataSpaceId, LaneId,
-        ManifestEffect, ManifestEntry, ManifestVersion, PublicLaneRewardRole,
-        PublicLaneRewardShare, UniversalAccountId,
+        Allowance, AllowanceWindow, AssetPermissionManifest, CapabilityScope, ManifestEffect,
+        ManifestEntry, ManifestVersion, UniversalAccountId,
     },
     parameter::system::SumeragiNposParameters,
     prelude::*,
     sorafs::{
         capacity::ProviderId,
-        pin_registry::{ChunkerProfileHandle, ManifestDigest, PinPolicy, ReplicationOrderId},
+        pin_registry::{
+            ChunkerProfileHandle, ManifestDigest, ProviderIngestCompletionAuthorityV1,
+            ProviderIngestCompletionSignerPolicyV1, ReplicationOrderId,
+        },
     },
     trigger::{
         Trigger,
@@ -61,36 +54,53 @@ use iroha_executor_data_model::permission::{
     account::{CanModifyAccountMetadata, CanRegisterAccount},
     asset::{CanMintAssetWithDefinition, CanModifyAssetMetadataWithDefinition},
     asset_definition::CanModifyAssetDefinitionMetadata,
-    domain::{CanModifyDomainMetadata, CanRegisterDomain},
+    domain::CanModifyDomainMetadata,
     nexus::CanPublishSpaceDirectoryManifest,
     nft::CanRegisterNft,
     role::CanManageRoles,
-    sorafs::{
-        CanApproveSorafsPin, CanCompleteSorafsReplicationOrder, CanIssueSorafsReplicationOrder,
-        CanRegisterSorafsPin, CanRegisterSorafsProviderOwner,
-    },
+    sorafs::CanIssueSorafsReplicationOrder,
     trigger::CanRegisterTrigger,
 };
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+use iroha_model_base::peer::PeerId;
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use norito::{
     codec::Encode as NoritoEncode,
     json::{Map as JsonMap, Value as JsonValue},
 };
-use rand::{Rng, RngCore, rngs::StdRng, seq::IndexedRandom};
+use rand::{Rng, RngExt, rngs::StdRng, seq::IndexedRandom};
 use sorafs_manifest::{
+    DagCodecId, MANIFEST_DAG_CODEC, ManifestBuilder,
     capacity::{
         REPLICATION_ORDER_VERSION_V1, ReplicationAssignmentV1, ReplicationOrderSlaV1,
         ReplicationOrderV1,
     },
     chunker_registry,
 };
-
+#[cfg(test)]
+use std::sync::Mutex as StdMutex;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 /// Base seed used for deterministic peer identity derivation in Izanami networks.
 pub const IZANAMI_BASE_SEED: &str = "izanami-chaos";
-use tokio::sync::Mutex;
-
 use crate::config::WorkloadProfile;
 use crate::smart_contracts;
-
+use tokio::sync::Mutex;
+#[cfg(test)]
+fn quantity_to_u64_exact(quantity: &Quantity) -> Option<u64> {
+    if quantity.scale() != 0 {
+        return None;
+    }
+    quantity
+        .as_numeric()
+        .try_mantissa_u128()
+        .and_then(|value| u64::try_from(value).ok())
+}
 /// Record describing an account and its signing material.
 #[derive(Clone, Debug)]
 pub struct AccountRecord {
@@ -98,7 +108,6 @@ pub struct AccountRecord {
     pub key_pair: KeyPair,
     pub uaid: Option<UniversalAccountId>,
 }
-
 /// Transaction plan produced by the workload generator.
 #[derive(Clone, Debug)]
 pub struct TransactionPlan {
@@ -108,9 +117,8 @@ pub struct TransactionPlan {
     pub expect_success: bool,
     pub(crate) state_updates: Vec<PlanUpdate>,
 }
-
 #[derive(Clone, Debug)]
-pub(crate) enum PlanUpdate {
+pub enum PlanUpdate {
     TrackAccount(AccountRecord),
     RegisterTrigger(TriggerId),
     RegisterCallTrigger(TriggerId),
@@ -122,12 +130,11 @@ pub(crate) enum PlanUpdate {
     SetTriggerMetadata { trigger_id: TriggerId, key: Name },
     ClearTriggerMetadata(TriggerId),
 }
-
 impl PlanUpdate {
     fn apply(&self, state: &mut ChaosState, succeeded: bool) {
         match self {
             PlanUpdate::TrackAccount(record) if succeeded => {
-                state.track_account(record.clone());
+                state.track_account(record);
             }
             PlanUpdate::RegisterTrigger(trigger_id) if succeeded => {
                 if !state.registered_triggers.contains(trigger_id) {
@@ -170,14 +177,12 @@ impl PlanUpdate {
         }
     }
 }
-
 impl TransactionPlan {
     fn apply_updates(&self, state: &mut ChaosState, succeeded: bool) {
         for update in &self.state_updates {
             update.apply(state, succeeded);
         }
     }
-
     pub fn burn_trigger_repetitions(&self) -> Option<(TriggerId, u32)> {
         self.instructions.iter().find_map(|instruction| {
             let burn = instruction.as_any().downcast_ref::<BurnBox>()?;
@@ -187,7 +192,6 @@ impl TransactionPlan {
             }
         })
     }
-
     pub fn mint_trigger_repetitions(&self) -> Option<(TriggerId, u32)> {
         self.instructions.iter().find_map(|instruction| {
             let mint = instruction.as_any().downcast_ref::<MintBox>()?;
@@ -198,7 +202,6 @@ impl TransactionPlan {
         })
     }
 }
-
 fn json_pair<K, V>(key: K, value: V) -> JsonValue
 where
     K: Into<String>,
@@ -208,19 +211,18 @@ where
     map.insert(key.into(), value.into());
     JsonValue::Object(map)
 }
-
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
-
-fn nexus_fee_seed_amount() -> Numeric {
+fn nexus_fee_seed_amount() -> Quantity {
     1_000_000_u64.into()
 }
-
 fn account_from_record(record: &AccountRecord, _domain: &DomainId) -> NewAccount {
     let builder = Account::new(record.id.clone());
     if let Some(uaid) = record.uaid {
@@ -229,51 +231,73 @@ fn account_from_record(record: &AccountRecord, _domain: &DomainId) -> NewAccount
         builder
     }
 }
-
-pub(crate) fn peer_keypair(index: usize) -> KeyPair {
+pub fn peer_keypair(index: usize) -> Result<KeyPair> {
     let seed = format!("{IZANAMI_BASE_SEED}-peer-{index}");
     let mut seed_bytes = seed.into_bytes();
     seed_bytes.extend_from_slice(b":bls");
-    KeyPair::from_seed(seed_bytes, Algorithm::BlsNormal)
+    KeyPair::try_from_seed(seed_bytes, Algorithm::BlsNormal)
+        .map_err(|err| eyre!("failed to derive Izanami peer {index} BLS key pair: {err}"))
 }
-
-fn nexus_gas_keypair() -> KeyPair {
-    KeyPair::from_seed(b"izanami::nexus::gas-account".to_vec(), Algorithm::Ed25519)
+fn nexus_gas_keypair() -> Result<KeyPair> {
+    KeyPair::try_from_seed(b"izanami::nexus::gas-account".to_vec(), Algorithm::Ed25519)
+        .map_err(|err| eyre!("failed to derive Izanami Nexus gas account key pair: {err}"))
 }
-
 /// Deterministic gas/sink account used by Izanami Nexus profiles.
-pub(crate) fn nexus_gas_account_id() -> AccountId {
-    AccountId::new(nexus_gas_keypair().public_key().clone())
+pub fn nexus_gas_account_id() -> Result<AccountId> {
+    Ok(AccountId::new(nexus_gas_keypair()?.public_key().clone()))
 }
-
 /// Prepared chaos state with pre-built genesis instructions.
 #[derive(Debug)]
 pub struct PreparedChaos {
     pub state: ChaosState,
     pub genesis: Vec<Vec<InstructionBox>>,
     pub recipes: Vec<RecipeKind>,
+    /// Provider-owner bindings that the local network must load before genesis.
+    pub sorafs_provider_owners: BTreeMap<String, String>,
 }
-
-/// Build post-topology NPoS bootstrap instructions using an explicit minimum self-bond.
+/// Author the complete selected recipe with explicit disposable Izanami custody.
+pub fn nexus_staking_policy(profile: &NexusProfile) -> Result<PublicLaneStakingPolicy> {
+    let mut policy = profile.staking_policy.clone();
+    policy.validate()?;
+    let custody = nexus_gas_account_id()?;
+    policy.stake_escrow_account_id = custody.clone();
+    policy.slash_sink_account_id = custody;
+    Ok(policy)
+}
+/// Build post-topology `NPoS` bootstrap instructions using the complete original policy.
+/// The declared stake must already satisfy its minimum; this function never increases it.
 pub fn npos_post_topology_instructions(
     peer_count: usize,
     bootstrap_public_lanes: &[LaneId],
-    min_self_bond: u64,
-) -> Vec<InstructionBox> {
+    min_self_bond: &Quantity,
+    policy: &PublicLaneStakingPolicy,
+) -> Result<Vec<InstructionBox>> {
+    policy.validate()?;
+    ensure!(
+        min_self_bond >= &policy.min_validator_stake,
+        "declared bootstrap stake is below the original staking policy minimum"
+    );
+    let stake_asset_id = &policy.stake_asset_id;
+    let escrow_account_id = &policy.stake_escrow_account_id;
     let effective_peers = peer_count.max(1);
-    let stake_amount: Numeric = min_self_bond.into();
     let mut instructions = Vec::new();
     for index in 0..effective_peers {
-        let key_pair = peer_keypair(index);
+        let key_pair = peer_keypair(index)?;
         let validator_id = AccountId::new(key_pair.public_key().clone());
         for &lane_id in bootstrap_public_lanes {
             instructions.push(InstructionBox::from(RegisterPublicLaneValidator {
                 lane_id,
                 validator: validator_id.clone(),
-                peer_id: PeerId::from(validator_id.signatory().clone()),
+                peer_id: PeerId::from(key_pair.public_key().clone()),
                 stake_account: validator_id.clone(),
-                initial_stake: stake_amount.clone(),
+                initial_stake: min_self_bond.clone(),
                 metadata: Metadata::default(),
+                monetary_plan:
+                    iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
+                        AssetId::new(stake_asset_id.clone(), validator_id.clone()),
+                        AssetId::new(stake_asset_id.clone(), escrow_account_id.clone()),
+                        min_self_bond.clone(),
+                    ),
             }));
             instructions.push(InstructionBox::from(ActivatePublicLaneValidator {
                 lane_id,
@@ -281,9 +305,8 @@ pub fn npos_post_topology_instructions(
             }));
         }
     }
-    instructions
+    Ok(instructions)
 }
-
 /// Create the baseline chaos state and its associated genesis block.
 pub fn prepare_state(
     account_count: usize,
@@ -296,17 +319,18 @@ pub fn prepare_state(
     let effective_accounts = account_count.max(MIN_WORKLOAD_USER_ACCOUNTS);
     let base_domain =
         DomainId::try_new("chaosnet", "universal").map_err(|_| eyre!("invalid base domain"))?;
-    let treasury_key = KeyPair::random();
+    let treasury_key = KeyPair::try_random()
+        .map_err(|err| eyre!("failed to generate Izanami treasury key pair: {err}"))?;
     let treasury_id = AccountId::new(treasury_key.public_key().clone());
     let treasury = AccountRecord {
         id: treasury_id,
         key_pair: treasury_key,
         uaid: None,
     };
-
     let mut users = Vec::with_capacity(effective_accounts);
     for _ in 0..effective_accounts {
-        let key = KeyPair::random();
+        let key = KeyPair::try_random()
+            .map_err(|err| eyre!("failed to generate Izanami user account key pair: {err}"))?;
         let account_id = AccountId::new(key.public_key().clone());
         users.push(AccountRecord {
             id: account_id,
@@ -314,22 +338,21 @@ pub fn prepare_state(
             uaid: None,
         });
     }
-
-    let asset_numeric_id: AssetDefinitionId = AssetDefinitionId::new(
+    let asset_quantity_id: AssetDefinitionId = AssetDefinitionId::derive_from_components(
         base_domain.clone(),
         "chaos_coin"
             .parse()
             .map_err(|_| eyre!("failed to parse numeric asset name"))?,
     );
-    let asset_nft_id: AssetDefinitionId = AssetDefinitionId::new(
+    let asset_nft_id: AssetDefinitionId = AssetDefinitionId::derive_from_components(
         base_domain.clone(),
         "chaos_collectible"
             .parse()
             .map_err(|_| eyre!("failed to parse nft asset name"))?,
     );
-
-    let dataspaces: Vec<DataSpaceId> = nexus
-        .map(|profile| {
+    let dataspaces: Vec<DataSpaceId> = nexus.map_or_else(
+        || vec![DataSpaceId::UNIVERSAL],
+        |profile| {
             let ids: Vec<DataSpaceId> = profile
                 .dataspace_catalog
                 .entries()
@@ -341,30 +364,37 @@ pub fn prepare_state(
             } else {
                 ids
             }
-        })
-        .unwrap_or_else(|| vec![DataSpaceId::UNIVERSAL]);
-    let lanes: Vec<LaneId> = nexus
-        .map(|profile| {
-            let ids: Vec<LaneId> = profile
-                .lane_catalog
-                .lanes()
-                .iter()
-                .map(|lane| lane.id)
-                .collect();
-            if ids.is_empty() {
-                vec![LaneId::SINGLE]
-            } else {
-                ids
-            }
-        })
-        .unwrap_or_else(|| vec![LaneId::SINGLE]);
+        },
+    );
     let bootstrap_public_lanes: Vec<LaneId> = nexus
         .map(|profile| profile.bootstrap_public_lanes.clone())
         .unwrap_or_default();
-
     let sorafs_replication = if nexus.is_some() {
-        let manifest_digest = ManifestDigest::new(*Hash::new(b"izanami-sorafs-manifest").as_ref());
         let descriptor = chunker_registry::default_descriptor();
+        let manifest_root_cid = sorafs_manifest::canonical_manifest_root_cid(
+            *Hash::new(b"izanami-sorafs-content-root").as_ref(),
+        );
+        let manifest = ManifestBuilder::new()
+            .root_cid(manifest_root_cid.clone())
+            .dag_codec(DagCodecId(MANIFEST_DAG_CODEC))
+            .chunking_from_registry(descriptor.id)
+            .chunk_digest_sha3_256(*Hash::new(b"izanami-sorafs-chunk-digest").as_ref())
+            .por_root(*Hash::new(b"izanami-sorafs-por-root").as_ref())
+            .content_length(1_073_741_824)
+            .car_digest(*Hash::new(b"izanami-sorafs-car-archive").as_ref())
+            .car_size(1_073_742_080)
+            .pin_policy(sorafs_manifest::PinPolicy {
+                min_replicas: 1,
+                storage_class: sorafs_manifest::StorageClass::Warm,
+                retention_epoch: u64::MAX,
+            })
+            .build()
+            .map_err(|err| eyre!("failed to build Izanami SoraFS manifest: {err}"))?;
+        let manifest_digest = ManifestDigest::from_manifest(&manifest)
+            .map_err(|err| eyre!("failed to digest Izanami SoraFS manifest: {err}"))?;
+        let manifest_payload = manifest
+            .encode()
+            .map_err(|err| eyre!("failed to encode Izanami SoraFS manifest: {err}"))?;
         let chunker = ChunkerProfileHandle {
             profile_id: descriptor.id.0,
             namespace: descriptor.namespace.to_string(),
@@ -375,25 +405,34 @@ pub fn prepare_state(
         let provider_id = ProviderId::new(*Hash::new(b"izanami-sorafs-provider").as_ref());
         Some(SorafsReplicationSeed {
             manifest_digest,
+            manifest_root_cid,
+            manifest_payload,
             chunker,
             provider_id,
         })
     } else {
         None
     };
-
-    let effective_peers = peer_count.unwrap_or(account_count.max(1)).max(1);
+    let mut sorafs_provider_owners = BTreeMap::new();
+    if let Some(replication) = sorafs_replication.as_ref() {
+        sorafs_provider_owners.insert(
+            replication.provider_id.to_string(),
+            treasury
+                .id
+                .canonical_i105()
+                .map_err(|error| eyre!("failed to encode Izanami SoraFS owner: {error}"))?,
+        );
+    }
+    let effective_peers = peer_count.unwrap_or_else(|| account_count.max(1)).max(1);
     let mut nexus_genesis = Vec::new();
-    let mut nexus_staking = None;
-    let mut npos_bootstrap_stake = None;
-    if nexus.is_some() {
+    let nexus_staking = if let Some(profile) = nexus {
         let nexus_domain = DomainId::try_new("nexus", "universal")
             .map_err(|_| eyre!("failed to parse nexus domain id"))?;
         let ivm_domain = DomainId::try_new("ivm", "universal")
             .map_err(|_| eyre!("failed to parse ivm domain id"))?;
         let universal_domain = DomainId::try_new("universal", "universal")
             .map_err(|_| eyre!("failed to parse universal domain id"))?;
-        let gas_account_id = nexus_gas_account_id();
+        let gas_account_id = nexus_gas_account_id()?;
         let gas_label: Name = "gas"
             .parse()
             .map_err(|_| eyre!("failed to parse gas account label"))?;
@@ -402,57 +441,51 @@ pub fn prepare_state(
             Some(AccountAliasDomain::new(ivm_domain.name().clone())),
             DataSpaceId::UNIVERSAL,
         )));
-
-        let stake_asset = nexus
-            .map(|profile| profile.stake_asset_id.clone())
-            .unwrap_or_else(|| {
-                config_defaults::nexus::staking::stake_asset_id()
-                    .parse()
-                    .expect("default nexus stake asset id should parse")
-            });
-        let fee_asset = nexus
-            .map(|profile| profile.fee_asset_id.clone())
-            .unwrap_or_else(|| {
-                config_defaults::nexus::fees::fee_asset_id()
-                    .parse()
-                    .expect("default nexus fee asset id should parse")
-            });
-        let stake_amount_value = SumeragiNposParameters::default().min_self_bond();
+        let policy = nexus_staking_policy(profile)?;
+        let stake_asset = policy.stake_asset_id.clone();
+        let fee_asset = profile.fee_asset_id.clone();
+        let stake_amount = SumeragiNposParameters::default().min_self_bond().clone();
+        ensure!(
+            stake_amount >= policy.min_validator_stake,
+            "declared bootstrap mint is below the original staking policy minimum"
+        );
         let bootstrap_lane_count = u64::try_from(bootstrap_public_lanes.len()).unwrap_or(u64::MAX);
-        let total_bootstrap_stake_value = stake_amount_value.saturating_mul(bootstrap_lane_count);
-        let total_bootstrap_stake: Numeric = total_bootstrap_stake_value.into();
-        npos_bootstrap_stake = Some(stake_amount_value);
-
+        let total_bootstrap_stake = stake_amount
+            .try_mul_decimal(&bootstrap_lane_count.into())
+            .expect("bootstrap validator stake must remain representable");
         nexus_genesis.push(InstructionBox::from(Register::domain(Domain::new(
             nexus_domain.clone(),
         ))));
         nexus_genesis.push(InstructionBox::from(Register::domain(Domain::new(
             ivm_domain.clone(),
         ))));
-        let needs_universal_domain = fee_asset
-            .try_domain()
-            .zip(stake_asset.try_domain())
-            .map_or(true, |(fee_domain, stake_domain)| {
-                fee_domain != stake_domain
-            });
-        if needs_universal_domain {
-            nexus_genesis.push(InstructionBox::from(Register::domain(Domain::new(
-                universal_domain,
-            ))));
-        }
+        nexus_genesis.push(InstructionBox::from(Register::domain(Domain::new(
+            universal_domain,
+        ))));
         nexus_genesis.push(InstructionBox::from(Register::account(gas_account)));
+        // Staking and rewards move only the network XOR: global balances at scale nine.
         nexus_genesis.push(InstructionBox::from(Register::asset_definition(
-            AssetDefinition::numeric(stake_asset.clone()).with_name("Nexus Stake".to_owned()),
+            AssetDefinition::new(
+                stake_asset.clone(),
+                "Nexus Stake".to_owned(),
+                iroha_primitives::numeric::NumericSpec::fractional(9),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            ),
         )));
         if fee_asset != stake_asset {
             nexus_genesis.push(InstructionBox::from(Register::asset_definition(
-                AssetDefinition::numeric(fee_asset.clone()).with_name("Nexus Fee".to_owned()),
+                AssetDefinition::numeric(
+                    fee_asset.clone(),
+                    "Nexus Fee".to_owned(),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    None,
+                ),
             )));
         }
-
         let mut validator_accounts = Vec::new();
         for index in 0..effective_peers {
-            let key_pair = peer_keypair(index);
+            let key_pair = peer_keypair(index)?;
             let account_id = AccountId::new(key_pair.public_key().clone());
             validator_accounts.push(AccountRecord {
                 id: account_id.clone(),
@@ -463,16 +496,14 @@ pub fn prepare_state(
                 account_id.clone(),
             ))));
         }
-
         for validator in &validator_accounts {
-            if total_bootstrap_stake_value > 0 {
-                nexus_genesis.push(InstructionBox::from(Mint::asset_numeric(
+            if !total_bootstrap_stake.is_zero() {
+                nexus_genesis.push(InstructionBox::from(Mint::asset_quantity(
                     total_bootstrap_stake.clone(),
                     AssetId::new(stake_asset.clone(), validator.id.clone()),
                 )));
             }
         }
-
         nexus_genesis.push(InstructionBox::from(Grant::account_permission(
             CanMintAssetWithDefinition {
                 asset_definition: stake_asset.clone(),
@@ -487,33 +518,43 @@ pub fn prepare_state(
                 treasury.id.clone(),
             )));
         }
-
-        nexus_staking = Some(NexusStakingSetup {
+        Some(NexusStakingSetup {
+            #[cfg(test)]
             stake_asset,
             fee_asset,
+            #[cfg(test)]
             fee_sink: gas_account_id.clone(),
-            stake_escrow: gas_account_id.clone(),
-            slash_sink: gas_account_id,
+            #[cfg(test)]
+            stake_escrow: policy.stake_escrow_account_id,
+            #[cfg(test)]
+            slash_sink: policy.slash_sink_account_id,
             validator_accounts,
-        });
-    }
-
-    let mut genesis_tx = Vec::new();
-    genesis_tx.push(InstructionBox::from(Register::domain(Domain::new(
-        base_domain.clone(),
-    ))));
-    genesis_tx.push(InstructionBox::from(Register::asset_definition(
-        AssetDefinition::numeric(asset_numeric_id.clone()).with_name("Numeric Asset".to_owned()),
-    )));
-    genesis_tx.push(InstructionBox::from(Register::asset_definition(
-        AssetDefinition::numeric(asset_nft_id.clone())
-            .with_name("NFT Asset".to_owned())
+        })
+    } else {
+        None
+    };
+    let mut genesis_tx = vec![
+        InstructionBox::from(Register::domain(Domain::new(base_domain.clone()))),
+        InstructionBox::from(Register::asset_definition(AssetDefinition::numeric(
+            asset_quantity_id.clone(),
+            "Numeric Asset".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        ))),
+        InstructionBox::from(Register::asset_definition(
+            AssetDefinition::numeric(
+                asset_nft_id.clone(),
+                "NFT Asset".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            )
             .mintable_once(),
-    )));
-
-    genesis_tx.push(InstructionBox::from(Register::account(
-        account_from_record(&treasury, &base_domain),
-    )));
+        )),
+        InstructionBox::from(Register::account(account_from_record(
+            &treasury,
+            &base_domain,
+        ))),
+    ];
     for account in &users {
         genesis_tx.push(InstructionBox::from(Register::account(
             account_from_record(account, &base_domain),
@@ -522,27 +563,23 @@ pub fn prepare_state(
     genesis_tx.extend(nexus_genesis);
     if let Some(setup) = nexus_staking.as_ref() {
         let fee_float = nexus_fee_seed_amount();
-        genesis_tx.push(InstructionBox::from(Mint::asset_numeric(
+        genesis_tx.push(InstructionBox::from(Mint::asset_quantity(
             fee_float.clone(),
             AssetId::new(setup.fee_asset.clone(), treasury.id.clone()),
         )));
         for account in &users {
-            genesis_tx.push(InstructionBox::from(Mint::asset_numeric(
+            genesis_tx.push(InstructionBox::from(Mint::asset_quantity(
                 fee_float.clone(),
                 AssetId::new(setup.fee_asset.clone(), account.id.clone()),
             )));
         }
         for validator in &setup.validator_accounts {
-            genesis_tx.push(InstructionBox::from(Mint::asset_numeric(
+            genesis_tx.push(InstructionBox::from(Mint::asset_quantity(
                 fee_float.clone(),
                 AssetId::new(setup.fee_asset.clone(), validator.id.clone()),
             )));
         }
     }
-    genesis_tx.push(InstructionBox::from(Grant::account_permission(
-        CanRegisterDomain,
-        treasury.id.clone(),
-    )));
     genesis_tx.push(InstructionBox::from(Grant::account_permission(
         CanModifyDomainMetadata {
             domain: base_domain.clone(),
@@ -557,7 +594,7 @@ pub fn prepare_state(
     )));
     genesis_tx.push(InstructionBox::from(Grant::account_permission(
         CanMintAssetWithDefinition {
-            asset_definition: asset_numeric_id.clone(),
+            asset_definition: asset_quantity_id.clone(),
         },
         treasury.id.clone(),
     )));
@@ -569,7 +606,7 @@ pub fn prepare_state(
     )));
     genesis_tx.push(InstructionBox::from(Grant::account_permission(
         CanModifyAssetDefinitionMetadata {
-            asset_definition: asset_numeric_id.clone(),
+            asset_definition: asset_quantity_id.clone(),
         },
         treasury.id.clone(),
     )));
@@ -581,7 +618,7 @@ pub fn prepare_state(
     )));
     genesis_tx.push(InstructionBox::from(Grant::account_permission(
         CanModifyAssetMetadataWithDefinition {
-            asset_definition: asset_numeric_id.clone(),
+            asset_definition: asset_quantity_id.clone(),
         },
         treasury.id.clone(),
     )));
@@ -608,75 +645,35 @@ pub fn prepare_state(
         .collect();
     if sorafs_replication.is_some() {
         genesis_tx.push(InstructionBox::from(Grant::account_permission(
-            CanRegisterSorafsPin,
-            treasury.id.clone(),
-        )));
-        genesis_tx.push(InstructionBox::from(Grant::account_permission(
-            CanApproveSorafsPin,
-            treasury.id.clone(),
-        )));
-        genesis_tx.push(InstructionBox::from(Grant::account_permission(
-            CanRegisterSorafsProviderOwner,
-            treasury.id.clone(),
-        )));
-        genesis_tx.push(InstructionBox::from(Grant::account_permission(
             CanIssueSorafsReplicationOrder,
             treasury.id.clone(),
         )));
-        genesis_tx.push(InstructionBox::from(Grant::account_permission(
-            CanCompleteSorafsReplicationOrder,
-            treasury.id.clone(),
-        )));
     }
-    let initial_float: Numeric = 1_000_000_000_u64.into();
-    let initial_user_balance: Numeric = 1_000_000_000_u64.into();
-    let treasury_asset_id = AssetId::new(asset_numeric_id.clone(), treasury.id.clone());
-    genesis_tx.push(InstructionBox::from(Mint::asset_numeric(
+    let initial_float: Quantity = 1_000_000_000_u64.into();
+    let initial_user_balance: Quantity = 1_000_000_000_u64.into();
+    let treasury_asset_id = AssetId::new(asset_quantity_id.clone(), treasury.id.clone());
+    genesis_tx.push(InstructionBox::from(Mint::asset_quantity(
         initial_float,
         treasury_asset_id.clone(),
     )));
     for account in &users {
-        genesis_tx.push(InstructionBox::from(Mint::asset_numeric(
+        genesis_tx.push(InstructionBox::from(Mint::asset_quantity(
             initial_user_balance.clone(),
-            AssetId::new(asset_numeric_id.clone(), account.id.clone()),
+            AssetId::new(asset_quantity_id.clone(), account.id.clone()),
         )));
     }
-
     let mut state = ChaosState::new(
         base_domain.clone(),
         treasury,
         users,
-        asset_numeric_id,
+        asset_quantity_id,
         asset_nft_id,
         dataspaces,
-        lanes,
         sorafs_replication,
         nexus_staking,
+        matches!(workload_profile, WorkloadProfile::Stable),
     );
     state.asset_instances.insert(treasury_asset_id);
-    if let (Some(stake_amount), Some(setup)) = (npos_bootstrap_stake, state.nexus_staking.as_ref())
-    {
-        let validator_ids: Vec<AccountId> = setup
-            .validator_accounts
-            .iter()
-            .map(|record| record.id.clone())
-            .collect();
-        if !validator_ids.is_empty() {
-            for &lane in &bootstrap_public_lanes {
-                for validator_id in &validator_ids {
-                    state.add_public_lane_stake_share(
-                        lane,
-                        validator_id,
-                        validator_id,
-                        stake_amount,
-                    );
-                }
-                state
-                    .public_lane_validators
-                    .insert(lane, validator_ids.iter().cloned().collect());
-            }
-        }
-    }
     let mut recipes = match workload_profile {
         WorkloadProfile::Stable => {
             let mut recipes = BASE_RECIPES_STABLE.to_vec();
@@ -699,34 +696,36 @@ pub fn prepare_state(
     }
     let mut genesis = vec![genesis_tx];
     genesis.extend(dataspace_grant_txs);
-
     Ok(PreparedChaos {
         state,
         genesis,
         recipes,
+        sorafs_provider_owners,
     })
 }
-
 /// Workload engine that produces stochastic transaction plans.
 #[derive(Debug)]
 pub struct WorkloadEngine {
     state: Mutex<ChaosState>,
     recipes: Vec<RecipeKind>,
+    plan_sequence: AtomicU64,
     #[cfg(test)]
     recipe_override: StdMutex<Option<RecipeKind>>,
 }
-
 impl WorkloadEngine {
     pub fn new(state: ChaosState, recipes: Vec<RecipeKind>) -> Self {
         Self {
             state: Mutex::new(state),
             recipes,
+            plan_sequence: AtomicU64::new(0),
             #[cfg(test)]
             recipe_override: StdMutex::new(None),
         }
     }
-
     pub async fn next_plan(&self, rng: &mut StdRng) -> Result<TransactionPlan> {
+        self.next_ordered_plan(rng).await.map(|(_, plan)| plan)
+    }
+    pub async fn next_ordered_plan(&self, rng: &mut StdRng) -> Result<(u64, TransactionPlan)> {
         #[cfg(test)]
         if let Some(kind) = {
             let guard = self
@@ -736,17 +735,19 @@ impl WorkloadEngine {
             *guard
         } {
             let mut guard = self.state.lock().await;
-            return guard.produce_plan(kind, rng);
+            let plan = guard.produce_plan(kind, rng)?;
+            let order = self.plan_sequence.fetch_add(1, Ordering::Relaxed);
+            return Ok((order, plan));
         }
-
         let kind = *self
             .recipes
             .choose(rng)
             .ok_or_else(|| eyre!("no recipes configured"))?;
         let mut guard = self.state.lock().await;
-        guard.produce_plan(kind, rng)
+        let plan = guard.produce_plan(kind, rng)?;
+        let order = self.plan_sequence.fetch_add(1, Ordering::Relaxed);
+        Ok((order, plan))
     }
-
     pub async fn record_result(&self, plan: &TransactionPlan, succeeded: bool) {
         if plan.state_updates.is_empty() {
             return;
@@ -754,19 +755,16 @@ impl WorkloadEngine {
         let mut guard = self.state.lock().await;
         plan.apply_updates(&mut guard, succeeded);
     }
-
     pub async fn sync_trigger_repetitions(&self, trigger_id: &TriggerId, repeats: Option<u32>) {
         let mut guard = self.state.lock().await;
         guard.sync_repeatable_trigger_repetitions(trigger_id.clone(), repeats);
     }
-
     pub async fn mark_trigger_unknown(&self, trigger_id: &TriggerId) {
         let mut guard = self.state.lock().await;
         guard
             .repeatable_trigger_state
             .insert(trigger_id.clone(), RepeatableTriggerState::Unknown);
     }
-
     #[cfg(test)]
     fn set_recipe_override(&self, recipe: Option<RecipeKind>) {
         *self
@@ -775,9 +773,8 @@ impl WorkloadEngine {
             .expect("override mutex poisoned") = recipe;
     }
 }
-
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum RecipeKind {
+pub enum RecipeKind {
     DuplicateDomain,
     RegisterAccount,
     DuplicateAccount,
@@ -814,21 +811,12 @@ pub(crate) enum RecipeKind {
     PublishSpaceDirectoryManifest,
     RevokeSpaceDirectoryManifest,
     ExpireSpaceDirectoryManifest,
-    RegisterPublicLaneValidator,
-    BondPublicLaneStake,
-    SchedulePublicLaneUnbond,
-    FinalizePublicLaneUnbond,
-    SlashPublicLaneValidator,
-    RecordPublicLaneRewards,
     DvpSettlement,
     IssueReplicationOrder,
-    CompleteReplicationOrder,
 }
-
 // Stable runs default to the preallocated hot path only. Contract deployment remains an
 // explicit opt-in escape hatch for targeted smoke coverage.
 const BASE_RECIPES_STABLE: &[RecipeKind] = &[RecipeKind::TransferAsset];
-
 const BASE_RECIPES_CHAOS: &[RecipeKind] = &[
     RecipeKind::RegisterAssetDefinition,
     RecipeKind::RegisterAccount,
@@ -867,41 +855,38 @@ const BASE_RECIPES_CHAOS: &[RecipeKind] = &[
     RecipeKind::RevokeSpaceDirectoryManifest,
     RecipeKind::ExpireSpaceDirectoryManifest,
 ];
-
 const NEXUS_RECIPES_STABLE: &[RecipeKind] = &[];
-
-const NEXUS_RECIPES_CHAOS: &[RecipeKind] = &[
-    RecipeKind::RegisterPublicLaneValidator,
-    RecipeKind::BondPublicLaneStake,
-    RecipeKind::SchedulePublicLaneUnbond,
-    RecipeKind::FinalizePublicLaneUnbond,
-    RecipeKind::SlashPublicLaneValidator,
-    RecipeKind::RecordPublicLaneRewards,
-    RecipeKind::DvpSettlement,
-    RecipeKind::IssueReplicationOrder,
-    RecipeKind::CompleteReplicationOrder,
-];
-
+// Replication completion requires a fresh committed anchor and the exact
+// chain-authoritative owner, assignment revision, and signer-policy tuple.
+// TODO: Add live Nexus staking recipes after the workload can authenticate the
+// current height, validator tenure, stake custody, and reward authority.
+const NEXUS_RECIPES_CHAOS: &[RecipeKind] =
+    &[RecipeKind::DvpSettlement, RecipeKind::IssueReplicationOrder];
+/// Genesis staking wiring retained for workload funding.
+///
+/// Only `fee_asset` and `validator_accounts` drive the current workload; the custody accounts and
+/// stake asset are asserted by tests until the staking recipes above are implemented.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct NexusStakingSetup {
+    #[cfg(test)]
     stake_asset: AssetDefinitionId,
     fee_asset: AssetDefinitionId,
+    #[cfg(test)]
     fee_sink: AccountId,
+    #[cfg(test)]
     stake_escrow: AccountId,
+    #[cfg(test)]
     slash_sink: AccountId,
     validator_accounts: Vec<AccountRecord>,
 }
-
 #[derive(Debug, Clone)]
 pub struct ChaosState {
     base_domain: DomainId,
     treasury: AccountRecord,
     users: Vec<AccountRecord>,
     uaid_accounts: HashMap<UniversalAccountId, AccountRecord>,
-    asset_numeric: AssetDefinitionId,
+    asset_quantity: AssetDefinitionId,
     dataspaces: Vec<DataSpaceId>,
-    lanes: Vec<LaneId>,
     created_domains: HashSet<DomainId>,
     registered_roles: Vec<RoleId>,
     role_memberships: HashMap<RoleId, HashSet<AccountId>>,
@@ -919,38 +904,27 @@ pub struct ChaosState {
     repeatable_trigger_state: HashMap<TriggerId, RepeatableTriggerState>,
     pending_trigger_repetitions: HashMap<TriggerId, u32>,
     space_directory_manifests: HashMap<UniversalAccountId, HashSet<DataSpaceId>>,
-    public_lane_validators: HashMap<LaneId, HashSet<AccountId>>,
-    public_lane_stakes: HashMap<(LaneId, AccountId, AccountId), u64>,
-    pending_unbonds: Vec<PendingUnbond>,
     pending_replication_orders: Vec<ReplicationOrderId>,
     sorafs_replication: Option<SorafsReplicationSeed>,
     sorafs_replication_ready: bool,
     nexus_staking: Option<NexusStakingSetup>,
+    low_contention_transfers: bool,
     counters: ChaosCounters,
 }
-
-#[derive(Clone, Debug)]
-struct PendingUnbond {
-    lane: LaneId,
-    validator: AccountId,
-    staker: AccountId,
-    request_id: Hash,
-}
-
 #[derive(Clone, Debug)]
 struct SorafsReplicationSeed {
     manifest_digest: ManifestDigest,
+    manifest_root_cid: Vec<u8>,
+    manifest_payload: Vec<u8>,
     chunker: ChunkerProfileHandle,
     provider_id: ProviderId,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RepeatableTriggerState {
+pub enum RepeatableTriggerState {
     Unknown,
     Known { repetitions: u32 },
     Missing,
 }
-
 #[derive(Debug, Default, Clone)]
 struct ChaosCounters {
     account: u64,
@@ -962,30 +936,27 @@ struct ChaosCounters {
     nft: u64,
     metadata: u64,
     invalid: u64,
-    staking: u64,
     settlement: u64,
     replication: u64,
 }
-
 impl ChaosState {
     pub fn base_domain(&self) -> &DomainId {
         &self.base_domain
     }
-
     #[allow(clippy::too_many_arguments)]
     fn new(
         base_domain: DomainId,
         treasury: AccountRecord,
         users: Vec<AccountRecord>,
-        asset_numeric: AssetDefinitionId,
+        asset_quantity: AssetDefinitionId,
         asset_nft: AssetDefinitionId,
         dataspaces: Vec<DataSpaceId>,
-        lanes: Vec<LaneId>,
         sorafs_replication: Option<SorafsReplicationSeed>,
         nexus_staking: Option<NexusStakingSetup>,
+        low_contention_transfers: bool,
     ) -> Self {
         let mut asset_definitions = HashSet::new();
-        asset_definitions.insert(asset_numeric.clone());
+        asset_definitions.insert(asset_quantity.clone());
         asset_definitions.insert(asset_nft);
         let mut uaid_accounts = HashMap::new();
         if let Some(uaid) = treasury.uaid {
@@ -1001,9 +972,8 @@ impl ChaosState {
             treasury,
             users,
             uaid_accounts,
-            asset_numeric,
+            asset_quantity,
             dataspaces,
-            lanes,
             created_domains: HashSet::new(),
             registered_roles: Vec::new(),
             role_memberships: HashMap::new(),
@@ -1021,18 +991,15 @@ impl ChaosState {
             repeatable_trigger_state: HashMap::new(),
             pending_trigger_repetitions: HashMap::new(),
             space_directory_manifests: HashMap::new(),
-            public_lane_validators: HashMap::new(),
-            public_lane_stakes: HashMap::new(),
-            pending_unbonds: Vec::new(),
             pending_replication_orders: Vec::new(),
             sorafs_replication,
             sorafs_replication_ready: false,
             nexus_staking,
+            low_contention_transfers,
             counters: ChaosCounters::default(),
         }
     }
-
-    fn track_account(&mut self, record: AccountRecord) {
+    fn track_account(&mut self, record: &AccountRecord) {
         if !self.users.iter().any(|existing| existing.id == record.id) {
             self.users.push(record.clone());
         }
@@ -1040,41 +1007,34 @@ impl ChaosState {
             self.uaid_accounts.insert(uaid, record.clone());
         }
     }
-
     fn maybe_prefund_nexus_fee_asset(&self, account_id: &AccountId) -> Vec<InstructionBox> {
         self.nexus_staking
             .as_ref()
             .map(|setup| {
-                vec![InstructionBox::from(Mint::asset_numeric(
+                vec![InstructionBox::from(Mint::asset_quantity(
                     nexus_fee_seed_amount(),
                     AssetId::new(setup.fee_asset.clone(), account_id.clone()),
                 ))]
             })
             .unwrap_or_default()
     }
-
-    fn nexus_staking_expect_success(&self) -> bool {
-        self.nexus_staking.is_some()
-    }
-
-    fn allocate_uaid_record(&mut self) -> AccountRecord {
+    fn allocate_uaid_record(&mut self) -> Result<AccountRecord> {
         let _ = self.bump_account();
-        let key = KeyPair::random();
+        let key = KeyPair::try_random()
+            .map_err(|err| eyre!("failed to generate Izanami UAID account key pair: {err}"))?;
         let uaid = self.next_uaid();
         let account_id = AccountId::new(key.public_key().clone());
-        AccountRecord {
+        Ok(AccountRecord {
             id: account_id,
             key_pair: key,
             uaid: Some(uaid),
-        }
+        })
     }
-
     fn next_uaid(&mut self) -> UniversalAccountId {
         let suffix = self.bump_uaid();
         let seed = format!("izanami-uaid-{suffix}");
         UniversalAccountId::from_hash(Hash::new(seed.as_bytes()))
     }
-
     fn pick_uaid_without_manifest(
         &self,
         dataspace: DataSpaceId,
@@ -1089,11 +1049,10 @@ impl ChaosState {
                     .get(*uaid)
                     .is_some_and(|spaces| spaces.contains(&dataspace))
             })
-            .cloned()
+            .copied()
             .collect();
-        eligible.choose(rng).cloned()
+        eligible.choose(rng).copied()
     }
-
     fn pick_manifest_for_dataspace(
         &self,
         dataspace: DataSpaceId,
@@ -1107,30 +1066,12 @@ impl ChaosState {
             .collect();
         candidates.choose(rng).copied()
     }
-
     fn random_dataspace(&self, rng: &mut StdRng) -> DataSpaceId {
         *self
             .dataspaces
             .choose(rng)
             .unwrap_or(&DataSpaceId::UNIVERSAL)
     }
-
-    fn random_lane(&self, rng: &mut StdRng) -> LaneId {
-        *self.lanes.choose(rng).unwrap_or(&LaneId::SINGLE)
-    }
-
-    fn pick_registered_validator(&self, rng: &mut StdRng) -> Option<(LaneId, AccountRecord)> {
-        let mut candidates = Vec::new();
-        for (lane, accounts) in &self.public_lane_validators {
-            for account_id in accounts {
-                if let Some(record) = self.account_by_id(account_id) {
-                    candidates.push((*lane, record));
-                }
-            }
-        }
-        candidates.choose(rng).cloned()
-    }
-
     fn mark_manifest_removed(&mut self, uaid: UniversalAccountId, dataspace: DataSpaceId) {
         if let Some(spaces) = self.space_directory_manifests.get_mut(&uaid) {
             spaces.remove(&dataspace);
@@ -1139,13 +1080,12 @@ impl ChaosState {
             }
         }
     }
-
     fn produce_plan(&mut self, kind: RecipeKind, rng: &mut StdRng) -> Result<TransactionPlan> {
         match kind {
             RecipeKind::DuplicateDomain => Ok(self.plan_duplicate_domain()),
-            RecipeKind::RegisterAccount => Ok(self.plan_register_account()),
+            RecipeKind::RegisterAccount => self.plan_register_account(),
             RecipeKind::DuplicateAccount => self.plan_duplicate_account(rng),
-            RecipeKind::RegisterUaidAccount => Ok(self.plan_register_uaid_account()),
+            RecipeKind::RegisterUaidAccount => self.plan_register_uaid_account(),
             RecipeKind::RegisterAssetDefinition => self.plan_register_asset_definition(),
             RecipeKind::UnregisterAssetDefinition => Ok(self.plan_unregister_asset_definition(rng)),
             RecipeKind::RegisterNft => self.plan_register_nft(rng),
@@ -1176,20 +1116,12 @@ impl ChaosState {
             RecipeKind::DeployIvmContract => self.plan_deploy_ivm(rng),
             RecipeKind::DeployKotodamaContract => self.plan_deploy_kotodama(rng),
             RecipeKind::PublishSpaceDirectoryManifest => self.plan_publish_space_manifest(rng),
-            RecipeKind::RevokeSpaceDirectoryManifest => self.plan_revoke_space_manifest(rng),
-            RecipeKind::ExpireSpaceDirectoryManifest => self.plan_expire_space_manifest(rng),
-            RecipeKind::RegisterPublicLaneValidator => self.plan_register_public_validator(rng),
-            RecipeKind::BondPublicLaneStake => self.plan_bond_public_stake(rng),
-            RecipeKind::SchedulePublicLaneUnbond => self.plan_schedule_public_unbond(rng),
-            RecipeKind::FinalizePublicLaneUnbond => self.plan_finalize_public_unbond(rng),
-            RecipeKind::SlashPublicLaneValidator => self.plan_slash_public_validator(rng),
-            RecipeKind::RecordPublicLaneRewards => self.plan_record_public_rewards(rng),
+            RecipeKind::RevokeSpaceDirectoryManifest => Ok(self.plan_revoke_space_manifest(rng)),
+            RecipeKind::ExpireSpaceDirectoryManifest => Ok(self.plan_expire_space_manifest(rng)),
             RecipeKind::DvpSettlement => self.plan_dvp_settlement(rng),
             RecipeKind::IssueReplicationOrder => self.plan_issue_replication_order(rng),
-            RecipeKind::CompleteReplicationOrder => self.plan_complete_replication_order(rng),
         }
     }
-
     /// Expose plan generation to sibling test modules without widening production visibility.
     #[cfg(test)]
     pub(crate) fn produce_plan_for_test(
@@ -1199,14 +1131,12 @@ impl ChaosState {
     ) -> Result<TransactionPlan> {
         self.produce_plan(kind, rng)
     }
-
     #[cfg(test)]
-    fn plan_register_domain(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
+    fn plan_register_domain(_rng: &mut StdRng) -> Result<TransactionPlan> {
         Err(eyre!(
             "runtime domain registration requires an active SNS domain-name lease; Izanami does not synthesize leases"
         ))
     }
-
     fn plan_duplicate_domain(&mut self) -> TransactionPlan {
         let target = self
             .created_domains
@@ -1222,10 +1152,10 @@ impl ChaosState {
             expect_success: false,
         }
     }
-
-    fn plan_register_account(&mut self) -> TransactionPlan {
+    fn plan_register_account(&mut self) -> Result<TransactionPlan> {
         let _suffix = self.bump_account();
-        let key = KeyPair::random();
+        let key = KeyPair::try_random()
+            .map_err(|err| eyre!("failed to generate Izanami account key pair: {err}"))?;
         let account_id = AccountId::new(key.public_key().clone());
         let record = AccountRecord {
             id: account_id.clone(),
@@ -1236,15 +1166,14 @@ impl ChaosState {
             account_id.clone(),
         )))];
         instructions.extend(self.maybe_prefund_nexus_fee_asset(&record.id));
-        TransactionPlan {
+        Ok(TransactionPlan {
             state_updates: vec![PlanUpdate::TrackAccount(record)],
             label: "register_account",
             instructions,
             signer: self.treasury.clone(),
             expect_success: true,
-        }
+        })
     }
-
     fn plan_duplicate_account(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let candidate = self.random_user(rng)?.clone();
         Ok(TransactionPlan {
@@ -1257,47 +1186,55 @@ impl ChaosState {
             expect_success: false,
         })
     }
-
-    fn plan_register_uaid_account(&mut self) -> TransactionPlan {
-        let record = self.allocate_uaid_record();
+    fn plan_register_uaid_account(&mut self) -> Result<TransactionPlan> {
+        let record = self.allocate_uaid_record()?;
         let account = account_from_record(&record, &self.base_domain);
         let mut instructions = vec![InstructionBox::from(Register::account(account))];
         instructions.extend(self.maybe_prefund_nexus_fee_asset(&record.id));
-        TransactionPlan {
+        Ok(TransactionPlan {
             state_updates: vec![PlanUpdate::TrackAccount(record)],
             label: "register_uaid_account",
             instructions,
             signer: self.treasury.clone(),
             expect_success: true,
-        }
+        })
     }
-
     fn plan_mint_asset(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let beneficiary = self.random_user(rng)?.clone();
-        let amount: Numeric = rng.random_range(1_u32..=100_u32).into();
-        let asset_id = AssetId::new(self.asset_numeric.clone(), beneficiary.id.clone());
+        let amount: Quantity = rng.random_range(1_u32..=100_u32).into();
+        let asset_id = AssetId::new(self.asset_quantity.clone(), beneficiary.id.clone());
         Ok(TransactionPlan {
             state_updates: vec![PlanUpdate::TrackAssetInstance(asset_id.clone())],
             label: "mint_asset",
-            instructions: vec![InstructionBox::from(Mint::asset_numeric(amount, asset_id))],
+            instructions: vec![InstructionBox::from(Mint::asset_quantity(amount, asset_id))],
             signer: self.treasury.clone(),
             expect_success: true,
         })
     }
-
     fn plan_transfer_asset(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let sender = if self.users.is_empty() {
-            self.treasury.clone()
-        } else {
-            let idx =
-                usize::try_from(self.counters.transfer).unwrap_or(usize::MAX) % self.users.len();
+        let (sender, receiver) = if self.low_contention_transfers && self.users.len() >= 2 {
+            let pair_count = self.users.len() / 2;
+            let idx = usize::try_from(self.counters.transfer).unwrap_or(usize::MAX) % pair_count;
             self.counters.transfer = self.counters.transfer.saturating_add(1);
-            self.users[idx].clone()
+            (
+                self.users[idx].clone(),
+                self.users[pair_count + idx].clone(),
+            )
+        } else {
+            let sender = if self.users.is_empty() {
+                self.treasury.clone()
+            } else {
+                let idx = usize::try_from(self.counters.transfer).unwrap_or(usize::MAX)
+                    % self.users.len();
+                self.counters.transfer = self.counters.transfer.saturating_add(1);
+                self.users[idx].clone()
+            };
+            let receiver = self.random_user_except(rng, &sender.id)?;
+            (sender, receiver)
         };
-        let receiver = self.random_user_except(rng, &sender.id)?;
-        let amount: Numeric = rng.random_range(1_u32..=50_u32).into();
-        let source_asset = AssetId::new(self.asset_numeric.clone(), sender.id.clone());
-        let instructions = vec![InstructionBox::from(Transfer::asset_numeric(
+        let amount: Quantity = rng.random_range(1_u32..=50_u32).into();
+        let source_asset = AssetId::new(self.asset_quantity.clone(), sender.id.clone());
+        let instructions = vec![InstructionBox::from(Transfer::asset_quantity(
             source_asset,
             amount,
             receiver.id.clone(),
@@ -1310,13 +1247,12 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_burn_asset(&mut self, rng: &mut StdRng) -> TransactionPlan {
-        let amount: Numeric = rng.random_range(1_u32..=20_u32).into();
-        let treasury_asset = AssetId::new(self.asset_numeric.clone(), self.treasury.id.clone());
+        let amount: Quantity = rng.random_range(1_u32..=20_u32).into();
+        let treasury_asset = AssetId::new(self.asset_quantity.clone(), self.treasury.id.clone());
         let instructions = vec![
-            InstructionBox::from(Mint::asset_numeric(amount.clone(), treasury_asset.clone())),
-            InstructionBox::from(Burn::asset_numeric(amount, treasury_asset)),
+            InstructionBox::from(Mint::asset_quantity(amount.clone(), treasury_asset.clone())),
+            InstructionBox::from(Burn::asset_quantity(amount, treasury_asset)),
         ];
         TransactionPlan {
             state_updates: Vec::new(),
@@ -1326,7 +1262,6 @@ impl ChaosState {
             expect_success: true,
         }
     }
-
     fn plan_set_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let target = self.random_user(rng)?.clone();
         let key: Name = format!("flag_{}", rng.random_range(0_u32..=999_u32))
@@ -1349,7 +1284,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_remove_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let target = self.random_user(rng)?.clone();
         if let Some(keys) = self.account_metadata.get_mut(&target.id) {
@@ -1379,16 +1313,19 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_register_asset_definition(&mut self) -> Result<TransactionPlan> {
         let suffix = self.bump_asset_definition();
         let definition_name: Name = format!("chaos_asset_{suffix}")
             .parse()
             .map_err(|_| eyre!("failed to parse asset definition name"))?;
         let definition_id: AssetDefinitionId =
-            AssetDefinitionId::new(self.base_domain.clone(), definition_name);
-        let asset_definition = AssetDefinition::numeric(definition_id.clone())
-            .with_name(format!("chaos_asset_{suffix}"));
+            AssetDefinitionId::derive_from_components(self.base_domain.clone(), definition_name);
+        let asset_definition = AssetDefinition::numeric(
+            definition_id.clone(),
+            format!("chaos_asset_{suffix}"),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        );
         self.asset_definitions.insert(definition_id.clone());
         self.asset_definitions_unclaimed
             .insert(definition_id.clone());
@@ -1402,7 +1339,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_unregister_asset_definition(&mut self, _rng: &mut StdRng) -> TransactionPlan {
         if let Some(candidate) = self.asset_definitions_unclaimed.iter().next().cloned() {
             self.asset_definitions_unclaimed.remove(&candidate);
@@ -1422,7 +1358,7 @@ impl ChaosState {
             .parse()
             .expect("ghost asset definition name should parse");
         let fallback: AssetDefinitionId =
-            AssetDefinitionId::new(self.base_domain.clone(), fallback_name);
+            AssetDefinitionId::derive_from_components(self.base_domain.clone(), fallback_name);
         TransactionPlan {
             state_updates: Vec::new(),
             label: "unregister_asset_definition",
@@ -1431,7 +1367,6 @@ impl ChaosState {
             expect_success: false,
         }
     }
-
     fn plan_set_domain_key(&mut self) -> Result<TransactionPlan> {
         let key: Name = format!("domain_flag_{}", self.bump_metadata())
             .parse()
@@ -1453,7 +1388,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_remove_domain_key(&mut self) -> Result<TransactionPlan> {
         let domain = self.base_domain.clone();
         if let Some(keys) = self.domain_metadata.get_mut(&domain) {
@@ -1483,7 +1417,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_set_asset_definition_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let definition = self.random_asset_definition(rng)?;
         let key: Name = format!("asset_def_flag_{}", self.bump_metadata())
@@ -1505,7 +1438,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_remove_asset_definition_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let definition = self.random_asset_definition(rng)?;
         if let Some(keys) = self.asset_definition_metadata.get_mut(&definition) {
@@ -1535,11 +1467,10 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_set_asset_metadata(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let asset = self
-            .random_asset_instance(rng)
-            .unwrap_or_else(|_| AssetId::new(self.asset_numeric.clone(), self.treasury.id.clone()));
+        let asset = self.random_asset_instance(rng).unwrap_or_else(|_| {
+            AssetId::new(self.asset_quantity.clone(), self.treasury.id.clone())
+        });
         let key: Name = format!("asset_flag_{}", self.bump_metadata())
             .parse()
             .map_err(|_| eyre!("failed to parse asset metadata key"))?;
@@ -1547,12 +1478,12 @@ impl ChaosState {
             .entry(asset.clone())
             .or_default()
             .insert(key.clone());
-        let amount: Numeric = 1_u32.into();
+        let amount: Quantity = 1_u32.into();
         Ok(TransactionPlan {
             state_updates: Vec::new(),
             label: "set_asset_kv",
             instructions: vec![
-                InstructionBox::from(Mint::asset_numeric(amount, asset.clone())),
+                InstructionBox::from(Mint::asset_quantity(amount, asset.clone())),
                 InstructionBox::from(SetAssetKeyValue::new(
                     asset,
                     key,
@@ -1563,11 +1494,10 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_remove_asset_metadata(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let asset = self
-            .random_asset_instance(rng)
-            .unwrap_or_else(|_| AssetId::new(self.asset_numeric.clone(), self.treasury.id.clone()));
+        let asset = self.random_asset_instance(rng).unwrap_or_else(|_| {
+            AssetId::new(self.asset_quantity.clone(), self.treasury.id.clone())
+        });
         if let Some(keys) = self.asset_metadata.get_mut(&asset) {
             if let Some(existing) = keys.iter().next().cloned() {
                 keys.remove(&existing);
@@ -1579,9 +1509,9 @@ impl ChaosState {
         let key: Name = format!("asset_flag_{}", self.bump_metadata())
             .parse()
             .map_err(|_| eyre!("failed to parse fallback asset key"))?;
-        let amount: Numeric = 1_u32.into();
+        let amount: Quantity = 1_u32.into();
         let instructions = vec![
-            InstructionBox::from(Mint::asset_numeric(amount, asset.clone())),
+            InstructionBox::from(Mint::asset_quantity(amount, asset.clone())),
             InstructionBox::from(SetAssetKeyValue::new(
                 asset.clone(),
                 key.clone(),
@@ -1597,7 +1527,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_register_nft(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let suffix = self.bump_nft();
         let domain_id = self.base_domain.to_string();
@@ -1615,7 +1544,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_transfer_nft(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let suffix = self.bump_nft();
         let domain_id = self.base_domain.to_string();
@@ -1641,7 +1569,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_set_trigger_key(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let mut instructions = Vec::new();
         let trigger_id: TriggerId = format!("metadata_trigger_{}", self.bump_trigger())
@@ -1655,12 +1582,11 @@ impl ChaosState {
             EventFilterBox::ExecuteTrigger(
                 ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone()),
             ),
-        );
+        )?;
         instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
             trigger_id.clone(),
             action,
         ))));
-
         let key: Name = format!("trigger_flag_{}", self.bump_metadata())
             .parse()
             .map_err(|_| eyre!("failed to parse trigger metadata key"))?;
@@ -1684,7 +1610,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_remove_trigger_key(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let mut instructions = Vec::new();
         let trigger_id: TriggerId = format!("metadata_trigger_{}", self.bump_trigger())
@@ -1698,12 +1623,11 @@ impl ChaosState {
             EventFilterBox::ExecuteTrigger(
                 ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone()),
             ),
-        );
+        )?;
         instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
             trigger_id.clone(),
             action,
         ))));
-
         let key: Name = format!("trigger_flag_{}", self.bump_metadata())
             .parse()
             .map_err(|_| eyre!("failed to parse fallback trigger key"))?;
@@ -1728,7 +1652,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_mint_trigger_repetitions(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let mut instructions = Vec::new();
         let trigger_id = if let Some(existing) = self.random_repeatable_trigger(rng) {
@@ -1747,7 +1670,7 @@ impl ChaosState {
                 EventFilterBox::ExecuteTrigger(
                     ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone()),
                 ),
-            );
+            )?;
             instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
                 trigger_id.clone(),
                 action,
@@ -1775,7 +1698,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_burn_trigger_repetitions(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let mut instructions = Vec::new();
         let trigger_id = if let Some(existing) = self.random_repeatable_trigger(rng) {
@@ -1815,7 +1737,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_register_role(&mut self) -> Result<TransactionPlan> {
         let role_id: RoleId = format!("CHAOS_ROLE_{}", self.bump_role())
             .parse()
@@ -1837,7 +1758,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_grant_role(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         if self.registered_roles.is_empty() {
             return self.plan_register_role();
@@ -1872,7 +1792,6 @@ impl ChaosState {
                 expect_success: true,
             });
         }
-
         let assigned_vec: Vec<AccountId> = assigned_accounts.into_iter().collect();
         let fallback_account = if let Some(candidate) = assigned_vec.choose(rng) {
             candidate.clone()
@@ -1890,7 +1809,6 @@ impl ChaosState {
             expect_success: false,
         })
     }
-
     fn plan_revoke_role(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         if self.registered_roles.is_empty() {
             return self.plan_register_role();
@@ -1905,7 +1823,6 @@ impl ChaosState {
             .get(&role)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
-
         if let Some(account_id) = existing_members
             .iter()
             .filter(|member| *member != &self.treasury.id)
@@ -1929,7 +1846,6 @@ impl ChaosState {
                 expect_success: true,
             });
         }
-
         let account = self.random_user_except(rng, &self.treasury.id)?;
         let instructions = vec![
             InstructionBox::from(Grant::account_role(role.clone(), account.id.clone())),
@@ -1950,16 +1866,15 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_time_trigger(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("time_trigger_{}", self.bump_trigger())
             .parse()
             .map_err(|_| eyre!("failed to parse trigger id"))?;
         let beneficiary = self.random_user(rng)?.clone();
-        let amount: Numeric = rng.random_range(1_u32..=5_u32).into();
-        let mint = Mint::asset_numeric(
+        let amount: Quantity = rng.random_range(1_u32..=5_u32).into();
+        let mint = Mint::asset_quantity(
             amount,
-            AssetId::new(self.asset_numeric.clone(), beneficiary.id.clone()),
+            AssetId::new(self.asset_quantity.clone(), beneficiary.id.clone()),
         );
         let schedule = Schedule::starting_at(Duration::from_millis(500))
             .with_period(Duration::from_millis(1_500));
@@ -1968,7 +1883,7 @@ impl ChaosState {
             Repeats::Exactly(1),
             self.treasury.id.clone(),
             TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
-        );
+        )?;
         Ok(TransactionPlan {
             state_updates: Vec::new(),
             label: "register_time_trigger",
@@ -1979,15 +1894,14 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_data_trigger(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("data_trigger_{}", self.bump_trigger())
             .parse()
             .map_err(|_| eyre!("failed to parse data trigger id"))?;
-        let amount: Numeric = 1_u32.into();
-        let mint = Mint::asset_numeric(
+        let amount: Quantity = 1_u32.into();
+        let mint = Mint::asset_quantity(
             amount,
-            AssetId::new(self.asset_numeric.clone(), self.treasury.id.clone()),
+            AssetId::new(self.asset_quantity.clone(), self.treasury.id.clone()),
         );
         let filter = AccountEventFilter::new().for_events(AccountEventSet::Created);
         let action = Action::new(
@@ -1995,7 +1909,7 @@ impl ChaosState {
             Repeats::Indefinitely,
             self.treasury.id.clone(),
             DataEventFilter::Account(filter),
-        );
+        )?;
         let state_updates = vec![PlanUpdate::RegisterTrigger(trigger_id.clone())];
         Ok(TransactionPlan {
             state_updates,
@@ -2007,7 +1921,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_pipeline_trigger(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("pipeline_trigger_{}", self.bump_trigger())
             .parse()
@@ -2020,7 +1933,7 @@ impl ChaosState {
             EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
                 TransactionEventFilter::new(),
             )),
-        );
+        )?;
         let state_updates = vec![PlanUpdate::RegisterTrigger(trigger_id.clone())];
         Ok(TransactionPlan {
             state_updates,
@@ -2032,7 +1945,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_execute_trigger(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("call_trigger_{}", self.bump_trigger())
             .parse()
@@ -2045,7 +1957,7 @@ impl ChaosState {
             EventFilterBox::ExecuteTrigger(
                 ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone()),
             ),
-        );
+        )?;
         let trigger = Trigger::new(trigger_id.clone(), action);
         let state_updates = vec![
             PlanUpdate::RegisterTrigger(trigger_id.clone()),
@@ -2062,7 +1974,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_execute_missing_trigger(&mut self) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("ghost_trigger_{}", self.bump_invalid())
             .parse()
@@ -2075,7 +1986,6 @@ impl ChaosState {
             expect_success: false,
         })
     }
-
     fn plan_deploy_ivm(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("ivm_trigger_{}", self.bump_trigger())
             .parse()
@@ -2086,7 +1996,7 @@ impl ChaosState {
             Repeats::Exactly(1),
             self.treasury.id.clone(),
             TimeEventFilter::new(ExecutionTime::PreCommit),
-        );
+        )?;
         Ok(TransactionPlan {
             state_updates: Vec::new(),
             label: "deploy_ivm_contract",
@@ -2097,7 +2007,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_deploy_kotodama(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("kotodama_trigger_{}", self.bump_trigger())
             .parse()
@@ -2117,7 +2026,7 @@ impl ChaosState {
             Repeats::Indefinitely,
             self.treasury.id.clone(),
             DataEventFilter::Any,
-        );
+        )?;
         let state_updates = vec![PlanUpdate::RegisterTrigger(trigger_id.clone())];
         Ok(TransactionPlan {
             state_updates,
@@ -2129,7 +2038,6 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_publish_space_manifest(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let dataspace = self.random_dataspace(rng);
         let mut instructions = Vec::new();
@@ -2140,17 +2048,16 @@ impl ChaosState {
                 .ok_or_else(|| eyre!("UAID record missing from registry"))?;
             uaid
         } else {
-            let record = self.allocate_uaid_record();
+            let record = self.allocate_uaid_record()?;
             let account = account_from_record(&record, &self.base_domain);
             instructions.push(InstructionBox::from(Register::account(account)));
             instructions.extend(self.maybe_prefund_nexus_fee_asset(&record.id));
             state_updates.push(PlanUpdate::TrackAccount(record.clone()));
-            let uaid = record
-                .uaid
-                .expect("allocated UAID record should carry uaid");
-            uaid
-        };
 
+            record
+                .uaid
+                .expect("allocated UAID record should carry uaid")
+        };
         let manifest = AssetPermissionManifest {
             version: ManifestVersion::V1,
             uaid,
@@ -2180,7 +2087,6 @@ impl ChaosState {
             .entry(uaid)
             .or_default()
             .insert(dataspace);
-
         Ok(TransactionPlan {
             state_updates,
             label: "publish_space_directory_manifest",
@@ -2189,12 +2095,11 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
-    fn plan_revoke_space_manifest(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
+    fn plan_revoke_space_manifest(&mut self, rng: &mut StdRng) -> TransactionPlan {
         let dataspace = self.random_dataspace(rng);
         let Some(uaid) = self.pick_manifest_for_dataspace(dataspace, rng) else {
             let missing = UniversalAccountId::from_hash(Hash::new(b"izanami-missing-manifest"));
-            return Ok(TransactionPlan {
+            return TransactionPlan {
                 state_updates: Vec::new(),
                 label: "revoke_space_directory_manifest",
                 instructions: vec![InstructionBox::from(RevokeSpaceDirectoryManifest {
@@ -2205,11 +2110,10 @@ impl ChaosState {
                 })],
                 signer: self.treasury.clone(),
                 expect_success: false,
-            });
+            };
         };
-
         self.mark_manifest_removed(uaid, dataspace);
-        Ok(TransactionPlan {
+        TransactionPlan {
             state_updates: Vec::new(),
             label: "revoke_space_directory_manifest",
             instructions: vec![InstructionBox::from(RevokeSpaceDirectoryManifest {
@@ -2220,14 +2124,13 @@ impl ChaosState {
             })],
             signer: self.treasury.clone(),
             expect_success: true,
-        })
+        }
     }
-
-    fn plan_expire_space_manifest(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
+    fn plan_expire_space_manifest(&mut self, rng: &mut StdRng) -> TransactionPlan {
         let dataspace = self.random_dataspace(rng);
         let Some(uaid) = self.pick_manifest_for_dataspace(dataspace, rng) else {
             let missing = UniversalAccountId::from_hash(Hash::new(b"izanami-missing-expiry"));
-            return Ok(TransactionPlan {
+            return TransactionPlan {
                 state_updates: Vec::new(),
                 label: "expire_space_directory_manifest",
                 instructions: vec![InstructionBox::from(ExpireSpaceDirectoryManifest {
@@ -2237,11 +2140,10 @@ impl ChaosState {
                 })],
                 signer: self.treasury.clone(),
                 expect_success: false,
-            });
+            };
         };
-
         self.mark_manifest_removed(uaid, dataspace);
-        Ok(TransactionPlan {
+        TransactionPlan {
             state_updates: Vec::new(),
             label: "expire_space_directory_manifest",
             instructions: vec![InstructionBox::from(ExpireSpaceDirectoryManifest {
@@ -2251,346 +2153,38 @@ impl ChaosState {
             })],
             signer: self.treasury.clone(),
             expect_success: true,
-        })
-    }
-
-    fn plan_register_public_validator(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let lane = self.random_lane(rng);
-        let validator = self
-            .random_staking_validator(rng)
-            .unwrap_or(self.random_user(rng)?.clone());
-        let stake_account = if self.nexus_staking.is_some() {
-            validator.clone()
-        } else {
-            self.random_user(rng)?.clone()
-        };
-        let stake_amount_value = u64::from(rng.random_range(10_u32..=100_u32));
-        let stake_amount: Numeric = stake_amount_value.into();
-        let stake_asset_def = self.stake_asset_definition();
-        let treasury_asset = AssetId::new(stake_asset_def.clone(), self.treasury.id.clone());
-        let stake_asset = AssetId::new(stake_asset_def, stake_account.id.clone());
-
-        let mut instructions = vec![InstructionBox::from(Mint::asset_numeric(
-            stake_amount.clone(),
-            treasury_asset.clone(),
-        ))];
-        instructions.push(InstructionBox::from(Transfer::asset_numeric(
-            treasury_asset.clone(),
-            stake_amount.clone(),
-            stake_account.id.clone(),
-        )));
-        instructions.push(InstructionBox::from(RegisterPublicLaneValidator {
-            lane_id: lane,
-            validator: validator.id.clone(),
-            peer_id: PeerId::from(validator.id.signatory().clone()),
-            stake_account: stake_account.id.clone(),
-            initial_stake: stake_amount,
-            metadata: Metadata::default(),
-        }));
-        let mut expect_success = self.nexus_staking_expect_success();
-        let mut state_updates = Vec::new();
-        if expect_success
-            && self
-                .public_lane_validators
-                .get(&lane)
-                .is_some_and(|validators| validators.contains(&validator.id))
-        {
-            expect_success = false;
         }
-        if expect_success {
-            state_updates.push(PlanUpdate::TrackAssetInstance(treasury_asset));
-            state_updates.push(PlanUpdate::TrackAssetInstance(stake_asset));
-            self.public_lane_validators
-                .entry(lane)
-                .or_default()
-                .insert(validator.id.clone());
-            self.add_public_lane_stake_share(
-                lane,
-                &validator.id,
-                &stake_account.id,
-                stake_amount_value,
-            );
-        }
-
-        Ok(TransactionPlan {
-            state_updates,
-            label: "register_public_lane_validator",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success,
-        })
     }
-
-    fn plan_bond_public_stake(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let Some((lane, validator)) = self.pick_registered_validator(rng) else {
-            let fallback_lane = self.random_lane(rng);
-            let staker = self.random_user(rng)?.clone();
-            let amount: Numeric = rng.random_range(1_u32..=5_u32).into();
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "bond_public_lane_stake",
-                instructions: vec![InstructionBox::from(BondPublicLaneStake {
-                    lane_id: fallback_lane,
-                    validator: staker.id.clone(),
-                    staker: staker.id.clone(),
-                    amount,
-                    metadata: Metadata::default(),
-                })],
-                signer: staker,
-                expect_success: false,
-            });
-        };
-        let staker = self.random_user(rng)?.clone();
-        let amount_value = u64::from(rng.random_range(5_u32..=40_u32));
-        let amount: Numeric = amount_value.into();
-        let stake_asset_def = self.stake_asset_definition();
-        let treasury_asset = AssetId::new(stake_asset_def.clone(), self.treasury.id.clone());
-        let staker_asset = AssetId::new(stake_asset_def, staker.id.clone());
-        let mut instructions = vec![InstructionBox::from(Mint::asset_numeric(
-            amount.clone(),
-            treasury_asset.clone(),
-        ))];
-        instructions.push(InstructionBox::from(Transfer::asset_numeric(
-            treasury_asset.clone(),
-            amount.clone(),
-            staker.id.clone(),
-        )));
-        instructions.push(InstructionBox::from(BondPublicLaneStake {
-            lane_id: lane,
-            validator: validator.id.clone(),
-            staker: staker.id.clone(),
-            amount,
-            metadata: Metadata::default(),
-        }));
-        let expect_success = self.nexus_staking_expect_success();
-        let mut state_updates = Vec::new();
-        if expect_success {
-            state_updates.push(PlanUpdate::TrackAssetInstance(treasury_asset));
-            state_updates.push(PlanUpdate::TrackAssetInstance(staker_asset));
-            self.add_public_lane_stake_share(lane, &validator.id, &staker.id, amount_value);
-        }
-
-        Ok(TransactionPlan {
-            state_updates,
-            label: "bond_public_lane_stake",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success,
-        })
-    }
-
-    fn plan_schedule_public_unbond(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let Some((lane, validator)) = self.pick_registered_validator(rng) else {
-            let request_id = Hash::new(b"izanami-missing-unbond");
-            let staker = self.random_user(rng)?.clone();
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "schedule_public_lane_unbond",
-                instructions: vec![InstructionBox::from(SchedulePublicLaneUnbond {
-                    lane_id: LaneId::SINGLE,
-                    validator: staker.id.clone(),
-                    staker: staker.id.clone(),
-                    request_id,
-                    amount: 1u32.into(),
-                    release_at_ms: now_ms(),
-                })],
-                signer: staker,
-                expect_success: false,
-            });
-        };
-        let staker = if self.nexus_staking.is_some() {
-            validator.clone()
-        } else {
-            self.random_user(rng)?.clone()
-        };
-        let request_id = Hash::new(format!("izanami-unbond-{}", self.bump_staking()).as_bytes());
-        let mut expect_success = self.nexus_staking_expect_success();
-        let available = if expect_success {
-            self.available_public_lane_stake_share(lane, &validator.id, &staker.id)
-        } else {
-            0
-        };
-        let amount_value = if available > 0 {
-            rng.random_range(1_u64..=available.min(10))
-        } else {
-            u64::from(rng.random_range(1_u32..=10_u32))
-        };
-        let amount: Numeric = amount_value.into();
-        let release_at = now_ms().saturating_add(5_000);
-        if expect_success && available >= amount_value {
-            self.pending_unbonds.push(PendingUnbond {
-                lane,
-                validator: validator.id.clone(),
-                staker: staker.id.clone(),
-                request_id,
-            });
-            self.reduce_public_lane_stake_share(lane, &validator.id, &staker.id, amount_value);
-        } else {
-            expect_success = false;
-        }
-
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "schedule_public_lane_unbond",
-            instructions: vec![InstructionBox::from(SchedulePublicLaneUnbond {
-                lane_id: lane,
-                validator: validator.id.clone(),
-                staker: staker.id.clone(),
-                request_id,
-                amount,
-                release_at_ms: release_at,
-            })],
-            signer: staker,
-            expect_success,
-        })
-    }
-
-    fn plan_finalize_public_unbond(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let pending = if let Some(entry) = self.pending_unbonds.choose(rng).cloned() {
-            entry
-        } else {
-            return self.plan_schedule_public_unbond(rng);
-        };
-        let expect_success = self.nexus_staking_expect_success();
-        if expect_success {
-            self.pending_unbonds
-                .retain(|entry| entry.request_id != pending.request_id);
-        }
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "finalize_public_lane_unbond",
-            instructions: vec![InstructionBox::from(FinalizePublicLaneUnbond {
-                lane_id: pending.lane,
-                validator: pending.validator.clone(),
-                staker: pending.staker.clone(),
-                request_id: pending.request_id,
-            })],
-            signer: self.treasury.clone(),
-            expect_success,
-        })
-    }
-
-    fn plan_slash_public_validator(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let Some((lane, validator)) = self.pick_registered_validator(rng) else {
-            let slash_id = Hash::new(b"izanami-missing-slash");
-            let staker = self.random_user(rng)?.clone();
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "slash_public_lane_validator",
-                instructions: vec![InstructionBox::from(SlashPublicLaneValidator {
-                    lane_id: LaneId::SINGLE,
-                    validator: staker.id.clone(),
-                    slash_id,
-                    amount: 1u32.into(),
-                    reason_code: "validator_missing".to_string(),
-                    metadata: Metadata::default(),
-                })],
-                signer: staker,
-                expect_success: false,
-            });
-        };
-
-        let amount: Numeric = rng.random_range(1_u32..=20_u32).into();
-        let slash_id = Hash::new(format!("izanami-slash-{}", self.bump_staking()).as_bytes());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "slash_public_lane_validator",
-            instructions: vec![InstructionBox::from(SlashPublicLaneValidator {
-                lane_id: lane,
-                validator: validator.id.clone(),
-                slash_id,
-                amount,
-                reason_code: "chaos_injected".to_string(),
-                metadata: Metadata::default(),
-            })],
-            signer: self.treasury.clone(),
-            expect_success: self.nexus_staking_expect_success(),
-        })
-    }
-
-    fn plan_record_public_rewards(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        let Some((lane, validator)) = self.pick_registered_validator(rng) else {
-            let epoch = self.bump_staking();
-            let (reward_asset_def, reward_sink) = self.fee_asset_and_sink();
-            let reward_asset = AssetId::new(reward_asset_def, reward_sink);
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "record_public_lane_rewards",
-                instructions: vec![InstructionBox::from(RecordPublicLaneRewards {
-                    lane_id: LaneId::SINGLE,
-                    epoch,
-                    reward_asset,
-                    total_reward: 1u32.into(),
-                    shares: Vec::new(),
-                    metadata: Metadata::default(),
-                })],
-                signer: self.treasury.clone(),
-                expect_success: false,
-            });
-        };
-        let (reward_asset_def, reward_sink) = self.fee_asset_and_sink();
-        let reward_asset = AssetId::new(reward_asset_def, reward_sink);
-        let expect_success = self.nexus_staking_expect_success();
-        let state_updates = expect_success
-            .then(|| vec![PlanUpdate::TrackAssetInstance(reward_asset.clone())])
-            .unwrap_or_default();
-        let reward: Numeric = rng.random_range(5_u32..=50_u32).into();
-        let share = PublicLaneRewardShare {
-            account: validator.id.clone(),
-            role: PublicLaneRewardRole::Validator,
-            amount: reward.clone(),
-        };
-        let epoch = self.bump_staking();
-        let mint = InstructionBox::from(Mint::asset_numeric(reward.clone(), reward_asset.clone()));
-        Ok(TransactionPlan {
-            state_updates,
-            label: "record_public_lane_rewards",
-            instructions: vec![
-                mint,
-                InstructionBox::from(RecordPublicLaneRewards {
-                    lane_id: lane,
-                    epoch,
-                    reward_asset,
-                    total_reward: reward,
-                    shares: vec![share],
-                    metadata: Metadata::default(),
-                }),
-            ],
-            signer: self.treasury.clone(),
-            expect_success,
-        })
-    }
-
     fn plan_dvp_settlement(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let seller = self.treasury.clone();
         let buyer = self.random_user_except(rng, &seller.id)?;
-        let settlement_id: SettlementId = format!("settlement_{}", self.bump_settlement())
-            .parse()
-            .map_err(|_| eyre!("failed to parse settlement id"))?;
-
-        let delivery_amount: Numeric = rng.random_range(1_u32..=25_u32).into();
-        let payment_amount: Numeric = rng.random_range(1_u32..=25_u32).into();
-        let delivery_asset = AssetId::new(self.asset_numeric.clone(), seller.id.clone());
-        let payment_asset = AssetId::new(self.asset_numeric.clone(), buyer.id.clone());
-
-        let delivery_mint = InstructionBox::from(Mint::asset_numeric(
-            delivery_amount.clone(),
+        let settlement_id = SettlementId::new(
+            seller.id.clone(),
+            format!("settlement_{}", self.bump_settlement())
+                .parse()
+                .map_err(|_| eyre!("failed to parse settlement reference"))?,
+        );
+        let delivery_quantity = Quantity::from(rng.random_range(1_u32..=25_u32));
+        let payment_quantity = Quantity::from(rng.random_range(1_u32..=25_u32));
+        let delivery_asset = AssetId::new(self.asset_quantity.clone(), seller.id.clone());
+        let payment_asset = AssetId::new(self.asset_quantity.clone(), buyer.id.clone());
+        let delivery_mint = InstructionBox::from(Mint::asset_quantity(
+            delivery_quantity.clone(),
             delivery_asset.clone(),
         ));
-        let payment_mint = InstructionBox::from(Mint::asset_numeric(
-            payment_amount.clone(),
+        let payment_mint = InstructionBox::from(Mint::asset_quantity(
+            payment_quantity.clone(),
             payment_asset.clone(),
         ));
-
         let delivery_leg = SettlementLeg::new(
-            self.asset_numeric.clone(),
-            delivery_amount,
+            self.asset_quantity.clone(),
+            delivery_quantity,
             seller.id.clone(),
             buyer.id.clone(),
         );
         let payment_leg = SettlementLeg::new(
-            self.asset_numeric.clone(),
-            payment_amount,
+            self.asset_quantity.clone(),
+            payment_quantity,
             buyer.id.clone(),
             seller.id.clone(),
         );
@@ -2600,7 +2194,6 @@ impl ChaosState {
             payment_leg,
             SettlementPlan::default(),
         ));
-
         Ok(TransactionPlan {
             state_updates: vec![
                 PlanUpdate::TrackAssetInstance(delivery_asset.clone()),
@@ -2612,42 +2205,41 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_seed_replication(&mut self) -> Result<TransactionPlan> {
-        let (manifest_digest, chunker, provider_id) = {
+        let (manifest_digest, manifest_payload, provider_id) = {
             let Some(replication) = self.sorafs_replication.as_ref() else {
                 return Err(eyre!("SoraFS replication seed not initialized"));
             };
             (
                 replication.manifest_digest,
-                replication.chunker.clone(),
+                replication.manifest_payload.clone(),
                 replication.provider_id,
             )
         };
-        let manifest_epoch = self.bump_replication();
-        let chunk_digest = *Hash::new(b"izanami-sorafs-chunk-digest").as_ref();
+        let _manifest_epoch = self.bump_replication();
         let council_digest = *Hash::new(b"izanami-sorafs-council-digest").as_ref();
+        let completion_authority = ProviderIngestCompletionAuthorityV1::new(
+            self.treasury.id.clone(),
+            self.treasury.id.clone(),
+            ProviderIngestCompletionSignerPolicyV1 {
+                policy_id: *Hash::new(b"izanami-sorafs-completion-policy").as_ref(),
+                revision: 1,
+                predecessor_digest: None,
+                policy_digest: *Hash::new(self.treasury.id.to_string().as_bytes()).as_ref(),
+            },
+        );
         let instructions = vec![
-            InstructionBox::from(RegisterPinManifest {
-                digest: manifest_digest,
-                chunker,
-                chunk_digest_sha3_256: chunk_digest,
-                policy: PinPolicy::default(),
-                submitted_epoch: manifest_epoch,
-                alias: None,
-                successor_of: None,
-            }),
+            InstructionBox::from(RegisterPinManifest::new(manifest_payload, None, None)),
             InstructionBox::from(ApprovePinManifest {
                 digest: manifest_digest,
-                approved_epoch: manifest_epoch,
                 council_envelope: None,
                 council_envelope_digest: Some(council_digest),
             }),
-            Box::new(RegisterProviderOwner {
+            InstructionBox::from(SetProviderIngestCompletionAuthority::new(
                 provider_id,
-                owner: self.treasury.id.clone(),
-            })
-            .into_instruction_box(),
+                None,
+                completion_authority,
+            )),
         ];
         self.sorafs_replication_ready = true;
         Ok(TransactionPlan {
@@ -2658,35 +2250,36 @@ impl ChaosState {
             expect_success: true,
         })
     }
-
     fn plan_issue_replication_order(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         if !self.sorafs_replication_ready {
             return self.plan_seed_replication();
         }
-        let (manifest_digest, chunker, provider_id) = {
+        let (manifest_digest, manifest_root_cid, chunker, provider_id) = {
             let Some(replication) = self.sorafs_replication.as_ref() else {
                 return Err(eyre!("SoraFS replication seed not initialized"));
             };
             (
                 replication.manifest_digest,
+                replication.manifest_root_cid.clone(),
                 replication.chunker.clone(),
                 replication.provider_id,
             )
         };
         let mut order_id_bytes = [0u8; 32];
         rng.fill_bytes(&mut order_id_bytes);
+        // The high bit of byte zero is reserved for registry-derived automatic orders.
+        order_id_bytes[0] &= 0x7f;
         if order_id_bytes.iter().all(|byte| *byte == 0) {
             order_id_bytes[0] = 1;
         }
         let issued_epoch = self.bump_replication();
-        let manifest_cid = format!("cid-{issued_epoch}").into_bytes();
-        let deadline_epoch = issued_epoch.saturating_add(60);
-        let issued_at = now_ms() / 1_000;
-        let deadline_at = issued_at.saturating_add(60);
+        let deadline_epoch = issued_epoch
+            .checked_add(60)
+            .ok_or_else(|| eyre!("replication-order deadline overflow"))?;
         let order = ReplicationOrderV1 {
             version: REPLICATION_ORDER_VERSION_V1,
             order_id: order_id_bytes,
-            manifest_cid,
+            manifest_cid: manifest_root_cid,
             manifest_digest: *manifest_digest.as_bytes(),
             chunking_profile: chunker.to_handle(),
             target_replicas: 1,
@@ -2695,8 +2288,8 @@ impl ChaosState {
                 slice_gib: 1,
                 lane: None,
             }],
-            issued_at,
-            deadline_at,
+            issued_at: issued_epoch,
+            deadline_at: deadline_epoch,
             sla: ReplicationOrderSlaV1 {
                 ingest_deadline_secs: 60,
                 min_availability_percent_milli: 100_000,
@@ -2715,43 +2308,23 @@ impl ChaosState {
                 order_payload: payload,
                 issued_epoch,
                 deadline_epoch,
+                musubi_archive: None,
             })],
             signer: self.treasury.clone(),
             expect_success: true,
         })
     }
-
-    fn plan_complete_replication_order(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
-        if self.pending_replication_orders.is_empty() {
-            return self.plan_issue_replication_order(rng);
-        }
-        let order_index = rng.random_range(0..self.pending_replication_orders.len());
-        let order_id = self.pending_replication_orders.swap_remove(order_index);
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "complete_replication_order",
-            instructions: vec![InstructionBox::from(CompleteReplicationOrder {
-                order_id,
-                completion_epoch: self.bump_replication(),
-            })],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
-    }
-
     fn random_user(&self, rng: &mut StdRng) -> Result<&AccountRecord> {
         self.users
             .choose(rng)
             .or(Some(&self.treasury))
             .ok_or_else(|| eyre!("no accounts available"))
     }
-
     fn random_user_except(&self, rng: &mut StdRng, excluded: &AccountId) -> Result<AccountRecord> {
         let candidate_count = self.users.len().saturating_add(1);
         if candidate_count <= 1 {
             return Err(eyre!("no alternative accounts available"));
         }
-
         for _ in 0..8 {
             let idx = rng.random_range(0..candidate_count);
             let candidate = if idx < self.users.len() {
@@ -2763,7 +2336,6 @@ impl ChaosState {
                 return Ok(candidate.clone());
             }
         }
-
         self.users
             .iter()
             .chain(std::iter::once(&self.treasury))
@@ -2771,27 +2343,6 @@ impl ChaosState {
             .cloned()
             .ok_or_else(|| eyre!("no alternative accounts available"))
     }
-
-    fn account_by_id(&self, id: &AccountId) -> Option<AccountRecord> {
-        if &self.treasury.id == id {
-            Some(self.treasury.clone())
-        } else {
-            self.users
-                .iter()
-                .find(|record| &record.id == id)
-                .cloned()
-                .or_else(|| {
-                    self.nexus_staking.as_ref().and_then(|setup| {
-                        setup
-                            .validator_accounts
-                            .iter()
-                            .find(|record| &record.id == id)
-                            .cloned()
-                    })
-                })
-        }
-    }
-
     fn random_asset_definition(&self, rng: &mut StdRng) -> Result<AssetDefinitionId> {
         let definitions: Vec<_> = self.asset_definitions.iter().cloned().collect();
         definitions
@@ -2799,7 +2350,6 @@ impl ChaosState {
             .cloned()
             .ok_or_else(|| eyre!("no asset definitions available"))
     }
-
     fn random_asset_instance(&self, rng: &mut StdRng) -> Result<AssetId> {
         let assets: Vec<_> = self.asset_instances.iter().cloned().collect();
         assets
@@ -2807,70 +2357,6 @@ impl ChaosState {
             .cloned()
             .ok_or_else(|| eyre!("no asset instances available"))
     }
-
-    fn random_staking_validator(&self, rng: &mut StdRng) -> Option<AccountRecord> {
-        self.nexus_staking
-            .as_ref()
-            .and_then(|setup| setup.validator_accounts.choose(rng).cloned())
-    }
-
-    fn stake_asset_definition(&self) -> AssetDefinitionId {
-        self.nexus_staking
-            .as_ref()
-            .map(|setup| setup.stake_asset.clone())
-            .unwrap_or_else(|| self.asset_numeric.clone())
-    }
-
-    fn fee_asset_and_sink(&self) -> (AssetDefinitionId, AccountId) {
-        self.nexus_staking
-            .as_ref()
-            .map(|setup| (setup.fee_asset.clone(), setup.fee_sink.clone()))
-            .unwrap_or_else(|| (self.asset_numeric.clone(), self.treasury.id.clone()))
-    }
-
-    fn add_public_lane_stake_share(
-        &mut self,
-        lane: LaneId,
-        validator: &AccountId,
-        staker: &AccountId,
-        amount: u64,
-    ) {
-        let key = (lane, validator.clone(), staker.clone());
-        let entry = self.public_lane_stakes.entry(key).or_insert(0);
-        *entry = entry.saturating_add(amount);
-    }
-
-    fn available_public_lane_stake_share(
-        &self,
-        lane: LaneId,
-        validator: &AccountId,
-        staker: &AccountId,
-    ) -> u64 {
-        let key = (lane, validator.clone(), staker.clone());
-        self.public_lane_stakes.get(&key).copied().unwrap_or(0)
-    }
-
-    fn reduce_public_lane_stake_share(
-        &mut self,
-        lane: LaneId,
-        validator: &AccountId,
-        staker: &AccountId,
-        amount: u64,
-    ) -> bool {
-        let key = (lane, validator.clone(), staker.clone());
-        let Some(entry) = self.public_lane_stakes.get_mut(&key) else {
-            return false;
-        };
-        if *entry < amount {
-            return false;
-        }
-        *entry -= amount;
-        if *entry == 0 {
-            self.public_lane_stakes.remove(&key);
-        }
-        true
-    }
-
     fn random_repeatable_trigger(&self, rng: &mut StdRng) -> Option<TriggerId> {
         self.repeatable_trigger_state
             .iter()
@@ -2884,23 +2370,18 @@ impl ChaosState {
             .choose(rng)
             .cloned()
     }
-
     fn track_repeatable_trigger(&mut self, trigger_id: TriggerId) {
         self.repeatable_trigger_state
             .insert(trigger_id, RepeatableTriggerState::Known { repetitions: 1 });
     }
-
     fn repeatable_trigger_repetitions(&self, trigger_id: &TriggerId) -> Option<u32> {
         match self.repeatable_trigger_state.get(trigger_id) {
             Some(RepeatableTriggerState::Known { repetitions }) => {
                 (*repetitions > 0).then_some(*repetitions)
             }
-            Some(RepeatableTriggerState::Unknown)
-            | Some(RepeatableTriggerState::Missing)
-            | None => None,
+            Some(RepeatableTriggerState::Unknown | RepeatableTriggerState::Missing) | None => None,
         }
     }
-
     fn sync_repeatable_trigger_repetitions(&mut self, trigger_id: TriggerId, repeats: Option<u32>) {
         let state = match repeats {
             Some(repetitions) if repetitions > 0 => RepeatableTriggerState::Known { repetitions },
@@ -2908,14 +2389,12 @@ impl ChaosState {
         };
         self.repeatable_trigger_state.insert(trigger_id, state);
     }
-
     fn pending_trigger_repetitions(&self, trigger_id: &TriggerId) -> u32 {
         self.pending_trigger_repetitions
             .get(trigger_id)
             .copied()
             .unwrap_or(0)
     }
-
     fn reserve_trigger_repetitions(&mut self, trigger_id: &TriggerId, amount: u32) {
         if amount == 0 {
             return;
@@ -2926,7 +2405,6 @@ impl ChaosState {
             .or_insert(0);
         *entry = entry.saturating_add(amount);
     }
-
     fn release_trigger_repetitions_reservation(&mut self, trigger_id: &TriggerId, amount: u32) {
         if amount == 0 {
             return;
@@ -2939,86 +2417,67 @@ impl ChaosState {
             self.pending_trigger_repetitions.remove(trigger_id);
         }
     }
-
     fn bump_account(&mut self) -> u64 {
         let value = self.counters.account;
         self.counters.account += 1;
         value
     }
-
     fn bump_uaid(&mut self) -> u64 {
         let value = self.counters.uaid;
         self.counters.uaid += 1;
         value
     }
-
     fn bump_trigger(&mut self) -> u64 {
         let value = self.counters.trigger;
         self.counters.trigger += 1;
         value
     }
-
     fn bump_role(&mut self) -> u64 {
         let value = self.counters.role;
         self.counters.role += 1;
         value
     }
-
     fn bump_asset_definition(&mut self) -> u64 {
         let value = self.counters.asset_definition;
         self.counters.asset_definition += 1;
         value
     }
-
     fn bump_nft(&mut self) -> u64 {
         let value = self.counters.nft;
         self.counters.nft += 1;
         value
     }
-
     fn bump_metadata(&mut self) -> u64 {
         let value = self.counters.metadata;
         self.counters.metadata += 1;
         value
     }
-
     fn bump_invalid(&mut self) -> u64 {
         let value = self.counters.invalid;
         self.counters.invalid += 1;
         value
     }
-
-    fn bump_staking(&mut self) -> u64 {
-        let value = self.counters.staking;
-        self.counters.staking += 1;
-        value
-    }
-
     fn bump_settlement(&mut self) -> u64 {
         let value = self.counters.settlement;
         self.counters.settlement += 1;
         value
     }
-
     fn bump_replication(&mut self) -> u64 {
         let value = self.counters.replication;
         self.counters.replication += 1;
         value
     }
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::config::{NexusProfile, WorkloadProfile};
     use iroha_data_model::isi::{
         MintBox, RegisterBox, RemoveKeyValueBox, SetKeyValueBox, UnregisterBox,
     };
     use norito::codec::Decode;
     use rand::SeedableRng;
     use tokio::runtime::Builder;
-
-    use super::*;
-    use crate::config::{NexusProfile, WorkloadProfile};
-
     fn minted_asset_destination(plan: &TransactionPlan) -> AssetId {
         plan.instructions
             .iter()
@@ -3033,7 +2492,6 @@ mod tests {
             })
             .expect("plan should include an asset mint destination")
     }
-
     fn minted_asset_destinations(plan: &[InstructionBox]) -> Vec<AssetId> {
         plan.iter()
             .filter_map(|instruction| {
@@ -3047,7 +2505,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn json_pair_builds_object() {
         let value = json_pair("answer", 42u64);
@@ -3055,7 +2512,6 @@ mod tests {
         expected.insert("answer".to_string(), JsonValue::from(42u64));
         assert_eq!(value, JsonValue::Object(expected));
     }
-
     #[test]
     fn prepare_state_builds_genesis() {
         let prepared =
@@ -3066,14 +2522,12 @@ mod tests {
         let expected: DomainId = DomainId::parse_fully_qualified("chaosnet.universal").unwrap();
         assert_eq!(prepared.state.base_domain(), &expected);
     }
-
     #[test]
     fn random_user_except_never_returns_excluded_account() {
         let prepared =
             prepare_state(128, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let excluded = prepared.state.users[0].id.clone();
         let mut rng = StdRng::seed_from_u64(17);
-
         for _ in 0..256 {
             let selected = prepared
                 .state
@@ -3082,12 +2536,11 @@ mod tests {
             assert_ne!(selected.id, excluded);
         }
     }
-
     #[test]
     fn prepare_state_grants_treasury_mint_permission() {
         let prepared =
             prepare_state(4, None, None, WorkloadProfile::Stable, false).expect("state prepared");
-        let base_asset = prepared.state.asset_numeric.clone();
+        let base_asset = prepared.state.asset_quantity.clone();
         let treasury_id = prepared.state.treasury.id.clone();
         let has_grant = prepared.genesis.iter().flatten().any(|instruction| {
             instruction
@@ -3110,7 +2563,6 @@ mod tests {
             "treasury should be able to mint assets for the base definition"
         );
     }
-
     #[test]
     fn nexus_staking_genesis_registers_fee_sink_and_validators() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -3127,7 +2579,7 @@ mod tests {
         );
         assert_eq!(
             setup.fee_sink,
-            nexus_gas_account_id(),
+            nexus_gas_account_id().expect("nexus gas account"),
             "nexus staking setup should use deterministic Izanami gas account"
         );
         assert_eq!(
@@ -3138,7 +2590,6 @@ mod tests {
             setup.slash_sink, setup.fee_sink,
             "slash sink should follow the deterministic gas account"
         );
-
         let expected_label = AccountAlias::new(
             "gas".parse().expect("gas label"),
             Some(AccountAliasDomain::new(
@@ -3151,20 +2602,21 @@ mod tests {
             let Some(register) = instruction.as_any().downcast_ref::<RegisterBox>() else {
                 continue;
             };
-            if let RegisterBox::Account(account) = register {
-                if account.object.label() == Some(&expected_label) {
-                    found_fee_sink = true;
-                    break;
-                }
+            if let RegisterBox::Account(account) = register
+                && account.object.label() == Some(&expected_label)
+            {
+                found_fee_sink = true;
+                break;
             }
         }
         assert!(found_fee_sink, "fee sink account should be registered");
-
         let post_topology = npos_post_topology_instructions(
             setup.validator_accounts.len(),
             profile.bootstrap_public_lanes.as_slice(),
             SumeragiNposParameters::default().min_self_bond(),
-        );
+            &nexus_staking_policy(&profile).unwrap(),
+        )
+        .expect("post topology instructions");
         let mut registered_validators = HashSet::new();
         let mut activated_validators = HashSet::new();
         for instruction in &post_topology {
@@ -3181,7 +2633,6 @@ mod tests {
                 activated_validators.insert((activate.lane_id, activate.validator.clone()));
             }
         }
-
         for validator in &setup.validator_accounts {
             let registered = genesis.iter().flatten().any(|instruction| {
                 instruction
@@ -3213,14 +2664,19 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn npos_post_topology_instructions_use_requested_min_self_bond() {
-        let min_self_bond = 2_048_u64;
+        let min_self_bond = Quantity::from(2_048_u64);
         let bootstrap_public_lanes = [LaneId::new(0), LaneId::new(1)];
-        let instructions =
-            npos_post_topology_instructions(4, &bootstrap_public_lanes, min_self_bond);
-
+        let profile = NexusProfile::sora_defaults().expect("explicit fixture staking profile");
+        let escrow = nexus_gas_account_id().expect("configured fixture escrow");
+        let instructions = npos_post_topology_instructions(
+            4,
+            &bootstrap_public_lanes,
+            &min_self_bond,
+            &nexus_staking_policy(&profile).unwrap(),
+        )
+        .expect("post topology instructions");
         let mut register_count = 0usize;
         let mut activate_count = 0usize;
         let mut registered_pairs = HashSet::new();
@@ -3232,11 +2688,24 @@ mod tests {
             {
                 register_count = register_count.saturating_add(1);
                 registered_pairs.insert((register.lane_id, register.validator.clone()));
-                let stake = u64::try_from(register.initial_stake.clone())
-                    .expect("stake should remain integer-valued");
                 assert_eq!(
-                    stake, min_self_bond,
+                    register.initial_stake, min_self_bond,
                     "post-topology validator registrations must use configured min self-bond"
+                );
+                assert_eq!(
+                    register.monetary_plan,
+                    iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
+                        AssetId::new(
+                            profile.staking_policy.stake_asset_id.clone(),
+                            register.stake_account.clone()
+                        ),
+                        AssetId::new(
+                            profile.staking_policy.stake_asset_id.clone(),
+                            escrow.clone()
+                        ),
+                        min_self_bond.clone(),
+                    ),
+                    "genesis must authorize the exact configured stake custody"
                 );
             }
             if instruction
@@ -3253,7 +2722,6 @@ mod tests {
                 activated_pairs.insert((activate.lane_id, activate.validator.clone()));
             }
         }
-
         assert_eq!(
             register_count,
             4 * bootstrap_public_lanes.len(),
@@ -3265,67 +2733,24 @@ mod tests {
             "expected one validator activation per peer and bootstrap lane"
         );
         for index in 0..4 {
-            let validator = AccountId::new(peer_keypair(index).public_key().clone());
+            let validator = AccountId::new(
+                peer_keypair(index)
+                    .expect("validator peer key pair")
+                    .public_key()
+                    .clone(),
+            );
             for &lane_id in &bootstrap_public_lanes {
                 assert!(
                     registered_pairs.contains(&(lane_id, validator.clone())),
-                    "validator {} should be registered on lane {}",
-                    validator,
-                    lane_id
+                    "validator {validator} should be registered on lane {lane_id}"
                 );
                 assert!(
                     activated_pairs.contains(&(lane_id, validator.clone())),
-                    "validator {} should be activated on lane {}",
-                    validator,
-                    lane_id
+                    "validator {validator} should be activated on lane {lane_id}"
                 );
             }
         }
     }
-
-    #[test]
-    fn nexus_prepare_state_seeds_all_bootstrap_public_lanes() {
-        let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { state, .. } =
-            prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
-        let validator_ids: HashSet<_> = state
-            .nexus_staking
-            .as_ref()
-            .expect("staking setup")
-            .validator_accounts
-            .iter()
-            .map(|record| record.id.clone())
-            .collect();
-
-        let seeded_lanes: HashSet<_> = state.public_lane_validators.keys().copied().collect();
-        let expected_lanes: HashSet<_> = profile.bootstrap_public_lanes.iter().copied().collect();
-        assert_eq!(
-            seeded_lanes, expected_lanes,
-            "prepared chaos state should seed validator registry for every bootstrap lane"
-        );
-        for lane_id in &profile.bootstrap_public_lanes {
-            let seeded_validators = state
-                .public_lane_validators
-                .get(lane_id)
-                .expect("bootstrap lane should have seeded validators");
-            assert_eq!(
-                seeded_validators, &validator_ids,
-                "bootstrap lane {} should seed every validator account",
-                lane_id
-            );
-            for validator_id in &validator_ids {
-                assert_eq!(
-                    state.available_public_lane_stake_share(*lane_id, validator_id, validator_id),
-                    SumeragiNposParameters::default().min_self_bond(),
-                    "bootstrap lane {} should seed validator {} with min self-bond",
-                    lane_id,
-                    validator_id
-                );
-            }
-        }
-    }
-
     #[test]
     fn nexus_prepare_state_prefunds_validator_stake_for_all_bootstrap_lanes() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -3333,12 +2758,22 @@ mod tests {
             prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
                 .expect("state prepared");
         let setup = state.nexus_staking.as_ref().expect("staking setup");
-        let expected_stake = SumeragiNposParameters::default()
-            .min_self_bond()
-            .saturating_mul(
-                u64::try_from(profile.bootstrap_public_lanes.len()).unwrap_or(u64::MAX),
-            );
-        let minted_stake_accounts: HashMap<AccountId, u64> = genesis
+        let expected_stake =
+            quantity_to_u64_exact(SumeragiNposParameters::default().min_self_bond())
+                .expect("default self-bond must fit Izanami workload accounting")
+                .checked_mul(
+                    u64::try_from(profile.bootstrap_public_lanes.len()).unwrap_or(u64::MAX),
+                )
+                .expect("bootstrap stake total must fit Izanami workload accounting");
+        let expected_validator_total = expected_stake
+            .checked_add(if setup.fee_asset == setup.stake_asset {
+                quantity_to_u64_exact(&nexus_fee_seed_amount())
+                    .expect("fee seed must fit Izanami workload accounting")
+            } else {
+                0
+            })
+            .expect("validator genesis funding must fit Izanami workload accounting");
+        let minted_stake_accounts = genesis
             .iter()
             .flatten()
             .filter_map(|instruction| {
@@ -3351,26 +2786,34 @@ mod tests {
                         {
                             Some((
                                 asset.destination.account().clone(),
-                                u64::try_from(asset.object.clone())
+                                quantity_to_u64_exact(&asset.object)
                                     .expect("stake mint should remain integer-valued"),
                             ))
                         }
                         _ => None,
                     })
             })
-            .collect();
+            .fold(
+                HashMap::<AccountId, u64>::new(),
+                |mut totals, (account, amount)| {
+                    let total = totals.entry(account).or_default();
+                    *total = total
+                        .checked_add(amount)
+                        .expect("validator genesis mint total must fit u64");
+                    totals
+                },
+            );
         for validator in &setup.validator_accounts {
             assert_eq!(
                 minted_stake_accounts.get(&validator.id).copied(),
-                Some(expected_stake),
+                Some(expected_validator_total),
                 "validator {} should be prefunded for every bootstrap lane",
                 validator.id
             );
         }
     }
-
     #[test]
-    fn nexus_profile_injects_additional_recipes() {
+    fn nexus_profile_injects_only_supported_runtime_recipes() {
         let profile = NexusProfile::sora_defaults().expect("profile");
         let PreparedChaos { recipes, .. } =
             prepare_state(3, None, Some(&profile), WorkloadProfile::Chaos, false)
@@ -3378,11 +2821,19 @@ mod tests {
         assert!(
             recipes
                 .iter()
-                .any(|kind| matches!(kind, RecipeKind::RegisterPublicLaneValidator)),
-            "nexus recipes should include staking paths"
+                .any(|kind| matches!(kind, RecipeKind::DvpSettlement))
+        );
+        assert!(
+            recipes
+                .iter()
+                .any(|kind| matches!(kind, RecipeKind::IssueReplicationOrder))
+        );
+        assert_eq!(NEXUS_RECIPES_CHAOS.len(), 2);
+        assert_eq!(
+            recipes.len(),
+            BASE_RECIPES_CHAOS.len() + NEXUS_RECIPES_CHAOS.len()
         );
     }
-
     #[test]
     fn stable_recipes_skip_contract_deploys_by_default() {
         let PreparedChaos { recipes, .. } =
@@ -3400,7 +2851,6 @@ mod tests {
             "stable recipes should skip Kotodama contract deployment by default"
         );
     }
-
     #[test]
     fn stable_recipes_allow_contract_deploys_when_enabled() {
         let PreparedChaos { recipes, .. } =
@@ -3418,13 +2868,11 @@ mod tests {
             "stable recipes should include Kotodama contract deployment when enabled"
         );
     }
-
     #[test]
     fn stable_recipes_are_preseeded_transfer_only() {
         assert_eq!(BASE_RECIPES_STABLE.len(), 1);
         assert!(matches!(BASE_RECIPES_STABLE[0], RecipeKind::TransferAsset));
     }
-
     #[test]
     fn chaos_recipes_include_stateful_paths() {
         assert!(
@@ -3458,20 +2906,17 @@ mod tests {
                 .any(|kind| matches!(kind, RecipeKind::DeployKotodamaContract))
         );
     }
-
     #[test]
     fn register_domain_plan_is_disabled_under_sns_domain_model() {
-        let PreparedChaos { mut state, .. } =
+        let PreparedChaos { state: _state, .. } =
             prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
-        let err = state
-            .plan_register_domain(&mut StdRng::seed_from_u64(7))
+        let err = ChaosState::plan_register_domain(&mut StdRng::seed_from_u64(7))
             .expect_err("runtime domain registration should require an external SNS lease");
         assert!(
             err.to_string().contains("SNS domain-name lease"),
             "unexpected error: {err}"
         );
     }
-
     #[test]
     fn produce_plan_for_all_recipes() {
         let PreparedChaos {
@@ -3486,7 +2931,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn workload_engine_grant_role_never_duplicates_memberships() {
         let PreparedChaos { state, recipes, .. } =
@@ -3497,26 +2941,22 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime builds");
-
         runtime.block_on(async {
             let mut guard = engine.state.lock().await;
             let _ = guard.plan_register_role().expect("role prepared");
         });
         engine.set_recipe_override(Some(RecipeKind::GrantRole));
-
         let membership_count = |engine: &WorkloadEngine| -> usize {
             runtime.block_on(async {
                 let guard = engine.state.lock().await;
                 guard.role_memberships.values().map(HashSet::len).sum()
             })
         };
-
         let available_accounts = runtime.block_on(async {
             let guard = engine.state.lock().await;
             let total_accounts = guard.users.len() + 1;
             total_accounts.saturating_sub(guard.role_memberships.values().map(HashSet::len).sum())
         });
-
         for _ in 0..available_accounts {
             let before = membership_count(&engine);
             let plan = runtime
@@ -3527,7 +2967,6 @@ mod tests {
             let after = membership_count(&engine);
             assert_eq!(after, before + 1, "grant must add a new membership");
         }
-
         let before = membership_count(&engine);
         let plan = runtime
             .block_on(engine.next_plan(&mut rng))
@@ -3540,7 +2979,6 @@ mod tests {
         let after = membership_count(&engine);
         assert_eq!(after, before, "failing grant must not change memberships");
     }
-
     #[test]
     fn publish_manifest_tracks_dataspaces() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -3560,116 +2998,6 @@ mod tests {
             "dataspace tracking should record published manifests"
         );
     }
-
-    #[test]
-    fn staking_recipes_track_validator_registry() {
-        let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { mut state, .. } =
-            prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
-        state.public_lane_validators.clear();
-        state.public_lane_stakes.clear();
-        let mut rng = StdRng::seed_from_u64(31);
-        let plan = state
-            .plan_register_public_validator(&mut rng)
-            .expect("validator plan builds");
-        assert_eq!(plan.label, "register_public_lane_validator");
-        assert!(
-            plan.expect_success,
-            "staking should be provisioned in genesis"
-        );
-        let has_validators = state
-            .public_lane_validators
-            .values()
-            .any(|validators| !validators.is_empty());
-        assert_eq!(
-            has_validators, plan.expect_success,
-            "validator registry tracking should follow plan success"
-        );
-
-        let register = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RegisterPublicLaneValidator>()
-            })
-            .expect("register validator instruction");
-        assert_eq!(
-            register.validator, register.stake_account,
-            "validator registration should self-stake in Izanami genesis"
-        );
-        let stake_asset = state
-            .nexus_staking
-            .as_ref()
-            .expect("staking setup")
-            .stake_asset
-            .clone();
-        let mint_asset = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<MintBox>()
-                    .and_then(|mint| match mint {
-                        MintBox::Asset(asset) => Some(asset.destination.definition().clone()),
-                        _ => None,
-                    })
-            })
-            .expect("mint instruction");
-        assert_eq!(mint_asset, stake_asset);
-        assert!(
-            !state.public_lane_stakes.is_empty(),
-            "stake shares should be tracked after validator registration"
-        );
-    }
-
-    #[test]
-    fn bond_public_stake_tracks_share_and_uses_stake_asset() {
-        let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { mut state, .. } =
-            prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
-        let mut rng = StdRng::seed_from_u64(41);
-        assert!(
-            state
-                .public_lane_validators
-                .values()
-                .any(|validators| !validators.is_empty()),
-            "genesis should seed public lane validators"
-        );
-        let before_shares = state.public_lane_stakes.len();
-        let plan = state.plan_bond_public_stake(&mut rng).expect("bond plan");
-        assert_eq!(plan.label, "bond_public_lane_stake");
-        assert!(plan.expect_success, "bond plan should succeed");
-        assert!(
-            state.public_lane_stakes.len() >= before_shares,
-            "bond should add or update stake shares"
-        );
-        let stake_asset = state
-            .nexus_staking
-            .as_ref()
-            .expect("staking setup")
-            .stake_asset
-            .clone();
-        let mint_asset = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<MintBox>()
-                    .and_then(|mint| match mint {
-                        MintBox::Asset(asset) => Some(asset.destination.definition().clone()),
-                        _ => None,
-                    })
-            })
-            .expect("mint instruction");
-        assert_eq!(mint_asset, stake_asset);
-    }
-
     #[test]
     fn replication_orders_are_tracked() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -3681,6 +3009,17 @@ mod tests {
             .plan_issue_replication_order(&mut rng)
             .expect("replication plan builds");
         assert_eq!(plan.label, "seed_replication_manifest");
+        let authority = plan
+            .instructions
+            .iter()
+            .find_map(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<SetProviderIngestCompletionAuthority>()
+            })
+            .expect("replication seed installs the exact completion authority");
+        assert_eq!(authority.next.provider_owner, state.treasury.id);
+        assert!(authority.next.signer_policy.is_valid());
         assert!(
             state.pending_replication_orders.is_empty(),
             "replication orders should not be tracked before issuance"
@@ -3694,13 +3033,27 @@ mod tests {
             "pending replication orders should be tracked"
         );
     }
-
     #[test]
     fn replication_order_payload_references_seeded_manifest() {
         let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { mut state, .. } =
-            prepare_state(2, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
+        let PreparedChaos {
+            mut state,
+            sorafs_provider_owners,
+            ..
+        } = prepare_state(2, None, Some(&profile), WorkloadProfile::Stable, false)
+            .expect("state prepared");
+        let replication = state.sorafs_replication.as_ref().expect("replication seed");
+        assert_eq!(
+            sorafs_provider_owners.get(&replication.provider_id.to_string()),
+            Some(
+                &state
+                    .treasury
+                    .id
+                    .canonical_i105()
+                    .expect("canonical treasury owner")
+            ),
+            "Izanami must seed provider ownership through pre-genesis configuration"
+        );
         let mut rng = StdRng::seed_from_u64(52);
         let seed = state
             .plan_issue_replication_order(&mut rng)
@@ -3720,39 +3073,16 @@ mod tests {
             .expect("issue replication order");
         let decoded = ReplicationOrderV1::decode(&mut issue.order_payload.as_slice())
             .expect("decode payload");
+        assert!(!issue.order_id.is_auto());
+        assert_eq!(decoded.order_id, *issue.order_id.as_bytes());
+        assert_eq!(decoded.issued_at, issue.issued_epoch);
+        assert_eq!(decoded.deadline_at, issue.deadline_epoch);
         let seed = state.sorafs_replication.as_ref().expect("replication seed");
         assert_eq!(decoded.manifest_digest, *seed.manifest_digest.as_bytes());
         assert_eq!(decoded.chunking_profile, seed.chunker.to_handle());
         let assignment = decoded.assignments.first().expect("assignment");
         assert_eq!(assignment.provider_id, *seed.provider_id.as_bytes());
     }
-
-    #[test]
-    fn complete_replication_order_clears_pending() {
-        let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { mut state, .. } =
-            prepare_state(2, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
-        let mut rng = StdRng::seed_from_u64(91);
-        let seed = state
-            .plan_issue_replication_order(&mut rng)
-            .expect("replication seed builds");
-        assert_eq!(seed.label, "seed_replication_manifest");
-        let plan = state
-            .plan_issue_replication_order(&mut rng)
-            .expect("replication order builds");
-        assert_eq!(plan.label, "issue_replication_order");
-        assert_eq!(state.pending_replication_orders.len(), 1);
-        let complete = state
-            .plan_complete_replication_order(&mut rng)
-            .expect("completion plan builds");
-        assert_eq!(complete.label, "complete_replication_order");
-        assert!(
-            state.pending_replication_orders.is_empty(),
-            "completion should clear the pending order"
-        );
-    }
-
     #[test]
     fn dvp_settlement_plan_builds() {
         let PreparedChaos { mut state, .. } =
@@ -3776,96 +3106,16 @@ mod tests {
             SettlementInstructionBox::Dvp(isi) => {
                 assert_eq!(isi.delivery_leg.from, plan.signer.id);
             }
-            SettlementInstructionBox::Pvp(_) => {
+            SettlementInstructionBox::Atomic(_)
+            | SettlementInstructionBox::Pvp(_)
+            | SettlementInstructionBox::SetFxCorridorPolicy(_)
+            | SettlementInstructionBox::FundFxCorridorEscrow(_)
+            | SettlementInstructionBox::RefundFxCorridorEscrow(_)
+            | SettlementInstructionBox::SettleFxCorridor(_) => {
                 panic!("expected DvP settlement instruction");
             }
         }
     }
-
-    #[test]
-    fn public_unbond_tracks_pending_requests() {
-        let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { mut state, .. } =
-            prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
-        let mut rng = StdRng::seed_from_u64(51);
-        let before_state = state.clone();
-        let plan = state
-            .plan_schedule_public_unbond(&mut rng)
-            .expect("unbond plan");
-        assert_eq!(plan.label, "schedule_public_lane_unbond");
-        assert_eq!(
-            !state.pending_unbonds.is_empty(),
-            plan.expect_success,
-            "pending unbond tracking should follow plan success"
-        );
-        if plan.expect_success {
-            let schedule = plan
-                .instructions
-                .iter()
-                .find_map(|instruction| {
-                    instruction
-                        .as_any()
-                        .downcast_ref::<SchedulePublicLaneUnbond>()
-                })
-                .expect("schedule unbond instruction");
-            let before_share = before_state.available_public_lane_stake_share(
-                schedule.lane_id,
-                &schedule.validator,
-                &schedule.staker,
-            );
-            let after_share = state.available_public_lane_stake_share(
-                schedule.lane_id,
-                &schedule.validator,
-                &schedule.staker,
-            );
-            assert!(
-                after_share < before_share,
-                "successful unbond should reduce tracked stake share"
-            );
-        }
-    }
-
-    #[test]
-    fn public_rewards_follow_validator_registry() {
-        let profile = NexusProfile::sora_defaults().expect("profile");
-        let PreparedChaos { mut state, .. } =
-            prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
-                .expect("state prepared");
-        let mut rng = StdRng::seed_from_u64(61);
-        let plan = state
-            .plan_record_public_rewards(&mut rng)
-            .expect("reward plan");
-        assert_eq!(plan.label, "record_public_lane_rewards");
-        assert!(plan.expect_success, "staking genesis should enable rewards");
-        let setup = state.nexus_staking.as_ref().expect("staking setup");
-        let expected_reward_asset = AssetId::new(setup.fee_asset.clone(), setup.fee_sink.clone());
-        let reward = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RecordPublicLaneRewards>()
-            })
-            .expect("record rewards instruction");
-        assert_eq!(reward.reward_asset, expected_reward_asset);
-        let minted = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<MintBox>()
-                    .and_then(|mint| match mint {
-                        MintBox::Asset(asset) => Some(asset.destination.clone()),
-                        _ => None,
-                    })
-            })
-            .expect("mint reward instruction");
-        assert_eq!(minted, expected_reward_asset);
-    }
-
     #[test]
     fn asset_definition_register_and_unregister_moves_tracking() {
         let PreparedChaos { mut state, .. } =
@@ -3891,7 +3141,6 @@ mod tests {
             "unclaimed pool should shrink after removal"
         );
     }
-
     #[test]
     fn unregister_asset_definition_fallback_uses_missing_definition() {
         let PreparedChaos { mut state, .. } =
@@ -3924,7 +3173,6 @@ mod tests {
             "fallback should use a missing asset definition id"
         );
     }
-
     #[test]
     fn nft_registration_and_transfer_updates_owner() {
         let PreparedChaos { mut state, .. } =
@@ -3955,7 +3203,6 @@ mod tests {
             "transfer should move newly minted nft away from treasury"
         );
     }
-
     #[test]
     fn trigger_repetition_mint_and_burn_balance() {
         let PreparedChaos { mut state, .. } =
@@ -3980,7 +3227,6 @@ mod tests {
             minted, 3,
             "reconciliation should capture the exact on-chain count"
         );
-
         let burn_plan = state
             .plan_burn_trigger_repetitions(&mut rng)
             .expect("burn repetitions");
@@ -3998,7 +3244,6 @@ mod tests {
             "post-submit reconciliation should apply the exact on-chain burn result"
         );
     }
-
     #[test]
     fn mint_trigger_repetitions_registers_repeatable_trigger() {
         let PreparedChaos { mut state, .. } =
@@ -4009,7 +3254,6 @@ mod tests {
             .expect("pipeline trigger");
         assert_eq!(pipeline.label, "register_pipeline_trigger");
         assert!(state.repeatable_trigger_state.is_empty());
-
         let plan = state
             .plan_mint_trigger_repetitions(&mut rng)
             .expect("mint plan");
@@ -4040,18 +3284,15 @@ mod tests {
             "successful trigger registration should start with one known repetition"
         );
     }
-
     #[test]
     fn mint_trigger_repetitions_plan_exposes_target() {
         let PreparedChaos { mut state, .. } =
             prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let mut rng = StdRng::seed_from_u64(222);
-
         let register_plan = state
             .plan_mint_trigger_repetitions(&mut rng)
             .expect("register repeatable trigger");
         register_plan.apply_updates(&mut state, true);
-
         let mint_plan = state
             .plan_mint_trigger_repetitions(&mut rng)
             .expect("mint repetitions");
@@ -4067,26 +3308,22 @@ mod tests {
         );
         assert!(amount > 0, "mint amount should be positive");
     }
-
     #[test]
     fn failed_asset_plan_does_not_poison_asset_metadata_target() {
         let PreparedChaos { mut state, .. } =
             prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let mut rng = StdRng::seed_from_u64(223);
-
         let stale_plan = state.plan_mint_asset(&mut rng).expect("mint asset plan");
         let stale_asset = minted_asset_destination(&stale_plan);
         assert!(
             !state.asset_instances.contains(&stale_asset),
             "planning alone must not track unconfirmed asset instances"
         );
-
         let metadata_plan = state
             .plan_set_asset_metadata(&mut rng)
             .expect("asset metadata plan");
         let metadata_asset = minted_asset_destination(&metadata_plan);
-        let treasury_asset = AssetId::new(state.asset_numeric.clone(), state.treasury.id.clone());
-
+        let treasury_asset = AssetId::new(state.asset_quantity.clone(), state.treasury.id.clone());
         assert_eq!(
             metadata_asset, treasury_asset,
             "asset metadata should fall back to the known genesis asset after a failed mint"
@@ -4096,15 +3333,12 @@ mod tests {
             "asset metadata should not target an asset that never committed"
         );
     }
-
     #[test]
     fn transfer_asset_plan_uses_preseeded_balances() {
         let PreparedChaos { mut state, .. } =
             prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let mut rng = StdRng::seed_from_u64(224);
-
         let plan = state.plan_transfer_asset(&mut rng).expect("transfer asset");
-
         assert!(plan.state_updates.is_empty());
         assert_eq!(plan.instructions.len(), 1);
         assert!(
@@ -4137,13 +3371,84 @@ mod tests {
             "stable transfer path should not mint during the measured hot path"
         );
     }
-
+    #[test]
+    fn stable_transfer_plan_uses_disjoint_sender_receiver_halves() {
+        let PreparedChaos { mut state, .. } =
+            prepare_state(8, None, None, WorkloadProfile::Stable, false).expect("state prepared");
+        let mut rng = StdRng::seed_from_u64(225);
+        let pair_count = state.users.len() / 2;
+        let first = state.plan_transfer_asset(&mut rng).expect("first transfer");
+        let second = state
+            .plan_transfer_asset(&mut rng)
+            .expect("second transfer");
+        let first_transfer = first.instructions[0]
+            .as_any()
+            .downcast_ref::<TransferBox>()
+            .expect("transfer instruction");
+        let second_transfer = second.instructions[0]
+            .as_any()
+            .downcast_ref::<TransferBox>()
+            .expect("transfer instruction");
+        let TransferBox::Asset(first_transfer) = first_transfer else {
+            panic!("stable transfer should move a numeric asset");
+        };
+        let TransferBox::Asset(second_transfer) = second_transfer else {
+            panic!("stable transfer should move a numeric asset");
+        };
+        assert_eq!(first.signer.id, state.users[0].id);
+        assert_eq!(first_transfer.destination, state.users[pair_count].id);
+        assert_eq!(second.signer.id, state.users[1].id);
+        assert_eq!(second_transfer.destination, state.users[pair_count + 1].id);
+        assert_ne!(first.signer.id, first_transfer.destination);
+        assert_ne!(second.signer.id, second_transfer.destination);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_plan_sequence_preserves_stable_transfer_pair_order() {
+        let PreparedChaos { state, recipes, .. } =
+            prepare_state(8, None, None, WorkloadProfile::Stable, false).expect("state prepared");
+        let pair_count = state.users.len() / 2;
+        let first_sender = state.users[0].id.clone();
+        let first_receiver = state.users[pair_count].id.clone();
+        let second_sender = state.users[1].id.clone();
+        let second_receiver = state.users[pair_count + 1].id.clone();
+        let engine = WorkloadEngine::new(state, recipes);
+        engine.set_recipe_override(Some(RecipeKind::TransferAsset));
+        let mut rng = StdRng::seed_from_u64(226);
+        let (first_order, first) = engine
+            .next_ordered_plan(&mut rng)
+            .await
+            .expect("first ordered transfer");
+        let (second_order, second) = engine
+            .next_ordered_plan(&mut rng)
+            .await
+            .expect("second ordered transfer");
+        let first_transfer = first.instructions[0]
+            .as_any()
+            .downcast_ref::<TransferBox>()
+            .expect("transfer instruction");
+        let second_transfer = second.instructions[0]
+            .as_any()
+            .downcast_ref::<TransferBox>()
+            .expect("transfer instruction");
+        let TransferBox::Asset(first_transfer) = first_transfer else {
+            panic!("stable transfer should move a numeric asset");
+        };
+        let TransferBox::Asset(second_transfer) = second_transfer else {
+            panic!("stable transfer should move a numeric asset");
+        };
+        assert_eq!((first_order, second_order), (0, 1));
+        assert_eq!(first.signer.id, first_sender);
+        assert_eq!(first_transfer.destination, first_receiver);
+        assert_eq!(second.signer.id, second_sender);
+        assert_eq!(second_transfer.destination, second_receiver);
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workload_record_result_applies_updates_on_success() {
         let PreparedChaos {
             state,
             genesis: _,
             recipes,
+            sorafs_provider_owners: _,
         } = prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let engine = WorkloadEngine::new(state, recipes);
         engine.set_recipe_override(Some(RecipeKind::SetTriggerKeyValue));
@@ -4174,20 +3479,19 @@ mod tests {
             );
         }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workload_record_result_tracks_assets_only_on_success() {
         let PreparedChaos {
             state,
             genesis: _,
             recipes,
+            sorafs_provider_owners: _,
         } = prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let engine = WorkloadEngine::new(state, recipes);
         engine.set_recipe_override(Some(RecipeKind::MintAsset));
         let mut rng = StdRng::seed_from_u64(224);
         let plan = engine.next_plan(&mut rng).await.expect("mint plan");
         let asset_id = minted_asset_destination(&plan);
-
         {
             let guard = engine.state.lock().await;
             assert!(
@@ -4195,7 +3499,6 @@ mod tests {
                 "plans should not pre-track minted assets before confirmation"
             );
         }
-
         engine.record_result(&plan, false).await;
         {
             let guard = engine.state.lock().await;
@@ -4204,7 +3507,6 @@ mod tests {
                 "failed submissions should not leave stale asset tracking behind"
             );
         }
-
         engine.record_result(&plan, true).await;
         {
             let guard = engine.state.lock().await;
@@ -4214,13 +3516,13 @@ mod tests {
             );
         }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workload_record_result_releases_trigger_reservation_on_failure() {
         let PreparedChaos {
             mut state,
             genesis: _,
             recipes,
+            sorafs_provider_owners: _,
         } = prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let trigger_id: TriggerId = "repeatable_trigger_failure"
             .parse()
@@ -4240,7 +3542,6 @@ mod tests {
                 "burn plan should reserve repetitions"
             );
         }
-
         engine.record_result(&plan, false).await;
         {
             let guard = engine.state.lock().await;
@@ -4255,13 +3556,13 @@ mod tests {
             );
         }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workload_record_result_releases_pending_on_failure() {
         let PreparedChaos {
             mut state,
             genesis: _,
             recipes,
+            sorafs_provider_owners: _,
         } = prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let trigger_id: TriggerId = "repeatable_trigger_pending_failure"
             .parse()
@@ -4292,17 +3593,16 @@ mod tests {
             "failed submissions should release pending burn reservations"
         );
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workload_sync_trigger_repetitions_updates_tracking() {
         let PreparedChaos {
             state,
             genesis: _,
             recipes,
+            sorafs_provider_owners: _,
         } = prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let engine = WorkloadEngine::new(state, recipes);
         let trigger_id: TriggerId = "repeatable_trigger_sync".parse().expect("valid trigger id");
-
         engine.sync_trigger_repetitions(&trigger_id, Some(3)).await;
         {
             let guard = engine.state.lock().await;
@@ -4314,7 +3614,6 @@ mod tests {
                 "sync should store the exact known repetition count"
             );
         }
-
         engine.sync_trigger_repetitions(&trigger_id, None).await;
         let guard = engine.state.lock().await;
         assert!(
@@ -4325,7 +3624,6 @@ mod tests {
             "sync removal should mark the trigger missing instead of forgetting it"
         );
     }
-
     #[test]
     fn repeatable_trigger_tracking_dedupes_ids() {
         let PreparedChaos { mut state, .. } =
@@ -4341,7 +3639,6 @@ mod tests {
             "repeatable trigger tracking should not duplicate ids"
         );
     }
-
     #[test]
     fn trigger_planner_excludes_missing_and_unknown() {
         let PreparedChaos { mut state, .. } =
@@ -4366,7 +3663,6 @@ mod tests {
             known_id.clone(),
             RepeatableTriggerState::Known { repetitions: 2 },
         );
-
         let burn = state
             .plan_burn_trigger_repetitions(&mut rng)
             .expect("burn plan");
@@ -4377,7 +3673,6 @@ mod tests {
             "planner must only target triggers with known positive repetitions"
         );
     }
-
     #[test]
     fn burn_trigger_repetitions_keeps_trigger_state_until_reconciled() {
         let PreparedChaos { mut state, .. } =
@@ -4388,7 +3683,6 @@ mod tests {
             RepeatableTriggerState::Known { repetitions: 2 },
         );
         let mut rng = StdRng::seed_from_u64(212);
-
         let burn = state
             .plan_burn_trigger_repetitions(&mut rng)
             .expect("burn plan");
@@ -4410,7 +3704,6 @@ mod tests {
             "exact reconciliation should update the known remaining count"
         );
     }
-
     #[test]
     fn burn_trigger_repetitions_releases_pending_on_failure() {
         let PreparedChaos { mut state, .. } =
@@ -4423,7 +3716,6 @@ mod tests {
             RepeatableTriggerState::Known { repetitions: 2 },
         );
         let mut rng = StdRng::seed_from_u64(212);
-
         let burn = state
             .plan_burn_trigger_repetitions(&mut rng)
             .expect("burn plan");
@@ -4433,7 +3725,6 @@ mod tests {
             .copied()
             .unwrap_or(0);
         assert!(reserved > 0, "burn plan should reserve repetitions");
-
         burn.apply_updates(&mut state, false);
         assert_eq!(
             state
@@ -4450,7 +3741,6 @@ mod tests {
             "failed burn should keep the trigger in its last known good state"
         );
     }
-
     #[test]
     fn trigger_metadata_plans_do_not_track_repeatable_triggers() {
         let PreparedChaos { mut state, .. } =
@@ -4497,7 +3787,6 @@ mod tests {
             "metadata trigger should not be tracked as repeatable"
         );
     }
-
     #[test]
     fn time_trigger_is_not_repeatable() {
         let PreparedChaos { mut state, .. } =
@@ -4510,7 +3799,6 @@ mod tests {
             "time triggers should not be used for repetition mint/burn"
         );
     }
-
     #[test]
     fn deploy_ivm_trigger_is_not_repeatable() {
         let PreparedChaos { mut state, .. } =
@@ -4523,7 +3811,6 @@ mod tests {
             "IVM triggers should not be used for repetition mint/burn"
         );
     }
-
     #[test]
     fn execute_trigger_registers_and_executes_call_trigger() {
         let PreparedChaos { mut state, .. } =
@@ -4558,7 +3845,6 @@ mod tests {
             "call trigger should be tracked"
         );
     }
-
     #[test]
     fn asset_metadata_set_and_remove_trackers() {
         let PreparedChaos { mut state, .. } =
@@ -4584,7 +3870,6 @@ mod tests {
             "removal should not grow metadata tracking"
         );
     }
-
     #[test]
     fn account_metadata_plans_use_account_signer() {
         let PreparedChaos { mut state, .. } =
@@ -4605,7 +3890,6 @@ mod tests {
             set_plan.signer.id, set_target,
             "set key plan should be signed by the account owner"
         );
-
         let remove_plan = state.plan_remove_key(&mut rng).expect("remove key plan");
         let remove_target = remove_plan
             .instructions
@@ -4622,7 +3906,6 @@ mod tests {
             "remove key plan should be signed by the account owner"
         );
     }
-
     #[test]
     fn account_metadata_set_and_remove_trackers() {
         let PreparedChaos { mut state, .. } =
@@ -4633,7 +3916,6 @@ mod tests {
         assert_eq!(set_plan.label, "set_account_kv");
         let tracked_after_set: usize = state.account_metadata.values().map(HashSet::len).sum();
         assert!(tracked_after_set > 0, "set key should be tracked");
-
         let remove_plan = state.plan_remove_key(&mut rng).expect("remove key plan");
         assert_eq!(remove_plan.label, "remove_account_kv");
         let tracked_after_remove: usize = state.account_metadata.values().map(HashSet::len).sum();
@@ -4642,13 +3924,14 @@ mod tests {
             "removal should not increase tracked keys"
         );
     }
-
     #[test]
     fn register_uaid_account_tracks_mapping() {
         let PreparedChaos { mut state, .. } =
             prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let before = state.uaid_accounts.len();
-        let plan = state.plan_register_uaid_account();
+        let plan = state
+            .plan_register_uaid_account()
+            .expect("register UAID account plan");
         assert_eq!(plan.label, "register_uaid_account");
         assert_eq!(
             state.uaid_accounts.len(),
@@ -4670,13 +3953,14 @@ mod tests {
             "UAID registry should record the new account"
         );
     }
-
     #[test]
     fn register_account_tracks_only_on_success() {
         let PreparedChaos { mut state, .. } =
             prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
         let before = state.users.len();
-        let plan = state.plan_register_account();
+        let plan = state
+            .plan_register_account()
+            .expect("register account plan");
         assert_eq!(plan.label, "register_account");
         assert_eq!(
             state.users.len(),
@@ -4696,7 +3980,6 @@ mod tests {
             "successful account registration should publish the signer account"
         );
     }
-
     #[test]
     fn nexus_genesis_prefunds_fee_asset_for_signers() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -4723,7 +4006,6 @@ mod tests {
                     })
             })
             .collect();
-
         assert!(
             minted_fee_accounts.contains(&state.treasury.id),
             "treasury should start with fee asset balance under nexus"
@@ -4741,7 +4023,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn nexus_prepare_state_registers_fee_asset_definition() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -4768,7 +4049,6 @@ mod tests {
             "prepare_state should register the fee asset definition before minting it"
         );
     }
-
     #[test]
     fn nexus_account_registration_prefunds_fee_asset_and_tracks_on_success() {
         let profile = NexusProfile::sora_defaults().expect("profile");
@@ -4776,7 +4056,9 @@ mod tests {
             prepare_state(3, None, Some(&profile), WorkloadProfile::Stable, false)
                 .expect("state prepared");
         let before = state.users.len();
-        let plan = state.plan_register_account();
+        let plan = state
+            .plan_register_account()
+            .expect("register account plan");
         let registered_account = plan
             .instructions
             .iter()
@@ -4818,53 +4100,47 @@ mod tests {
             "successful account registration should publish the new signer"
         );
     }
-
     #[test]
-    fn publish_manifest_records_dataspace() {
-        let PreparedChaos { mut state, .. } =
-            prepare_state(2, None, None, WorkloadProfile::Stable, false).expect("state prepared");
-        let mut rng = StdRng::seed_from_u64(99);
-        let plan = state
-            .plan_publish_space_manifest(&mut rng)
-            .expect("manifest plan builds");
-        assert_eq!(plan.label, "publish_space_directory_manifest");
-        assert!(
-            state
-                .space_directory_manifests
-                .values()
-                .any(|spaces| spaces.contains(&DataSpaceId::UNIVERSAL)),
-            "dataspace should be recorded as published"
+    fn selected_staking_recipe_preserves_all_nondefault_terms_except_explicit_custody() {
+        let mut profile = NexusProfile::sora_defaults().unwrap();
+        profile.staking_policy.min_validator_stake = 37_u64.into();
+        profile.staking_policy.max_stake_shares_per_validator = 13_u32.try_into().unwrap();
+        profile.staking_policy.max_pending_unbonds_per_share = 9_u32.try_into().unwrap();
+        profile.staking_policy.unbonding_delay_ms = 987_654;
+        profile.staking_policy.max_slash_bps = 997;
+        let recipe = profile.staking_policy.clone();
+        let mut expected = recipe.clone();
+        expected.stake_escrow_account_id = nexus_gas_account_id().unwrap();
+        expected.slash_sink_account_id = expected.stake_escrow_account_id.clone();
+        assert_eq!(nexus_staking_policy(&profile).unwrap(), expected);
+        assert_eq!(
+            profile.staking_policy, recipe,
+            "the compiled recipe is not mutated"
         );
+        profile.staking_policy.max_slash_bps = 10_001;
+        assert!(matches!(nexus_staking_policy(&profile).unwrap_err().downcast_ref::<iroha_data_model::block::consensus::PublicLaneStakingPolicyError>(), Some(iroha_data_model::block::consensus::PublicLaneStakingPolicyError::InvalidSlashFraction)));
     }
 
     #[test]
-    fn revoke_manifest_without_entry_sets_failure() {
-        let PreparedChaos { mut state, .. } =
-            prepare_state(2, None, None, WorkloadProfile::Stable, false).expect("state prepared");
-        let mut rng = StdRng::seed_from_u64(3);
-        let plan = state
-            .plan_revoke_space_manifest(&mut rng)
-            .expect("revoke plan builds");
+    fn staking_plan_and_mint_refuse_a_minimum_above_declared_stake() {
+        let mut profile = NexusProfile::sora_defaults().unwrap();
+        let declared = SumeragiNposParameters::default().min_self_bond().clone();
+        profile.staking_policy.min_validator_stake =
+            declared.try_add(&Quantity::from(1_u64)).unwrap();
+        let policy = nexus_staking_policy(&profile).unwrap();
         assert!(
-            !plan.expect_success,
-            "revocation without manifest should fail"
+            npos_post_topology_instructions(4, &[LaneId::SINGLE], &declared, &policy)
+                .unwrap_err()
+                .to_string()
+                .contains("declared bootstrap stake")
+        );
+        assert!(
+            prepare_state(2, None, Some(&profile), WorkloadProfile::Stable, false)
+                .unwrap_err()
+                .to_string()
+                .contains("declared bootstrap mint")
         );
     }
 
-    #[test]
-    fn domain_metadata_roundtrip_clears_tracking() {
-        let PreparedChaos { mut state, .. } =
-            prepare_state(3, None, None, WorkloadProfile::Stable, false).expect("state prepared");
-        let set_plan = state.plan_set_domain_key().expect("set domain metadata");
-        assert_eq!(set_plan.label, "set_domain_kv");
-        assert!(
-            !state.domain_metadata.is_empty(),
-            "domain metadata should be tracked after setting"
-        );
-        let remove_plan = state
-            .plan_remove_domain_key()
-            .expect("remove domain metadata");
-        assert_eq!(remove_plan.label, "remove_domain_kv");
-        // Removal path may leave map empty or retain other keys, but it must not panic.
-    }
+    include!("instructions_tail_tests.rs");
 }

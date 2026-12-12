@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const { AccountAddress } = await import("../src/address.js");
+const { NetworkId } = await import("../src/networkId.js");
 const {
   buildRegisterRwaInstruction,
   buildTransferRwaInstruction,
@@ -17,23 +18,29 @@ const {
   buildRemoveRwaKeyValueInstruction,
 } = await import("../src/instructionBuilders.js");
 const {
-  buildRegisterRwaTransaction,
-  buildTransferRwaTransaction,
-  buildSetRwaKeyValueTransaction,
-  buildRemoveRwaKeyValueTransaction,
+  _createTransactionApi,
 } = await import("../src/transaction.js");
+const { createNativeRuntime } = await import("../src/nativeRuntime.js");
 
-const AUTHORITY = AccountAddress.fromAccount({ publicKey: Buffer.from(
+const AUTHORITY = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(
     "ce7fa46c9dce7ea4b125e2e36bdb63ea33073e7590ac92816ae1e861b7048b03",
     "hex",
   ),
 }).toI105();
-const DESTINATION = AccountAddress.fromAccount({ publicKey: Buffer.from(
+const DESTINATION = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(
     "641297079357229f295938a4b5a333de35069bf47b9d0704e45805713d13c201",
     "hex",
   ),
 }).toI105();
 const PRIVATE_KEY = Buffer.alloc(32, 0x11);
+const NETWORK_ID = NetworkId.parse(
+  "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+);
+const NETWORK_ID_BYTES = Buffer.from(NETWORK_ID.toBytes());
+const AUTHORITY_FEE_PAYMENT = Object.freeze({
+  payer: "authority",
+  chargeLimits: Object.freeze([]),
+});
 const RWA_ID =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$commodities";
 const RWA_ID_HASH_UPPER =
@@ -63,7 +70,7 @@ test("RWA instruction builders normalize canonical payloads", () => {
       metadata: { grade: "A" },
     },
   });
-  const redeem = buildRedeemRwaInstruction({ rwaId: RWA_ID, quantity: 1 });
+  const redeem = buildRedeemRwaInstruction({ rwaId: RWA_ID, quantity: "1" });
   const freeze = buildFreezeRwaInstruction({ rwaId: RWA_ID });
   const unfreeze = buildUnfreezeRwaInstruction({ rwaId: RWA_ID });
   const hold = buildHoldRwaInstruction({ rwaId: RWA_ID, quantity: "0.5" });
@@ -169,89 +176,93 @@ test("RWA instruction builders normalize canonical payloads", () => {
 
 test("RWA transaction builders serialize canonical instructions through injected native binding", () => {
   const captures = [];
-  globalThis.__IROHA_NATIVE_BINDING__ = {
-    buildTransaction(
-      chainId,
-      authority,
-      instructions,
-      metadataPayload,
-      creationTimeMs,
-      ttlMs,
-      nonce,
-      secret,
-    ) {
-      captures.push({
-        chainId,
+  const transaction = _createTransactionApi(
+    createNativeRuntime({
+      buildTransaction(
+        networkId,
         authority,
         instructions,
+        feePaymentJson,
         metadataPayload,
         creationTimeMs,
         ttlMs,
         nonce,
         secret,
-      });
-      return {
-        signed_transaction: Buffer.from([0x01, 0x02, 0x03]),
-        hash: Buffer.alloc(32, 0xaa),
-      };
-    },
-  };
-
-  try {
-    const register = buildRegisterRwaTransaction({
-      chainId: "test-chain",
-      authority: AUTHORITY,
-      rwa: {
-        domain: "commodities",
-        quantity: "10.5",
-        spec: { scale: 1 },
-        primaryReference: "vault-cert-001",
+      ) {
+        captures.push({
+          networkId,
+          authority,
+          instructions,
+          feePaymentJson,
+          metadataPayload,
+          creationTimeMs,
+          ttlMs,
+          nonce,
+          secret,
+        });
+        return {
+          signed_transaction: Buffer.from([0x01, 0x02, 0x03]),
+          hash: Buffer.alloc(32, 0xaa),
+        };
       },
-      metadata: { tag: "register" },
-      creationTimeMs: 10,
-      ttlMs: 20,
-      nonce: 5,
-      privateKey: PRIVATE_KEY,
-    });
-    const transfer = buildTransferRwaTransaction({
-      chainId: "test-chain",
-      authority: AUTHORITY,
-      sourceAccountId: AUTHORITY,
-      rwaId: RWA_ID_HASH_UPPER,
-      quantity: "2.5",
-      destinationAccountId: DESTINATION,
-      privateKey: PRIVATE_KEY,
-    });
-    const setMetadata = buildSetRwaKeyValueTransaction({
-      chainId: "test-chain",
-      authority: AUTHORITY,
-      rwaId: RWA_ID,
-      key: "grade",
-      value: { score: BigInt(9) },
-      privateKey: PRIVATE_KEY,
-    });
-    const removeMetadata = buildRemoveRwaKeyValueTransaction({
-      chainId: "test-chain",
-      authority: AUTHORITY,
-      rwaId: RWA_ID,
-      key: "grade",
-      privateKey: PRIVATE_KEY,
-    });
+    }),
+  );
 
-    assert.equal(register.hash.length, 32);
-    assert.equal(transfer.hash.length, 32);
-    assert.equal(setMetadata.hash.length, 32);
-    assert.equal(removeMetadata.hash.length, 32);
-    assert.deepEqual(register.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
-    assert.deepEqual(transfer.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
-    assert.deepEqual(setMetadata.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
-    assert.deepEqual(removeMetadata.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
-  } finally {
-    delete globalThis.__IROHA_NATIVE_BINDING__;
-  }
+  const register = transaction.buildRegisterRwaTransaction({
+    networkId: NETWORK_ID,
+    authority: AUTHORITY,
+    feePayment: AUTHORITY_FEE_PAYMENT,
+    rwa: {
+      domain: "commodities",
+      quantity: "10.5",
+      spec: { scale: 1 },
+      primaryReference: "vault-cert-001",
+    },
+    metadata: { tag: "register" },
+    creationTimeMs: 10,
+    ttlMs: 20,
+    nonce: 5,
+    privateKey: PRIVATE_KEY,
+  });
+  const transfer = transaction.buildTransferRwaTransaction({
+    networkId: NETWORK_ID,
+    authority: AUTHORITY,
+    feePayment: AUTHORITY_FEE_PAYMENT,
+    sourceAccountId: AUTHORITY,
+    rwaId: RWA_ID_HASH_UPPER,
+    quantity: "2.5",
+    destinationAccountId: DESTINATION,
+    privateKey: PRIVATE_KEY,
+  });
+  const setMetadata = transaction.buildSetRwaKeyValueTransaction({
+    networkId: NETWORK_ID,
+    authority: AUTHORITY,
+    feePayment: AUTHORITY_FEE_PAYMENT,
+    rwaId: RWA_ID,
+    key: "grade",
+    value: { score: BigInt(9) },
+    privateKey: PRIVATE_KEY,
+  });
+  const removeMetadata = transaction.buildRemoveRwaKeyValueTransaction({
+    networkId: NETWORK_ID,
+    authority: AUTHORITY,
+    feePayment: AUTHORITY_FEE_PAYMENT,
+    rwaId: RWA_ID,
+    key: "grade",
+    privateKey: PRIVATE_KEY,
+  });
+
+  assert.equal(register.hash.length, 32);
+  assert.equal(transfer.hash.length, 32);
+  assert.equal(setMetadata.hash.length, 32);
+  assert.equal(removeMetadata.hash.length, 32);
+  assert.deepEqual(register.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
+  assert.deepEqual(transfer.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
+  assert.deepEqual(setMetadata.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
+  assert.deepEqual(removeMetadata.signedTransaction, Buffer.from([0x01, 0x02, 0x03]));
 
   assert.equal(captures.length, 4);
-  assert.equal(captures[0].chainId, "test-chain");
+  assert.deepEqual(Buffer.from(captures[0].networkId), NETWORK_ID_BYTES);
   assert.equal(captures[0].authority, AUTHORITY);
   assert.equal(captures[0].metadataPayload, JSON.stringify({ tag: "register" }));
   assert.equal(captures[0].creationTimeMs, 10);

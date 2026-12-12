@@ -1,20 +1,19 @@
 //! Runtime upgrade app API handlers.
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+use crate::{
+    NoritoJson,
+    json_macros::{JsonDeserialize, JsonSerialize},
 };
-
 use axum::{extract::Path, response::IntoResponse};
+#[cfg(feature = "app_api")]
+use iroha_core::query::index_status::QueryIndexStatus;
+use iroha_core::state::StateReadOnly;
+use iroha_core::state::WorldReadOnly;
 use iroha_core::{
     query::projection_checkpoint::{
         QUERY_PROJECTION_DA_BLOB_CLASS_CUSTOM_ID, QUERY_PROJECTION_DA_CODEC,
         QUERY_PROJECTION_DA_COMPRESSION, QUERY_PROJECTION_DEFAULT_PARTITION_COUNT,
-        QUERY_PROJECTION_SCHEMA_VERSION, QueryProjectionCheckpoint,
-        QueryProjectionCheckpointPlanError, QueryProjectionResourceKind,
-        QueryProjectionUploadedShardArchive, query_projection_default_partition_for_account,
-        query_projection_partition_for_key,
+        QUERY_PROJECTION_SCHEMA_VERSION, QueryProjectionCheckpoint, QueryProjectionResourceKind,
+        query_projection_default_partition_for_account, query_projection_partition_for_key,
     },
     query::projection_rowset::{
         QueryProjectionAccountAssetRow, QueryProjectionAccountAssetsShardRowSet,
@@ -33,29 +32,29 @@ use iroha_core::{
         QUERY_PROJECTION_SHARD_ARCHIVE_VERSION, QUERY_PROJECTION_SHARD_ROWSET_CODEC,
         QueryProjectionShardArchive,
     },
-    state::{StateReadOnly, WorldReadOnly},
 };
-use iroha_crypto::Algorithm;
 use iroha_data_model::{
     HasMetadata, Identifiable,
     account::curve::CurveId,
-    da::types::{BlobClass, BlobDigest, Compression, StorageTicketId},
+    da::types::{BlobClass, Compression},
     transaction::SignedTransaction,
 };
-use iroha_logger::warn;
 use mv::storage::StorageReadOnly;
 use norito::derive::{NoritoDeserialize, NoritoSerialize};
-
-use crate::{
-    NoritoJson,
-    json_macros::{JsonDeserialize, JsonSerialize},
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
-
 const CURVE_REGISTRY_VERSION: u32 = 1;
+#[cfg(feature = "app_api")]
 const QUERY_PROJECTION_SHARD_CATALOG_VERSION: u16 = 1;
+#[cfg(feature = "app_api")]
 const QUERY_PROJECTION_SHARD_CATALOG_DEFAULT_LIMIT: u32 = 1024;
+#[cfg(feature = "app_api")]
 const QUERY_PROJECTION_SHARD_CATALOG_MAX_LIMIT: u32 = 8192;
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeCapabilitiesResponse")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Node capabilities advert (subset)
 pub struct NodeCapabilitiesResponse {
@@ -65,12 +64,13 @@ pub struct NodeCapabilitiesResponse {
     pub data_model_version: u32,
     /// Norito schema hash for `SignedTransaction` submit payloads.
     pub signed_transaction_schema_hash_hex: String,
-    /// Cryptography capabilities (SM, default hashes, allow-lists)
+    /// Implementation capabilities, local generation defaults and committed signing policy
     pub crypto: NodeCryptoCapabilities,
     /// Query DSL and projection-index capabilities.
     pub query: NodeQueryCapabilities,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeCryptoCapabilities")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Crypto capability advert (currently SM-focused).
 pub struct NodeCryptoCapabilities {
@@ -79,24 +79,26 @@ pub struct NodeCryptoCapabilities {
     /// Curve capability advert anchored to the registry.
     pub curves: NodeCurveCapabilities,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeSmCapabilities")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// SM capability manifest exported by the node.
 pub struct NodeSmCapabilities {
-    /// Whether SM helpers are enabled in this node.
+    /// Whether this node contains the SM2 verification implementation; not chain admission.
     pub enabled: bool,
-    /// Default transaction hash algorithm.
+    /// Node-local generation hash preference; it does not select transaction hashing or admission.
     pub default_hash: String,
-    /// Admission allow-list for signing algorithms.
+    /// Exact committed ordinary signing policy, in canonical algorithm tag order.
     pub allowed_signing: Vec<String>,
-    /// Default SM2 distinguishing identifier.
+    /// Node-local SM2 generation `DistID`; the omitted IVM operand uses the fixed protocol constant.
     pub sm2_distid_default: String,
     /// Whether the OpenSSL/Tongsuo preview backend is toggled on.
     pub openssl_preview: bool,
     /// Acceleration advert (scalar/NEON policy).
     pub acceleration: NodeSmAcceleration,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeSmAcceleration")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Hardware/software acceleration advert for SM algorithms.
 pub struct NodeSmAcceleration {
@@ -109,7 +111,8 @@ pub struct NodeSmAcceleration {
     /// Dispatch policy string (`auto`, `force-enable`, `force-disable`, `scalar-only`).
     pub policy: String,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeCurveCapabilities")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Curve capability advert emitted by `/v1/node/capabilities`.
 pub struct NodeCurveCapabilities {
@@ -122,20 +125,18 @@ pub struct NodeCurveCapabilities {
     #[norito(skip_serializing_if = "Vec::is_empty")]
     pub allowed_curve_bitmap: Vec<u64>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeQueryCapabilities")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Query capability advert emitted by `/v1/node/capabilities`.
 pub struct NodeQueryCapabilities {
     /// Aggregate query support exposed today.
     pub aggregate: NodeAggregateQueryCapabilities,
-    /// Whether aggregate responses report a durable indexed snapshot marker.
-    pub indexed_snapshot_marker: bool,
-    /// Additional alias-aware fields injected into aggregate-capable row responses.
-    pub row_enrichment_fields: Vec<String>,
     /// Reserved DA-backed projection checkpoint contract.
     pub projection: NodeProjectionCapabilities,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeAggregateQueryCapabilities")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Aggregate DSL capability advert emitted by `/v1/node/capabilities`.
 pub struct NodeAggregateQueryCapabilities {
@@ -143,21 +144,22 @@ pub struct NodeAggregateQueryCapabilities {
     pub v1: bool,
     /// Whether the current aggregate implementation is exact rather than approximate.
     pub exact_results: bool,
-    /// Resource families that currently accept aggregate mode.
+    /// Collections (`specs/torii/collection_queries.md`) whose reads accept `aggregate`.
     pub supported_resources: Vec<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionCapabilities")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Reserved DA query projection capability advert.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Projection contracts and enabled worker features are independent advertised capabilities."
+)]
 pub struct NodeProjectionCapabilities {
     /// Whether the checkpoint descriptor contract is defined and stable.
     pub checkpoint_contract_v1: bool,
     /// Whether the DA-backed cold projection worker is enabled.
     pub da_v1_enabled: bool,
-    /// Whether callers can preflight checkpoint publication directly through Torii.
-    pub checkpoint_plan_v1: bool,
-    /// Whether callers can persist a rebuilt projection checkpoint directly through Torii.
-    pub checkpoint_publish_v1: bool,
     /// Whether the node can enumerate the canonical live shard set directly.
     pub shard_catalog_v1: bool,
     /// Whether the node can export canonical projection shard archives directly.
@@ -185,7 +187,8 @@ pub struct NodeProjectionCapabilities {
     /// Latest indexed block hash covered by a persisted projection checkpoint, if any.
     pub latest_checkpoint_block_hash_hex: Option<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionCheckpointResponse")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Response for the latest persisted query projection checkpoint descriptor.
 pub struct NodeProjectionCheckpointResponse {
@@ -210,7 +213,8 @@ pub struct NodeProjectionCheckpointResponse {
     /// Immutable shard references that make up this checkpoint.
     pub shards: Vec<NodeProjectionCheckpointShardRef>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionCheckpointShardRef")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// JSON/Norito-friendly representation of one shard reference inside a checkpoint.
 pub struct NodeProjectionCheckpointShardRef {
@@ -227,82 +231,11 @@ pub struct NodeProjectionCheckpointShardRef {
     /// Compressed blob hash, lowercase hex.
     pub blob_hash_hex: String,
 }
-
-#[cfg(feature = "app_api")]
-#[derive(Debug, Clone, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
-/// Request body for planning or publishing a projection checkpoint from uploaded shard refs.
-pub struct NodeProjectionCheckpointPublishRequest {
-    /// Unix timestamp recorded on the checkpoint descriptor itself. Defaults to now.
-    pub emitted_at_unix: Option<u64>,
-    /// Uploaded shard references that must cover the canonical non-empty live shard set.
-    pub shards: Vec<NodeProjectionCheckpointPublishShardRef>,
-}
-
-#[cfg(feature = "app_api")]
-#[derive(Debug, Clone, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
-/// One uploaded shard reference used to plan or publish a projection checkpoint.
-pub struct NodeProjectionCheckpointPublishShardRef {
-    /// Stable projection resource family identifier.
-    pub resource: String,
-    /// Stable partition identifier inside the resource family.
-    pub partition_id: u32,
-    /// Optional asset-definition discriminator required for `asset_holders`.
-    pub asset_definition_id: Option<String>,
-    /// Unix timestamp that was embedded in the exported shard archive uploaded to DA.
-    pub archive_emitted_at_unix: u64,
-    /// Canonical digest of the uploaded DA manifest, hex-encoded.
-    pub manifest_digest_hex: String,
-    /// Storage ticket resolving the uploaded shard archive in DA, hex-encoded.
-    pub storage_ticket_hex: String,
-}
-
-#[cfg(feature = "app_api")]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ProjectionCheckpointShardKey {
-    resource: QueryProjectionResourceKind,
-    partition_id: u32,
-    asset_definition_id: Option<String>,
-}
-
-#[cfg(feature = "app_api")]
-impl ProjectionCheckpointShardKey {
-    fn from_archive(archive: &QueryProjectionShardArchive) -> Self {
-        Self {
-            resource: archive.resource,
-            partition_id: archive.partition_id,
-            asset_definition_id: archive.asset_definition_id.clone(),
-        }
-    }
-
-    fn from_catalog_entry(
-        resource: QueryProjectionResourceKind,
-        entry: NodeProjectionShardCatalogEntry,
-    ) -> Self {
-        Self {
-            resource,
-            partition_id: entry.partition_id,
-            asset_definition_id: entry.asset_definition_id,
-        }
-    }
-
-    fn describe(&self) -> String {
-        match &self.asset_definition_id {
-            Some(asset_definition_id) => format!(
-                "{}/partition={}/asset={asset_definition_id}",
-                self.resource.as_stable_str(),
-                self.partition_id
-            ),
-            None => format!(
-                "{}/partition={}",
-                self.resource.as_stable_str(),
-                self.partition_id
-            ),
-        }
-    }
-}
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionShardCatalogResponse")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Response for the live projection shard catalog of one resource family.
+#[cfg(feature = "app_api")]
 pub struct NodeProjectionShardCatalogResponse {
     /// Catalog payload version.
     pub version: u16,
@@ -327,9 +260,11 @@ pub struct NodeProjectionShardCatalogResponse {
     /// Stable ordered non-empty shard entries for the selected resource family.
     pub entries: Vec<NodeProjectionShardCatalogEntry>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionShardCatalogEntry")]
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// One stable shard entry inside the live projection catalog.
+#[cfg(feature = "app_api")]
 pub struct NodeProjectionShardCatalogEntry {
     /// Stable partition identifier inside the resource family.
     pub partition_id: u32,
@@ -340,7 +275,8 @@ pub struct NodeProjectionShardCatalogEntry {
     /// Optional display alias for `asset_definition_id`.
     pub asset_alias: Option<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionShardExportQuery")]
 #[cfg(feature = "app_api")]
 #[derive(Debug, Clone, JsonDeserialize, NoritoDeserialize)]
 /// Query parameters for exporting one canonical query projection shard archive.
@@ -348,7 +284,8 @@ pub struct NodeProjectionShardExportQuery {
     /// Canonical or alias asset-definition selector required for `asset_holders`.
     pub asset_definition_id: Option<String>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::NodeProjectionShardCatalogQuery")]
 #[cfg(feature = "app_api")]
 #[derive(Debug, Clone, JsonDeserialize, NoritoDeserialize)]
 /// Query parameters for enumerating the live projection shard catalog of one resource family.
@@ -360,7 +297,8 @@ pub struct NodeProjectionShardCatalogQuery {
     /// Maximum number of entries to return.
     pub limit: Option<u32>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeMetricsResponse")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// JSON summary of runtime-related metrics of interest
 pub struct RuntimeMetricsResponse {
@@ -369,19 +307,29 @@ pub struct RuntimeMetricsResponse {
     /// Upgrade lifecycle event counters
     pub upgrade_events_total: UpgradeEventsCounters,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::UpgradeEventsCounters")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
+/// Recorded change sets by lifecycle status (`specs/live_runtime_upgrades.md` §6).
 pub struct UpgradeEventsCounters {
-    pub proposed: u64,
+    /// Approved and waiting for their effective height.
+    pub scheduled: u64,
+    /// Took effect.
     pub activated: u64,
+    /// Reached their effective height without taking effect.
+    pub lapsed: u64,
+    /// Withdrawn by governance.
     pub canceled: u64,
 }
-
-#[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeAbiActiveResponse")]
 pub struct RuntimeAbiActiveResponse {
     pub abi_version: u16,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeAbiHashResponse")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Response with the node's canonical ABI hash for the active policy.
 pub struct RuntimeAbiHashResponse {
@@ -390,22 +338,109 @@ pub struct RuntimeAbiHashResponse {
     /// 32-byte lowercase hex digest of the ABI surface.
     pub abi_hash_hex: String,
 }
-
 // Tests omitted to keep feature-gating friction low; behavior is trivial (hash compute) and
 // exercised by doc-sync tests in the ivm crate.
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeUpgradeListItem")]
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
+/// One recorded change set.
 pub struct RuntimeUpgradeListItem {
+    /// Change-set identity, 32-byte lowercase hex.
     pub id_hex: String,
-    pub record: iroha_data_model::runtime::RuntimeUpgradeRecord,
+    /// The change set with its lifecycle status, notice and attestations.
+    pub record: iroha_data_model::runtime::lifecycle::ChangeSetRecordV1,
 }
-
-#[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeUpgradesListResponse")]
+/// The selection this execution root executes, the committee that attests change sets, and
+/// every recorded change set.
 pub struct RuntimeUpgradesListResponse {
+    /// Identity of the committed selection, 32-byte lowercase hex: the predecessor a new
+    /// change set names.
+    pub selection_id_hex: String,
+    /// The committed selection.
+    pub selection: iroha_data_model::runtime::definition::RootSelectionV1,
+    /// Keys of the current validator committee; each member attests a change set before it
+    /// activates.
+    pub committee: Vec<iroha_crypto::PublicKey>,
+    /// Committee digest an attestation binds, 32-byte lowercase hex.
+    pub committee_digest_hex: String,
+    /// Recorded change sets by effective height, then identity.
     pub items: Vec<RuntimeUpgradeListItem>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeContainmentListItem")]
+#[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
+/// One recorded emergency containment.
+pub struct RuntimeContainmentListItem {
+    /// Containment identity, 32-byte lowercase hex.
+    pub id_hex: String,
+    /// The containment with its lease, the restrictions it imposed and its status.
+    pub record: iroha_data_model::runtime::lifecycle::ContainmentRecordV1,
+}
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeContainmentsListResponse")]
+/// Every recorded emergency containment of the universal root.
+pub struct RuntimeContainmentsListResponse {
+    /// Recorded containments by authorization height, then identity.
+    pub items: Vec<RuntimeContainmentListItem>,
+}
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeSelectionSupport")]
+/// Whether this node's release executes one runtime selection.
+pub struct RuntimeSelectionSupport {
+    /// Identity of the selection, 32-byte lowercase hex.
+    pub selection_id_hex: String,
+    /// Whether the release implements every definition the selection relies on.
+    pub supported: bool,
+    /// The first definition the selection relies on that the release lacks, 32-byte lowercase
+    /// hex; absent when the release executes the selection.
+    pub missing_definition_hex: Option<String>,
+}
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeChangeSetSupport")]
+/// Whether this node's release executes the successor of one scheduled change set.
+pub struct RuntimeChangeSetSupport {
+    /// Change-set identity, 32-byte lowercase hex.
+    pub id_hex: String,
+    /// Height from which the successor selection applies.
+    pub effective_height: u64,
+    /// Support for the successor selection; absent when the change set no longer applies to
+    /// the selection it will meet.
+    pub successor: Option<RuntimeSelectionSupport>,
+    /// Why the successor cannot be resolved, when the change set no longer applies.
+    pub unresolved: Option<String>,
+}
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeReleaseResponse")]
+/// This node's release and the runtime selections it executes (`specs/live_runtime_upgrades.md`
+/// §6, "Stop the unsupported").
+pub struct RuntimeReleaseResponse {
+    /// The build this node runs.
+    pub build: iroha_torii_shared::status::BuildStatus,
+    /// Digest of the release that this node's support attestations bind, 32-byte lowercase hex.
+    pub release_digest_hex: String,
+    /// Support for the committed selection.
+    pub selection: RuntimeSelectionSupport,
+    /// Support for the successor of each scheduled change set, by effective height, then
+    /// identity.
+    pub scheduled: Vec<RuntimeChangeSetSupport>,
+}
 /// GET /v1/runtime/abi/active
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_runtime_abi_active(
     state: Arc<iroha_core::state::State>,
 ) -> Result<RuntimeAbiActiveResponse, crate::Error> {
@@ -414,20 +449,31 @@ pub async fn handle_runtime_abi_active(
         abi_version: world.abi_version(),
     })
 }
-
 /// GET /v1/node/capabilities — advertise the fixed runtime ABI version and defaults
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_node_capabilities(
     state: Arc<iroha_core::state::State>,
 ) -> Result<NodeCapabilitiesResponse, crate::Error> {
     let world = state.world_view();
     let crypto_cfg = state.crypto();
-    let allowed_signing: Vec<String> = crypto_cfg
-        .allowed_signing
+    let policy = world
+        .transaction_admission_parameters()
+        .require_crypto_policy()
+        .map_err(|_| {
+            crate::Error::TransactionAdmissionDeferred(
+                ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+            )
+        })?;
+    let allowed_signing: Vec<String> = policy
+        .allowed_algorithms()
         .iter()
         .map(|algo| algo.as_static_str().to_string())
         .collect();
     let latest_projection_checkpoint = state.query_projection_checkpoint_snapshot();
-    let curve_caps = summarize_curve_capabilities(&crypto_cfg);
+    let curve_caps = summarize_curve_capabilities(policy);
     #[cfg(feature = "sm")]
     let (neon_sm3, neon_sm4, policy_string) = {
         let advert = iroha_crypto::sm::acceleration_advert();
@@ -440,18 +486,15 @@ pub async fn handle_node_capabilities(
     #[cfg(not(feature = "sm"))]
     let (neon_sm3, neon_sm4, policy_string) = (false, false, "scalar-only".to_string());
     #[cfg(feature = "app_api")]
-    let aggregate_supported_resources = crate::generic_query::aggregate_supported_resources()
-        .iter()
-        .map(|resource| (*resource).to_owned())
+    let aggregate_supported_resources = crate::collections::aggregate_collections()
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     #[cfg(not(feature = "app_api"))]
     let aggregate_supported_resources = Vec::new();
     #[cfg(feature = "app_api")]
-    let projection_export_supported_resources =
-        crate::generic_query::projection_export_supported_resources()
-            .iter()
-            .map(|resource| (*resource).to_owned())
-            .collect::<Vec<_>>();
+    let projection_export_supported_resources = crate::collections::PROJECTION_EXPORT_COLLECTIONS
+        .map(str::to_owned)
+        .to_vec();
     #[cfg(not(feature = "app_api"))]
     let projection_export_supported_resources = Vec::new();
     Ok(NodeCapabilitiesResponse {
@@ -460,7 +503,9 @@ pub async fn handle_node_capabilities(
         signed_transaction_schema_hash_hex: signed_transaction_schema_hash_hex(),
         crypto: NodeCryptoCapabilities {
             sm: NodeSmCapabilities {
-                enabled: crypto_cfg.sm_helpers_enabled(),
+                enabled: iroha_crypto::Algorithm::Sm2
+                    .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+                    .is_ok(),
                 default_hash: crypto_cfg.default_hash.clone(),
                 allowed_signing,
                 sm2_distid_default: crypto_cfg.sm2_distid_default.clone(),
@@ -480,19 +525,9 @@ pub async fn handle_node_capabilities(
                 exact_results: true,
                 supported_resources: aggregate_supported_resources,
             },
-            indexed_snapshot_marker: true,
-            row_enrichment_fields: vec![
-                "primary_alias".to_string(),
-                "primary_alias_name".to_string(),
-                "primary_alias_dataspace".to_string(),
-                "primary_alias_domain".to_string(),
-                "has_primary_alias".to_string(),
-            ],
             projection: NodeProjectionCapabilities {
                 checkpoint_contract_v1: true,
                 da_v1_enabled: false,
-                checkpoint_plan_v1: cfg!(feature = "app_api"),
-                checkpoint_publish_v1: cfg!(feature = "app_api"),
                 shard_catalog_v1: cfg!(feature = "app_api"),
                 archive_export_v1: cfg!(feature = "app_api"),
                 archive_version: QUERY_PROJECTION_SHARD_ARCHIVE_VERSION,
@@ -526,9 +561,34 @@ pub async fn handle_node_capabilities(
         },
     })
 }
-
+/// GET /v1/privacy/capabilities — return the canonical committed Exact12 manifest.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_privacy_capabilities(
+    state: Arc<iroha_core::state::State>,
+) -> Result<iroha_data_model::privacy::PrivacyExact12CapabilityManifestV1, crate::Error> {
+    let snapshot = state
+        .view()
+        .privacy_capability_snapshot_v1()
+        .map_err(|source| crate::Error::AppServiceUnavailable {
+            code: "privacy_capability_snapshot_invalid",
+            message: source.to_string(),
+        })?;
+    snapshot.exact12_capability_manifest_v1().map_err(|source| {
+        crate::Error::AppServiceUnavailable {
+            code: "privacy_exact12_capability_manifest_invalid",
+            message: source.to_string(),
+        }
+    })
+}
 /// GET /v1/node/query/projection/checkpoint — return the latest persisted checkpoint descriptor.
 #[must_use]
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_node_query_projection_checkpoint(
     state: Arc<iroha_core::state::State>,
 ) -> Option<NodeProjectionCheckpointResponse> {
@@ -536,83 +596,6 @@ pub async fn handle_node_query_projection_checkpoint(
         .query_projection_checkpoint_snapshot()
         .map(node_projection_checkpoint_response)
 }
-
-#[cfg(feature = "app_api")]
-/// POST /v1/node/query/projection/checkpoint/plan — validate uploaded shard refs and build a checkpoint.
-pub async fn handle_node_query_projection_checkpoint_plan(
-    state: Arc<iroha_core::state::State>,
-    request: NodeProjectionCheckpointPublishRequest,
-) -> Result<NodeProjectionCheckpointResponse, crate::Error> {
-    let emitted_at_unix = request.emitted_at_unix.unwrap_or_else(current_unix_seconds);
-    let uploads = build_query_projection_uploaded_archives(state.as_ref(), request.shards)?;
-    validate_projection_checkpoint_shard_set(state.as_ref(), &uploads)?;
-    let plan = state
-        .plan_query_projection_checkpoint_from_archives(emitted_at_unix, uploads)
-        .map_err(projection_checkpoint_plan_error)?;
-    Ok(node_projection_checkpoint_response(plan.into_checkpoint()))
-}
-
-#[cfg(feature = "app_api")]
-/// POST /v1/node/query/projection/checkpoint/publish — rebuild uploaded shard refs and persist the checkpoint.
-pub async fn handle_node_query_projection_checkpoint_publish(
-    state: Arc<iroha_core::state::State>,
-    request: NodeProjectionCheckpointPublishRequest,
-) -> Result<NodeProjectionCheckpointResponse, crate::Error> {
-    handle_node_query_projection_checkpoint_publish_with_app(None, state, request).await
-}
-
-#[cfg(feature = "app_api")]
-/// POST /v1/node/query/projection/checkpoint/publish — rebuild uploaded shard refs, seed local cache/storage, and persist the checkpoint.
-pub async fn handle_node_query_projection_checkpoint_publish_with_app(
-    app: Option<crate::SharedAppState>,
-    state: Arc<iroha_core::state::State>,
-    request: NodeProjectionCheckpointPublishRequest,
-) -> Result<NodeProjectionCheckpointResponse, crate::Error> {
-    let emitted_at_unix = request.emitted_at_unix.unwrap_or_else(current_unix_seconds);
-    let uploads = build_query_projection_uploaded_archives(state.as_ref(), request.shards)?;
-    validate_projection_checkpoint_shard_set(state.as_ref(), &uploads)?;
-    for upload in &uploads {
-        crate::routing::cache_query_projection_archive_for_query(upload.archive.clone());
-        if let Some(app) = app.as_ref() {
-            match crate::routing::persist_query_projection_archive_for_query(
-                app,
-                &upload.archive,
-                &upload.manifest_digest,
-            ) {
-                Ok(true) => {}
-                Ok(false) => warn!(
-                    resource = upload.archive.resource.as_stable_str(),
-                    partition_id = upload.archive.partition_id,
-                    asset_definition_id = upload.archive.asset_definition_id.as_deref(),
-                    manifest_digest_hex = %hex::encode(upload.manifest_digest.as_bytes()),
-                    "skipping local projection archive seed because reconstructed SoraFS manifest does not match published checkpoint ref"
-                ),
-                Err(err) => warn!(
-                    ?err,
-                    resource = upload.archive.resource.as_stable_str(),
-                    partition_id = upload.archive.partition_id,
-                    asset_definition_id = upload.archive.asset_definition_id.as_deref(),
-                    manifest_digest_hex = %hex::encode(upload.manifest_digest.as_bytes()),
-                    "failed to seed local projection archive store during checkpoint publish"
-                ),
-            }
-        }
-    }
-    let checkpoint = state
-        .publish_query_projection_checkpoint_from_archives(
-            emitted_at_unix,
-            uploads.into_iter().map(|upload| {
-                (
-                    upload.archive,
-                    upload.manifest_digest,
-                    upload.storage_ticket,
-                )
-            }),
-        )
-        .map_err(projection_checkpoint_plan_error)?;
-    Ok(node_projection_checkpoint_response(checkpoint))
-}
-
 fn node_projection_checkpoint_response(
     checkpoint: QueryProjectionCheckpoint,
 ) -> NodeProjectionCheckpointResponse {
@@ -642,253 +625,19 @@ fn node_projection_checkpoint_response(
             .collect(),
     }
 }
-
-#[cfg(feature = "app_api")]
-fn build_query_projection_uploaded_archives(
-    state: &iroha_core::state::State,
-    shards: Vec<NodeProjectionCheckpointPublishShardRef>,
-) -> Result<Vec<QueryProjectionUploadedShardArchive>, crate::Error> {
-    let mut uploads = Vec::with_capacity(shards.len());
-
-    for shard in shards {
-        validate_projection_partition_id(shard.partition_id)?;
-        let manifest_digest =
-            parse_blob_digest_hex(&shard.manifest_digest_hex, "manifest_digest_hex")?;
-        let storage_ticket =
-            parse_storage_ticket_hex(&shard.storage_ticket_hex, "storage_ticket_hex")?;
-
-        let archive = match shard.resource.trim().to_ascii_lowercase().as_str() {
-            "accounts" => {
-                if let Some(asset_definition_id) = shard
-                    .asset_definition_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    return Err(projection_export_conversion_error(format!(
-                        "asset_definition_id is not supported for accounts checkpoint shards (got `{asset_definition_id}`)"
-                    )));
-                }
-                build_accounts_projection_shard_archive(
-                    state,
-                    shard.partition_id,
-                    shard.archive_emitted_at_unix,
-                )?
-            }
-            "account_assets" => {
-                if let Some(asset_definition_id) = shard
-                    .asset_definition_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    return Err(projection_export_conversion_error(format!(
-                        "asset_definition_id is not supported for account_assets checkpoint shards (got `{asset_definition_id}`)"
-                    )));
-                }
-                build_account_assets_projection_shard_archive(
-                    state,
-                    shard.partition_id,
-                    shard.archive_emitted_at_unix,
-                )?
-            }
-            "asset_holders" => {
-                let selector = shard
-                    .asset_definition_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        projection_export_conversion_error(
-                            "asset_definition_id is required for asset_holders checkpoint shards"
-                                .to_owned(),
-                        )
-                    })?;
-                build_asset_holders_projection_shard_archive(
-                    state,
-                    selector,
-                    shard.partition_id,
-                    shard.archive_emitted_at_unix,
-                )?
-            }
-            "asset_definitions" => {
-                if let Some(asset_definition_id) = shard
-                    .asset_definition_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    return Err(projection_export_conversion_error(format!(
-                        "asset_definition_id is not supported for asset_definitions checkpoint shards (got `{asset_definition_id}`)"
-                    )));
-                }
-                build_asset_definitions_projection_shard_archive(
-                    state,
-                    shard.partition_id,
-                    shard.archive_emitted_at_unix,
-                )?
-            }
-            "domains" => {
-                if let Some(asset_definition_id) = shard
-                    .asset_definition_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    return Err(projection_export_conversion_error(format!(
-                        "asset_definition_id is not supported for domains checkpoint shards (got `{asset_definition_id}`)"
-                    )));
-                }
-                build_domains_projection_shard_archive(
-                    state,
-                    shard.partition_id,
-                    shard.archive_emitted_at_unix,
-                )?
-            }
-            other => {
-                return Err(projection_export_conversion_error(format!(
-                    "unsupported checkpoint shard resource `{other}`"
-                )));
-            }
-        };
-
-        uploads.push(QueryProjectionUploadedShardArchive::new(
-            archive,
-            manifest_digest,
-            storage_ticket,
-        ));
-    }
-
-    Ok(uploads)
-}
-
-#[cfg(feature = "app_api")]
-fn validate_projection_checkpoint_shard_set(
-    state: &iroha_core::state::State,
-    uploads: &[QueryProjectionUploadedShardArchive],
-) -> Result<(), crate::Error> {
-    let expected = build_expected_projection_checkpoint_shard_keys(state)?;
-    let actual: BTreeSet<_> = uploads
-        .iter()
-        .map(|upload| ProjectionCheckpointShardKey::from_archive(&upload.archive))
-        .collect();
-
-    let missing_count = expected.difference(&actual).count();
-    let unexpected_count = actual.difference(&expected).count();
-    if missing_count == 0 && unexpected_count == 0 {
-        return Ok(());
-    }
-
-    let missing_preview = expected
-        .difference(&actual)
-        .take(8)
-        .map(ProjectionCheckpointShardKey::describe)
-        .collect::<Vec<_>>();
-    let unexpected_preview = actual
-        .difference(&expected)
-        .take(8)
-        .map(ProjectionCheckpointShardKey::describe)
-        .collect::<Vec<_>>();
-
-    let mut problems = Vec::new();
-    if missing_count > 0 {
-        problems.push(format!(
-            "missing {missing_count} shard(s): {}{}",
-            missing_preview.join(", "),
-            preview_suffix(missing_count, missing_preview.len())
-        ));
-    }
-    if unexpected_count > 0 {
-        problems.push(format!(
-            "unexpected {unexpected_count} shard(s): {}{}",
-            unexpected_preview.join(", "),
-            preview_suffix(unexpected_count, unexpected_preview.len())
-        ));
-    }
-
-    Err(projection_export_conversion_error(format!(
-        "checkpoint shard set must match the canonical live shard catalog; {}",
-        problems.join("; ")
-    )))
-}
-
-#[cfg(feature = "app_api")]
-fn build_expected_projection_checkpoint_shard_keys(
-    state: &iroha_core::state::State,
-) -> Result<BTreeSet<ProjectionCheckpointShardKey>, crate::Error> {
-    let mut expected = BTreeSet::new();
-    expected.extend(
-        build_accounts_projection_shard_catalog_entries(state)
-            .into_iter()
-            .map(|entry| {
-                ProjectionCheckpointShardKey::from_catalog_entry(
-                    QueryProjectionResourceKind::Accounts,
-                    entry,
-                )
-            }),
-    );
-    expected.extend(
-        build_account_assets_projection_shard_catalog_entries(state)
-            .into_iter()
-            .map(|entry| {
-                ProjectionCheckpointShardKey::from_catalog_entry(
-                    QueryProjectionResourceKind::AccountAssets,
-                    entry,
-                )
-            }),
-    );
-    expected.extend(
-        build_asset_holders_projection_shard_catalog_entries(state, None)?
-            .into_iter()
-            .map(|entry| {
-                ProjectionCheckpointShardKey::from_catalog_entry(
-                    QueryProjectionResourceKind::AssetHolders,
-                    entry,
-                )
-            }),
-    );
-    expected.extend(
-        build_asset_definitions_projection_shard_catalog_entries(state)
-            .into_iter()
-            .map(|entry| {
-                ProjectionCheckpointShardKey::from_catalog_entry(
-                    QueryProjectionResourceKind::AssetDefinitions,
-                    entry,
-                )
-            }),
-    );
-    expected.extend(
-        build_domains_projection_shard_catalog_entries(state)
-            .into_iter()
-            .map(|entry| {
-                ProjectionCheckpointShardKey::from_catalog_entry(
-                    QueryProjectionResourceKind::Domains,
-                    entry,
-                )
-            }),
-    );
-    Ok(expected)
-}
-
-#[cfg(feature = "app_api")]
-fn preview_suffix(total: usize, shown: usize) -> String {
-    let remaining = total.saturating_sub(shown);
-    if remaining == 0 {
-        String::new()
-    } else {
-        format!(" (+{remaining} more)")
-    }
-}
-
 /// GET /v1/node/query/projection/catalog/{resource} — enumerate the canonical live shard set.
 #[cfg(feature = "app_api")]
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_node_query_projection_shard_catalog(
     state: Arc<iroha_core::state::State>,
     resource: String,
     query: NodeProjectionShardCatalogQuery,
 ) -> Result<NodeProjectionShardCatalogResponse, crate::Error> {
-    let index_status = state.query_index_status_snapshot();
-
+    let view = state.query_view();
+    let index_status = query_projection_snapshot_status(&view);
     match resource.trim().to_ascii_lowercase().as_str() {
         "accounts" => {
             if let Some(asset_definition_id) = query
@@ -909,7 +658,7 @@ pub async fn handle_node_query_projection_shard_catalog(
                     .map(|hash| hex::encode(hash.as_ref())),
                 query.offset,
                 query.limit,
-                build_accounts_projection_shard_catalog_entries(state.as_ref()),
+                build_accounts_projection_shard_catalog_entries(&view),
             )
         }
         "account_assets" => {
@@ -931,7 +680,7 @@ pub async fn handle_node_query_projection_shard_catalog(
                     .map(|hash| hex::encode(hash.as_ref())),
                 query.offset,
                 query.limit,
-                build_account_assets_projection_shard_catalog_entries(state.as_ref()),
+                build_account_assets_projection_shard_catalog_entries(&view),
             )
         }
         "asset_holders" => build_projection_shard_catalog_response(
@@ -943,7 +692,7 @@ pub async fn handle_node_query_projection_shard_catalog(
             query.offset,
             query.limit,
             build_asset_holders_projection_shard_catalog_entries(
-                state.as_ref(),
+                &view,
                 query.asset_definition_id.as_deref(),
             )?,
         ),
@@ -966,7 +715,7 @@ pub async fn handle_node_query_projection_shard_catalog(
                     .map(|hash| hex::encode(hash.as_ref())),
                 query.offset,
                 query.limit,
-                build_asset_definitions_projection_shard_catalog_entries(state.as_ref()),
+                build_asset_definitions_projection_shard_catalog_entries(&view),
             )
         }
         "domains" => {
@@ -988,7 +737,7 @@ pub async fn handle_node_query_projection_shard_catalog(
                     .map(|hash| hex::encode(hash.as_ref())),
                 query.offset,
                 query.limit,
-                build_domains_projection_shard_catalog_entries(state.as_ref()),
+                build_domains_projection_shard_catalog_entries(&view),
             )
         }
         other => Err(projection_export_conversion_error(format!(
@@ -996,9 +745,12 @@ pub async fn handle_node_query_projection_shard_catalog(
         ))),
     }
 }
-
-/// GET /v1/node/query/projection/shards/{resource}/{partition_id} — export one canonical shard archive.
+/// GET /`v1/node/query/projection/shards/{resource}/{partition_id`} — export one canonical shard archive.
 #[cfg(feature = "app_api")]
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_node_query_projection_shard_export(
     state: Arc<iroha_core::state::State>,
     resource: String,
@@ -1006,8 +758,8 @@ pub async fn handle_node_query_projection_shard_export(
     query: NodeProjectionShardExportQuery,
 ) -> Result<QueryProjectionShardArchive, crate::Error> {
     validate_projection_partition_id(partition_id)?;
-
     let emitted_at_unix = current_unix_seconds();
+    let view = state.query_view();
     match resource.trim().to_ascii_lowercase().as_str() {
         "accounts" => {
             if let Some(asset_definition_id) = query
@@ -1020,7 +772,7 @@ pub async fn handle_node_query_projection_shard_export(
                     "asset_definition_id is not supported for accounts export (got `{asset_definition_id}`)"
                 )));
             }
-            build_accounts_projection_shard_archive(state.as_ref(), partition_id, emitted_at_unix)
+            build_accounts_projection_shard_archive(&view, partition_id, emitted_at_unix)
         }
         "account_assets" => {
             if let Some(asset_definition_id) = query
@@ -1033,11 +785,7 @@ pub async fn handle_node_query_projection_shard_export(
                     "asset_definition_id is not supported for account_assets export (got `{asset_definition_id}`)"
                 )));
             }
-            build_account_assets_projection_shard_archive(
-                state.as_ref(),
-                partition_id,
-                emitted_at_unix,
-            )
+            build_account_assets_projection_shard_archive(&view, partition_id, emitted_at_unix)
         }
         "asset_holders" => {
             let selector = query
@@ -1051,7 +799,7 @@ pub async fn handle_node_query_projection_shard_export(
                     )
                 })?;
             build_asset_holders_projection_shard_archive(
-                state.as_ref(),
+                &view,
                 selector,
                 partition_id,
                 emitted_at_unix,
@@ -1068,11 +816,7 @@ pub async fn handle_node_query_projection_shard_export(
                     "asset_definition_id is not supported for asset_definitions export (got `{asset_definition_id}`)"
                 )));
             }
-            build_asset_definitions_projection_shard_archive(
-                state.as_ref(),
-                partition_id,
-                emitted_at_unix,
-            )
+            build_asset_definitions_projection_shard_archive(&view, partition_id, emitted_at_unix)
         }
         "domains" => {
             if let Some(asset_definition_id) = query
@@ -1085,14 +829,13 @@ pub async fn handle_node_query_projection_shard_export(
                     "asset_definition_id is not supported for domains export (got `{asset_definition_id}`)"
                 )));
             }
-            build_domains_projection_shard_archive(state.as_ref(), partition_id, emitted_at_unix)
+            build_domains_projection_shard_archive(&view, partition_id, emitted_at_unix)
         }
         other => Err(projection_export_conversion_error(format!(
             "unsupported projection resource `{other}`"
         ))),
     }
 }
-
 #[cfg(feature = "app_api")]
 fn build_projection_shard_catalog_response(
     resource: QueryProjectionResourceKind,
@@ -1116,7 +859,6 @@ fn build_projection_shard_catalog_response(
         }
         limit => limit,
     };
-
     let total_entries = entries.len() as u64;
     let start = usize::try_from(offset.min(total_entries)).unwrap_or(entries.len());
     let end = start
@@ -1128,7 +870,6 @@ fn build_projection_shard_catalog_response(
         .skip(start)
         .take(end.saturating_sub(start))
         .collect();
-
     Ok(NodeProjectionShardCatalogResponse {
         version: QUERY_PROJECTION_SHARD_CATALOG_VERSION,
         resource: resource.as_stable_str().to_string(),
@@ -1143,22 +884,25 @@ fn build_projection_shard_catalog_response(
         entries,
     })
 }
-
+#[cfg(feature = "app_api")]
+fn query_projection_snapshot_status(state: &impl StateReadOnly) -> QueryIndexStatus {
+    QueryIndexStatus {
+        indexed_height: u64::try_from(state.height())
+            .expect("supported target pointer widths fit the committed state height into u64"),
+        indexed_block_hash: state.latest_block_hash(),
+    }
+}
 #[cfg(feature = "app_api")]
 fn build_accounts_projection_shard_catalog_entries(
-    state: &iroha_core::state::State,
+    state: &impl StateReadOnly,
 ) -> Vec<NodeProjectionShardCatalogEntry> {
-    let world = state.world_view();
-    let accounts = crate::routing::collect_subject_accounts(&world);
-    drop(world);
-
+    let accounts = crate::routing::collect_subject_accounts(state.world());
     let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
     for account in accounts {
         let partition_id =
             query_projection_default_partition_for_account(&account.id().to_string());
         *counts.entry(partition_id).or_default() += 1;
     }
-
     counts
         .into_iter()
         .map(
@@ -1171,24 +915,20 @@ fn build_accounts_projection_shard_catalog_entries(
         )
         .collect()
 }
-
 #[cfg(feature = "app_api")]
-pub(crate) fn build_accounts_projection_shard_archive(
-    state: &iroha_core::state::State,
+pub fn build_accounts_projection_shard_archive(
+    state: &impl StateReadOnly,
     partition_id: u32,
     emitted_at_unix: u64,
 ) -> Result<QueryProjectionShardArchive, crate::Error> {
-    let world = state.world_view();
-    let accounts = crate::routing::collect_subject_accounts(&world);
-    drop(world);
-
+    let accounts = crate::routing::collect_subject_accounts(state.world());
     let mut rows = Vec::new();
     for account in accounts {
         let account_id = account.id().to_string();
         if query_projection_default_partition_for_account(&account_id) != partition_id {
             continue;
         }
-        let alias = crate::routing::primary_alias_projection_for_account_id(state, account.id());
+        let alias = crate::routing::PrimaryAliasProjection::default();
         rows.push(QueryProjectionAccountRow {
             account_id,
             primary_alias: alias.literal,
@@ -1199,7 +939,6 @@ pub(crate) fn build_accounts_projection_shard_archive(
         });
     }
     rows.sort_by(|left, right| left.account_id.cmp(&right.account_id));
-
     let rowset = QueryProjectionShardRowSet::Accounts(QueryProjectionAccountsShardRowSet::new(
         partition_id,
         rows,
@@ -1210,9 +949,8 @@ pub(crate) fn build_accounts_projection_shard_archive(
             "failed to encode accounts projection shard rowset: {err}"
         ))
     })?;
-
     Ok(QueryProjectionShardArchive::from_index_status(
-        state.query_index_status_snapshot(),
+        query_projection_snapshot_status(state),
         emitted_at_unix,
         QueryProjectionResourceKind::Accounts,
         partition_id,
@@ -1221,20 +959,17 @@ pub(crate) fn build_accounts_projection_shard_archive(
         payload,
     ))
 }
-
 #[cfg(feature = "app_api")]
 fn build_account_assets_projection_shard_catalog_entries(
-    state: &iroha_core::state::State,
+    state: &impl StateReadOnly,
 ) -> Vec<NodeProjectionShardCatalogEntry> {
-    let world = state.world_view();
+    let world = state.world();
     let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
     for asset in world.assets_iter() {
         let partition_id =
             query_projection_default_partition_for_account(&asset.id().account().to_string());
         *counts.entry(partition_id).or_default() += 1;
     }
-    drop(world);
-
     counts
         .into_iter()
         .map(
@@ -1247,14 +982,13 @@ fn build_account_assets_projection_shard_catalog_entries(
         )
         .collect()
 }
-
 #[cfg(feature = "app_api")]
-pub(crate) fn build_account_assets_projection_shard_archive(
-    state: &iroha_core::state::State,
+pub fn build_account_assets_projection_shard_archive(
+    state: &impl StateReadOnly,
     partition_id: u32,
     emitted_at_unix: u64,
 ) -> Result<QueryProjectionShardArchive, crate::Error> {
-    let world = state.world_view();
+    let world = state.world();
     let mut rows = Vec::new();
     for asset in world.assets_iter() {
         let account_id = asset.id().account().to_string();
@@ -1262,18 +996,19 @@ pub(crate) fn build_account_assets_projection_shard_archive(
             continue;
         }
         let definition_id = asset.id().definition().clone();
-        let (asset_name, asset_alias) = match world.asset_definition(&definition_id) {
-            Ok(definition) => (
-                definition.name().clone(),
-                definition
-                    .alias()
-                    .as_ref()
-                    .map(|alias| alias.as_ref().to_owned()),
-            ),
-            Err(_) => (definition_id.to_string(), None),
-        };
-        let alias =
-            crate::routing::primary_alias_projection_for_account_id(state, asset.id().account());
+        let (asset_name, asset_alias) = world.asset_definition(&definition_id).map_or_else(
+            |_| (definition_id.to_string(), None),
+            |definition| {
+                (
+                    definition.name().clone(),
+                    definition
+                        .alias()
+                        .as_ref()
+                        .map(|alias| alias.as_ref().to_owned()),
+                )
+            },
+        );
+        let alias = crate::routing::PrimaryAliasProjection::default();
         rows.push(QueryProjectionAccountAssetRow {
             account_id,
             asset: definition_id.to_string(),
@@ -1288,14 +1023,12 @@ pub(crate) fn build_account_assets_projection_shard_archive(
             has_primary_alias: alias.has_primary_alias,
         });
     }
-    drop(world);
     rows.sort_by(|left, right| {
         left.account_id
             .cmp(&right.account_id)
             .then(left.asset.cmp(&right.asset))
             .then(left.scope.cmp(&right.scope))
     });
-
     let rowset = QueryProjectionShardRowSet::AccountAssets(
         QueryProjectionAccountAssetsShardRowSet::new(partition_id, rows),
     );
@@ -1305,9 +1038,8 @@ pub(crate) fn build_account_assets_projection_shard_archive(
             "failed to encode account_assets projection shard rowset: {err}"
         ))
     })?;
-
     Ok(QueryProjectionShardArchive::from_index_status(
-        state.query_index_status_snapshot(),
+        query_projection_snapshot_status(state),
         emitted_at_unix,
         QueryProjectionResourceKind::AccountAssets,
         partition_id,
@@ -1316,12 +1048,11 @@ pub(crate) fn build_account_assets_projection_shard_archive(
         payload,
     ))
 }
-
 #[cfg(feature = "app_api")]
 fn build_asset_definitions_projection_shard_catalog_entries(
-    state: &iroha_core::state::State,
+    state: &impl StateReadOnly,
 ) -> Vec<NodeProjectionShardCatalogEntry> {
-    let world = state.world_view();
+    let world = state.world();
     let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
     for definition in world.asset_definitions_iter() {
         let id = definition.id().to_string();
@@ -1331,8 +1062,6 @@ fn build_asset_definitions_projection_shard_catalog_entries(
         );
         *counts.entry(partition_id).or_default() += 1;
     }
-    drop(world);
-
     counts
         .into_iter()
         .map(
@@ -1345,15 +1074,14 @@ fn build_asset_definitions_projection_shard_catalog_entries(
         )
         .collect()
 }
-
 #[cfg(feature = "app_api")]
-pub(crate) fn build_asset_definitions_projection_shard_archive(
-    state: &iroha_core::state::State,
+pub fn build_asset_definitions_projection_shard_archive(
+    state: &impl StateReadOnly,
     partition_id: u32,
     emitted_at_unix: u64,
 ) -> Result<QueryProjectionShardArchive, crate::Error> {
-    let now_ms = crate::routing::asset_alias_observation_time_ms(state);
-    let world = state.world_view();
+    let now_ms = state.query_ledger_time_ms();
+    let world = state.world();
     let alias_bindings: BTreeMap<_, _> = world
         .asset_definition_alias_bindings()
         .iter()
@@ -1399,9 +1127,7 @@ pub(crate) fn build_asset_definitions_projection_shard_archive(
             metadata,
         });
     }
-    drop(world);
     rows.sort_by(|left, right| left.id.cmp(&right.id));
-
     let rowset = QueryProjectionShardRowSet::AssetDefinitions(
         QueryProjectionAssetDefinitionsShardRowSet::new(partition_id, rows),
     );
@@ -1411,9 +1137,8 @@ pub(crate) fn build_asset_definitions_projection_shard_archive(
             "failed to encode asset_definitions projection shard rowset: {err}"
         ))
     })?;
-
     Ok(QueryProjectionShardArchive::from_index_status(
-        state.query_index_status_snapshot(),
+        query_projection_snapshot_status(state),
         emitted_at_unix,
         QueryProjectionResourceKind::AssetDefinitions,
         partition_id,
@@ -1422,12 +1147,11 @@ pub(crate) fn build_asset_definitions_projection_shard_archive(
         payload,
     ))
 }
-
 #[cfg(feature = "app_api")]
 fn build_domains_projection_shard_catalog_entries(
-    state: &iroha_core::state::State,
+    state: &impl StateReadOnly,
 ) -> Vec<NodeProjectionShardCatalogEntry> {
-    let world = state.world_view();
+    let world = state.world();
     let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
     for domain in world.domains_iter() {
         let id = domain.id().to_string();
@@ -1437,8 +1161,6 @@ fn build_domains_projection_shard_catalog_entries(
         );
         *counts.entry(partition_id).or_default() += 1;
     }
-    drop(world);
-
     counts
         .into_iter()
         .map(
@@ -1451,14 +1173,13 @@ fn build_domains_projection_shard_catalog_entries(
         )
         .collect()
 }
-
 #[cfg(feature = "app_api")]
-pub(crate) fn build_domains_projection_shard_archive(
-    state: &iroha_core::state::State,
+pub fn build_domains_projection_shard_archive(
+    state: &impl StateReadOnly,
     partition_id: u32,
     emitted_at_unix: u64,
 ) -> Result<QueryProjectionShardArchive, crate::Error> {
-    let world = state.world_view();
+    let world = state.world();
     let mut rows = Vec::new();
     for domain in world.domains_iter() {
         let id = domain.id().to_string();
@@ -1470,9 +1191,7 @@ pub(crate) fn build_domains_projection_shard_archive(
             rows.push(QueryProjectionDomainRow { id });
         }
     }
-    drop(world);
     rows.sort_by(|left, right| left.id.cmp(&right.id));
-
     let rowset = QueryProjectionShardRowSet::Domains(QueryProjectionDomainsShardRowSet::new(
         partition_id,
         rows,
@@ -1483,9 +1202,8 @@ pub(crate) fn build_domains_projection_shard_archive(
             "failed to encode domains projection shard rowset: {err}"
         ))
     })?;
-
     Ok(QueryProjectionShardArchive::from_index_status(
-        state.query_index_status_snapshot(),
+        query_projection_snapshot_status(state),
         emitted_at_unix,
         QueryProjectionResourceKind::Domains,
         partition_id,
@@ -1494,25 +1212,23 @@ pub(crate) fn build_domains_projection_shard_archive(
         payload,
     ))
 }
-
 #[cfg(feature = "app_api")]
 fn build_asset_holders_projection_shard_catalog_entries(
-    state: &iroha_core::state::State,
+    state: &impl StateReadOnly,
     asset_definition_selector: Option<&str>,
 ) -> Result<Vec<NodeProjectionShardCatalogEntry>, crate::Error> {
-    let now_ms = crate::routing::asset_alias_observation_time_ms(state);
-    let world = state.world_view();
+    let now_ms = state.query_ledger_time_ms();
+    let world = state.world();
     let selected_definition_id = asset_definition_selector
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|selector| crate::routing::resolve_asset_definition_selector(&world, selector, now_ms))
+        .map(|selector| crate::routing::resolve_asset_definition_selector(world, selector, now_ms))
         .transpose()?;
-
     let mut counts: BTreeMap<(iroha_data_model::asset::AssetDefinitionId, u32), u64> =
         BTreeMap::new();
     match selected_definition_id {
         Some(definition_id) => {
-            for asset in world.assets_by_definition_iter(&definition_id) {
+            for asset in world.asset_entries_by_definition_iter(&definition_id) {
                 let partition_id = query_projection_default_partition_for_account(
                     &asset.id().account().to_string(),
                 );
@@ -1532,7 +1248,6 @@ fn build_asset_holders_projection_shard_catalog_entries(
             }
         }
     }
-
     let mut entries = Vec::with_capacity(counts.len());
     for ((definition_id, partition_id), row_count) in counts {
         let asset_alias = world
@@ -1546,22 +1261,19 @@ fn build_asset_holders_projection_shard_catalog_entries(
             asset_alias,
         });
     }
-    drop(world);
-
     Ok(entries)
 }
-
 #[cfg(feature = "app_api")]
-pub(crate) fn build_asset_holders_projection_shard_archive(
-    state: &iroha_core::state::State,
+pub fn build_asset_holders_projection_shard_archive(
+    state: &impl StateReadOnly,
     asset_definition_selector: &str,
     partition_id: u32,
     emitted_at_unix: u64,
 ) -> Result<QueryProjectionShardArchive, crate::Error> {
-    let now_ms = crate::routing::asset_alias_observation_time_ms(state);
-    let world = state.world_view();
+    let now_ms = state.query_ledger_time_ms();
+    let world = state.world();
     let definition_id = crate::routing::resolve_asset_definition_selector(
-        &world,
+        world,
         asset_definition_selector,
         now_ms,
     )?;
@@ -1569,21 +1281,20 @@ pub(crate) fn build_asset_holders_projection_shard_archive(
         .asset_definition(&definition_id)
         .ok()
         .and_then(|definition| definition.alias().as_ref().map(ToString::to_string));
-
     let mut aggregated: BTreeMap<
         (
             iroha_data_model::account::AccountId,
             iroha_data_model::asset::AssetBalanceScope,
         ),
-        iroha_primitives::numeric::Numeric,
+        iroha_primitives::numeric::Quantity,
     > = BTreeMap::new();
-    for asset in world.assets_by_definition_iter(&definition_id) {
+    for asset in world.asset_entries_by_definition_iter(&definition_id) {
         let account_id = asset.id().account().clone();
-        let scope = asset.id().scope().clone();
+        let scope = *asset.id().scope();
         let entry = aggregated
             .entry((account_id, scope))
-            .or_insert_with(iroha_primitives::numeric::Numeric::zero);
-        if let Some(sum) = entry.clone().checked_add(asset.value().clone()) {
+            .or_insert_with(iroha_primitives::numeric::Quantity::zero);
+        if let Ok(sum) = entry.checked_add(asset.value().as_ref()) {
             *entry = sum;
         }
     }
@@ -1592,12 +1303,10 @@ pub(crate) fn build_asset_holders_projection_shard_archive(
         .map(|(account_id, _)| {
             (
                 account_id.clone(),
-                crate::routing::primary_alias_projection_for_account_id(state, account_id),
+                crate::routing::PrimaryAliasProjection::default(),
             )
         })
         .collect();
-    drop(world);
-
     let mut rows = Vec::new();
     for ((account_id, scope), quantity) in aggregated {
         let canonical_id = account_id.to_string();
@@ -1621,7 +1330,6 @@ pub(crate) fn build_asset_holders_projection_shard_archive(
             .cmp(&right.account_id)
             .then(left.scope.cmp(&right.scope))
     });
-
     let rowset =
         QueryProjectionShardRowSet::AssetHolders(QueryProjectionAssetHoldersShardRowSet::new(
             partition_id,
@@ -1635,9 +1343,8 @@ pub(crate) fn build_asset_holders_projection_shard_archive(
             "failed to encode asset_holders projection shard rowset: {err}"
         ))
     })?;
-
     Ok(QueryProjectionShardArchive::from_index_status(
-        state.query_index_status_snapshot(),
+        query_projection_snapshot_status(state),
         emitted_at_unix,
         QueryProjectionResourceKind::AssetHolders,
         partition_id,
@@ -1646,86 +1353,37 @@ pub(crate) fn build_asset_holders_projection_shard_archive(
         payload,
     ))
 }
-
 #[cfg(feature = "app_api")]
 fn projection_export_conversion_error(message: impl Into<String>) -> crate::Error {
     crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
         iroha_data_model::query::error::QueryExecutionFail::Conversion(message.into()),
     ))
 }
-
-#[cfg(feature = "app_api")]
-fn projection_checkpoint_plan_error(err: QueryProjectionCheckpointPlanError) -> crate::Error {
-    projection_export_conversion_error(format!(
-        "failed to validate query projection checkpoint publish plan: {err}"
-    ))
-}
-
 #[cfg(feature = "app_api")]
 fn validate_projection_partition_id(partition_id: u32) -> Result<(), crate::Error> {
     if partition_id >= QUERY_PROJECTION_DEFAULT_PARTITION_COUNT {
         return Err(projection_export_conversion_error(format!(
-            "partition_id must be less than {}",
-            QUERY_PROJECTION_DEFAULT_PARTITION_COUNT
+            "partition_id must be less than {QUERY_PROJECTION_DEFAULT_PARTITION_COUNT}"
         )));
     }
     Ok(())
 }
-
-#[cfg(feature = "app_api")]
-fn parse_blob_digest_hex(value: &str, field: &str) -> Result<BlobDigest, crate::Error> {
-    parse_fixed_hex_32(value, field).map(BlobDigest::new)
-}
-
-#[cfg(feature = "app_api")]
-fn parse_storage_ticket_hex(value: &str, field: &str) -> Result<StorageTicketId, crate::Error> {
-    parse_fixed_hex_32(value, field).map(StorageTicketId::new)
-}
-
-#[cfg(feature = "app_api")]
-fn parse_fixed_hex_32(value: &str, field: &str) -> Result<[u8; 32], crate::Error> {
-    let trimmed = value.trim_start_matches("0x");
-    let bytes = hex::decode(trimmed).map_err(|err| {
-        projection_export_conversion_error(format!(
-            "invalid hex in `{field}` (expected 32 bytes): {err}"
-        ))
-    })?;
-    let len = bytes.len();
-    bytes.try_into().map_err(|_| {
-        projection_export_conversion_error(format!("`{field}` must be 32 bytes (got {len})"))
-    })
-}
-
 #[cfg(feature = "app_api")]
 fn current_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
-
 fn signed_transaction_schema_hash_hex() -> String {
-    hex::encode(<SignedTransaction as norito::core::NoritoSerialize>::schema_hash())
+    hex::encode(norito::schema::identity::frame_hash::<SignedTransaction>())
 }
-
 fn summarize_curve_capabilities(
-    crypto: &iroha_config::parameters::actual::Crypto,
+    policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
 ) -> NodeCurveCapabilities {
-    let mut ids = crypto.allowed_curve_ids.clone();
-    if ids.is_empty() {
-        ids = iroha_config::parameters::defaults::crypto::derive_curve_ids_from_algorithms(
-            &crypto.allowed_signing,
-        );
-    }
-    if ids.is_empty() {
-        warn!(
-            target: "iroha_torii::runtime",
-            "allowed_curve_ids resolved to an empty list; defaulting to ed25519-only advert"
-        );
-        ids.push(CurveId::ED25519.as_u8());
-    }
-    ids.sort_unstable();
-    ids.dedup();
+    let ids = policy
+        .allowed_curves()
+        .map(CurveId::as_u8)
+        .collect::<Vec<_>>();
     let bitmap = curve_bitmap_from_ids(&ids);
     NodeCurveCapabilities {
         registry_version: CURVE_REGISTRY_VERSION,
@@ -1733,7 +1391,6 @@ fn summarize_curve_capabilities(
         allowed_curve_bitmap: bitmap,
     }
 }
-
 fn curve_bitmap_from_ids(ids: &[u8]) -> Vec<u64> {
     if ids.is_empty() {
         return Vec::new();
@@ -1756,7 +1413,6 @@ fn curve_bitmap_from_ids(ids: &[u8]) -> Vec<u64> {
     }
     vec
 }
-
 fn compression_name(compression: Compression) -> &'static str {
     match compression {
         Compression::Identity => "identity",
@@ -1765,7 +1421,6 @@ fn compression_name(compression: Compression) -> &'static str {
         Compression::Zstd => "zstd",
     }
 }
-
 fn blob_class_name(blob_class: BlobClass) -> &'static str {
     match blob_class {
         BlobClass::TaikaiSegment => "taikai_segment",
@@ -1774,18 +1429,15 @@ fn blob_class_name(blob_class: BlobClass) -> &'static str {
         BlobClass::Custom(_) => "custom",
     }
 }
-
 fn blob_class_custom_id(blob_class: BlobClass) -> Option<u16> {
     match blob_class {
         BlobClass::Custom(id) => Some(id),
         _ => None,
     }
 }
-
 #[cfg(test)]
 mod bitmap_tests {
     use super::curve_bitmap_from_ids;
-
     #[test]
     fn bitmap_handles_edges() {
         assert!(curve_bitmap_from_ids(&[]).is_empty());
@@ -1806,261 +1458,658 @@ mod bitmap_tests {
         assert_eq!(bitmap, vec![1, 0, 1, 1u64 << 63]);
     }
 }
-
 /// GET /v1/runtime/metrics — expose runtime metrics summary
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_runtime_metrics(
     state: Arc<iroha_core::state::State>,
 ) -> Result<RuntimeMetricsResponse, crate::Error> {
+    use iroha_data_model::runtime::lifecycle::ChangeSetStatusV1;
     let world = state.world_view();
-    let mut proposed: u64 = 0;
-    let mut activated: u64 = 0;
-    let mut canceled: u64 = 0;
-    for (_id, rec) in world.runtime_upgrades().iter() {
-        proposed = proposed.saturating_add(1);
-        match rec.status {
-            iroha_data_model::runtime::RuntimeUpgradeStatus::ActivatedAt(_) => {
-                activated = activated.saturating_add(1)
-            }
-            iroha_data_model::runtime::RuntimeUpgradeStatus::Canceled => {
-                canceled = canceled.saturating_add(1)
-            }
-            _ => {}
-        }
+    let mut counters = UpgradeEventsCounters {
+        scheduled: 0,
+        activated: 0,
+        lapsed: 0,
+        canceled: 0,
+    };
+    for (_id, record) in world.runtime_change_sets().iter() {
+        let counter = match record.status {
+            ChangeSetStatusV1::Scheduled => &mut counters.scheduled,
+            ChangeSetStatusV1::Activated(_) => &mut counters.activated,
+            ChangeSetStatusV1::Lapsed(_) => &mut counters.lapsed,
+            ChangeSetStatusV1::Cancelled(_) => &mut counters.canceled,
+        };
+        *counter = counter.saturating_add(1);
     }
     Ok(RuntimeMetricsResponse {
         abi_version: world.abi_version(),
-        upgrade_events_total: UpgradeEventsCounters {
-            proposed,
-            activated,
-            canceled,
-        },
+        upgrade_events_total: counters,
     })
 }
-
-/// GET /v1/runtime/abi/hash — return the canonical ABI hash for the node's active policy.
+/// GET /v1/runtime/abi/hash — return the baseline ABI V1 descriptor hash.
+/// Named host profiles are discovered through the root's committed selection and definitions.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_runtime_abi_hash(
     _state: Arc<iroha_core::state::State>,
 ) -> Result<RuntimeAbiHashResponse, crate::Error> {
-    // First release: single policy V1
+    // Preserve this route's baseline policy identity; named profiles remain explicit.
     let h = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
     Ok(RuntimeAbiHashResponse {
         policy: "V1".to_string(),
         abi_hash_hex: hex::encode::<[u8; 32]>(h),
     })
 }
-
 /// GET /v1/runtime/upgrades
 ///
 /// # Errors
-/// Returns an error if the state view cannot be acquired or serialized.
+/// Returns an error if the committed selection or a change-set identity cannot be encoded.
 pub async fn handle_runtime_upgrades_list(
     state: Arc<iroha_core::state::State>,
 ) -> Result<RuntimeUpgradesListResponse, crate::Error> {
-    let world = state.world_view();
-    let mut items: Vec<RuntimeUpgradeListItem> = Vec::new();
-    for (id, rec) in world.runtime_upgrades().iter() {
-        items.push(RuntimeUpgradeListItem {
+    let view = state.view();
+    let committee: Vec<iroha_crypto::PublicKey> = view
+        .commit_topology()
+        .iter()
+        .map(|peer| peer.public_key().clone())
+        .collect();
+    let committee_digest = iroha_data_model::runtime::lifecycle::committee_digest(&committee)
+        .map_err(|error| runtime_conversion_error(format!("committee digest: {error}")))?;
+    let world = view.world();
+    let selection = world.runtime_selection().clone();
+    let selection_id = selection
+        .id()
+        .map_err(|error| runtime_conversion_error(format!("selection identity: {error}")))?;
+    let mut items: Vec<RuntimeUpgradeListItem> = world
+        .runtime_change_sets()
+        .iter()
+        .map(|(id, record)| RuntimeUpgradeListItem {
             id_hex: hex::encode(id.0),
-            record: rec.clone(),
-        });
-    }
-    // Stable sort: by start_height then abi_version
-    items.sort_by_key(|it| {
-        (
-            it.record.manifest.start_height,
-            it.record.manifest.abi_version,
-        )
+            record: record.clone(),
+        })
+        .collect();
+    items.sort_by(|left, right| {
+        (left.record.change_set.effective_height, &left.id_hex)
+            .cmp(&(right.record.change_set.effective_height, &right.id_hex))
     });
-    Ok(RuntimeUpgradesListResponse { items })
+    Ok(RuntimeUpgradesListResponse {
+        selection_id_hex: hex::encode(selection_id.0),
+        selection,
+        committee,
+        committee_digest_hex: hex::encode(committee_digest),
+        items,
+    })
 }
-
-#[derive(Debug, JsonDeserialize, NoritoDeserialize)]
-pub struct ProposeUpgradeDto(pub iroha_data_model::runtime::RuntimeUpgradeManifest);
-
+fn runtime_conversion_error(message: String) -> crate::Error {
+    crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+        iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+    ))
+}
+/// GET /v1/runtime/containments
+///
+/// # Errors
+/// Never fails today; the `Result` keeps the handler shape of the runtime routes.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_containments_list(
+    state: Arc<iroha_core::state::State>,
+) -> Result<RuntimeContainmentsListResponse, crate::Error> {
+    let world = state.world_view();
+    let mut items: Vec<RuntimeContainmentListItem> = world
+        .runtime_containments()
+        .iter()
+        .map(|(id, record)| RuntimeContainmentListItem {
+            id_hex: hex::encode(id),
+            record: record.clone(),
+        })
+        .collect();
+    items.sort_by(|left, right| {
+        (left.record.authorized_height, &left.id_hex)
+            .cmp(&(right.record.authorized_height, &right.id_hex))
+    });
+    Ok(RuntimeContainmentsListResponse { items })
+}
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::TxInstr")]
 #[derive(Debug, JsonSerialize, NoritoSerialize)]
 pub struct TxInstr {
     pub wire_id: String,
     pub payload_hex: String,
 }
-
-fn instruction_box_to_tx_instr(boxed: iroha_data_model::isi::InstructionBox) -> TxInstr {
-    use iroha_data_model::isi::Instruction;
-
-    let wire_id = Instruction::id(&*boxed).to_string();
-    let payload = Instruction::dyn_encode(&*boxed);
+fn instruction_box_to_tx_instr(boxed: &iroha_data_model::isi::InstructionBox) -> TxInstr {
+    let (wire_id, framed) = iroha_data_model::isi::framed_instruction_payload(boxed)
+        .expect("instruction must have a canonical V1 wire identifier and Norito frame");
     TxInstr {
-        wire_id,
-        payload_hex: hex::encode(payload),
+        wire_id: wire_id.to_owned(),
+        payload_hex: hex::encode(framed),
     }
 }
-
-#[derive(Debug, JsonSerialize, NoritoSerialize)]
-pub struct ProposeUpgradeResponse {
-    pub ok: bool,
-    pub tx_instructions: Vec<TxInstr>,
-}
-
-/// POST /v1/runtime/upgrades/propose
-pub async fn handle_runtime_propose_upgrade(
-    NoritoJson(ProposeUpgradeDto(manifest)): NoritoJson<ProposeUpgradeDto>,
-) -> Result<ProposeUpgradeResponse, crate::Error> {
-    let manifest_bytes = norito::to_bytes(&manifest).map_err(|e| {
-        crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::Conversion(format!(
-                "encode manifest: {e}"
-            )),
-        ))
-    })?;
-    let isi = iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes };
-    let boxed: iroha_data_model::isi::InstructionBox = isi.into();
-    let tx_instructions = vec![instruction_box_to_tx_instr(boxed)];
-    Ok(ProposeUpgradeResponse {
+/// The governance proposal instruction that carries `action` and its release signers'
+/// endorsements, drafted for local signing.
+fn runtime_proposal_draft(
+    action: iroha_data_model::runtime::lifecycle::RuntimeUpgradeActionV1,
+    provenance: Vec<iroha_data_model::runtime::lifecycle::ChangeSetEndorsementV1>,
+) -> ProposeUpgradeResponse {
+    // Without endorsements the baseline proposal suffices; endorsements travel only in the
+    // release addition's endorsed proposal, which a root executes once a change set activates it.
+    let boxed: iroha_data_model::isi::InstructionBox = if provenance.is_empty() {
+        iroha_data_model::isi::governance::ProposeRuntimeUpgradeProposal { action }.into()
+    } else {
+        iroha_data_model::isi::governance::ProposeEndorsedRuntimeUpgradeProposal {
+            action,
+            provenance,
+        }
+        .into()
+    };
+    ProposeUpgradeResponse {
         ok: true,
-        tx_instructions,
-    })
+        tx_instructions: vec![instruction_box_to_tx_instr(&boxed)],
+    }
 }
-
-#[derive(Debug, JsonSerialize, NoritoSerialize)]
-/// Response payload describing the outcome of runtime activation/cancellation helpers.
-pub struct ActivateCancelResponse {
-    /// Indicates whether the operation succeeded.
+#[derive(Debug, JsonSerialize, NoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::runtime::ProposeUpgradeResponse")]
+/// Instructions the caller signs and submits.
+pub struct ProposeUpgradeResponse {
+    /// Always `true` for a drafted instruction.
     pub ok: bool,
-    /// Instructions (if any) that must be signed and submitted by the caller.
+    /// The drafted instructions.
     pub tx_instructions: Vec<TxInstr>,
 }
-
-impl IntoResponse for ActivateCancelResponse {
+impl IntoResponse for ProposeUpgradeResponse {
     fn into_response(self) -> axum::response::Response {
         crate::JsonBody(self).into_response()
     }
 }
-
-/// POST /v1/runtime/upgrades/activate/{id}
+#[derive(
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeProposeUpgradeRequest")]
+/// Body of POST /v1/runtime/upgrades/propose: the change set to schedule and the trusted release
+/// signers' endorsements the committed provenance policy requires
+/// (`specs/live_runtime_upgrades.md` §6, "Who governs").
+pub struct RuntimeProposeUpgradeRequest {
+    /// The change set to schedule.
+    pub change_set: iroha_data_model::runtime::lifecycle::ChangeSetV1,
+    /// Endorsements of the change set's identity; empty when the root commits no provenance
+    /// policy.
+    pub provenance: Vec<iroha_data_model::runtime::lifecycle::ChangeSetEndorsementV1>,
+}
+/// POST /v1/runtime/upgrades/propose — draft the SORA Parliament proposal that schedules the
+/// change set in the body with its endorsements (`specs/live_runtime_upgrades.md` §6). Admission,
+/// including the provenance check, happens when the signed proposal executes.
+pub async fn handle_runtime_propose_upgrade(
+    NoritoJson(request): NoritoJson<RuntimeProposeUpgradeRequest>,
+) -> ProposeUpgradeResponse {
+    runtime_proposal_draft(
+        iroha_data_model::runtime::lifecycle::RuntimeUpgradeActionV1::Schedule(request.change_set),
+        request.provenance,
+    )
+}
+#[derive(
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeDraftUpgradeRequest")]
+/// Body of POST /v1/runtime/upgrades/draft: the addition of this node's release to activate, and
+/// from which height (`specs/live_runtime_upgrades.md` §4, §6).
+pub struct RuntimeDraftUpgradeRequest {
+    /// Native module of the addition.
+    pub addition: String,
+    /// First height executed under the successor selection.
+    pub effective_height: u64,
+    /// Digest of the qualification evidence for the successor composition, 32-byte hex.
+    pub qualification_hex: String,
+}
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeDraftUpgradeResponse")]
+/// The change set that activates one addition of this node's release.
+pub struct RuntimeDraftUpgradeResponse {
+    /// Change-set identity, 32-byte lowercase hex: what release signers endorse and validators
+    /// attest.
+    pub id_hex: String,
+    /// The change set to endorse and propose.
+    pub change_set: iroha_data_model::runtime::lifecycle::ChangeSetV1,
+}
+/// POST /v1/runtime/upgrades/draft — draft, from this node's release catalog and the committed
+/// selection, the change set that activates the addition in the body at its effective height
+/// (`specs/live_runtime_upgrades.md` §4, §6). It publishes the addition's definitions the root
+/// lacks, installs its storage, activates its interfaces and implementation and binds its wire
+/// IDs. Release signers endorse its root-bound identity. For the Universal root,
+/// `POST /v1/runtime/upgrades/propose` drafts the SORA Parliament proposal. A founded child
+/// uses its administrator certificate instead. Every validator independently attests support;
+/// scheduling checks the root's committed notice and provenance.
 ///
 /// # Errors
-/// Returns an error when the provided upgrade identifier is malformed or activation fails.
-pub async fn handle_runtime_activate_upgrade(
-    Path(id): Path<String>,
-) -> Result<ActivateCancelResponse, crate::Error> {
-    let s = id.trim_start_matches("0x");
-    let bytes = hex::decode(s).map_err(|_| {
-        crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::Conversion("invalid id".into()),
-        ))
-    })?;
-    if bytes.len() != 32 {
-        return Err(crate::Error::Query(
-            iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::Conversion(
-                    "invalid id length".into(),
-                ),
-            ),
-        ));
+/// Returns an error when the qualification is not 32 bytes of hex, the addition is not one of this
+/// release, or its activation does not apply to the committed selection (an earlier addition is
+/// not active yet, or this one already is).
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_draft_upgrade(
+    state: Arc<iroha_core::state::State>,
+    NoritoJson(request): NoritoJson<RuntimeDraftUpgradeRequest>,
+) -> Result<RuntimeDraftUpgradeResponse, crate::Error> {
+    let qualification = hex_32("qualification", &request.qualification_hex)?;
+    let modules = iroha_core::runtime::draftable_modules()
+        .map_err(|error| runtime_conversion_error(format!("release catalog: {error}")))?;
+    if !modules.contains(&request.addition.as_str()) {
+        return Err(runtime_conversion_error(format!(
+            "{} is not an addition of this release, which adds: {}",
+            request.addition,
+            modules.join(", ")
+        )));
     }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    let isi = iroha_data_model::isi::runtime_upgrade::ActivateRuntimeUpgrade {
-        id: iroha_data_model::runtime::RuntimeUpgradeId(arr),
-    };
-    let boxed: iroha_data_model::isi::InstructionBox = isi.into();
-    let tx_instructions = vec![instruction_box_to_tx_instr(boxed)];
-    Ok(ActivateCancelResponse {
-        ok: true,
-        tx_instructions,
+    let view = state.view();
+    let change_set = iroha_core::runtime::draft_addition(
+        view.world(),
+        *view.network_id(),
+        &request.addition,
+        request.effective_height,
+        qualification,
+    )
+    .map_err(|error| runtime_conversion_error(error.to_string()))?;
+    let id = change_set
+        .id()
+        .map_err(|error| runtime_conversion_error(format!("change-set identity: {error}")))?;
+    Ok(RuntimeDraftUpgradeResponse {
+        id_hex: hex::encode(id.0),
+        change_set,
     })
 }
-
-/// POST /v1/runtime/upgrades/cancel/{id}
+#[derive(
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeDraftMigrationRequest")]
+/// Body of POST /v1/runtime/migrations/draft: the migration of this node's release, the step to
+/// draft and from which height (`specs/live_runtime_upgrades.md` §5.4).
+pub struct RuntimeDraftMigrationRequest {
+    /// Native module of the migration.
+    pub migration: String,
+    /// The step: `start` (install the successor storage and activate the migration),
+    /// `cut_over` (make the successor authoritative and drain the old storage) or `retire`
+    /// (retire the drained old storage and deactivate the migration).
+    pub step: String,
+    /// First height executed under the successor selection.
+    pub effective_height: u64,
+    /// Digest of the qualification evidence for the successor composition, 32-byte hex.
+    pub qualification_hex: String,
+}
+/// POST /v1/runtime/migrations/draft — draft, from this node's release catalog and the committed
+/// selection, the change set of one step of a migration (`specs/live_runtime_upgrades.md` §5.4).
+/// Release signers endorse its root-bound identity. The Universal root schedules it through
+/// SORA Parliament and a founded child through its administrator certificate. Every validator
+/// independently attests it. A root admits a migration only once it has
+/// activated the kernel's lifecycle State, and a cut-over or a retirement only once the
+/// migration's record allows it; the activation enforces both.
 ///
 /// # Errors
-/// Returns an error when the identifier cannot be decoded or cancellation fails.
+/// Returns an error when the qualification is not 32 bytes of hex, the step is unknown, the
+/// migration is not one of this release, or the step does not apply to the committed selection.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_draft_migration(
+    state: Arc<iroha_core::state::State>,
+    NoritoJson(request): NoritoJson<RuntimeDraftMigrationRequest>,
+) -> Result<RuntimeDraftUpgradeResponse, crate::Error> {
+    use iroha_core::runtime::catalog::MigrationStep;
+    let qualification = hex_32("qualification", &request.qualification_hex)?;
+    let step = match request.step.as_str() {
+        "start" => MigrationStep::Start,
+        "cut_over" => MigrationStep::CutOver,
+        "retire" => MigrationStep::Retire,
+        other => {
+            return Err(runtime_conversion_error(format!(
+                "{other} is not a migration step: start, cut_over or retire"
+            )));
+        }
+    };
+    let view = state.view();
+    let change_set = iroha_core::runtime::migration::draft_step(
+        view.world(),
+        *view.network_id(),
+        &request.migration,
+        step,
+        request.effective_height,
+        qualification,
+    )
+    .map_err(|error| runtime_conversion_error(error.to_string()))?;
+    let id = change_set
+        .id()
+        .map_err(|error| runtime_conversion_error(format!("change-set identity: {error}")))?;
+    Ok(RuntimeDraftUpgradeResponse {
+        id_hex: hex::encode(id.0),
+        change_set,
+    })
+}
+/// POST /v1/runtime/upgrades/cancel/{id} — draft the SORA Parliament proposal that withdraws
+/// a scheduled change set.
+///
+/// # Errors
+/// Returns an error when the identifier is not 32 bytes of hex.
 pub async fn handle_runtime_cancel_upgrade(
     Path(id): Path<String>,
-) -> Result<ActivateCancelResponse, crate::Error> {
-    let s = id.trim_start_matches("0x");
-    let bytes = hex::decode(s).map_err(|_| {
-        crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::Conversion("invalid id".into()),
-        ))
-    })?;
-    if bytes.len() != 32 {
-        return Err(crate::Error::Query(
-            iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::Conversion(
-                    "invalid id length".into(),
-                ),
-            ),
-        ));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    let isi = iroha_data_model::isi::runtime_upgrade::CancelRuntimeUpgrade {
-        id: iroha_data_model::runtime::RuntimeUpgradeId(arr),
-    };
-    let boxed: iroha_data_model::isi::InstructionBox = isi.into();
-    let tx_instructions = vec![instruction_box_to_tx_instr(boxed)];
-    Ok(ActivateCancelResponse {
-        ok: true,
-        tx_instructions,
-    })
+) -> Result<ProposeUpgradeResponse, crate::Error> {
+    Ok(runtime_proposal_draft(
+        iroha_data_model::runtime::lifecycle::RuntimeUpgradeActionV1::Cancel(change_set_id(&id)?),
+        Vec::new(),
+    ))
 }
-
-#[cfg(test)]
-mod tests {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore, state::State};
-
-    use super::*;
-
-    #[cfg(feature = "app_api")]
-    fn projection_checkpoint_request_for_state(
-        state: &std::sync::Arc<State>,
-        emitted_at_unix: u64,
-        archive_emitted_at_unix: u64,
-        manifest_seed: u8,
-        ticket_seed: u8,
-    ) -> NodeProjectionCheckpointPublishRequest {
-        let mut shards = Vec::new();
-        let mut next_seed = 0u8;
-        let mut push_entries = |resource: &str, entries: Vec<NodeProjectionShardCatalogEntry>| {
-            for entry in entries {
-                shards.push(NodeProjectionCheckpointPublishShardRef {
-                    resource: resource.to_owned(),
-                    partition_id: entry.partition_id,
-                    asset_definition_id: entry.asset_definition_id,
-                    archive_emitted_at_unix,
-                    manifest_digest_hex: hex::encode([manifest_seed.wrapping_add(next_seed); 32]),
-                    storage_ticket_hex: hex::encode([ticket_seed.wrapping_add(next_seed); 32]),
-                });
-                next_seed = next_seed.wrapping_add(1);
-            }
-        };
-        push_entries(
-            "accounts",
-            build_accounts_projection_shard_catalog_entries(state.as_ref()),
-        );
-        push_entries(
-            "account_assets",
-            build_account_assets_projection_shard_catalog_entries(state.as_ref()),
-        );
-        push_entries(
-            "asset_holders",
-            build_asset_holders_projection_shard_catalog_entries(state.as_ref(), None)
-                .expect("asset_holders catalog"),
-        );
-        push_entries(
-            "asset_definitions",
-            build_asset_definitions_projection_shard_catalog_entries(state.as_ref()),
-        );
-        push_entries(
-            "domains",
-            build_domains_projection_shard_catalog_entries(state.as_ref()),
-        );
-        NodeProjectionCheckpointPublishRequest {
-            emitted_at_unix: Some(emitted_at_unix),
-            shards,
+/// A change-set identity from its 32-byte hex form.
+fn change_set_id(
+    id: &str,
+) -> Result<iroha_data_model::runtime::lifecycle::ChangeSetId, crate::Error> {
+    Ok(iroha_data_model::runtime::lifecycle::ChangeSetId(hex_32(
+        "id", id,
+    )?))
+}
+/// 32 bytes from their hex form, with or without a `0x` prefix.
+fn hex_32(what: &str, value: &str) -> Result<[u8; 32], crate::Error> {
+    let bytes = hex::decode(value.trim_start_matches("0x"))
+        .map_err(|_| runtime_conversion_error(format!("invalid {what}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| runtime_conversion_error(format!("invalid {what} length")))
+}
+/// The release digest of `build` and this release's catalog.
+fn runtime_release(
+    build: &iroha_torii_shared::status::BuildStatus,
+) -> Result<(&'static iroha_core::runtime::ReleaseCatalog, [u8; 32]), crate::Error> {
+    let catalog = iroha_core::runtime::release_catalog()
+        .map_err(|error| runtime_conversion_error(format!("release catalog: {error}")))?;
+    let digest = iroha_core::runtime::attestation::release_digest(build, catalog)
+        .map_err(|error| runtime_conversion_error(format!("release digest: {error}")))?;
+    Ok((catalog, digest))
+}
+/// Keep an unfinished support check out of the deterministic HTTP conversion-error path.
+fn runtime_support_attempt_error<E: std::fmt::Display>(
+    error: iroha_core::execution_attempt::ExecutionAttemptError<E>,
+) -> crate::Error {
+    match error {
+        iroha_core::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+            crate::Error::TransactionAdmissionDeferred(original)
+        }
+        iroha_core::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+            runtime_conversion_error(error.to_string())
         }
     }
+}
+/// POST /v1/runtime/upgrades/attest/{id} — sign, with this node's validator key, its support
+/// for the scheduled change set `id`, and draft the instruction that records it for an operator
+/// to submit (`specs/live_runtime_upgrades.md` §6, "Attest"). The node attests only a successor
+/// its release executes, and only while its key is a member of the current committee.
+///
+/// # Errors
+/// Returns an error when the identifier is not 32 bytes of hex, the node holds no attestation
+/// key, or the node does not attest the change set.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_attest_upgrade(
+    state: Arc<iroha_core::state::State>,
+    build: &iroha_torii_shared::status::BuildStatus,
+    signer: Option<&iroha_crypto::KeyPair>,
+    Path(id): Path<String>,
+) -> Result<ProposeUpgradeResponse, crate::Error> {
+    let id = change_set_id(&id)?;
+    let signer = signer.ok_or_else(|| {
+        runtime_conversion_error("this node holds no runtime attestation key".into())
+    })?;
+    let (_, release) = runtime_release(build)?;
+    let view = state.view();
+    let committee: Vec<iroha_crypto::PublicKey> = view
+        .commit_topology()
+        .iter()
+        .map(|peer| peer.public_key().clone())
+        .collect();
+    let committed_height = u64::try_from(view.height())
+        .map_err(|_| runtime_conversion_error("committed height exceeds u64".into()))?;
+    let attestation = iroha_core::runtime::attestation::sign_support(
+        view.world(),
+        &committee,
+        committed_height,
+        id,
+        signer,
+        release,
+    )
+    .map_err(runtime_support_attempt_error)?;
+    let boxed = support_attestation_instruction(attestation);
+    Ok(ProposeUpgradeResponse {
+        ok: true,
+        tx_instructions: vec![instruction_box_to_tx_instr(&boxed)],
+    })
+}
+/// Preserve the authenticated change set's root in the instruction the operator relays.
+fn support_attestation_instruction(
+    attestation: iroha_data_model::runtime::lifecycle::SignedSupportAttestationV1,
+) -> iroha_data_model::isi::InstructionBox {
+    use iroha_data_model::runtime::lifecycle::RootScopeV1;
+    match attestation.attestation.root {
+        RootScopeV1::Universal => {
+            iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1 { attestation }.into()
+        }
+        RootScopeV1::DataSpace(_) => {
+            iroha_data_model::isi::child_runtime::AttestChildRuntimeSupportV1 { attestation }.into()
+        }
+    }
+}
+/// GET /v1/runtime/release — this node's release, whether it executes the committed selection,
+/// and whether it executes the successor of each scheduled change set, naming the first
+/// definition it lacks (`specs/live_runtime_upgrades.md` §6, "Stop the unsupported"). A node
+/// whose release cannot execute the selection due at a height stops before that height.
+///
+/// # Errors
+/// Returns an error when the release catalog cannot be built (a build defect) or an identity
+/// cannot be encoded.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_release(
+    state: Arc<iroha_core::state::State>,
+    build: &iroha_torii_shared::status::BuildStatus,
+) -> Result<RuntimeReleaseResponse, crate::Error> {
+    use iroha_core::runtime::attestation::{
+        ReleaseSupport, committed_release_support, successor_release_support,
+    };
+    let (catalog, release) = runtime_release(build)?;
+    let support = |selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+                   observed: ReleaseSupport| {
+        let id = selection
+            .id()
+            .map_err(|error| runtime_conversion_error(format!("selection identity: {error}")))?;
+        let missing = match observed {
+            ReleaseSupport::Supported => None,
+            ReleaseSupport::Missing(definition) => Some(hex::encode(definition.0)),
+        };
+        Ok::<_, crate::Error>(RuntimeSelectionSupport {
+            selection_id_hex: hex::encode(id.0),
+            supported: missing.is_none(),
+            missing_definition_hex: missing,
+        })
+    };
+    let world = state.world_view();
+    let observed = committed_release_support(catalog, &world)
+        .map_err(|original| runtime_support_attempt_error(original.into_attempt()))?;
+    let selection = support(world.runtime_selection(), observed)?;
+    let mut scheduled = Vec::new();
+    for (id, record) in world.runtime_change_sets().iter() {
+        if record.status != iroha_data_model::runtime::lifecycle::ChangeSetStatusV1::Scheduled {
+            continue;
+        }
+        let (successor, unresolved) = match successor_release_support(&world, *id) {
+            Ok((_, successor, observed)) => (Some(support(&successor, observed)?), None),
+            Err(iroha_core::execution_attempt::ExecutionAttemptError::Rejected(error)) => {
+                (None, Some(error.to_string()))
+            }
+            Err(original @ iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_)) => {
+                return Err(runtime_support_attempt_error(original));
+            }
+        };
+        scheduled.push(RuntimeChangeSetSupport {
+            id_hex: hex::encode(id.0),
+            effective_height: record.change_set.effective_height,
+            successor,
+            unresolved,
+        });
+    }
+    scheduled.sort_by(|left, right| {
+        (left.effective_height, &left.id_hex).cmp(&(right.effective_height, &right.id_hex))
+    });
+    Ok(RuntimeReleaseResponse {
+        build: build.clone(),
+        release_digest_hex: hex::encode(release),
+        selection,
+        scheduled,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+    use iroha_core::{kura::Kura, query::store::LiveQueryStore, state::State};
+    use iroha_crypto::Algorithm;
 
+    #[test]
+    fn original_runtime_support_refusal_remains_service_unavailable() {
+        use axum::response::IntoResponse as _;
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, 0, usize::MAX, usize::MAX);
+        let original = norito::with_decode_limits_scope(limits, || {
+            norito::core::classify_decode_attempt(|| {
+                norito::core::read_seq_len_slice(&1_u64.to_le_bytes())
+            })
+            .unwrap_err()
+        });
+        let expected = original.local_refusal().unwrap();
+        let error = runtime_support_attempt_error(
+            iroha_core::runtime::attestation::ReleaseSupportError::Codec(original).into_attempt(),
+        );
+        assert!(
+            matches!(&error, crate::Error::TransactionAdmissionDeferred(actual) if actual.decode_refusal() == Some(&expected))
+        );
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn runtime_upgrade_instruction_drafts_use_canonical_wire_ids_and_frames() {
+        let response = runtime_proposal_draft(
+            iroha_data_model::runtime::lifecycle::RuntimeUpgradeActionV1::Cancel(
+                iroha_data_model::runtime::lifecycle::ChangeSetId([0xA5; 32]),
+            ),
+            Vec::new(),
+        );
+        let [draft] = response.tx_instructions.as_slice() else {
+            panic!("one drafted instruction");
+        };
+
+        assert_eq!(
+            draft.wire_id,
+            "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal"
+        );
+        let framed = hex::decode(&draft.payload_hex).expect("decode framed instruction hex");
+        let decoded = iroha_data_model::isi::decode_instruction_from_pair(&draft.wire_id, &framed)
+            .expect("decode canonical runtime-upgrade instruction pair");
+        assert_eq!(
+            iroha_data_model::isi::Instruction::id(&*decoded),
+            std::any::type_name::<iroha_data_model::isi::governance::ProposeRuntimeUpgradeProposal>(
+            )
+        );
+    }
+
+    #[cfg(feature = "app_api")]
+    fn checked_projection_ed25519_keypair(seed: u8) -> iroha_crypto::KeyPair {
+        iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("test projection fixture key derivation should succeed")
+    }
+    #[cfg(feature = "app_api")]
+    fn checked_projection_account(seed: u8) -> iroha_data_model::account::AccountId {
+        iroha_data_model::account::AccountId::new(
+            checked_projection_ed25519_keypair(seed)
+                .public_key()
+                .clone(),
+        )
+    }
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn checked_projection_ed25519_keypair_uses_fallible_seed_derivation() {
+        assert_eq!(
+            checked_projection_ed25519_keypair(0x50).algorithm(),
+            Algorithm::Ed25519
+        );
+        assert!(
+            iroha_crypto::KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
+            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
+        );
+        assert_ne!(
+            checked_projection_account(0x51),
+            checked_projection_account(0x52)
+        );
+    }
+    #[tokio::test]
+    async fn a_migration_draft_names_a_known_step_of_a_compiled_migration() {
+        let state = std::sync::Arc::new(State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let request = |step: &str| {
+            NoritoJson(RuntimeDraftMigrationRequest {
+                migration: "iroha.test.migration.v1".into(),
+                step: step.into(),
+                effective_height: 10,
+                qualification_hex: hex::encode([7; 32]),
+            })
+        };
+        let unknown_step = handle_runtime_draft_migration(state.clone(), request("cutover"))
+            .await
+            .expect_err("an unknown step");
+        assert!(
+            format!("{unknown_step:?}").contains("is not a migration step"),
+            "{unknown_step:?}"
+        );
+        // This release compiles no migration, so every step of a named one is refused.
+        for step in ["start", "cut_over", "retire"] {
+            let error = handle_runtime_draft_migration(state.clone(), request(step))
+                .await
+                .expect_err("not a migration of this release");
+            assert!(
+                format!("{error:?}").contains("iroha.test.migration.v1"),
+                "{step}: {error:?}"
+            );
+        }
+    }
     #[tokio::test]
     async fn runtime_abi_hash_matches_ivm() {
         // Build a minimal state (not used by the handler, but required by signature)
@@ -2068,72 +2117,74 @@ mod tests {
         let query_handle = LiveQueryStore::start_test();
         let world = iroha_core::state::World::default();
         let state = State::new_for_testing(world, kura, query_handle);
-
         let resp = handle_runtime_abi_hash(std::sync::Arc::new(state))
             .await
             .expect("ok");
+        crate::frame_test_support::assert_current_frame(
+            &resp,
+            "iroha_torii::runtime::RuntimeAbiHashResponse",
+        );
         assert_eq!(resp.policy, "V1");
         // Expected hex length for 32 bytes
         assert_eq!(resp.abi_hash_hex.len(), 64);
         let expected = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
         assert_eq!(resp.abi_hash_hex, hex::encode::<[u8; 32]>(expected));
     }
-
     #[tokio::test]
     async fn node_capabilities_reports_v1() {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let world = iroha_core::state::World::default();
+        {
+            let mut block = world.block();
+            let policy =
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    Algorithm::Ed25519,
+                ])
+                .unwrap();
+            block
+                .set_parameter_for_testing(policy.into_parameter().unwrap())
+                .unwrap();
+            block.commit();
+        }
         let state = State::new_for_testing(world, kura, query_handle);
-
         let resp = handle_node_capabilities(std::sync::Arc::new(state))
             .await
             .expect("ok");
+        crate::frame_test_support::assert_current_frame(
+            &resp,
+            "iroha_torii::runtime::NodeCapabilitiesResponse",
+        );
         assert_eq!(resp.abi_version, 1);
         assert_eq!(
             resp.data_model_version,
             iroha_data_model::DATA_MODEL_VERSION
         );
+        assert_eq!(resp.crypto.sm.allowed_signing, vec!["ed25519".to_owned()]);
+        assert_eq!(
+            resp.crypto.curves.allowed_curve_ids,
+            vec![CurveId::ED25519.as_u8()]
+        );
         assert_eq!(resp.signed_transaction_schema_hash_hex.len(), 32);
         assert_eq!(
             resp.signed_transaction_schema_hash_hex,
-            signed_transaction_schema_hash_hex()
+            hex::encode(norito::schema::identity::frame_hash::<SignedTransaction>())
         );
         assert_eq!(resp.crypto.curves.registry_version, CURVE_REGISTRY_VERSION);
         assert!(resp.query.aggregate.v1);
         assert!(resp.query.aggregate.exact_results);
+        #[cfg(feature = "app_api")]
+        let supported_resources = crate::collections::aggregate_collections()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "app_api"))]
+        let supported_resources = Vec::<String>::new();
         assert_eq!(
             resp.query.aggregate.supported_resources,
-            if cfg!(feature = "app_api") {
-                crate::generic_query::aggregate_supported_resources()
-                    .iter()
-                    .map(|resource| (*resource).to_owned())
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            }
-        );
-        assert!(resp.query.indexed_snapshot_marker);
-        assert_eq!(
-            resp.query.row_enrichment_fields,
-            vec![
-                "primary_alias".to_string(),
-                "primary_alias_name".to_string(),
-                "primary_alias_dataspace".to_string(),
-                "primary_alias_domain".to_string(),
-                "has_primary_alias".to_string()
-            ]
+            supported_resources
         );
         assert!(resp.query.projection.checkpoint_contract_v1);
         assert!(!resp.query.projection.da_v1_enabled);
-        assert_eq!(
-            resp.query.projection.checkpoint_plan_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.checkpoint_publish_v1,
-            cfg!(feature = "app_api")
-        );
         assert_eq!(
             resp.query.projection.shard_catalog_v1,
             cfg!(feature = "app_api")
@@ -2160,17 +2211,15 @@ mod tests {
             resp.query.projection.default_partition_count,
             QUERY_PROJECTION_DEFAULT_PARTITION_COUNT
         );
-        if cfg!(feature = "app_api") {
-            assert_eq!(
-                resp.query.projection.export_supported_resources,
-                crate::generic_query::projection_export_supported_resources()
-                    .iter()
-                    .map(|resource| (*resource).to_owned())
-                    .collect::<Vec<_>>()
-            );
-        } else {
-            assert!(resp.query.projection.export_supported_resources.is_empty());
-        }
+        #[cfg(feature = "app_api")]
+        assert_eq!(
+            resp.query.projection.export_supported_resources,
+            crate::collections::PROJECTION_EXPORT_COLLECTIONS
+                .map(str::to_owned)
+                .to_vec()
+        );
+        #[cfg(not(feature = "app_api"))]
+        assert!(resp.query.projection.export_supported_resources.is_empty());
         assert!(
             resp.query
                 .projection
@@ -2203,12 +2252,104 @@ mod tests {
             "expected ED25519 curve id to be advertised"
         );
     }
-
+    #[tokio::test]
+    async fn node_capabilities_without_initial_policy_is_local_readiness() {
+        let state = State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let error = handle_node_capabilities(Arc::new(state)).await.unwrap_err();
+        assert!(
+            matches!(error, crate::Error::TransactionAdmissionDeferred(original)
+            if original.reason() == ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable)
+        );
+    }
+    #[tokio::test]
+    async fn privacy_capabilities_are_built_from_one_committed_state_view() {
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = LiveQueryStore::start_test();
+        let world = iroha_core::state::World::default();
+        let state = State::new_for_testing(world, kura, query_handle);
+        let manifest = handle_privacy_capabilities(std::sync::Arc::new(state))
+            .await
+            .expect("valid committed Exact12 capability manifest");
+        assert_eq!(manifest.committed_height, 0);
+        assert_eq!(
+            manifest.consensus_policy,
+            iroha_data_model::privacy::PrivacyConsensusPolicyV1::taira_default()
+        );
+        assert_eq!(
+            manifest
+                .protocols
+                .iter()
+                .map(|row| row.protocol_id)
+                .collect::<Vec<_>>(),
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::ALL
+        );
+        let jindo = &manifest.protocols[6];
+        assert_eq!(
+            jindo.readiness,
+            iroha_data_model::privacy::PrivacyCapabilityReadinessV1::Available
+        );
+        assert!(jindo.is_network_available());
+        assert!(jindo.policy.is_none());
+        assert!(matches!(
+            jindo.compiled_profile,
+            iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Available(_)
+        ));
+        for row in [&manifest.protocols[3], &manifest.protocols[5]] {
+            assert!(matches!(
+                row.readiness,
+                iroha_data_model::privacy::PrivacyCapabilityReadinessV1::Unavailable(_)
+            ));
+            assert!(!row.is_network_available());
+        }
+        manifest.validate().expect("manifest validates");
+        assert!(!manifest.manifest_digest.is_zero());
+        let json = norito::json::to_json(&manifest).expect("manifest JSON");
+        assert!(json.contains("iroha-bootle-lantern-anoncred-v1"));
+        assert!(json.contains("zk_x509_identity_presentation_v1"));
+        assert!(!json.contains("not-registered"));
+        assert!(!json.contains("available-experimental"));
+        assert!(!json.contains("limitation"));
+        assert!(!json.contains("iroha-bootle-genisis-ac-stark-v0"));
+        assert!(!json.contains("production_ready"));
+        assert!(!json.contains("production_gate"));
+        let archive = manifest
+            .canonical_bytes()
+            .expect("canonical manifest Norito");
+        assert_eq!(
+            archive,
+            norito::to_bytes(&manifest).expect("Torii manifest Norito")
+        );
+        let decoded: iroha_data_model::privacy::PrivacyExact12CapabilityManifestV1 =
+            norito::decode_from_bytes(&archive).expect("decode manifest Norito");
+        assert_eq!(decoded, manifest);
+        decoded.validate().expect("decoded manifest validates");
+        let (parts, body) =
+            crate::utils::respond_with_format(&(manifest), crate::utils::ResponseFormat::Norito)
+                .into_parts();
+        assert_eq!(
+            parts
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .expect("Torii capability content type"),
+            crate::utils::NORITO_MIME_TYPE
+        );
+        let response_bytes = body
+            .collect()
+            .await
+            .expect("collect Torii capability response")
+            .to_bytes();
+        assert_eq!(response_bytes.as_ref(), archive.as_slice());
+    }
     #[tokio::test]
     async fn node_capabilities_reports_projection_checkpoint_snapshot_when_present() {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
+        let mut world = iroha_core::state::World::default();
+        crate::test_utils::author_ready_fixture_crypto_policy(&mut world);
         let state = State::new_for_testing(world, kura, query_handle);
         let expected_hash =
             iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
@@ -2224,7 +2365,6 @@ mod tests {
                 Vec::new(),
             ),
         ));
-
         let resp = handle_node_capabilities(std::sync::Arc::new(state))
             .await
             .expect("ok");
@@ -2241,14 +2381,6 @@ mod tests {
             cfg!(feature = "app_api")
         );
         assert_eq!(
-            resp.query.projection.checkpoint_plan_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.checkpoint_publish_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
             resp.query.projection.shard_catalog_v1,
             cfg!(feature = "app_api")
         );
@@ -2261,21 +2393,18 @@ mod tests {
             Some(hex::encode(expected_hash.as_ref()))
         );
     }
-
     #[tokio::test]
     async fn node_query_projection_checkpoint_returns_none_when_absent() {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let world = iroha_core::state::World::default();
         let state = State::new_for_testing(world, kura, query_handle);
-
         assert!(
             handle_node_query_projection_checkpoint(std::sync::Arc::new(state))
                 .await
                 .is_none()
         );
     }
-
     #[tokio::test]
     async fn node_query_projection_checkpoint_returns_persisted_descriptor() {
         let kura = Kura::blank_kura_for_testing();
@@ -2304,7 +2433,6 @@ mod tests {
                 }],
             ),
         ));
-
         let resp = handle_node_query_projection_checkpoint(std::sync::Arc::new(state))
             .await
             .expect("checkpoint response");
@@ -2334,259 +2462,15 @@ mod tests {
         assert_eq!(resp.shards[0].storage_ticket_hex, hex::encode([0x22; 32]));
         assert_eq!(resp.shards[0].blob_hash_hex, hex::encode([0x33; 32]));
     }
-
-    #[cfg(feature = "app_api")]
-    #[tokio::test]
-    async fn node_query_projection_checkpoint_plan_rebuilds_uploaded_shards() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority = iroha_crypto::KeyPair::random();
-        let alice = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-        let domain_id = DomainId::try_new("projection-plan", "universal").expect("domain");
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-            ],
-            [],
-        );
-        let state = std::sync::Arc::new(State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let archive_emitted_at_unix = 1_714_001_111;
-        let checkpoint_emitted_at_unix = 1_714_001_222;
-        let request = projection_checkpoint_request_for_state(
-            &state,
-            checkpoint_emitted_at_unix,
-            archive_emitted_at_unix,
-            0x11,
-            0x21,
-        );
-        let expected_total_shards = request.shards.len();
-        let accounts_shard = request
-            .shards
-            .iter()
-            .find(|shard| shard.resource == "accounts")
-            .cloned()
-            .expect("accounts shard");
-        let archive = build_accounts_projection_shard_archive(
-            state.as_ref(),
-            accounts_shard.partition_id,
-            archive_emitted_at_unix,
-        )
-        .expect("archive");
-        let expected_shard = archive
-            .clone()
-            .into_checkpoint_shard(
-                parse_blob_digest_hex(&accounts_shard.manifest_digest_hex, "manifest_digest_hex")
-                    .expect("parse manifest digest"),
-                parse_storage_ticket_hex(&accounts_shard.storage_ticket_hex, "storage_ticket_hex")
-                    .expect("parse storage ticket"),
-            )
-            .expect("checkpoint shard");
-
-        let response = handle_node_query_projection_checkpoint_plan(state.clone(), request)
-            .await
-            .expect("plan");
-
-        assert_eq!(response.emitted_at_unix, checkpoint_emitted_at_unix);
-        assert_eq!(response.indexed_height, 0);
-        assert_eq!(response.shards.len(), expected_total_shards);
-        let response_accounts_shard = response
-            .shards
-            .iter()
-            .find(|shard| {
-                shard.resource == "accounts"
-                    && shard.partition_id == accounts_shard.partition_id
-                    && shard.asset_definition_id.is_none()
-            })
-            .expect("response accounts shard");
-        assert_eq!(response_accounts_shard.resource, "accounts");
-        assert_eq!(
-            response_accounts_shard.partition_id,
-            accounts_shard.partition_id
-        );
-        assert_eq!(
-            response_accounts_shard.manifest_digest_hex,
-            accounts_shard.manifest_digest_hex
-        );
-        assert_eq!(
-            response_accounts_shard.storage_ticket_hex,
-            accounts_shard.storage_ticket_hex
-        );
-        assert_eq!(
-            response_accounts_shard.blob_hash_hex,
-            hex::encode(expected_shard.blob_hash.as_bytes())
-        );
-        assert!(state.query_projection_checkpoint_snapshot().is_none());
-    }
-
-    #[cfg(feature = "app_api")]
-    #[tokio::test]
-    async fn node_query_projection_checkpoint_plan_rejects_incomplete_shard_set() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-        use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
-
-        let authority = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let domain_id = DomainId::try_new("projection-plan-gap", "universal").expect("domain");
-        let mut accounts = vec![Account::new(authority_id.clone()).build(&authority_id)];
-        for _ in 0..32 {
-            let key_pair = iroha_crypto::KeyPair::random();
-            let account_id =
-                iroha_data_model::account::AccountId::new(key_pair.public_key().clone());
-            accounts.push(Account::new(account_id).build(&authority_id));
-        }
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            accounts,
-            [],
-        );
-        let state = std::sync::Arc::new(State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let mut request = projection_checkpoint_request_for_state(
-            &state,
-            1_714_001_260,
-            1_714_001_250,
-            0x51,
-            0x61,
-        );
-        assert!(
-            request.shards.len() >= 2,
-            "expected more than one live checkpoint shard for completeness validation"
-        );
-        request.shards.pop();
-
-        let err = handle_node_query_projection_checkpoint_plan(state, request)
-            .await
-            .expect_err("incomplete shard set must fail");
-
-        let crate::Error::Query(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
-            message,
-        ))) = err
-        else {
-            panic!("unexpected error shape: {err:?}");
-        };
-        assert!(message.contains("checkpoint shard set must match"));
-        assert!(message.contains("canonical live shard catalog"));
-        assert!(message.contains("missing"));
-    }
-
-    #[cfg(feature = "app_api")]
-    #[tokio::test]
-    async fn node_query_projection_checkpoint_publish_persists_descriptor() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority = iroha_crypto::KeyPair::random();
-        let alice = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-        let domain_id = DomainId::try_new("projection-publish", "universal").expect("domain");
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-            ],
-            [],
-        );
-        let state = std::sync::Arc::new(State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let checkpoint_emitted_at_unix = 1_714_001_333;
-        let request = projection_checkpoint_request_for_state(
-            &state,
-            checkpoint_emitted_at_unix,
-            1_714_001_300,
-            0x31,
-            0x41,
-        );
-        let expected_total_shards = request.shards.len();
-
-        let response = handle_node_query_projection_checkpoint_publish(state.clone(), request)
-            .await
-            .expect("publish");
-
-        assert_eq!(response.emitted_at_unix, checkpoint_emitted_at_unix);
-        let persisted = state
-            .query_projection_checkpoint_snapshot()
-            .expect("persisted checkpoint");
-        assert_eq!(persisted.emitted_at_unix, checkpoint_emitted_at_unix);
-        assert_eq!(persisted.shards.len(), expected_total_shards);
-        assert_eq!(response.shards.len(), persisted.shards.len());
-        for (response_shard, persisted_shard) in response.shards.iter().zip(&persisted.shards) {
-            assert_eq!(
-                response_shard.blob_hash_hex,
-                hex::encode(persisted_shard.blob_hash.as_bytes())
-            );
-        }
-    }
-
-    #[cfg(feature = "app_api")]
-    #[test]
-    fn build_query_projection_uploaded_archives_rejects_asset_holders_without_asset_definition() {
-        use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
-
-        let state = State::new_for_testing(
-            iroha_core::state::World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-
-        let err = build_query_projection_uploaded_archives(
-            &state,
-            vec![NodeProjectionCheckpointPublishShardRef {
-                resource: "asset_holders".to_string(),
-                partition_id: 0,
-                asset_definition_id: None,
-                archive_emitted_at_unix: 1_714_001_444,
-                manifest_digest_hex: hex::encode([0x51; 32]),
-                storage_ticket_hex: hex::encode([0x61; 32]),
-            }],
-        )
-        .expect_err("missing asset_definition_id must fail");
-
-        let crate::Error::Query(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
-            message,
-        ))) = err
-        else {
-            panic!("unexpected error: {err:?}");
-        };
-        assert!(
-            message.contains("asset_definition_id is required for asset_holders checkpoint shard"),
-            "unexpected conversion error: {message}"
-        );
-    }
-
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_catalog_builds_accounts_entries() {
         use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority = iroha_crypto::KeyPair::random();
-        let alice = iroha_crypto::KeyPair::random();
-        let bob = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-        let bob_id = iroha_data_model::account::AccountId::new(bob.public_key().clone());
+        use iroha_data_model::prelude::{Account, Domain};
+        use iroha_model_base::domain::DomainId;
+        let authority_id = checked_projection_account(0x85);
+        let alice_id = checked_projection_account(0x86);
+        let bob_id = checked_projection_account(0x87);
         let domain_id = DomainId::try_new("projection-catalog", "universal").expect("domain");
         let world = iroha_core::state::World::with(
             [Domain::new(domain_id).build(&authority_id)],
@@ -2602,7 +2486,6 @@ mod tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         );
-
         let response = handle_node_query_projection_shard_catalog(
             std::sync::Arc::new(state),
             "accounts".to_string(),
@@ -2614,7 +2497,6 @@ mod tests {
         )
         .await
         .expect("catalog");
-
         assert_eq!(response.version, QUERY_PROJECTION_SHARD_CATALOG_VERSION);
         assert_eq!(response.resource, "accounts");
         assert_eq!(
@@ -2641,35 +2523,42 @@ mod tests {
         assert_eq!(response.total_entries, response.entries.len() as u64);
         assert!(response.next_offset.is_none());
     }
-
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_catalog_builds_asset_holder_entries() {
         use iroha_data_model::Registrable;
         use iroha_data_model::prelude::{
-            Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain, DomainId,
+            Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain,
         };
-        use iroha_primitives::numeric::Numeric;
-
-        let authority = iroha_crypto::KeyPair::random();
-        let alice = iroha_crypto::KeyPair::random();
-        let bob = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-        let bob_id = iroha_data_model::account::AccountId::new(bob.public_key().clone());
+        use iroha_model_base::domain::DomainId;
+        use iroha_primitives::numeric::Quantity;
+        let authority_id = checked_projection_account(0x88);
+        let alice_id = checked_projection_account(0x89);
+        let bob_id = checked_projection_account(0x8A);
         let domain_id =
             DomainId::try_new("projection-catalog-assets", "universal").expect("domain");
-        let rose_definition_id =
-            AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("name"));
-        let tulip_definition_id =
-            AssetDefinitionId::new(domain_id.clone(), "tulip".parse().expect("name"));
-        let rose_definition = AssetDefinition::numeric(rose_definition_id.clone())
-            .with_name("rose".to_owned())
-            .build(&authority_id);
-        let tulip_definition = AssetDefinition::numeric(tulip_definition_id.clone())
-            .with_name("tulip".to_owned())
-            .build(&authority_id);
+        let rose_definition_id = AssetDefinitionId::derive_from_components(
+            domain_id.clone(),
+            "rose".parse().expect("name"),
+        );
+        let tulip_definition_id = AssetDefinitionId::derive_from_components(
+            domain_id.clone(),
+            "tulip".parse().expect("name"),
+        );
+        let rose_definition = AssetDefinition::numeric(
+            rose_definition_id.clone(),
+            "rose".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&authority_id);
+        let tulip_definition = AssetDefinition::numeric(
+            tulip_definition_id.clone(),
+            "tulip".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&authority_id);
         let world = iroha_core::state::World::with_assets(
             [Domain::new(domain_id).build(&authority_id)],
             [
@@ -2681,15 +2570,15 @@ mod tests {
             [
                 Asset::new(
                     AssetId::new(rose_definition_id.clone(), alice_id.clone()),
-                    Numeric::from(10_u32),
+                    Quantity::from(10_u32),
                 ),
                 Asset::new(
                     AssetId::new(rose_definition_id.clone(), bob_id.clone()),
-                    Numeric::from(25_u32),
+                    Quantity::from(25_u32),
                 ),
                 Asset::new(
                     AssetId::new(tulip_definition_id.clone(), alice_id.clone()),
-                    Numeric::from(50_u32),
+                    Quantity::from(50_u32),
                 ),
             ],
             [],
@@ -2699,7 +2588,6 @@ mod tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         );
-
         let response = handle_node_query_projection_shard_catalog(
             std::sync::Arc::new(state),
             "asset_holders".to_string(),
@@ -2711,7 +2599,6 @@ mod tests {
         )
         .await
         .expect("catalog");
-
         assert_eq!(response.resource, "asset_holders");
         assert_eq!(response.limit, 1);
         assert!(response.total_entries >= 2);
@@ -2726,18 +2613,14 @@ mod tests {
             "holder catalog entries must represent non-empty shards"
         );
     }
-
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_export_builds_accounts_archive() {
         use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority = iroha_crypto::KeyPair::random();
-        let alice = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
+        use iroha_data_model::prelude::{Account, Domain};
+        use iroha_model_base::domain::DomainId;
+        let authority_id = checked_projection_account(0x8B);
+        let alice_id = checked_projection_account(0x8C);
         let domain_id = DomainId::try_new("projection", "universal").expect("domain");
         let world = iroha_core::state::World::with(
             [Domain::new(domain_id).build(&authority_id)],
@@ -2753,7 +2636,6 @@ mod tests {
             LiveQueryStore::start_test(),
         );
         let partition_id = query_projection_default_partition_for_account(&alice_id.to_string());
-
         let archive = handle_node_query_projection_shard_export(
             std::sync::Arc::new(state),
             "accounts".to_string(),
@@ -2764,7 +2646,6 @@ mod tests {
         )
         .await
         .expect("export accounts shard");
-
         assert_eq!(archive.resource, QueryProjectionResourceKind::Accounts);
         assert_eq!(archive.partition_id, partition_id);
         let rowset: QueryProjectionShardRowSet =
@@ -2786,29 +2667,51 @@ mod tests {
             other => panic!("unexpected rowset variant: {other:?}"),
         }
     }
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn projection_archive_marker_is_derived_from_the_same_state_view_as_rows() {
+        let mut state = State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let expected_hash =
+            iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                iroha_crypto::Hash::new([0xA7; iroha_crypto::Hash::LENGTH]),
+            );
+        state.push_block_hash_for_testing(expected_hash);
+        let view = state.query_view();
 
+        let archive = build_accounts_projection_shard_archive(&view, 0, 1_714_002_777)
+            .expect("build projection archive from one committed view");
+
+        assert_eq!(archive.indexed_height, 1);
+        assert_eq!(archive.indexed_block_hash, Some(expected_hash));
+    }
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_export_builds_asset_holders_archive() {
         use iroha_data_model::Registrable;
         use iroha_data_model::prelude::{
-            Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain, DomainId,
+            Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain,
         };
-        use iroha_primitives::numeric::Numeric;
-
-        let authority = iroha_crypto::KeyPair::random();
-        let alice = iroha_crypto::KeyPair::random();
-        let bob = iroha_crypto::KeyPair::random();
-        let authority_id =
-            iroha_data_model::account::AccountId::new(authority.public_key().clone());
-        let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-        let bob_id = iroha_data_model::account::AccountId::new(bob.public_key().clone());
+        use iroha_model_base::domain::DomainId;
+        use iroha_primitives::numeric::Quantity;
+        let authority_id = checked_projection_account(0x8D);
+        let alice_id = checked_projection_account(0x8E);
+        let bob_id = checked_projection_account(0x8F);
         let domain_id = DomainId::try_new("projection-holders", "universal").expect("domain");
-        let definition_id =
-            AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("name"));
-        let definition = AssetDefinition::numeric(definition_id.clone())
-            .with_name("rose".to_owned())
-            .build(&authority_id);
+        let definition_id = AssetDefinitionId::derive_from_components(
+            domain_id.clone(),
+            "rose".parse().expect("name"),
+        );
+        let definition = AssetDefinition::numeric(
+            definition_id.clone(),
+            "rose".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&authority_id);
         let world = iroha_core::state::World::with_assets(
             [Domain::new(domain_id).build(&authority_id)],
             [
@@ -2820,11 +2723,11 @@ mod tests {
             [
                 Asset::new(
                     AssetId::new(definition_id.clone(), alice_id.clone()),
-                    Numeric::from(10_u32),
+                    Quantity::from(10_u32),
                 ),
                 Asset::new(
                     AssetId::new(definition_id.clone(), bob_id.clone()),
-                    Numeric::from(20_u32),
+                    Quantity::from(20_u32),
                 ),
             ],
             [],
@@ -2835,7 +2738,6 @@ mod tests {
             LiveQueryStore::start_test(),
         );
         let partition_id = query_projection_default_partition_for_account(&alice_id.to_string());
-
         let archive = handle_node_query_projection_shard_export(
             std::sync::Arc::new(state),
             "asset_holders".to_string(),
@@ -2846,7 +2748,6 @@ mod tests {
         )
         .await
         .expect("export asset holders shard");
-
         assert_eq!(archive.resource, QueryProjectionResourceKind::AssetHolders);
         assert_eq!(archive.partition_id, partition_id);
         assert_eq!(archive.asset_definition_id, Some(definition_id.to_string()));
@@ -2870,20 +2771,586 @@ mod tests {
             other => panic!("unexpected rowset variant: {other:?}"),
         }
     }
+    #[tokio::test]
+    async fn the_propose_body_carries_the_change_set_and_its_endorsements() {
+        use iroha_data_model::runtime::{
+            definition::SelectionId,
+            lifecycle::{ChangeSetEndorsementV1, ChangeSetV1, RootScopeV1, RuntimeUpgradeActionV1},
+        };
+        let change_set = ChangeSetV1 {
+            network: iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                    [0x11; 32],
+                )),
+            ),
+            root: RootScopeV1::Universal,
+            predecessor: SelectionId([0x01; 32]),
+            successor: SelectionId([0x02; 32]),
+            effective_height: 9,
+            publish: Vec::new(),
+            transitions: Vec::new(),
+            qualification: [0x03; 32],
+        };
+        let signer = iroha_crypto::KeyPair::from_seed(vec![0x21; 32], Algorithm::Ed25519);
+        let endorsement = ChangeSetEndorsementV1::sign(
+            change_set.id().expect("change-set identity"),
+            signer.public_key().clone(),
+            signer.private_key(),
+        )
+        .expect("endorse");
+        let json = format!(
+            r#"{{"change_set":{},"provenance":[{}]}}"#,
+            norito::json::to_json(&change_set).expect("change-set JSON"),
+            norito::json::to_json(&endorsement).expect("endorsement JSON"),
+        );
+        let request: RuntimeProposeUpgradeRequest =
+            norito::json::from_str(&json).expect("the documented body decodes");
+        assert_eq!(request.change_set, change_set);
+        assert_eq!(request.provenance, vec![endorsement.clone()]);
+        let framed = norito::to_bytes(&request).expect("Norito body");
+        let decoded = <RuntimeProposeUpgradeRequest as crate::utils::extractors::SupportsNoritoDecode>::decode_norito(&framed)
+            .expect("the extractor's Norito body decodes");
+        assert_eq!(decoded.change_set, change_set);
+        assert_eq!(decoded.provenance, request.provenance);
+        let missing = format!(
+            r#"{{"change_set":{}}}"#,
+            norito::json::to_json(&change_set).expect("change-set JSON")
+        );
+        assert!(
+            norito::json::from_str::<RuntimeProposeUpgradeRequest>(&missing).is_err(),
+            "provenance is required, even when empty"
+        );
 
+        let response = handle_runtime_propose_upgrade(NoritoJson(request)).await;
+        let [draft] = response.tx_instructions.as_slice() else {
+            panic!("one drafted instruction");
+        };
+        let framed = hex::decode(&draft.payload_hex).expect("framed instruction hex");
+        let decoded = iroha_data_model::isi::decode_instruction_from_pair(&draft.wire_id, &framed)
+            .expect("canonical instruction");
+        assert_eq!(
+            draft.wire_id,
+            "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal"
+        );
+        let proposal = decoded
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::governance::ProposeEndorsedRuntimeUpgradeProposal>()
+            .expect("an endorsed runtime-upgrade proposal");
+        assert_eq!(
+            proposal.action,
+            RuntimeUpgradeActionV1::Schedule(change_set)
+        );
+        assert_eq!(proposal.provenance, vec![endorsement]);
+    }
+
+    #[tokio::test]
+    async fn runtime_containments_start_empty() {
+        let state = State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let response = handle_runtime_containments_list(std::sync::Arc::new(state))
+            .await
+            .expect("list");
+        assert!(response.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_node_drafts_the_activation_of_an_addition_of_its_release() {
+        use iroha_data_model::runtime::lifecycle::SelectionTransitionV1;
+        let state = std::sync::Arc::new(State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let catalog = iroha_core::runtime::release_catalog().expect("release catalog");
+        let addition = catalog
+            .additions
+            .first()
+            .expect("this release adds after its baseline");
+        let body = format!(
+            r#"{{"addition":"{}","effective_height":40,"qualification_hex":"{}"}}"#,
+            addition.module,
+            hex::encode([0x07; 32])
+        );
+        let request: RuntimeDraftUpgradeRequest =
+            norito::json::from_str(&body).expect("the documented body decodes");
+
+        let response = handle_runtime_draft_upgrade(state.clone(), NoritoJson(request.clone()))
+            .await
+            .expect("draft");
+        let change_set = &response.change_set;
+        assert_eq!(
+            response.id_hex,
+            hex::encode(change_set.id().expect("change-set identity").0)
+        );
+        assert_eq!(change_set.network, *state.view().network_id());
+        assert_eq!(change_set.predecessor, catalog.baseline_id);
+        assert_eq!(change_set.effective_height, 40);
+        assert_eq!(change_set.qualification, [0x07; 32]);
+        assert!(
+            change_set
+                .transitions
+                .contains(&SelectionTransitionV1::Activate(addition.implementation)),
+            "the change set activates the addition's implementation"
+        );
+
+        let refusal = |result: Result<RuntimeDraftUpgradeResponse, crate::Error>| match result {
+            Err(crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+            ))) => message,
+            other => panic!("expected a refused draft, got {other:?}"),
+        };
+        let keyed = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: iroha_data_model::runtime::keyed_state::PROFILE_NAME.into(),
+                ..request.clone()
+            }),
+        )
+        .await
+        .expect("draft keyed profile adoption from the current selection");
+        assert!(matches!(
+            &keyed.change_set.transitions[..],
+            [SelectionTransitionV1::SetKernel(_)]
+        ));
+        assert_eq!(keyed.change_set.predecessor, catalog.baseline_id);
+        // A lone Permission definition drafts through the same route.
+        let publishing = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: iroha_core::runtime::content_publish_permission::MODULE.into(),
+                ..request.clone()
+            }),
+        )
+        .await
+        .expect("draft the content-publishing permission from the current selection");
+        let permission = iroha_core::runtime::content_publish_permission::descriptor()
+            .id()
+            .expect("permission identity");
+        assert!(matches!(
+            &publishing.change_set.transitions[..],
+            [SelectionTransitionV1::Activate(id)] if *id == permission
+        ));
+        assert_eq!(publishing.change_set.predecessor, catalog.baseline_id);
+        // Parameter-only additions have no implementation entry in the catalog.
+        let policies = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: "iroha.parameter.content_and_router_policy.v1".into(),
+                ..request.clone()
+            }),
+        )
+        .await
+        .expect("draft the committed content, router and quota policies");
+        assert_eq!(policies.change_set.predecessor, catalog.baseline_id);
+        // `content_policy_v1`, `settlement_router_policy_v1` and `nexus_quota_policy_v1`.
+        assert_eq!(policies.change_set.transitions.len(), 3);
+        for definition in catalog.parameter_definitions() {
+            assert!(
+                policies
+                    .change_set
+                    .transitions
+                    .contains(&SelectionTransitionV1::Activate(definition))
+            );
+        }
+        let unknown = refusal(
+            handle_runtime_draft_upgrade(
+                state.clone(),
+                NoritoJson(RuntimeDraftUpgradeRequest {
+                    addition: "iroha.test.unknown".to_owned(),
+                    ..request.clone()
+                }),
+            )
+            .await,
+        );
+        assert!(
+            unknown.contains(addition.module),
+            "the refusal names what the release adds: {unknown}"
+        );
+        refusal(
+            handle_runtime_draft_upgrade(
+                state,
+                NoritoJson(RuntimeDraftUpgradeRequest {
+                    qualification_hex: "07".to_owned(),
+                    ..request
+                }),
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_drafts_c10_registration_storage_and_service_from_the_installed_root() {
+        use iroha_data_model::{
+            ivm_c10::{RegisterSmartContractCodeC10V1, RegisterTriggerC10V1},
+            runtime::{definition::DefinitionDescriptorV1, lifecycle::SelectionTransitionV1},
+        };
+        let state = Arc::new(State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let catalog = iroha_core::runtime::release_catalog().unwrap();
+        let module = "iroha.runtime.ivm_c10.v1";
+        let addition = catalog
+            .additions
+            .iter()
+            .find(|a| a.module == module)
+            .unwrap();
+        let response = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: module.into(),
+                effective_height: 40,
+                qualification_hex: hex::encode([0xc1; 32]),
+            }),
+        )
+        .await
+        .unwrap();
+        let change = response.change_set;
+        assert_eq!(response.id_hex, hex::encode(change.id().unwrap().0));
+        assert_eq!(change.predecessor, catalog.baseline_id);
+        assert_ne!(change.successor, change.predecessor);
+        assert_eq!(change.effective_height, 40);
+        assert_eq!(change.qualification, [0xc1; 32]);
+        let published = catalog
+            .baseline_definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect::<BTreeMap<_, _>>();
+        let applied = change.apply(&catalog.baseline, &published).unwrap();
+        let services = applied.selection.services_profile;
+        assert_ne!(services, catalog.baseline.services_profile);
+        let DefinitionDescriptorV1::Implementation(template) =
+            &catalog.definitions[&addition.implementation]
+        else {
+            panic!("C10 registration template must be an implementation");
+        };
+        for wire in [
+            RegisterSmartContractCodeC10V1::WIRE_ID,
+            RegisterTriggerC10V1::WIRE_ID,
+        ] {
+            let binding = applied
+                .selection
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == wire)
+                .expect("successor must bind the C10 registration");
+            // Composition publishes the registration with the successor's services.
+            let DefinitionDescriptorV1::Implementation(implementation) =
+                &applied.published[&binding.implementation]
+            else {
+                panic!("C10 registration must bind a published implementation");
+            };
+            assert_eq!(implementation.code, template.code);
+            assert_eq!(implementation.services_profile, services);
+        }
+        for id in addition.storage.values() {
+            assert!(
+                change
+                    .transitions
+                    .contains(&SelectionTransitionV1::InstallStorage(*id))
+            );
+        }
+        assert!(
+            change
+                .transitions
+                .contains(&SelectionTransitionV1::SetServicesProfile(services))
+        );
+        assert_eq!(*state.view().world().runtime_selection(), catalog.baseline);
+    }
+
+    /// A change set that only deprecates the baseline's native bundle, so this release
+    /// executes its successor.
+    fn deprecate_baseline_bundle(
+        effective_height: u64,
+    ) -> iroha_data_model::runtime::lifecycle::ChangeSetV1 {
+        use iroha_data_model::runtime::{
+            definition::RestrictionEntryV1,
+            lifecycle::{ChangeSetV1, RestrictionKindV1, RootScopeV1, SelectionTransitionV1},
+        };
+        let baseline = iroha_core::runtime::release_catalog()
+            .expect("release catalog")
+            .baseline
+            .clone();
+        let bundle = baseline.bindings[0].implementation;
+        let mut successor = baseline.clone();
+        successor.restrictions.push(RestrictionEntryV1 {
+            definition: bundle,
+            restriction: RestrictionKindV1::Deprecated.at(effective_height),
+        });
+        successor.restrictions.sort_by_key(|entry| entry.definition);
+        ChangeSetV1 {
+            network: iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                    [0x11; 32],
+                )),
+            ),
+            root: RootScopeV1::Universal,
+            predecessor: baseline.id().expect("baseline identity"),
+            successor: successor.id().expect("successor identity"),
+            effective_height,
+            publish: Vec::new(),
+            transitions: vec![SelectionTransitionV1::Restrict {
+                definition: bundle,
+                restriction: RestrictionKindV1::Deprecated,
+            }],
+            qualification: [0x5A; 32],
+        }
+    }
+
+    /// A State whose committee is `committee` and whose World records `change_set` scheduled.
+    fn scheduled_runtime_state(
+        change_set: &iroha_data_model::runtime::lifecycle::ChangeSetV1,
+        committee: &[iroha_crypto::PublicKey],
+    ) -> State {
+        use iroha_data_model::runtime::lifecycle::{
+            ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1,
+        };
+        let state = State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        {
+            let mut topology = state.commit_topology.block();
+            topology.clear();
+            topology.extend(
+                committee
+                    .iter()
+                    .cloned()
+                    .map(iroha_model_base::peer::PeerId::new),
+            );
+            topology.commit();
+        }
+        let header = iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(1).expect("non-zero height"),
+            None,
+            None,
+            0,
+            0,
+        );
+        let mut block = state.block(header);
+        let mut stx = block.transaction();
+        stx.world.runtime_change_sets_mut().insert(
+            change_set.id().expect("change-set identity"),
+            ChangeSetRecordV1 {
+                change_set: change_set.clone(),
+                status: ChangeSetStatusV1::Scheduled,
+                proposed_ms: 0,
+                approved_height: 1,
+                approved_ms: 0,
+                notice: RuntimeNoticeV1 {
+                    blocks: 100,
+                    ms: 0,
+                    approval_cushion_ms: 0,
+                },
+                attestations: Vec::new(),
+            },
+        );
+        stx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit the scheduled change set");
+        state
+    }
+
+    fn validator_keys() -> Vec<iroha_crypto::KeyPair> {
+        (1..=4)
+            .map(|seed| iroha_crypto::KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn runtime_release_reports_the_committed_selection_and_each_scheduled_successor() {
+        let keys = validator_keys();
+        let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+        let change_set = deprecate_baseline_bundle(150);
+        let state = std::sync::Arc::new(scheduled_runtime_state(&change_set, &committee));
+        let build = iroha_torii_shared::status::BuildStatus {
+            version: "3.0.0".into(),
+            git_commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            ..iroha_torii_shared::status::BuildStatus::default()
+        };
+
+        let response = handle_runtime_release(state, &build)
+            .await
+            .expect("release report");
+
+        crate::frame_test_support::assert_current_frame(
+            &response,
+            "iroha_torii::runtime::RuntimeReleaseResponse",
+        );
+        let catalog = iroha_core::runtime::release_catalog().expect("release catalog");
+        assert_eq!(
+            response.release_digest_hex,
+            hex::encode(
+                iroha_core::runtime::attestation::release_digest(&build, catalog)
+                    .expect("release digest")
+            )
+        );
+        assert!(response.selection.supported);
+        assert_eq!(response.selection.missing_definition_hex, None);
+        assert_eq!(
+            response.selection.selection_id_hex,
+            hex::encode(catalog.baseline_id.0)
+        );
+        let [scheduled] = response.scheduled.as_slice() else {
+            panic!("one scheduled change set: {:?}", response.scheduled);
+        };
+        assert_eq!(
+            scheduled.id_hex,
+            hex::encode(change_set.id().expect("change-set identity").0)
+        );
+        assert_eq!(scheduled.effective_height, 150);
+        assert_eq!(scheduled.unresolved, None);
+        let successor = scheduled.successor.as_ref().expect("resolved successor");
+        assert!(successor.supported);
+        assert_eq!(
+            successor.selection_id_hex,
+            hex::encode(change_set.successor.0)
+        );
+    }
+
+    #[test]
+    fn support_drafts_preserve_signed_root_in_the_exact_instruction_family() {
+        use iroha_data_model::{
+            isi::{
+                child_runtime::AttestChildRuntimeSupportV1, runtime_upgrade::AttestRuntimeSupportV1,
+            },
+            runtime::lifecycle::{RootScopeV1, SupportAttestationV1},
+        };
+        let key = validator_keys().remove(0);
+        let change = deprecate_baseline_bundle(150);
+        for root in [
+            RootScopeV1::Universal,
+            RootScopeV1::DataSpace(iroha_model_base::topology::DataSpaceId::new(
+                (1_u64 << 42) + 9,
+            )),
+        ] {
+            let signed = SupportAttestationV1 {
+                network: change.network,
+                root,
+                change_set: change.id().unwrap(),
+                predecessor: change.predecessor,
+                successor: change.successor,
+                committee: [3; 32],
+                tested_checkpoint: 100,
+                valid_from: 150,
+                valid_until: 151,
+                release: [4; 32],
+                validator: key.public_key().clone(),
+            }
+            .sign(key.private_key())
+            .unwrap();
+            let instruction = support_attestation_instruction(signed.clone());
+            let actual = match root {
+                RootScopeV1::Universal => {
+                    &instruction
+                        .as_any()
+                        .downcast_ref::<AttestRuntimeSupportV1>()
+                        .unwrap()
+                        .attestation
+                }
+                RootScopeV1::DataSpace(_) => {
+                    &instruction
+                        .as_any()
+                        .downcast_ref::<AttestChildRuntimeSupportV1>()
+                        .unwrap()
+                        .attestation
+                }
+            };
+            assert_eq!(actual, &signed);
+            actual.verify().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_node_attests_a_scheduled_change_set_with_its_own_validator_key() {
+        use iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1;
+        let keys = validator_keys();
+        let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+        let change_set = deprecate_baseline_bundle(150);
+        let state = std::sync::Arc::new(scheduled_runtime_state(&change_set, &committee));
+        let build = iroha_torii_shared::status::BuildStatus::default();
+        let id_hex = hex::encode(change_set.id().expect("change-set identity").0);
+
+        let draft = handle_runtime_attest_upgrade(
+            state.clone(),
+            &build,
+            Some(&keys[1]),
+            Path(id_hex.clone()),
+        )
+        .await
+        .expect("the node attests a successor its release executes");
+        let [instruction] = draft.tx_instructions.as_slice() else {
+            panic!("one drafted instruction");
+        };
+        assert_eq!(instruction.wire_id, AttestRuntimeSupportV1::WIRE_ID);
+        let framed = hex::decode(&instruction.payload_hex).expect("payload hex");
+        let decoded =
+            iroha_data_model::isi::decode_instruction_from_pair(&instruction.wire_id, &framed)
+                .expect("canonical attestation pair");
+        let attest = iroha_data_model::isi::Instruction::as_any(&*decoded)
+            .downcast_ref::<AttestRuntimeSupportV1>()
+            .expect("a runtime support attestation");
+        attest.attestation.verify().expect("signed by the node");
+        let attestation = &attest.attestation.attestation;
+        assert_eq!(attestation.validator, *keys[1].public_key());
+        assert_eq!(attestation.successor, change_set.successor);
+        assert_eq!(
+            attestation.committee,
+            iroha_data_model::runtime::lifecycle::committee_digest(&committee)
+                .expect("committee digest")
+        );
+        assert_eq!(
+            hex::encode(attestation.release),
+            handle_runtime_release(state.clone(), &build)
+                .await
+                .expect("release report")
+                .release_digest_hex
+        );
+
+        let outsider = iroha_crypto::KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+        assert!(
+            handle_runtime_attest_upgrade(
+                state.clone(),
+                &build,
+                Some(&outsider),
+                Path(id_hex.clone())
+            )
+            .await
+            .is_err(),
+            "a key outside the committee attests nothing"
+        );
+        assert!(
+            handle_runtime_attest_upgrade(state.clone(), &build, None, Path(id_hex))
+                .await
+                .is_err(),
+            "a node without an attestation key attests nothing"
+        );
+        assert!(
+            handle_runtime_attest_upgrade(state, &build, Some(&keys[1]), Path("ab".into()))
+                .await
+                .is_err(),
+            "a malformed identity is refused"
+        );
+    }
     #[tokio::test]
     async fn runtime_metrics_defaults() {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let world = iroha_core::state::World::default();
         let state = State::new_for_testing(world, kura, query_handle);
-
         let resp = handle_runtime_metrics(std::sync::Arc::new(state))
             .await
             .expect("ok");
         assert_eq!(resp.abi_version, 1);
-        assert_eq!(resp.upgrade_events_total.proposed, 0);
+        assert_eq!(resp.upgrade_events_total.scheduled, 0);
         assert_eq!(resp.upgrade_events_total.activated, 0);
+        assert_eq!(resp.upgrade_events_total.lapsed, 0);
         assert_eq!(resp.upgrade_events_total.canceled, 0);
     }
 }

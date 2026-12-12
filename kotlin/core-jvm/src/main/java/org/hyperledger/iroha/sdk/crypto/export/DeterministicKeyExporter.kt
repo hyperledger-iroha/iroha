@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.crypto.export
 
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
@@ -17,6 +18,10 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.params.Argon2Parameters
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.util.PrivateKeyFactory
 import org.hyperledger.iroha.sdk.crypto.MlDsaKeyMaterial
 import org.hyperledger.iroha.sdk.crypto.MlDsaPrivateKey
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKey
@@ -168,6 +173,7 @@ object DeterministicKeyExporter {
             return algorithm
         }
         if (isEd25519PrivateKey(privateKey) && isEd25519PublicKey(publicKey)) {
+            ensureEd25519KeyPair(privateKey, publicKey)
             return SigningAlgorithm.ED25519
         }
         throw KeyExportException("Deterministic export supports Ed25519, ML-DSA, and native-backed Iroha signing keys only")
@@ -233,6 +239,7 @@ object DeterministicKeyExporter {
                 val factory = KeyFactory.getInstance(KEY_ALGORITHM)
                 val privKey = factory.generatePrivate(PKCS8EncodedKeySpec(privateKeyBytes))
                 val pubKey = factory.generatePublic(X509EncodedKeySpec(publicKeyBytes))
+                ensureEd25519KeyPair(privKey, pubKey)
                 KeyPairData(privKey, pubKey, SigningAlgorithm.ED25519)
             }
             SigningAlgorithm.ML_DSA -> {
@@ -244,6 +251,47 @@ object DeterministicKeyExporter {
                 KeyPairData(pair.private, pair.public, algorithm)
             }
         }
+
+    private fun ensureEd25519KeyPair(privateKey: PrivateKey, publicKey: PublicKey) {
+        val privateBytes = privateKey.encoded
+            ?: throw KeyExportException("Ed25519 private key encoding is unavailable")
+        val publicBytes = publicKey.encoded
+            ?: throw KeyExportException("Ed25519 public key encoding is unavailable")
+        try {
+            val expected: ByteArray
+            val actual: ByteArray
+            try {
+                val privateParameters = PrivateKeyFactory.createKey(privateBytes)
+                if (privateParameters !is Ed25519PrivateKeyParameters) {
+                    throw KeyExportException("Ed25519 key encodings use an unexpected algorithm")
+                }
+                if (publicBytes.size != ED25519_SPKI_SIZE ||
+                    !publicBytes.copyOfRange(0, ED25519_SPKI_PREFIX.size)
+                        .contentEquals(ED25519_SPKI_PREFIX)
+                ) {
+                    throw KeyExportException("Ed25519 public key encoding is not canonical")
+                }
+                expected = privateParameters.generatePublicKey().encoded
+                actual = publicBytes.copyOfRange(ED25519_SPKI_PREFIX.size, publicBytes.size)
+            } catch (ex: KeyExportException) {
+                throw ex
+            } catch (ex: IOException) {
+                throw KeyExportException("Failed to validate Ed25519 key pair", ex)
+            } catch (ex: IllegalArgumentException) {
+                throw KeyExportException("Failed to validate Ed25519 key pair", ex)
+            }
+            try {
+                if (!MessageDigest.isEqual(expected, actual)) {
+                    throw KeyExportException("Ed25519 public key does not match private key")
+                }
+            } finally {
+                expected.fill(0)
+                actual.fill(0)
+            }
+        } finally {
+            privateBytes.fill(0)
+        }
+    }
 
     private fun readAlgorithmOid(
         encoded: ByteArray,
@@ -326,26 +374,15 @@ object DeterministicKeyExporter {
         val passphraseBytes = encodeUtf8(passphrase)
         val kdfOutput = ByteArray(AES_KEY_LENGTH_BYTES)
         try {
-            val paramsClass = Class.forName("org.bouncycastle.crypto.params.Argon2Parameters")
-            val builderClass =
-                Class.forName("org.bouncycastle.crypto.params.Argon2Parameters\$Builder")
-            val argon2id = paramsClass.getField("ARGON2_id").getInt(null)
-            val builder = builderClass.getConstructor(Int::class.javaPrimitiveType)
-                .newInstance(argon2id)
-            builderClass.getMethod("withSalt", ByteArray::class.java).invoke(builder, kdfSalt)
-            builderClass.getMethod("withParallelism", Int::class.javaPrimitiveType)
-                .invoke(builder, DEFAULT_ARGON2_PARALLELISM)
-            builderClass.getMethod("withIterations", Int::class.javaPrimitiveType)
-                .invoke(builder, iterations)
-            builderClass.getMethod("withMemoryAsKB", Int::class.javaPrimitiveType)
-                .invoke(builder, DEFAULT_ARGON2_MEMORY_KIB)
-            val params = builderClass.getMethod("build").invoke(builder)
-            val generatorClass =
-                Class.forName("org.bouncycastle.crypto.generators.Argon2BytesGenerator")
-            val generator = generatorClass.getConstructor().newInstance()
-            generatorClass.getMethod("init", paramsClass).invoke(generator, params)
-            generatorClass.getMethod("generateBytes", ByteArray::class.java, ByteArray::class.java)
-                .invoke(generator, passphraseBytes, kdfOutput)
+            val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+                .withSalt(kdfSalt)
+                .withParallelism(DEFAULT_ARGON2_PARALLELISM)
+                .withIterations(iterations)
+                .withMemoryAsKB(DEFAULT_ARGON2_MEMORY_KIB)
+                .build()
+            val generator = Argon2BytesGenerator()
+            generator.init(params)
+            generator.generateBytes(passphraseBytes, kdfOutput)
             val derived = hkdf(
                 kdfOutput,
                 sha256(hkdfSaltDomain(), aliasBytes),
@@ -354,8 +391,8 @@ object DeterministicKeyExporter {
             )
             kdfOutput.fill(0)
             return derived
-        } catch (ex: ReflectiveOperationException) {
-            throw KeyExportException("Argon2id derivation unavailable", ex)
+        } catch (ex: RuntimeException) {
+            throw KeyExportException("Argon2id derivation failed", ex)
         } catch (ex: LinkageError) {
             throw KeyExportException("Argon2id derivation unavailable", ex)
         } finally {

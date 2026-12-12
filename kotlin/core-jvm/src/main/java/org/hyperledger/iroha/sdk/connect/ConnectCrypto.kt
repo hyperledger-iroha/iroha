@@ -5,8 +5,14 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.Arrays
+import org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator
+import org.bouncycastle.crypto.kems.MLKEMGenerator
+import org.bouncycastle.crypto.kems.MLKEMExtractor
+import org.bouncycastle.crypto.params.MLKEMKeyGenerationParameters
+import org.bouncycastle.crypto.params.MLKEMParameters
+import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters
+import org.bouncycastle.crypto.params.MLKEMPublicKeyParameters
 import org.bouncycastle.crypto.InvalidCipherTextException
-import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.Blake2bDigest
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
@@ -14,8 +20,15 @@ import org.bouncycastle.crypto.modes.ChaCha20Poly1305
 import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.KeyParameter
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import org.hyperledger.iroha.sdk.address.algorithmForCurveId
+import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
+import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 
 /** Cryptographic helpers for the wallet-role Connect session. */
 object ConnectCrypto {
@@ -23,8 +36,11 @@ object ConnectCrypto {
     private const val KEY_LENGTH = 32
     private const val NONCE_LENGTH = 12
     private const val AEAD_TAG_BITS = 128
-    private val X25519_HKDF_SALT = "iroha:x25519:hkdf:v1".toByteArray(StandardCharsets.UTF_8)
-    private val X25519_HKDF_INFO = "iroha:x25519:session-key".toByteArray(StandardCharsets.UTF_8)
+    internal const val APP_KEY_BYTES = 1184
+    private const val PKE_SECRET_BYTES = 1152
+    internal const val WALLET_CT_BYTES = 1088
+    private val suite = MLKEMParameters.ml_kem_768
+    private val SESSION_ID_DOMAIN = "iroha-connect|sid|ml-kem-768|".toByteArray(StandardCharsets.UTF_8)
     private val RELAY_AUTH_DOMAIN = "iroha-connect|relay-auth|v1".toByteArray(StandardCharsets.UTF_8)
 
     class KeyPair internal constructor(publicKey: ByteArray, privateKey: ByteArray) {
@@ -48,51 +64,100 @@ object ConnectCrypto {
 
     @JvmStatic
     fun generateKeyPair(): KeyPair {
-        val privateKey = X25519PrivateKeyParameters(SecureRandom())
-        val publicKey = privateKey.generatePublicKey()
-        val privateBytes = ByteArray(KEY_LENGTH)
-        val publicBytes = ByteArray(KEY_LENGTH)
-        privateKey.encode(privateBytes, 0)
-        publicKey.encode(publicBytes, 0)
-        return KeyPair(publicBytes, privateBytes)
+        val generator = MLKEMKeyPairGenerator()
+        generator.init(MLKEMKeyGenerationParameters(SecureRandom(), suite))
+        val pair = generator.generateKeyPair()
+        val privateKey = pair.private as MLKEMPrivateKeyParameters
+        return try {
+            KeyPair((pair.public as MLKEMPublicKeyParameters).encoded, privateKey.encoded)
+        } finally {
+            privateKey.destroy()
+        }
+    }
+
+    internal fun parseAppPublicKey(bytes: ByteArray): MLKEMPublicKeyParameters {
+        requireLength(bytes, APP_KEY_BYTES, "appPublicKey")
+        if (isAllZero(bytes)) throw ConnectProtocolException("all-zero appPublicKey")
+        return try {
+            MLKEMPublicKeyParameters(suite, bytes)
+        } catch (ex: IllegalArgumentException) {
+            throw ConnectProtocolException("invalid ML-KEM-768 appPublicKey", ex)
+        }
+    }
+
+    /** Derives the canonical session identifier bound to one exact deployment and launch nonce. */
+    @JvmStatic
+    @Throws(ConnectProtocolException::class)
+    fun deriveSessionId(
+        networkId: NetworkId,
+        appPublicKey: ByteArray,
+        nonce: ByteArray,
+    ): ByteArray {
+        parseAppPublicKey(appPublicKey)
+        requireLength(nonce, 16, "nonce")
+        if (isAllZero(nonce)) {
+            throw ConnectProtocolException("nonce must not be all-zero")
+        }
+        return blake2b32(SESSION_ID_DOMAIN, networkId.bytes(), appPublicKey, nonce)
     }
 
     @JvmStatic
     @Throws(ConnectProtocolException::class)
-    fun deriveDirectionKeys(
-        localPrivateKey: ByteArray,
-        peerPublicKey: ByteArray,
-        sessionId: ByteArray,
-    ): DirectionKeys {
-        requireLength(localPrivateKey, KEY_LENGTH, "localPrivateKey")
-        requireLength(peerPublicKey, KEY_LENGTH, "peerPublicKey")
+    fun encapsulate(appPublicKey: ByteArray, sessionId: ByteArray): Pair<ByteArray, DirectionKeys> {
         requireLength(sessionId, KEY_LENGTH, "sessionId")
-
-        val local = X25519PrivateKeyParameters(localPrivateKey, 0)
-        val peer = X25519PublicKeyParameters(peerPublicKey, 0)
-        val agreement = X25519Agreement()
-        agreement.init(local)
-        val shared = ByteArray(KEY_LENGTH)
-        agreement.calculateAgreement(peer, shared, 0)
-        if (isAllZero(shared)) {
-            Arrays.fill(shared, 0.toByte())
-            throw ConnectProtocolException("x25519 shared secret is all-zero (invalid public key)")
+        val encapsulated = MLKEMGenerator(SecureRandom()).generateEncapsulated(parseAppPublicKey(appPublicKey))
+        return try {
+            Pair(encapsulated.encapsulation, directionKeys(encapsulated.secret, sessionId))
+        } finally {
+            encapsulated.destroy()
         }
+    }
 
-        val sessionKey = hkdfExpand(shared, X25519_HKDF_SALT, X25519_HKDF_INFO)
+    @JvmStatic
+    @Throws(ConnectProtocolException::class)
+    fun decapsulate(privateKey: ByteArray, walletCiphertext: ByteArray, sessionId: ByteArray): DirectionKeys {
+        requireLength(privateKey, 2400, "privateKey")
+        requireLength(walletCiphertext, WALLET_CT_BYTES, "walletCiphertext")
+        requireLength(sessionId, KEY_LENGTH, "sessionId")
+        if (isAllZero(walletCiphertext)) throw ConnectProtocolException("all-zero walletCiphertext")
+        // The expanded key is dkPKE || ek || H(ek) || z. The provider checks H(ek).
+        parseAppPublicKey(privateKey.copyOfRange(PKE_SECRET_BYTES, PKE_SECRET_BYTES + APP_KEY_BYTES))
+        if ((privateKey.size - 32 until privateKey.size).all { privateKey[it] == 0.toByte() }) {
+            throw ConnectProtocolException("all-zero ML-KEM-768 rejection seed")
+        }
+        for (i in 0 until PKE_SECRET_BYTES step 3) {
+            val middle = privateKey[i + 1].toInt() and 0xff
+            val first = (privateKey[i].toInt() and 0xff) or ((middle and 0x0f) shl 8)
+            val second = (middle ushr 4) or ((privateKey[i + 2].toInt() and 0xff) shl 4)
+            if (first >= 3329 || second >= 3329) {
+                throw ConnectProtocolException("noncanonical ML-KEM-768 decapsulation key")
+            }
+        }
+        return try {
+            val key = MLKEMPrivateKeyParameters(suite, privateKey)
+            try {
+                directionKeys(MLKEMExtractor(key).extractSecret(walletCiphertext), sessionId)
+            } finally {
+                key.destroy()
+            }
+        } catch (ex: IllegalArgumentException) {
+            throw ConnectProtocolException("invalid ML-KEM-768 decapsulation key", ex)
+        }
+    }
+
+    private fun directionKeys(shared: ByteArray, sessionId: ByteArray): DirectionKeys {
         val salt = blake2b32(
-            "iroha-connect|salt|".toByteArray(StandardCharsets.UTF_8),
+            "iroha-connect|salt|ml-kem-768|".toByteArray(StandardCharsets.UTF_8),
             sessionId,
         )
         val appKey = hkdfExpand(
-            sessionKey, salt,
+            shared, salt,
             "iroha-connect|k_app".toByteArray(StandardCharsets.UTF_8),
         )
         val walletKey = hkdfExpand(
-            sessionKey, salt,
+            shared, salt,
             "iroha-connect|k_wallet".toByteArray(StandardCharsets.UTF_8),
         )
-        Arrays.fill(sessionKey, 0.toByte())
         Arrays.fill(shared, 0.toByte())
         return DirectionKeys(appKey, walletKey)
     }
@@ -109,8 +174,8 @@ object ConnectCrypto {
         requireLength(key, KEY_LENGTH, "key")
         requireLength(sessionId, KEY_LENGTH, "sessionId")
 
-        val aad = buildAad(sessionId, direction, sequence)
         val nonce = nonceFromSequence(sequence)
+        val aad = buildAad(sessionId, direction, sequence)
         return runAead(true, key, nonce, aad, envelope)
     }
 
@@ -126,41 +191,53 @@ object ConnectCrypto {
         requireLength(key, KEY_LENGTH, "key")
         requireLength(sessionId, KEY_LENGTH, "sessionId")
 
-        val aad = buildAad(sessionId, direction, sequence)
         val nonce = nonceFromSequence(sequence)
+        val aad = buildAad(sessionId, direction, sequence)
         return runAead(false, key, nonce, aad, ciphertext)
     }
 
     @JvmStatic
     @Throws(ConnectProtocolException::class)
     fun buildApprovePreimage(
+        networkId: NetworkId,
         sessionId: ByteArray,
         appPublicKey: ByteArray,
-        walletPublicKey: ByteArray,
+        walletCiphertext: ByteArray,
         accountId: String?,
         permissionsHash: ByteArray?,
         proofHash: ByteArray?,
-        relayAuthHash: ByteArray? = null,
+        relayAuthHash: ByteArray,
     ): ByteArray {
         requireLength(sessionId, KEY_LENGTH, "sessionId")
-        requireLength(appPublicKey, KEY_LENGTH, "appPublicKey")
-        requireLength(walletPublicKey, KEY_LENGTH, "walletPublicKey")
-        if (accountId.isNullOrBlank()) {
-            throw ConnectProtocolException("accountId must not be empty")
+        parseAppPublicKey(appPublicKey)
+        requireLength(walletCiphertext, WALLET_CT_BYTES, "walletCiphertext")
+        if (permissionsHash != null) requireLength(permissionsHash, KEY_LENGTH, "permissionsHash")
+        if (proofHash != null) requireLength(proofHash, KEY_LENGTH, "proofHash")
+        requireLength(relayAuthHash, KEY_LENGTH, "relayAuthHash")
+        val normalizedAccountId = try {
+            requireCanonicalI105Address(accountId ?: "", "accountId")
+        } catch (ex: IllegalArgumentException) {
+            throw ConnectProtocolException(
+                ex.message ?: "accountId must use a canonical I105 encoded account literal",
+                ex,
+            )
         }
 
         val prefix = "iroha-connect|approve|v1".toByteArray(StandardCharsets.UTF_8)
-        val accountBytes = accountId.toByteArray(StandardCharsets.UTF_8)
+        val accountBytes = normalizedAccountId.toByteArray(StandardCharsets.UTF_8)
         val fields = mutableListOf(
             "domain" to prefix,
+            "kem" to "ml-kem-768".toByteArray(StandardCharsets.US_ASCII),
+            "network_id" to networkId.bytes(),
+            "constraints" to blake2b32(encodeConstraints(networkId)),
             "sid" to sessionId,
             "app_pk" to appPublicKey,
-            "wallet_pk" to walletPublicKey,
+            "wallet_ct" to walletCiphertext,
             "account_id" to accountBytes,
         )
         if (permissionsHash != null) fields += "permissions" to permissionsHash
         if (proofHash != null) fields += "proof" to proofHash
-        if (relayAuthHash != null) fields += "relay_auth" to relayAuthHash
+        fields += "relay_auth" to relayAuthHash
 
         var size = 0
         for ((tag, value) in fields) {
@@ -175,6 +252,50 @@ object ConnectCrypto {
             buffer.put(value)
         }
         return buffer.array()
+    }
+
+    /** Verifies an approval against the exact single-key account and session bindings. */
+    @JvmStatic
+    fun verifyApprovalSignature(
+        networkId: NetworkId,
+        sessionId: ByteArray,
+        appPublicKey: ByteArray,
+        walletCiphertext: ByteArray,
+        accountId: String?,
+        permissionsHash: ByteArray?,
+        proofHash: ByteArray?,
+        relayAuthHash: ByteArray,
+        algorithm: String,
+        signature: ByteArray,
+    ): Boolean {
+        val suite = SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm } ?: return false
+        return try {
+            val canonicalAccount = requireCanonicalI105Address(accountId ?: "", "accountId")
+            val signatory = AccountAddress.fromI105(canonicalAccount, null)
+                .singleKeyPayload() ?: return false
+            if (algorithmForCurveId(signatory.curveId) != suite.wireName) return false
+            val preimage = buildApprovePreimage(
+                networkId,
+                sessionId,
+                appPublicKey,
+                walletCiphertext,
+                canonicalAccount,
+                permissionsHash,
+                proofHash,
+                relayAuthHash,
+            )
+            if (suite != SigningAlgorithm.ED25519) {
+                return NativeSignerBridge.isNativeAvailable() &&
+                    NativeSignerBridge.verifyDetached(suite, signatory.publicKey, preimage, signature)
+            }
+            if (signature.size != 64 || !Ed25519PublicKeyAdmission.isValid(signatory.publicKey)) return false
+            val verifier = Ed25519Signer()
+            verifier.init(false, Ed25519PublicKeyParameters(signatory.publicKey, 0))
+            verifier.update(preimage, 0, preimage.size)
+            verifier.verifySignature(signature)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     @JvmStatic
@@ -195,7 +316,9 @@ object ConnectCrypto {
     }
 
     @JvmStatic
+    @Throws(ConnectProtocolException::class)
     fun nonceFromSequence(sequence: Long): ByteArray {
+        requireNonNegativeSequence(sequence)
         val nonce = ByteArray(NONCE_LENGTH)
         val buffer = ByteBuffer.wrap(nonce).order(ByteOrder.LITTLE_ENDIAN)
         buffer.putInt(0)
@@ -268,11 +391,25 @@ object ConnectCrypto {
         return out
     }
 
+    private fun encodeConstraints(networkId: NetworkId): ByteArray =
+        ByteBuffer.allocate(java.lang.Long.BYTES + NetworkId.BYTE_LENGTH)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(NetworkId.BYTE_LENGTH.toLong())
+            .put(networkId.bytes())
+            .array()
+
     private fun isAllZero(value: ByteArray): Boolean {
         for (b in value) {
             if (b.toInt() != 0) return false
         }
         return true
+    }
+
+    @Throws(ConnectProtocolException::class)
+    private fun requireNonNegativeSequence(sequence: Long) {
+        if (sequence < 0L) {
+            throw ConnectProtocolException("sequence must be non-negative")
+        }
     }
 
     @Throws(ConnectProtocolException::class)

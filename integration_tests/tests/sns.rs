@@ -1,35 +1,33 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! SNS registrar integration coverage.
-
+use eyre::{Result, WrapErr, eyre};
+use integration_tests::sandbox::{self, start_network_async_or_skip};
+use iroha::{blocking::Client as IrohaClient, sns::SnsNamespacePath};
+use iroha_data_model::{
+    account::AccountId,
+    alias_setup::{ALIAS_LEASE_YEAR_MS, AliasQuoteGuardV1, AliasTargetV1, ResolvedDomainV1},
+    isi::alias_setup::RenewAliasLease,
+    sns::{NameRecordV1, NameStatus},
+};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::topology::DataSpaceId;
+use iroha_primitives::{numeric::Quantity, soradns::derive_gateway_hosts};
+use iroha_test_network::{NetworkBuilder, domain_setup_instruction};
+use reqwest::{Client as HttpClient, Url};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-
-use eyre::{Result, WrapErr, bail, eyre};
-use integration_tests::sandbox::{self, start_network_async_or_skip};
-use iroha::{client::Client as IrohaClient, sns::SnsNamespacePath};
-use iroha_data_model::{
-    account::{AccountAddress, AccountId},
-    metadata::Metadata,
-    sns::{
-        DOMAIN_NAME_SUFFIX_ID, FreezeNameRequestV1, GovernanceHookV1, NameControllerV1,
-        NameRecordV1, NameSelectorV1, NameStatus, PaymentProofV1, RegisterNameRequestV1,
-        RenewNameRequestV1, TransferNameRequestV1,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, TryRecvError},
     },
+    time::Duration,
 };
-use iroha_primitives::{json::Json, soradns::derive_gateway_hosts};
-use iroha_test_network::NetworkBuilder;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
-use reqwest::{Client as HttpClient, Url};
-use tokio::time::sleep;
-
+use tokio::time::{sleep, timeout};
 const METRIC_READY_RETRIES: usize = 60;
 const METRIC_RETRY_DELAY_MS: u64 = 250;
-const STATUS_READY_ATTEMPTS: usize = 60;
-const STATUS_RETRY_DELAY: Duration = Duration::from_millis(250);
-
+const SNS_CLIENT_CALL_TIMEOUT: Duration = Duration::from_secs(180);
+fn test_sns_lease_payment() -> Quantity {
+    "0.5".parse().expect("valid test payment")
+}
 /// End-to-end registrar flow: register → fetch record → fetch policy.
 #[tokio::test]
 async fn sns_registrar_round_trip() -> Result<()> {
@@ -37,94 +35,31 @@ async fn sns_registrar_round_trip() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-
     let client = network.client();
     let label = unique_label("roundtrip");
-    let request = build_register_request(&label)?;
-    let response = client.sns().register(&request)?;
-    assert_eq!(
-        response.name_record.selector.normalized_label(),
-        request.selector.normalized_label()
-    );
+    let response = setup_domain(&client, &label).await?;
+    let literal = domain_literal(&label);
+    assert_eq!(response.selector.normalized_label(), literal);
     assert_same_owner_controller(
-        &response.name_record.owner,
-        &request.owner,
+        &response.owner,
+        client.client().account(),
         "register response owner should match request owner controller",
     );
     assert!(
-        matches!(response.name_record.status, NameStatus::Active),
+        matches!(response.status, NameStatus::Active),
         "new registrations must start in the Active state"
     );
-
-    let literal = request.selector.normalized_label().to_owned();
-    let fetched = client.sns().get_name(SnsNamespacePath::Domain, &literal)?;
-    assert_eq!(fetched.name_hash, response.name_record.name_hash);
+    let fetched = get_sns_name(&client, &literal).await?;
+    assert_eq!(fetched.name_hash, response.name_hash);
     assert_same_owner_controller(
         &fetched.owner,
-        &request.owner,
+        client.client().account(),
         "fetched owner should preserve request owner controller",
     );
-
-    let policy = client.sns().get_policy(request.selector.suffix_id)?;
+    let policy = get_sns_policy(&client, response.selector.suffix_id).await?;
     assert_eq!(policy.suffix_key(), "domain");
-
     Ok(())
 }
-
-/// Freeze/unfreeze flow publishes lifecycle transitions for guardians/council.
-#[tokio::test]
-async fn sns_freeze_unfreeze_lifecycle() -> Result<()> {
-    let Some(network) = start_sns_network(stringify!(sns_freeze_unfreeze_lifecycle)).await? else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let client = network.client();
-    let label = unique_label("freeze");
-    let literal = domain_literal(&label);
-    register_name(&client, &label)?;
-
-    let freeze = FreezeNameRequestV1 {
-        reason: "compliance review".to_string(),
-        until_ms: now_millis() + 60_000,
-        guardian_ticket: Json::from("guardian-ticket"),
-    };
-    client
-        .sns()
-        .freeze(SnsNamespacePath::Domain, &literal, &freeze)?;
-    let frozen = wait_for_status(&client, &literal, |status| {
-        matches!(status, NameStatus::Frozen(_))
-    })
-    .await?;
-    match frozen.status {
-        NameStatus::Frozen(state) => {
-            assert!(
-                state.reason.contains("compliance"),
-                "freeze reason should be recorded"
-            );
-            assert!(
-                state.until_ms >= freeze.until_ms,
-                "freeze expiration must propagate"
-            );
-        }
-        other => bail!("expected Frozen status, got {other:?}"),
-    }
-
-    let governance = stub_governance_hook();
-    client
-        .sns()
-        .unfreeze(SnsNamespacePath::Domain, &literal, &governance)?;
-    let active = wait_for_status(&client, &literal, |status| {
-        matches!(status, NameStatus::Active)
-    })
-    .await?;
-    assert!(
-        matches!(active.status, NameStatus::Active),
-        "record should return to Active after unfreeze"
-    );
-    Ok(())
-}
-
 /// Registration increments telemetry metrics and yields deterministic gateway bindings.
 #[tokio::test]
 async fn sns_registration_emits_metrics_and_gateway_bindings() -> Result<()> {
@@ -136,33 +71,22 @@ async fn sns_registration_emits_metrics_and_gateway_bindings() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-
     let client = network.client();
-    let metrics_endpoint = client.torii_url.join("metrics")?;
+    let metrics_endpoint = client.client().endpoint().join("metrics")?;
     let http = HttpClient::new();
-    let metric_labels = [("result", "ok"), ("suffix", "domain")];
-    let baseline = read_metric_sample(
-        &http,
-        &metrics_endpoint,
-        "sns_registrar_status_total",
-        &metric_labels,
-    )
-    .await?
-    .unwrap_or(0.0);
-
+    // Domain registration executes the canonical EnsureAlias instruction.
+    // Its native instrumentation records successful execution in `isi`; the
+    // retired registrar HTTP operation does not own this transaction path.
+    let metric_labels = [("type", "ensure_alias"), ("success_status", "success")];
+    let baseline = read_metric_sample(&http, &metrics_endpoint, "isi", &metric_labels)
+        .await?
+        .unwrap_or(0.0);
     let label = unique_label("telemetry");
     let literal = domain_literal(&label);
-    register_name(&client, &label)?;
-
+    setup_domain(&client, &label).await?;
     let mut observed_after = None;
     for _ in 0..METRIC_READY_RETRIES {
-        let current = read_metric_sample(
-            &http,
-            &metrics_endpoint,
-            "sns_registrar_status_total",
-            &metric_labels,
-        )
-        .await?;
+        let current = read_metric_sample(&http, &metrics_endpoint, "isi", &metric_labels).await?;
         if let Some(value) = current.filter(|value| *value >= baseline + 1.0) {
             observed_after = Some(value);
             break;
@@ -172,9 +96,8 @@ async fn sns_registration_emits_metrics_and_gateway_bindings() -> Result<()> {
     let observed_after = observed_after.unwrap_or(baseline);
     assert!(
         observed_after >= baseline + 1.0,
-        "sns_registrar_status_total did not advance (baseline {baseline}, observed {observed_after})"
+        "successful ensure_alias counter did not advance (baseline {baseline}, observed {observed_after})"
     );
-
     let bindings = derive_gateway_hosts(&format!("{literal}.domain"))
         .map_err(|err| eyre!("gateway host derivation failed: {err}"))?;
     assert!(
@@ -195,183 +118,153 @@ async fn sns_registration_emits_metrics_and_gateway_bindings() -> Result<()> {
         bindings.matches_host(bindings.canonical_host()),
         "derived host should match its canonical form"
     );
-
     Ok(())
 }
-
-/// Renewal extends expiry windows and transfers update ownership.
+/// Renewal uses an exact expiry CAS and rejects stale replay.
 #[tokio::test]
-async fn sns_renew_and_transfer_flow() -> Result<()> {
-    let Some(network) = start_sns_network(stringify!(sns_renew_and_transfer_flow)).await? else {
+async fn sns_renewal_uses_expiry_cas() -> Result<()> {
+    let Some(network) = start_sns_network(stringify!(sns_renewal_uses_expiry_cas)).await? else {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-
     let client = network.client();
-    let label = unique_label("renew-transfer");
+    let label = unique_label("renew-cas");
     let literal = domain_literal(&label);
-    let record = register_name(&client, &label)?;
+    let record = setup_domain(&client, &label).await?;
+    let policy = get_sns_policy(&client, record.selector.suffix_id).await?;
+    assert_eq!(policy.suffix_key(), "domain");
     let original_expiry = record.expires_at_ms;
-    let policy = client.sns().get_policy(record.selector.suffix_id)?;
-    let base_price = policy
-        .pricing
-        .iter()
-        .find(|tier| tier.tier_id == record.pricing_class)
-        .ok_or_else(|| {
-            eyre!(
-                "pricing class {} not found in suffix policy {}",
-                record.pricing_class,
-                record.selector.suffix_id
-            )
-        })?
-        .base_price
-        .amount;
-    let renew_term_years: u8 = 2;
-    let renew_amount = u64::try_from(base_price)
-        .map_err(|_| eyre!("base price {base_price} exceeds u64 range"))?
-        .saturating_mul(u64::from(renew_term_years));
-
-    let renew_request = RenewNameRequestV1 {
-        term_years: renew_term_years,
-        payment: stub_payment_proof_with_amount(&record.owner, renew_amount),
-    };
-    let renewed = client
-        .sns()
-        .renew(SnsNamespacePath::Domain, &literal, &renew_request)?;
+    let target_expiry = original_expiry
+        .checked_add(ALIAS_LEASE_YEAR_MS)
+        .ok_or_else(|| eyre!("test renewal expiry overflow"))?;
+    let domain = DomainId::parse_fully_qualified(&literal)?;
+    let renewal = RenewAliasLease::new(
+        AliasTargetV1::Domain(ResolvedDomainV1::new(domain, DataSpaceId::UNIVERSAL)),
+        original_expiry,
+        target_expiry,
+        AliasQuoteGuardV1 {
+            expected_policy_version: policy.policy_version,
+            expected_payment_asset: iroha_data_model::sns::pricing::payment_asset_definition_id(
+                &policy,
+            )?,
+            max_amount: test_sns_lease_payment(),
+            valid_until_ms: u64::MAX,
+        },
+    );
+    submit_alias_instruction(&client, renewal.clone().into()).await?;
+    let renewed = get_sns_name(&client, &literal).await?;
+    assert_eq!(renewed.expires_at_ms, target_expiry);
+    assert_eq!(renewed.owner, record.owner);
+    let stale = submit_alias_instruction(&client, renewal.into())
+        .await
+        .expect_err("stale expiry CAS replay must fail");
+    let stale_details = stale
+        .chain()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
     assert!(
-        renewed.expires_at_ms > original_expiry,
-        "renewal should extend expiry: before {original_expiry}, after {}",
-        renewed.expires_at_ms
+        stale_details.contains("alias.lease.expiry_conflict"),
+        "unexpected stale-CAS error: {stale_details}"
     );
-    assert_eq!(
-        renewed.owner, record.owner,
-        "renewal must not change ownership"
-    );
-
-    let transfer_request = TransferNameRequestV1 {
-        new_owner: BOB_ID.clone(),
-        governance: stub_governance_hook(),
-    };
-    let transferred =
-        client
-            .sns()
-            .transfer(SnsNamespacePath::Domain, &literal, &transfer_request)?;
-    assert_same_owner_controller(
-        &transferred.owner,
-        &BOB_ID,
-        "transfer should reassign ownership to Bob's controller",
-    );
-
-    let fetched = wait_for_record(&client, &literal, |record| {
-        record.owner.controller() == BOB_ID.controller()
-    })
-    .await?;
-    assert_same_owner_controller(
-        &fetched.owner,
-        &BOB_ID,
-        "persisted record should reflect Bob's controller after transfer",
-    );
-    assert!(
-        fetched.expires_at_ms >= renewed.expires_at_ms,
-        "transfer must not shorten the renewed expiry window"
-    );
-
     Ok(())
 }
-
-fn build_register_request(label: &str) -> Result<RegisterNameRequestV1> {
-    let selector = NameSelectorV1::new(DOMAIN_NAME_SUFFIX_ID, domain_literal(label))
-        .map_err(|err| eyre!("invalid selector: {err}"))?;
-    let owner = ALICE_ID.clone();
-    let controller_address = AccountAddress::from_account_id(&owner)
-        .map_err(|err| eyre!("failed to encode account address: {err}"))?;
-
-    Ok(RegisterNameRequestV1 {
-        selector,
-        owner: owner.clone(),
-        controllers: vec![NameControllerV1::account(&controller_address)],
-        term_years: 1,
-        pricing_class_hint: None,
-        payment: stub_payment_proof(&owner),
-        governance: None,
-        metadata: Metadata::default(),
+async fn setup_domain(client: &IrohaClient, label: &str) -> Result<NameRecordV1> {
+    let domain = DomainId::parse_fully_qualified(&domain_literal(label))?;
+    let instruction = domain_setup_instruction(&domain, client.client().account())?;
+    let client = client.clone();
+    let submit_client = client.clone();
+    run_sns_client_call("ensure SNS domain", move || {
+        submit_client.submit(
+            instruction,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
+        Ok(())
     })
+    .await?;
+    get_sns_name(&client, &domain.to_string()).await
 }
-
-fn stub_payment_proof(payer: &AccountId) -> PaymentProofV1 {
-    stub_payment_proof_with_amount(payer, 120)
+async fn submit_alias_instruction(
+    client: &IrohaClient,
+    instruction: iroha_data_model::isi::InstructionBox,
+) -> Result<()> {
+    let client = client.clone();
+    run_sns_client_call("submit alias lifecycle instruction", move || {
+        client.submit(
+            instruction,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
+        Ok(())
+    })
+    .await
 }
-
-fn stub_payment_proof_with_amount(payer: &AccountId, amount: u64) -> PaymentProofV1 {
-    PaymentProofV1 {
-        asset_id: "61CtjvNd9T3THAR65GsMVHr82Bjc".to_string(),
-        gross_amount: amount,
-        net_amount: amount,
-        settlement_tx: Json::from("mock-settlement"),
-        payer: payer.clone(),
-        signature: Json::from("mock-signature"),
-    }
+async fn get_sns_name(client: &IrohaClient, literal: &str) -> Result<NameRecordV1> {
+    let client = client.clone();
+    let literal = literal.to_owned();
+    run_sns_client_call("get SNS name", move || {
+        client
+            .client()
+            .sns()
+            .get_name(SnsNamespacePath::Domain, &literal)
+    })
+    .await
 }
-
-fn register_name(client: &IrohaClient, label: &str) -> Result<NameRecordV1> {
-    let response = client.sns().register(&build_register_request(label)?)?;
-    Ok(response.name_record)
+async fn get_sns_policy(
+    client: &IrohaClient,
+    suffix_id: u16,
+) -> Result<iroha_data_model::sns::SuffixPolicyV1> {
+    let client = client.clone();
+    run_sns_client_call("get SNS policy", move || {
+        client.client().sns().get_policy(suffix_id)
+    })
+    .await
 }
-
+async fn run_sns_client_call<T, F>(operation: &'static str, call: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(format!("sns-client-{operation}"))
+        .spawn(move || {
+            let _ = sender.send(call());
+        })
+        .map_err(|err| eyre!("failed to spawn SNS client operation `{operation}`: {err}"))?;
+    timeout(SNS_CLIENT_CALL_TIMEOUT, async move {
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Empty) => sleep(Duration::from_millis(50)).await,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(eyre!(
+                        "SNS client operation `{operation}` exited without a result"
+                    ));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        eyre!(
+            "timed out waiting for SNS client operation `{operation}` after {:?}",
+            SNS_CLIENT_CALL_TIMEOUT
+        )
+    })?
+}
 fn domain_literal(label: &str) -> String {
     format!("{label}.universal")
 }
-
 async fn start_sns_network(test_name: &str) -> Result<Option<sandbox::SerializedNetwork>> {
     start_network_async_or_skip(NetworkBuilder::new(), test_name).await
 }
-
-async fn wait_for_status<F>(
-    client: &IrohaClient,
-    literal: &str,
-    predicate: F,
-) -> Result<NameRecordV1>
-where
-    F: Fn(&NameStatus) -> bool,
-{
-    wait_for_record(client, literal, |record| predicate(&record.status)).await
-}
-
-async fn wait_for_record<F>(
-    client: &IrohaClient,
-    literal: &str,
-    predicate: F,
-) -> Result<NameRecordV1>
-where
-    F: Fn(&NameRecordV1) -> bool,
-{
-    for _ in 0..STATUS_READY_ATTEMPTS {
-        let record = client.sns().get_name(SnsNamespacePath::Domain, literal)?;
-        if predicate(&record) {
-            return Ok(record);
-        }
-        sleep(STATUS_RETRY_DELAY).await;
-    }
-    bail!("registration `{literal}` did not reach expected state");
-}
-
-fn stub_governance_hook() -> GovernanceHookV1 {
-    GovernanceHookV1 {
-        proposal_id: "governance-001".to_string(),
-        council_vote_hash: Json::from("council-hash"),
-        dao_vote_hash: Json::from("dao-hash"),
-        steward_ack: Json::from("steward-ack"),
-        guardian_clearance: Some(Json::from("guardian-clearance")),
-    }
-}
-
 fn unique_label(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let next = COUNTER.fetch_add(1, Ordering::Relaxed);
     let normalized_prefix: String = prefix
         .chars()
         .map(|ch| ch.to_ascii_lowercase())
-        .filter(|ch| ch.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .collect();
     let normalized_prefix = if normalized_prefix.is_empty() {
         "sns"
@@ -380,7 +273,6 @@ fn unique_label(prefix: &str) -> String {
     };
     format!("{normalized_prefix}{next}")
 }
-
 #[test]
 fn unique_label_matches_default_pricing_constraints() {
     let label = unique_label("renew-transfer");
@@ -395,22 +287,19 @@ fn unique_label_matches_default_pricing_constraints() {
         "generated labels must stay within [a-z0-9]: `{label}`"
     );
 }
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+#[tokio::test]
+async fn bounded_sns_client_call_returns_completed_result() -> Result<()> {
+    let value =
+        run_sns_client_call("test immediate result", || Ok::<_, eyre::Report>(42_u8)).await?;
+    assert_eq!(value, 42);
+    Ok(())
 }
-
 fn assert_same_owner_controller(actual: &AccountId, expected: &AccountId, context: &str) {
     assert_eq!(
-        actual.controller(),
-        expected.controller(),
+        actual, expected,
         "{context}; expected owner controller `{expected}`, got `{actual}`"
     );
 }
-
 async fn read_metric_sample(
     http: &HttpClient,
     endpoint: &Url,
@@ -426,7 +315,6 @@ async fn read_metric_sample(
     let body = response.text().await?;
     Ok(parse_metric_value(&body, metric_name, labels))
 }
-
 fn parse_metric_value(body: &str, metric_name: &str, labels: &[(&str, &str)]) -> Option<f64> {
     for line in body.lines() {
         let line = line.trim();
@@ -456,7 +344,6 @@ fn parse_metric_value(body: &str, metric_name: &str, labels: &[(&str, &str)]) ->
     }
     None
 }
-
 fn parse_label_map(segment: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for entry in segment.split(',') {

@@ -1,7 +1,6 @@
 package org.hyperledger.iroha.android.address;
 
 import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -10,15 +9,21 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 
-import org.hyperledger.iroha.android.crypto.Blake2s;
+import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission;
+import org.hyperledger.iroha.android.crypto.MlDsaPublicKeyAdmission;
 
 public final class AccountAddress {
   public static final int DEFAULT_I105_DISCRIMINANT = 753;
 
-  private static final byte[] LOCAL_DOMAIN_KEY = "SORA-LOCAL-K:v1".getBytes(StandardCharsets.UTF_8);
   private static final int I105_DISCRIMINANT_MAX = 0xFFFF;
+  private static final int MAX_I105_NUMERIC_SENTINEL_DIGITS = 5;
   private static final int I105_CHECKSUM_LEN = 6;
   private static final int BECH32M_CONST = 0x2bc830a3;
+  private static final int HEADER_VERSION_V1 = 0;
+  private static final int HEADER_NORM_VERSION_V1 = 1;
+  private static final int CONTROLLER_SINGLE_KEY_TAG = 0x00;
+  private static final int CONTROLLER_MULTISIG_TAG = 0x01;
+  private static final int CONTROLLER_SINGLE_KEY_EXTENDED_TAG = 0x02;
   private static final String I105_SENTINEL_SORA = "sora";
   private static final String I105_SENTINEL_TEST = "test";
   private static final String I105_SENTINEL_DEV = "dev";
@@ -80,7 +85,7 @@ public final class AccountAddress {
 
   /**
    * Convenience helper that surfaces canonical I105 alongside the shared warning string.
-   * Follow {@code docs/source/sns/address_display_guidelines.md} when presenting these values.
+   * Follow {@code specs/sns/address_display_guidelines.md} when presenting these values.
    */
   public DisplayFormats displayFormats() throws AccountAddressException {
     return displayFormats(DEFAULT_I105_DISCRIMINANT);
@@ -88,7 +93,7 @@ public final class AccountAddress {
 
   /**
    * Convenience helper that surfaces canonical I105 alongside the shared warning string.
-   * Follow {@code docs/source/sns/address_display_guidelines.md} when presenting these values.
+   * Follow {@code specs/sns/address_display_guidelines.md} when presenting these values.
    */
   public DisplayFormats displayFormats(final int discriminant) throws AccountAddressException {
     final String i105 = toI105(discriminant);
@@ -140,7 +145,9 @@ public final class AccountAddress {
   public static AccountAddress fromAccount(
       final byte[] publicKey,
       final String algorithm) throws AccountAddressException {
-    if (publicKey.length > 0xFF) {
+    final int curveId = curveIdForAlgorithm(algorithm) & 0xFF;
+    validateControllerPublicKey(curveId, publicKey);
+    if (publicKey.length > 0xFFFF) {
       throw new AccountAddressException(
           AccountAddressErrorCode.KEY_PAYLOAD_TOO_LONG, "key payload too long: " + publicKey.length);
     }
@@ -148,10 +155,16 @@ public final class AccountAddress {
 
     final ByteArrayOutputStream out = new ByteArrayOutputStream();
     out.write(header);
-
-    out.write(0x00);
-    out.write(curveIdForAlgorithm(algorithm));
-    out.write(publicKey.length);
+    if (publicKey.length <= 0xFF) {
+      out.write(CONTROLLER_SINGLE_KEY_TAG);
+      out.write(curveId);
+      out.write(publicKey.length);
+    } else {
+      out.write(CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
+      out.write(curveId);
+      out.write((publicKey.length >>> 8) & 0xFF);
+      out.write(publicKey.length & 0xFF);
+    }
     out.write(publicKey, 0, publicKey.length);
 
     return fromCanonicalBytes(out.toByteArray());
@@ -188,11 +201,13 @@ public final class AccountAddress {
             AccountAddressErrorCode.INVALID_MULTISIG_POLICY, "InvalidMultisigPolicy: weight too large");
       }
       ensureCurveEnabled(member.curveId(), "curve id " + member.curveId());
-      if (member.publicKey().length == 0) {
+      final byte[] memberPublicKey = member.publicKey();
+      validateControllerPublicKey(member.curveId(), memberPublicKey);
+      if (memberPublicKey.length == 0) {
         throw new AccountAddressException(
             AccountAddressErrorCode.INVALID_MULTISIG_POLICY, "InvalidMultisigPolicy: invalid key length");
       }
-      if (member.publicKey().length > 0xFFFF) {
+      if (memberPublicKey.length > 0xFFFF) {
         throw new AccountAddressException(
             AccountAddressErrorCode.INVALID_MULTISIG_POLICY, "InvalidMultisigPolicy: key too long");
       }
@@ -208,11 +223,11 @@ public final class AccountAddress {
           "InvalidMultisigPolicy: threshold exceeds total weight");
     }
 
-    final byte header = encodeHeader((byte) 0, (byte) 0, (byte) 1);
+    final byte header = encodeHeader((byte) 0, (byte) 1, (byte) 1);
     final ByteArrayOutputStream out = new ByteArrayOutputStream();
     out.write(header);
 
-    out.write(0x01); // multisig controller tag
+    out.write(CONTROLLER_MULTISIG_TAG);
     out.write(policy.version() & 0xFF);
     out.write((policy.threshold() >> 8) & 0xFF);
     out.write(policy.threshold() & 0xFF);
@@ -240,23 +255,15 @@ public final class AccountAddress {
     return new AccountAddress(copy);
   }
 
-  public static AccountAddress fromCanonicalHex(final String encoded) throws AccountAddressException {
-    final String body = encoded.startsWith("0x") || encoded.startsWith("0X")
-        ? encoded.substring(2)
-        : encoded;
-    final byte[] bytes = hexToBytes(body);
-    return fromCanonicalBytes(bytes);
-  }
-
   public static AccountAddress fromI105(final String encoded, final Integer expectedDiscriminant)
       throws AccountAddressException {
-    final byte[] canonical = decodeI105(encoded, expectedDiscriminant);
-    final AccountAddress address = fromCanonicalBytes(canonical);
-    ensureCanonicalI105Literal(encoded.trim(), address);
+    final I105Decoded decoded = decodeI105(encoded, expectedDiscriminant, false);
+    final AccountAddress address = fromCanonicalBytes(decoded.canonical);
+    ensureCanonicalI105Literal(encoded.trim(), decoded.discriminant, address);
     return address;
   }
 
-  public static ParseResult parseAny(final String input, final Integer expectedPrefix)
+  public static AccountAddress parseEncoded(final String input, final Integer expectedPrefix)
       throws AccountAddressException {
     final String trimmed = input.trim();
     if (trimmed.isEmpty()) {
@@ -272,27 +279,34 @@ public final class AccountAddress {
           AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
           "canonical hex account addresses are not accepted; use canonical I105 form");
     }
-    return new ParseResult(fromI105(trimmed, expectedPrefix), Format.I105);
+    return fromI105(trimmed, expectedPrefix);
   }
 
+  /**
+   * Returns the chain discriminant an I105 literal carries: the named sentinel's, or the one
+   * numeric sentinel under which the literal decodes, or {@code null} when there is none.
+   */
   public static Integer detectI105Discriminant(final String input) {
     if (input == null) {
       return null;
     }
-    final I105SentinelPayload parsed;
+    final String literal = input.trim();
+    final Integer named = namedI105Discriminant(literal);
+    if (named != null) {
+      return named;
+    }
     try {
-      parsed = parseI105SentinelAndPayload(input.trim());
+      return decodeI105WithEmbeddedDiscriminant(literal, true).discriminant;
     } catch (final AccountAddressException ignored) {
       return null;
     }
-    return parsed == null ? null : parsed.discriminant;
   }
 
   /**
-   * Parses any supported encoded form while tolerating known curves that are currently disabled in
+   * Parses a canonical I105 address while tolerating known curves that are currently disabled in
    * the runtime configuration.
    */
-  public static ParseResult parseEncodedIgnoringCurveSupport(
+  public static AccountAddress parseEncodedIgnoringCurveSupport(
       final String input, final Integer expectedPrefix) throws AccountAddressException {
     final String trimmed = input.trim();
     if (trimmed.isEmpty()) {
@@ -309,16 +323,12 @@ public final class AccountAddress {
           AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
           "canonical hex account addresses are not accepted; use canonical I105 form");
     }
-    final byte[] canonical = decodeI105(trimmed, expectedPrefix);
+    final I105Decoded decoded = decodeI105(trimmed, expectedPrefix, true);
+    final byte[] canonical = decoded.canonical;
     parseCanonical(canonical, true);
     final AccountAddress address = new AccountAddress(canonical);
-    ensureCanonicalI105Literal(trimmed, address);
-    return new ParseResult(address, Format.I105);
-  }
-
-  public enum Format {
-    I105,
-    CANONICAL_HEX
+    ensureCanonicalI105Literal(trimmed, decoded.discriminant, address);
+    return address;
   }
 
   public enum AccountAddressErrorCode {
@@ -329,12 +339,11 @@ public final class AccountAddress {
     INVALID_I105_PREFIX("ERR_INVALID_I105_PREFIX"),
     INVALID_LENGTH("ERR_INVALID_LENGTH"),
     CHECKSUM_MISMATCH("ERR_CHECKSUM_MISMATCH"),
-    INVALID_HEX_ADDRESS("ERR_INVALID_HEX_ADDRESS"),
     UNEXPECTED_NETWORK_PREFIX("ERR_UNEXPECTED_NETWORK_PREFIX"),
     UNKNOWN_ADDRESS_CLASS("ERR_UNKNOWN_ADDRESS_CLASS"),
-    UNKNOWN_DOMAIN_TAG("ERR_UNKNOWN_DOMAIN_TAG"),
     UNEXPECTED_EXTENSION_FLAG("ERR_UNEXPECTED_EXTENSION_FLAG"),
     UNKNOWN_CONTROLLER_TAG("ERR_UNKNOWN_CONTROLLER_TAG"),
+    INVALID_PUBLIC_KEY("ERR_INVALID_PUBLIC_KEY"),
     UNKNOWN_CURVE("ERR_UNKNOWN_CURVE"),
     MISSING_I105_SENTINEL("ERR_MISSING_I105_SENTINEL"),
     INVALID_I105_BASE("ERR_INVALID_I105_BASE"),
@@ -354,16 +363,6 @@ public final class AccountAddress {
 
     public String value() {
       return code;
-    }
-  }
-
-  public static final class ParseResult {
-    public final AccountAddress address;
-    public final Format format;
-
-    private ParseResult(final AccountAddress address, final Format format) {
-      this.address = address;
-      this.format = format;
     }
   }
 
@@ -502,15 +501,23 @@ public final class AccountAddress {
       throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
     }
     final byte header = canonical[0];
-    decodeHeader(header);
+    final int addressClass = decodeHeader(header);
     int cursor = 1;
 
     if (cursor >= canonical.length) {
       throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
     }
     final byte controllerTag = canonical[cursor++];
+    if (((controllerTag == CONTROLLER_SINGLE_KEY_TAG
+                || controllerTag == CONTROLLER_SINGLE_KEY_EXTENDED_TAG)
+            && addressClass != 0)
+        || (controllerTag == CONTROLLER_MULTISIG_TAG && addressClass != 1)) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+          "address class does not match controller tag: " + controllerTag);
+    }
     switch (controllerTag) {
-      case 0x00: {
+      case CONTROLLER_SINGLE_KEY_TAG: {
         if (cursor + 2 > canonical.length) {
           throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
         }
@@ -523,13 +530,41 @@ public final class AccountAddress {
         if (end > canonical.length) {
           throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
         }
+        validateControllerPublicKey(curveId, Arrays.copyOfRange(canonical, cursor, end));
         if (end != canonical.length) {
           throw new AccountAddressException(
               AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES, "unexpected trailing bytes in canonical payload");
         }
         break;
       }
-      case 0x01: {
+      case CONTROLLER_SINGLE_KEY_EXTENDED_TAG: {
+        if (cursor + 3 > canonical.length) {
+          throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
+        }
+        final int curveId = canonical[cursor++] & 0xFF;
+        if (!ignoreCurveSupport) {
+          ensureCurveEnabled(curveId, "curve id " + curveId);
+        }
+        final int keyLen =
+            ((canonical[cursor] & 0xFF) << 8) | (canonical[cursor + 1] & 0xFF);
+        cursor += 2;
+        if (keyLen <= 0xFF) {
+          throw new AccountAddressException(
+              AccountAddressErrorCode.INVALID_LENGTH,
+              "extended single-key length must exceed 255 bytes");
+        }
+        final int end = cursor + keyLen;
+        if (end > canonical.length) {
+          throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
+        }
+        validateControllerPublicKey(curveId, Arrays.copyOfRange(canonical, cursor, end));
+        if (end != canonical.length) {
+          throw new AccountAddressException(
+              AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES, "unexpected trailing bytes in canonical payload");
+        }
+        break;
+      }
+      case CONTROLLER_MULTISIG_TAG: {
         if (cursor + 5 > canonical.length) {
           throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
         }
@@ -564,12 +599,15 @@ public final class AccountAddress {
               ((canonical[cursor] & 0xFF) << 8) | (canonical[cursor + 1] & 0xFF);
           cursor += 2;
           if (keyLen <= 0) {
+            validateControllerPublicKey(curveId, new byte[0]);
             throw new AccountAddressException(
                 AccountAddressErrorCode.INVALID_MULTISIG_POLICY, "InvalidMultisigPolicy: invalid key length");
           }
           if (cursor + keyLen > canonical.length) {
             throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
           }
+          validateControllerPublicKey(
+              curveId, Arrays.copyOfRange(canonical, cursor, cursor + keyLen));
           cursor += keyLen;
           totalWeight += weight;
         }
@@ -596,6 +634,20 @@ public final class AccountAddress {
     }
   }
 
+  private static void validateControllerPublicKey(final int curveId, final byte[] publicKey)
+      throws AccountAddressException {
+    if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(publicKey)) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+          "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup");
+    }
+    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(publicKey)) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+          "invalid ML-DSA-65 public key: expected 1952 bytes with nonzero material");
+    }
+  }
+
   private static Optional<SingleKeyPayload> extractSingleKeyPayload(
       final byte[] canonical, final boolean ignoreCurveSupport) throws AccountAddressException {
     if (canonical.length < 4) {
@@ -609,17 +661,31 @@ public final class AccountAddress {
       throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
     }
     final byte controllerTag = canonical[cursor++];
-    if (controllerTag != 0x00) {
+    if (controllerTag != CONTROLLER_SINGLE_KEY_TAG
+        && controllerTag != CONTROLLER_SINGLE_KEY_EXTENDED_TAG) {
       return Optional.empty();
     }
-    if (cursor + 2 > canonical.length) {
+    final int lengthBytes =
+        controllerTag == CONTROLLER_SINGLE_KEY_EXTENDED_TAG ? 2 : 1;
+    if (cursor + 1 + lengthBytes > canonical.length) {
       throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
     }
     final int curveId = canonical[cursor++] & 0xFF;
     if (!ignoreCurveSupport) {
       ensureCurveEnabled(curveId, "curve id " + curveId);
     }
-    final int keyLen = canonical[cursor++] & 0xFF;
+    final int keyLen;
+    if (controllerTag == CONTROLLER_SINGLE_KEY_EXTENDED_TAG) {
+      keyLen = ((canonical[cursor] & 0xFF) << 8) | (canonical[cursor + 1] & 0xFF);
+      cursor += 2;
+      if (keyLen <= 0xFF) {
+        throw new AccountAddressException(
+            AccountAddressErrorCode.INVALID_LENGTH,
+            "extended single-key length must exceed 255 bytes");
+      }
+    } else {
+      keyLen = canonical[cursor++] & 0xFF;
+    }
     final int end = cursor + keyLen;
     if (end > canonical.length) {
       throw new AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length");
@@ -687,6 +753,7 @@ public final class AccountAddress {
       }
       final byte[] key = Arrays.copyOfRange(canonical, cursor, cursor + keyLen);
       cursor += keyLen;
+      validateControllerPublicKey(curveId, key);
       members.add(new MultisigMemberPayload(curveId, weight, key));
     }
     if (cursor != canonical.length) {
@@ -712,9 +779,21 @@ public final class AccountAddress {
     return (byte) (((version & 0b111) << 5) | ((classId & 0b11) << 3) | ((normVersion & 0b11) << 1));
   }
 
-  private static void decodeHeader(final byte header) throws AccountAddressException {
+  private static int decodeHeader(final byte header) throws AccountAddressException {
+    final int version = (header >> 5) & 0b111;
     final int classBits = (header >> 3) & 0b11;
+    final int normVersion = (header >> 1) & 0b11;
     final int extFlag = header & 0x01;
+    if (version != HEADER_VERSION_V1) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.INVALID_HEADER_VERSION,
+          "unsupported address header version: " + version);
+    }
+    if (normVersion != HEADER_NORM_VERSION_V1) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.INVALID_NORM_VERSION,
+          "unsupported normalization version: " + normVersion);
+    }
     if (extFlag != 0) {
       throw new AccountAddressException(
           AccountAddressErrorCode.UNEXPECTED_EXTENSION_FLAG, "address header reserves extension flag but it was set");
@@ -723,12 +802,19 @@ public final class AccountAddress {
       throw new AccountAddressException(
           AccountAddressErrorCode.UNKNOWN_ADDRESS_CLASS, "unknown address class: " + classBits);
     }
+    return classBits;
   }
 
   // -- Encoding helpers --
 
   private static byte curveIdForAlgorithm(final String algorithm) throws AccountAddressException {
-    final String normalized = algorithm.trim().toLowerCase();
+    if (algorithm.isEmpty()
+        || !algorithm.equals(algorithm.trim())
+        || !isPrintableAscii(algorithm)) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.UNSUPPORTED_ALGORITHM, "unsupported signing algorithm: " + algorithm);
+    }
+    final String normalized = algorithm.toLowerCase(Locale.ROOT);
     final int curveId;
     switch (normalized) {
       case "ed25519":
@@ -738,6 +824,10 @@ public final class AccountAddress {
       case "ml-dsa":
       case "mldsa":
       case "ml_dsa":
+      case "mldsa65":
+      case "ml-dsa-65":
+      case "ml_dsa_65":
+      case "ml_dsa-65":
         curveId = 0x02;
         break;
       case "bls_normal":
@@ -792,6 +882,16 @@ public final class AccountAddress {
     }
     ensureCurveEnabled(curveId, "signing algorithm: " + normalized);
     return (byte) curveId;
+  }
+
+  private static boolean isPrintableAscii(final String value) {
+    for (int i = 0; i < value.length(); i++) {
+      final char ch = value.charAt(i);
+      if (ch < 0x20 || ch > 0x7E) {
+        return false;
+      }
+    }
+    return true;
   }
 
   public static void configureCurveSupport(final CurveSupportConfig config) {
@@ -887,11 +987,6 @@ public final class AccountAddress {
     }
   }
 
-  private static byte[] computeLocalDigest(final String label) {
-    final byte[] digest = Blake2s.digest(label.getBytes(StandardCharsets.UTF_8), LOCAL_DOMAIN_KEY, 32);
-    return Arrays.copyOf(digest, 12);
-  }
-
   private static String encodeI105(final byte[] canonical, final int discriminant)
       throws AccountAddressException {
     final int normalizedDiscriminant = normalizeI105Discriminant(discriminant, "i105 discriminant");
@@ -908,27 +1003,151 @@ public final class AccountAddress {
     return sb.toString();
   }
 
-  private static byte[] decodeI105(final String encoded, final Integer expectedDiscriminant)
+  /**
+   * Decodes an I105 literal as Rust's {@code decode_i105_literal} ({@code
+   * account/address/decode.rs}) does: a literal that decodes under its own sentinel must carry
+   * {@code expectedDiscriminant}, and a literal that does not decode is diagnosed under the
+   * expected sentinel when it starts with it (the payload's own decode error replaces the first
+   * diagnosis).
+   */
+  private static I105Decoded decodeI105(
+      final String encoded, final Integer expectedDiscriminant, final boolean ignoreCurveSupport)
       throws AccountAddressException {
-    final I105SentinelPayload parsed = parseI105SentinelAndPayload(encoded);
-    if (parsed == null) {
-      throw new AccountAddressException(
-          AccountAddressErrorCode.MISSING_I105_SENTINEL,
-          "i105 address is missing the expected chain-discriminant sentinel");
+    final Integer expected =
+        expectedDiscriminant == null
+            ? null
+            : Integer.valueOf(
+                normalizeI105Discriminant(
+                    expectedDiscriminant.intValue(), "expected i105 discriminant"));
+    final I105Decoded decoded;
+    try {
+      decoded = decodeI105WithEmbeddedDiscriminant(encoded, ignoreCurveSupport);
+    } catch (final AccountAddressException error) {
+      if (expected != null) {
+        final String sentinel = i105SentinelForDiscriminant(expected.intValue());
+        if (encoded.startsWith(sentinel)) {
+          decodeI105Payload(encoded.substring(sentinel.length()));
+        }
+      }
+      throw error;
     }
-    if (expectedDiscriminant != null) {
-      final int normalizedExpected =
-          normalizeI105Discriminant(expectedDiscriminant.intValue(), "expected i105 discriminant");
-      if (parsed.discriminant != normalizedExpected) {
+    if (expected != null && decoded.discriminant != expected.intValue()) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
+          "unexpected i105 discriminant: expected " + expected + ", found " + decoded.discriminant);
+    }
+    return decoded;
+  }
+
+  /**
+   * Decodes an I105 literal under the sentinel it carries, as Rust's {@code
+   * decode_i105_literal_with_embedded_discriminant} does. The payload alphabet starts with the
+   * digits 1 to 9, so a numeric sentinel's digits can run into the payload: every canonical
+   * reading of one to five digits is tried (shortest first), each is checksummed, parsed and
+   * re-encoded, and exactly one may spell the literal. Without one, the error is the first parse
+   * or spelling error, else the first payload error, else a missing sentinel.
+   */
+  private static I105Decoded decodeI105WithEmbeddedDiscriminant(
+      final String encoded, final boolean ignoreCurveSupport) throws AccountAddressException {
+    final Integer named = namedI105Discriminant(encoded);
+    if (named != null) {
+      final String sentinel = i105SentinelForDiscriminant(named.intValue());
+      return new I105Decoded(
+          named.intValue(), decodeI105Payload(encoded.substring(sentinel.length())));
+    }
+    if (!encoded.startsWith(I105_SENTINEL_NUMERIC_PREFIX)) {
+      throw missingI105Sentinel();
+    }
+    final String rest = encoded.substring(I105_SENTINEL_NUMERIC_PREFIX.length());
+    I105Decoded decoded = null;
+    AccountAddressException payloadError = null;
+    AccountAddressException structuralError = null;
+    for (int digits = 1; digits <= MAX_I105_NUMERIC_SENTINEL_DIGITS; digits++) {
+      final Integer discriminant = numericI105SentinelCandidate(rest, digits);
+      if (discriminant == null) {
+        continue;
+      }
+      final byte[] canonical;
+      try {
+        canonical = decodeI105Payload(rest.substring(digits));
+      } catch (final AccountAddressException error) {
+        if (payloadError == null) {
+          payloadError = error;
+        }
+        continue;
+      }
+      try {
+        final byte[] parsed = Arrays.copyOf(canonical, canonical.length);
+        parseCanonical(parsed, ignoreCurveSupport);
+        ensureCanonicalI105Literal(encoded, discriminant.intValue(), new AccountAddress(parsed));
+      } catch (final AccountAddressException error) {
+        if (structuralError == null) {
+          structuralError = error;
+        }
+        continue;
+      }
+      if (decoded != null) {
         throw new AccountAddressException(
-            AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
-            "unexpected i105 discriminant: expected "
-                + normalizedExpected
-                + ", found "
-                + parsed.discriminant);
+            AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+            "i105 literal decodes under more than one numeric sentinel");
+      }
+      decoded = new I105Decoded(discriminant.intValue(), canonical);
+    }
+    if (decoded != null) {
+      return decoded;
+    }
+    if (structuralError != null) {
+      throw structuralError;
+    }
+    if (payloadError != null) {
+      throw payloadError;
+    }
+    throw missingI105Sentinel();
+  }
+
+  /**
+   * The discriminant of a canonical numeric sentinel of {@code digits} decimal digits at the start
+   * of {@code rest}, as Rust's {@code numeric_i105_sentinel_candidate} reads it: at most {@code
+   * u16}, no leading zero, and not a named chain spelled as a number.
+   */
+  private static Integer numericI105SentinelCandidate(final String rest, final int digits) {
+    if (rest.length() < digits) {
+      return null;
+    }
+    for (int index = 0; index < digits; index++) {
+      final char symbol = rest.charAt(index);
+      if (symbol < '0' || symbol > '9') {
+        return null;
       }
     }
-    return decodeI105Payload(parsed.payload);
+    final String text = rest.substring(0, digits);
+    final int discriminant = Integer.parseInt(text);
+    if (discriminant > I105_DISCRIMINANT_MAX) {
+      return null;
+    }
+    if (!i105SentinelForDiscriminant(discriminant).equals(I105_SENTINEL_NUMERIC_PREFIX + text)) {
+      return null;
+    }
+    return Integer.valueOf(discriminant);
+  }
+
+  private static Integer namedI105Discriminant(final String encoded) {
+    if (encoded.startsWith(I105_SENTINEL_SORA)) {
+      return Integer.valueOf(DEFAULT_I105_DISCRIMINANT);
+    }
+    if (encoded.startsWith(I105_SENTINEL_TEST)) {
+      return Integer.valueOf(0x0171);
+    }
+    if (encoded.startsWith(I105_SENTINEL_DEV)) {
+      return Integer.valueOf(0x0000);
+    }
+    return null;
+  }
+
+  private static AccountAddressException missingI105Sentinel() {
+    return new AccountAddressException(
+        AccountAddressErrorCode.MISSING_I105_SENTINEL,
+        "i105 address is missing the expected chain-discriminant sentinel");
   }
 
   private static byte[] decodeI105Payload(final String payload) throws AccountAddressException {
@@ -994,56 +1213,6 @@ public final class AccountAddress {
       default:
         return I105_SENTINEL_NUMERIC_PREFIX + discriminant;
     }
-  }
-
-  private static I105SentinelPayload parseI105SentinelAndPayload(final String encoded)
-      throws AccountAddressException {
-    if (encoded.startsWith(I105_SENTINEL_SORA)) {
-      return new I105SentinelPayload(
-          DEFAULT_I105_DISCRIMINANT,
-          encoded.substring(I105_SENTINEL_SORA.length()));
-    }
-    if (encoded.startsWith(I105_SENTINEL_TEST)) {
-      return new I105SentinelPayload(0x0171, encoded.substring(I105_SENTINEL_TEST.length()));
-    }
-    if (encoded.startsWith(I105_SENTINEL_DEV)) {
-      return new I105SentinelPayload(0x0000, encoded.substring(I105_SENTINEL_DEV.length()));
-    }
-    if (!encoded.startsWith(I105_SENTINEL_NUMERIC_PREFIX)) {
-      return null;
-    }
-    final String tail = encoded.substring(I105_SENTINEL_NUMERIC_PREFIX.length());
-    final StringBuilder digits = new StringBuilder();
-    int index = 0;
-    while (index < tail.length()) {
-      final Character asciiDigit = toAsciiDigit(tail.charAt(index));
-      if (asciiDigit == null) {
-        break;
-      }
-      digits.append(asciiDigit.charValue());
-      index++;
-    }
-    if (digits.length() == 0) {
-      return null;
-    }
-    final int discriminant;
-    try {
-      discriminant = Integer.parseInt(digits.toString());
-    } catch (final NumberFormatException ex) {
-      throw new AccountAddressException(
-          AccountAddressErrorCode.INVALID_I105_PREFIX,
-          "invalid i105 discriminant sentinel: " + encoded);
-    }
-    return new I105SentinelPayload(
-        normalizeI105Discriminant(discriminant, "i105 discriminant"),
-        tail.substring(index));
-  }
-
-  private static Character toAsciiDigit(final char value) {
-    if (value >= '0' && value <= '9') {
-      return value;
-    }
-    return null;
   }
 
   private static int[] encodeBaseN(final byte[] input, final int base) throws AccountAddressException {
@@ -1213,23 +1382,20 @@ public final class AccountAddress {
     return bech32mChecksum(convertToBase32(canonical));
   }
 
-  private static final class I105SentinelPayload {
+  private static final class I105Decoded {
     private final int discriminant;
-    private final String payload;
+    private final byte[] canonical;
 
-    private I105SentinelPayload(final int discriminant, final String payload) {
+    private I105Decoded(final int discriminant, final byte[] canonical) {
       this.discriminant = discriminant;
-      this.payload = payload;
+      this.canonical = canonical;
     }
   }
 
   private static void ensureCanonicalI105Literal(
-      final String literal, final AccountAddress address) throws AccountAddressException {
-    final Integer discriminant = detectI105Discriminant(literal);
-    if (discriminant == null) {
-      return;
-    }
-    final String canonical = address.toI105(discriminant.intValue());
+      final String literal, final int discriminant, final AccountAddress address)
+      throws AccountAddressException {
+    final String canonical = address.toI105(discriminant);
     if (!canonical.equals(literal)) {
       throw new AccountAddressException(
           AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
@@ -1243,21 +1409,6 @@ public final class AccountAddress {
       sb.append(String.format("%02x", b & 0xFF));
     }
     return sb.toString();
-  }
-
-  private static byte[] hexToBytes(final String hex) throws AccountAddressException {
-    if ((hex.length() & 1) == 1) {
-      throw new AccountAddressException(AccountAddressErrorCode.INVALID_HEX_ADDRESS, "hex string must have even length");
-    }
-    final byte[] out = new byte[hex.length() / 2];
-    for (int i = 0; i < hex.length(); i += 2) {
-      try {
-        out[i / 2] = (byte) Integer.parseInt(hex.substring(i, i + 2), 16);
-      } catch (final NumberFormatException ex) {
-        throw new AccountAddressException(AccountAddressErrorCode.INVALID_HEX_ADDRESS, "invalid hex string");
-      }
-    }
-    return out;
   }
 
   public static final class CurveSupportConfig {

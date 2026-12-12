@@ -7,35 +7,69 @@ authors.workspace = true
 
 license.workspace = true
 
+[features]
+default = []
+# Explicit developer-only artifact selection; native protocol behavior is unchanged.
+dev-tools = []
+
+[[bin]]
+name = "taira_beacon_bootstrap"
+path = "src/bin/taira_beacon_bootstrap.rs"
+required-features = ["dev-tools"]
+
+[[test]]
+name = "taira_consensus_contracts"
+path = "tests/taira_consensus_contracts.rs"
+
 [dependencies]
-norito = {workspace = true}
+iroha_allocation = { workspace = true }
+iroha_model_base = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
 iroha.workspace = true
 
 iroha_executor_data_model.workspace = true
-iroha_crypto = { workspace = true, features = ["bls"] }
+iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
 iroha_config.workspace = true
-iroha_data_model = { workspace = true, features = ["transparent_api"] }
+iroha_data_model = { workspace = true, features = ["application-model", "transparent_api"], default-features = false }
 iroha_primitives.workspace = true
 iroha_genesis.workspace = true
-iroha_core.workspace = true
-iroha_version = { workspace = true, features = ["json"] }
-iroha_futures.workspace = true
+iroha_fs.workspace = true
+iroha_release_bundle = { workspace = true, features = ["tokio"] }
+iroha_core = { workspace = true, default-features = false, features = ["node"] }
+iroha_core_zk = { workspace = true, default-features = false }
+iroha_version = { workspace = true }
 iroha_test_samples.workspace = true
-iroha_telemetry.workspace = true
-base64.workspace = true
+iroha_torii_shared.workspace = true
 url.workspace = true
 
 color-eyre.workspace = true
 rand.workspace = true
 tempfile.workspace = true
-unique_port = "0.2.1"
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "sync", "io-util", "signal"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "sync", "io-util", "net", "signal"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 toml = { workspace = true }
-fslock = "0.2.1"
-derive_more = { workspace = true }
-nix = { version = "0.30.1", features = ["signal", "resource"] }
-petname = "2.0.2"
+nix = { version = "0.31.3", features = ["signal", "resource", "fs", "user"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-nonzero_ext = { workspace = true }
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[dev-dependencies]
+base64 = { workspace = true, features = ["alloc"] }
+iroha_sumeragi = { workspace = true }
+iroha_core = { workspace = true, default-features = false, features = ["iroha-core-tests"] }
+irohad_lib = { path = "../irohad", default-features = false, features = ["daemon"] }
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+cloned_ref_to_slice_refs = "allow"
+err_expect = "allow"
+explicit_auto_deref = "allow"
+field_reassign_with_default = "allow"
+needless_borrow = "allow"
+type_complexity = "allow"
+useless_conversion = "allow"

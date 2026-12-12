@@ -26,7 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Lightweight HTTP server that mimics Torii's `/transaction` routes for tests.
+ * Lightweight HTTP server that mimics Torii's `/v1/pipeline/transactions` routes for tests.
  *
  * <p>The harness records requests for assertions and allows tests to enqueue deterministic responses
  * for both submissions and status polling, enabling end-to-end tests without depending on a real
@@ -40,6 +40,12 @@ public final class ToriiMockServer implements AutoCloseable {
           new byte[] {0x01},
           Map.of("Content-Type", "application/x-norito"));
   private static final MockResponse DEFAULT_STATUS_RESPONSE = MockResponse.empty(404);
+  private static final MockResponse DEFAULT_CAPABILITIES_RESPONSE =
+      MockResponse.json(
+          200,
+          "{\"data_model_version\":4,"
+              + "\"signed_transaction_schema_hash_hex\":"
+              + "\"7ab5ff9c572efb316deac478f19209c5\"}");
 
   private final HttpServer server;
   private final ExecutorService executor;
@@ -64,8 +70,9 @@ public final class ToriiMockServer implements AutoCloseable {
     this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
     this.executor = Executors.newCachedThreadPool();
     server.setExecutor(executor);
-    server.createContext("/transaction", this::handleSubmit);
+    server.createContext("/v1/pipeline/transactions", this::handleSubmit);
     server.createContext("/v1/pipeline/transactions/status", this::handleStatus);
+    server.createContext("/v1/node/capabilities", this::handleCapabilities);
     server.createContext("/v1/events/sse", this::handleEventsSse);
     server.start();
     final InetSocketAddress address = server.getAddress();
@@ -82,32 +89,6 @@ public final class ToriiMockServer implements AutoCloseable {
   /** Starts a new mock server instance bound to localhost on a random port. */
   public static ToriiMockServer create() throws IOException {
     return new ToriiMockServer();
-  }
-
-  /**
-   * Attempts to create a mock server and returns an {@link Optional} that is empty when binding a
-   * loopback port is not permitted in the current environment.
-   */
-  public static Optional<ToriiMockServer> tryCreate() {
-    try {
-      return Optional.of(new ToriiMockServer());
-    } catch (final IOException | SecurityException ex) {
-      return Optional.empty();
-    }
-  }
-
-  /**
-   * Returns {@code true} when the current environment allows binding localhost sockets required by
-   * the mock server.
-   */
-  public static boolean isSupported() {
-    try {
-      final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-      server.stop(0);
-      return true;
-    } catch (final IOException ex) {
-      return false;
-    }
   }
 
   /** Returns the base URI (scheme + host + port) clients should use. */
@@ -206,6 +187,18 @@ public final class ToriiMockServer implements AutoCloseable {
               hash, exchange.getRequestURI().getPath(), copyHeaders(exchange.getRequestHeaders())));
       final MockResponse response = pollStatusResponse(hash);
       respond(exchange, response != null ? response : defaultStatusResponse);
+    } catch (final IOException ex) {
+      throw new UncheckedIOException(ex);
+    }
+  }
+
+  private void handleCapabilities(final HttpExchange exchange) {
+    try {
+      if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+        respond(exchange, MockResponse.empty(405));
+        return;
+      }
+      respond(exchange, DEFAULT_CAPABILITIES_RESPONSE);
     } catch (final IOException ex) {
       throw new UncheckedIOException(ex);
     }

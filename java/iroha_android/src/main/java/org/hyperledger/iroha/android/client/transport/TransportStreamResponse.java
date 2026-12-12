@@ -77,15 +77,21 @@ public final class TransportStreamResponse implements AutoCloseable {
 
   private static Map<String, List<String>> copyHeaders(final Map<String, List<String>> source) {
     if (source == null) {
-      return Map.of();
+      return Collections.emptyMap();
     }
     final Map<String, List<String>> copy = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     for (final Map.Entry<String, List<String>> entry : source.entrySet()) {
-      final List<String> values =
+      final List<String> incoming =
           entry.getValue() == null
-              ? List.of()
-              : Collections.unmodifiableList(new ArrayList<>(entry.getValue()));
-      copy.put(entry.getKey(), values);
+              ? Collections.emptyList()
+              : new ArrayList<>(entry.getValue());
+      final List<String> values = new ArrayList<>();
+      final List<String> existing = copy.get(entry.getKey());
+      if (existing != null) {
+        values.addAll(existing);
+      }
+      values.addAll(incoming);
+      copy.put(entry.getKey(), Collections.unmodifiableList(values));
     }
     return copy;
   }

@@ -1,10 +1,9 @@
 //! Static analysis helpers for compiled IVM programs.
 //!
-//! This module exposes lightweight inspection utilities that decode `.to`
-//! artifacts, walk the canonical instruction stream, and derive register,
-//! memory, and syscall usage summaries. The output feeds the AMX/Nexus
-//! pipelines (see roadmap item NX-17) by providing a deterministic read/write
-//! fingerprint that can be compared against the declared UAID manifests.
+//! This module exposes lightweight inspection utilities that decode `.to` artifacts, walk the
+//! canonical instruction stream, and derive register, memory, and syscall usage summaries. The
+//! output feeds the AMX/Nexus pipelines (see roadmap item NX-17) by providing a deterministic
+//! read/write fingerprint that can be compared against the declared UAID manifests.
 //!
 //! Typical usage:
 //! ```no_run
@@ -21,51 +20,207 @@
 //! }
 //! # }
 //! ```
-
-use core::convert::TryFrom as _;
-use std::{collections::BTreeMap, error::Error, fmt, num::NonZeroUsize};
-
 use crate::{
-    VMError, encoding,
-    instruction::wide,
-    ivm_cache::{DecodedOp, IvmCache},
-    metadata::ProgramMetadata,
+    IvmEngine, IvmProfileId, VMError, encoding, instruction::wide, ivm_cache::DecodedOp,
+    metadata::ProgramMetadata, prepared::PreparedContract,
 };
-
+/// Registers an analysis tracks: the widest engine's register file (the baseline's 256; C10
+/// addresses the first 32).
+const ANALYSIS_REGISTER_COUNT: usize = 256;
+mod aggregate;
+mod verified_artifact;
+pub use verified_artifact::analyze_verified_artifact_with_memory_budget;
+mod static_state;
+mod static_state_keys;
+mod static_state_literals;
+mod static_state_workspace;
+mod syscall_scan;
+mod syscall_usage;
+use static_state_keys::Descriptor as StaticKeyDescriptor;
+pub use static_state_keys::StaticStateKeys;
+use static_state_literals::LiteralSource;
+use std::{error::Error, fmt, num::NonZeroUsize};
+pub use syscall_scan::{
+    prepared_syscall_numbers, program_syscall_numbers, program_syscall_numbers_for_profile,
+};
+pub use syscall_usage::SyscallUsages;
+/// Bytecode-proven durable-state accesses for one deployable contract scope.
+///
+/// `complete` is true only when every reachable durable-state syscall receives one canonical,
+/// authenticated `StatePath` payload on every control-flow path. A caller must retain its
+/// conservative state wildcard when this flag is false.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaticStateAccessAnalysis {
+    /// Canonical scheduler keys read by the selected entrypoint scope.
+    pub read_keys: StaticStateKeys,
+    /// Canonical scheduler keys written by the selected entrypoint scope.
+    pub write_keys: StaticStateKeys,
+    /// Whether the selected bytecode scope reaches a state-read syscall.
+    pub has_state_reads: bool,
+    /// Whether the selected bytecode scope reaches a state-write syscall.
+    pub has_state_writes: bool,
+    /// Whether every reachable state target was proven exact and direct.
+    pub complete: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticStatePath {
+    Literal(u16),
+    FromName(u16),
+    MapChild { base: u16, key: StaticNoritoKey },
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticNoritoKey {
+    PointerEnvelope(u16),
+    LiteralPayload(u16),
+}
+#[derive(Clone, PartialEq, Eq)]
+struct StaticStateFacts {
+    names: [Option<u16>; ANALYSIS_REGISTER_COUNT],
+    paths: [Option<StaticStatePath>; ANALYSIS_REGISTER_COUNT],
+    pointer_literals: [Option<u16>; ANALYSIS_REGISTER_COUNT],
+    norito_keys: [Option<StaticNoritoKey>; ANALYSIS_REGISTER_COUNT],
+    content_may_be_mutable: [bool; ANALYSIS_REGISTER_COUNT],
+    stack_offsets: [Option<i64>; ANALYSIS_REGISTER_COUNT],
+    direct: bool,
+}
+impl StaticStateFacts {
+    fn entrypoint() -> Self {
+        Self {
+            names: [None; ANALYSIS_REGISTER_COUNT],
+            paths: [None; ANALYSIS_REGISTER_COUNT],
+            pointer_literals: [None; ANALYSIS_REGISTER_COUNT],
+            norito_keys: [None; ANALYSIS_REGISTER_COUNT],
+            content_may_be_mutable: [false; ANALYSIS_REGISTER_COUNT],
+            stack_offsets: std::array::from_fn(|register| (register == 31).then_some(0)),
+            direct: true,
+        }
+    }
+    fn clear(&mut self) {
+        self.names = [None; ANALYSIS_REGISTER_COUNT];
+        self.paths = [None; ANALYSIS_REGISTER_COUNT];
+        self.pointer_literals = [None; ANALYSIS_REGISTER_COUNT];
+        self.norito_keys = [None; ANALYSIS_REGISTER_COUNT];
+        self.content_may_be_mutable = [false; ANALYSIS_REGISTER_COUNT];
+        self.stack_offsets = [None; ANALYSIS_REGISTER_COUNT];
+    }
+    fn clear_content(&mut self, register: usize) {
+        self.names[register] = None;
+        self.paths[register] = None;
+        self.pointer_literals[register] = None;
+        self.norito_keys[register] = None;
+        self.content_may_be_mutable[register] = false;
+    }
+    fn clear_register(&mut self, register: usize) {
+        self.clear_content(register);
+        self.stack_offsets[register] = None;
+    }
+    fn copy_register(&mut self, destination: usize, source: usize) {
+        self.names[destination] = self.names[source];
+        self.paths[destination] = self.paths[source];
+        self.pointer_literals[destination] = self.pointer_literals[source];
+        self.norito_keys[destination] = self.norito_keys[source];
+        self.content_may_be_mutable[destination] = self.content_may_be_mutable[source];
+        self.stack_offsets[destination] = self.stack_offsets[source];
+    }
+    fn mark_content_mutable(&mut self, register: usize) {
+        if self.names[register].is_some()
+            || self.paths[register].is_some()
+            || self.pointer_literals[register].is_some()
+            || self.norito_keys[register].is_some()
+        {
+            self.content_may_be_mutable[register] = true;
+        }
+    }
+    fn invalidate_mutable_content(&mut self) {
+        for register in 0..self.content_may_be_mutable.len() {
+            if self.content_may_be_mutable[register] {
+                self.clear_content(register);
+            }
+        }
+    }
+    fn store_is_within_minimum_stack(
+        &self,
+        base_register: usize,
+        immediate: i64,
+        byte_len: i64,
+    ) -> bool {
+        let Some(start) =
+            self.stack_offsets[base_register].and_then(|offset| offset.checked_add(immediate))
+        else {
+            return false;
+        };
+        let Some(end) = start.checked_add(byte_len) else {
+            return false;
+        };
+        start >= -(crate::memory::Memory::STACK_ALIGNMENT as i64) && end <= 0
+    }
+    fn merge_from(&mut self, incoming: &Self) -> bool {
+        fn retain_common<T: Eq>(
+            current_facts: &mut [Option<T>],
+            incoming_facts: &[Option<T>],
+        ) -> bool {
+            let mut changed = false;
+            for (current, next) in current_facts.iter_mut().zip(incoming_facts) {
+                if current.as_ref() != next.as_ref() && current.take().is_some() {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        let mut changed = retain_common(&mut self.names, &incoming.names);
+        changed |= retain_common(&mut self.paths, &incoming.paths);
+        changed |= retain_common(&mut self.pointer_literals, &incoming.pointer_literals);
+        changed |= retain_common(&mut self.norito_keys, &incoming.norito_keys);
+        changed |= retain_common(&mut self.stack_offsets, &incoming.stack_offsets);
+        for register in 0..self.content_may_be_mutable.len() {
+            let has_content = self.names[register].is_some()
+                || self.paths[register].is_some()
+                || self.pointer_literals[register].is_some()
+                || self.norito_keys[register].is_some();
+            let may_be_mutable = has_content
+                && (self.content_may_be_mutable[register]
+                    || incoming.content_may_be_mutable[register]);
+            changed |= self.content_may_be_mutable[register] != may_be_mutable;
+            self.content_may_be_mutable[register] = may_be_mutable;
+        }
+        let direct = self.direct && incoming.direct;
+        changed |= self.direct != direct;
+        self.direct = direct;
+        changed
+    }
+}
 /// Aggregate register usage counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterUsage {
     /// Number of times each register was read.
-    pub reads: [u64; 256],
+    pub reads: [u64; ANALYSIS_REGISTER_COUNT],
     /// Number of times each register was written.
-    pub writes: [u64; 256],
+    pub writes: [u64; ANALYSIS_REGISTER_COUNT],
 }
-
 impl Default for RegisterUsage {
     fn default() -> Self {
         Self {
-            reads: [0; 256],
-            writes: [0; 256],
+            reads: [0; ANALYSIS_REGISTER_COUNT],
+            writes: [0; ANALYSIS_REGISTER_COUNT],
         }
     }
 }
-
 /// Memory instruction statistics captured during analysis.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MemoryAccesses {
     pub load64: u64,
     pub store64: u64,
+    /// Baseline-engine 128-bit loads (always zero for C10).
     pub load128: u64,
+    /// Baseline-engine 128-bit stores (always zero for C10).
     pub store128: u64,
 }
-
 /// Syscall usage summary sorted by syscall number.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyscallUsage {
-    pub number: u8,
+    pub number: u32,
     pub count: u64,
 }
-
 /// Result of analysing a compiled program.
 #[derive(Debug, Clone)]
 pub struct ProgramAnalysis {
@@ -73,16 +228,26 @@ pub struct ProgramAnalysis {
     pub instruction_count: usize,
     pub registers: RegisterUsage,
     pub memory: MemoryAccesses,
-    pub syscalls: Vec<SyscallUsage>,
+    pub syscalls: SyscallUsages,
 }
-
 /// Errors emitted by [`analyze_program`].
 #[derive(Debug)]
 pub enum ProgramAnalysisError {
     Metadata(VMError),
     Decode(VMError),
 }
-
+impl ProgramAnalysisError {
+    /// Recover the original VM error, including a local allocation retry owner.
+    ///
+    /// Callers must classify local resource refusals before formatting an analysis
+    /// diagnostic or turning it into a deterministic program rejection.
+    #[must_use]
+    pub fn into_vm_error(self) -> VMError {
+        match self {
+            Self::Metadata(error) | Self::Decode(error) => error,
+        }
+    }
+}
 impl fmt::Display for ProgramAnalysisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -95,7 +260,6 @@ impl fmt::Display for ProgramAnalysisError {
         }
     }
 }
-
 impl Error for ProgramAnalysisError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -103,20 +267,426 @@ impl Error for ProgramAnalysisError {
         }
     }
 }
-
-/// Decode the program contained in `bytes` and return aggregate read/write and
-/// syscall usage information.
+/// Inspect a local diagnostic C10 program (the explicit [`IvmProfileId::C10_ABI_V1`] profile) and
+/// return aggregate usage information. A program submitted to a root is analyzed under the
+/// profile resolved for it ([`analyze_program_for_profile`]).
+/// State execution uses [`analyze_program_with_memory_budget`] for allocation custody.
+///
+/// # Errors
+/// Returns canonical decode errors or local allocation refusal.
 pub fn analyze_program(bytes: &[u8]) -> Result<ProgramAnalysis, ProgramAnalysisError> {
-    let parsed = ProgramMetadata::parse(bytes).map_err(ProgramAnalysisError::Metadata)?;
-    let code = &bytes[parsed.code_offset..];
-    let decoded = IvmCache::decode_stream(code).map_err(ProgramAnalysisError::Decode)?;
-    let mut builder = ProgramAnalysisBuilder::new(parsed.metadata.clone());
-    for op in decoded.iter() {
-        builder.visit(op);
-    }
-    Ok(builder.finish())
+    analyze_program_in(bytes, IvmProfileId::C10_ABI_V1, None)
+}
+/// Inspect a program under one resolved profile: its engine's header layout and operand
+/// decoding.
+///
+/// # Errors
+/// Returns canonical decode errors or local allocation refusal.
+pub fn analyze_program_for_profile(
+    bytes: &[u8],
+    profile: IvmProfileId,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    analyze_program_in(bytes, profile, None)
+}
+/// Analyze a program of one resolved profile with funded scratch and output allocations.
+///
+/// # Errors
+/// Preserves canonical metadata/instruction errors and original local allocation refusals.
+pub fn analyze_program_with_memory_budget_for_profile(
+    bytes: &[u8],
+    profile: IvmProfileId,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    analyze_program_in(bytes, profile, Some(budget))
+}
+/// Analyze a program with exact syscall scratch and output allocations funded by its owner.
+/// The original pool remains attached to the shared result through every borrower.
+///
+/// # Errors
+/// Preserves canonical metadata/instruction errors and original local allocation refusals.
+pub fn analyze_program_with_memory_budget(
+    bytes: &[u8],
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    analyze_program_in(bytes, IvmProfileId::C10_ABI_V1, Some(budget))
+}
+fn analyze_program_in(
+    bytes: &[u8],
+    profile: IvmProfileId,
+    budget: Option<&iroha_allocation::AllocationBudget>,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    let (metadata, decoded) = syscall_scan::parsed_stream(bytes, profile)?;
+    aggregate::analyze(profile.engine(), metadata, || decoded.iter(), budget)
+        .map_err(ProgramAnalysisError::Decode)
+}
+/// Inspect a prepared contract for local diagnostics using its validated instructions.
+/// State execution uses [`analyze_prepared_with_memory_budget`] for allocation custody.
+///
+/// # Errors
+/// Returns a local refusal if exact analysis scratch or output cannot be allocated.
+pub fn analyze_prepared(
+    contract: &PreparedContract,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    analyze_prepared_in(contract, None)
+}
+/// Analyze prepared instructions using the executing State's original allocation pool.
+///
+/// # Errors
+/// Returns the original local allocation refusal; no guest gas or validity changes.
+pub fn analyze_prepared_with_memory_budget(
+    contract: &PreparedContract,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    analyze_prepared_in(contract, Some(budget))
+}
+fn analyze_prepared_in(
+    contract: &PreparedContract,
+    budget: Option<&iroha_allocation::AllocationBudget>,
+) -> Result<ProgramAnalysis, ProgramAnalysisError> {
+    aggregate::analyze(
+        contract.profile_id().engine(),
+        contract.metadata().clone(),
+        || contract.instructions().iter(),
+        budget,
+    )
+    .map_err(ProgramAnalysisError::Decode)
+}
+/// Prove exact durable-state targets from a prepared contract's authenticated
+/// literal table and reachable bytecode.
+///
+/// Passing an entrypoint restricts the proof to that public selector. Passing `None` analyzes the
+/// union of every embedded entrypoint. The proof is deliberately narrow: state targets hidden
+/// behind a call, computed at runtime, or merged from ambiguous paths make the result incomplete.
+/// This lets scheduler metadata improve precision without becoming a security authority.
+/// Instruction facts, the bounded work queue, symbolic key scratch and immutable result keys
+/// use the caller's original allocation pool. Result clones retain one original shared owner.
+/// Missing selectors or an unprovable control-flow shape return `Ok(None)`.
+///
+/// # Errors
+/// Returns original local allocation refusal before constructing traversal or result backing.
+/// Scheduler callers must decline exact hints on refusal and retain conservative fences.
+pub fn analyze_prepared_static_state_accesses(
+    contract: &PreparedContract,
+    entrypoint: Option<&str>,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<Option<StaticStateAccessAnalysis>, VMError> {
+    static_state::analyze(contract, entrypoint, budget)
 }
 
+fn direct_call_edges(engine: IvmEngine, op: &DecodedOp) -> Option<(u64, u64)> {
+    let offset_words = match engine {
+        IvmEngine::C10 => match wide::opcode(op.inst) {
+            wide::control::JAL if wide::rd(op.inst) != 0 => i64::from(wide::jal_offset(op.inst)),
+            wide::control::JALS => i64::from(wide::imm24(op.inst)),
+            _ => return None,
+        },
+        IvmEngine::Baseline => {
+            use ivm_abi::baseline::instruction::wide as base;
+            match base::opcode(op.inst) {
+                base::control::JAL if base::rd(op.inst) != 0 => i64::from(base::imm16(op.inst)),
+                base::control::JALS => i64::from(base::imm24(op.inst)),
+                _ => return None,
+            }
+        }
+    };
+    let byte_offset = offset_words.checked_mul(4)?;
+    let call_target = i128::from(op.pc)
+        .checked_add(i128::from(byte_offset))
+        .and_then(|target| u64::try_from(target).ok())?;
+    let return_pc = op.pc.checked_add(4)?;
+    Some((call_target, return_pc))
+}
+fn is_protected_contract_return(engine: IvmEngine, op: &DecodedOp) -> bool {
+    match engine {
+        IvmEngine::C10 => {
+            wide::opcode(op.inst) == wide::control::JALR
+                && wide::rd(op.inst) == 0
+                && wide::rs1(op.inst) == 1
+                && wide::imm14(op.inst) == 0
+        }
+        IvmEngine::Baseline => {
+            use ivm_abi::baseline::instruction::wide as base;
+            base::opcode(op.inst) == base::control::JALR
+                && base::rd(op.inst) == 0
+                && base::rs1(op.inst) == 1
+                && base::imm8(op.inst) == 0
+        }
+    }
+}
+fn authenticated_literal_tlv_bytes(contract: &PreparedContract, pointer: u64) -> Option<&[u8]> {
+    let start = contract
+        .header_len()
+        .checked_add(usize::try_from(pointer).ok()?)?;
+    let artifact = contract.artifact();
+    let fixed_end = start.checked_add(7)?;
+    let fixed = artifact.get(start..fixed_end)?;
+    let payload_len =
+        usize::try_from(u32::from_be_bytes(fixed.get(3..7)?.try_into().ok()?)).ok()?;
+    let end = fixed_end
+        .checked_add(payload_len)?
+        .checked_add(iroha_crypto::Hash::LENGTH)?;
+    let bytes = artifact.get(start..end)?;
+    crate::pointer_abi::validate_tlv_bytes(bytes).ok()?;
+    Some(bytes)
+}
+fn transfer_static_state_facts(
+    engine: IvmEngine,
+    op: &DecodedOp,
+    literals: &impl LiteralSource,
+    facts: &mut StaticStateFacts,
+    result: &mut StaticStateAccessAnalysis,
+) -> Option<StaticKeyDescriptor> {
+    match engine {
+        IvmEngine::C10 => transfer_c10_static_state_facts(op, literals, facts, result),
+        IvmEngine::Baseline => transfer_baseline_static_state_facts(op, literals, facts, result),
+    }
+}
+/// The anchor's static-state transfer for the frozen baseline instruction set: 8-bit `SCALL`,
+/// 24-bit `SYSTEM`, `JR`, 128-bit memory operations and the baseline operand layout.
+fn transfer_baseline_static_state_facts(
+    op: &DecodedOp,
+    literals: &impl LiteralSource,
+    facts: &mut StaticStateFacts,
+    result: &mut StaticStateAccessAnalysis,
+) -> Option<StaticKeyDescriptor> {
+    use ivm_abi::baseline::{encoding::wide as base_encoding, instruction::wide as base};
+    match base::opcode(op.inst) {
+        base::memory::LDLIT => {
+            let destination = base::rd(op.inst);
+            let index = base::literal_index(op.inst);
+            facts.clear_register(destination);
+            facts.names[destination] = literals.name(index).and_then(|_| u16::try_from(index).ok());
+            facts.paths[destination] = literals
+                .path(index)
+                .and_then(|_| u16::try_from(index).ok())
+                .map(StaticStatePath::Literal);
+            facts.pointer_literals[destination] = literals
+                .envelope(index)
+                .and_then(|_| u16::try_from(index).ok());
+            facts.norito_keys[destination] = literals
+                .payload(index)
+                .and_then(|_| u16::try_from(index).ok())
+                .map(StaticNoritoKey::LiteralPayload);
+        }
+        base::memory::LDI64 => {
+            facts.clear_register(base::rd(op.inst));
+        }
+        base::memory::LOAD64 => {
+            let (_, destination, _, _) = base_encoding::decode_mem(op.inst);
+            facts.clear_register(usize::from(destination));
+        }
+        base::memory::STORE64 => {
+            let (_, base_register, _, immediate) = base_encoding::decode_mem(op.inst);
+            if !facts.store_is_within_minimum_stack(
+                usize::from(base_register),
+                i64::from(immediate),
+                8,
+            ) {
+                facts.invalidate_mutable_content();
+            }
+        }
+        base::memory::STORE128 => {
+            let (_, base_register, _, _) = base_encoding::decode_store128(op.inst);
+            if !facts.store_is_within_minimum_stack(usize::from(base_register), 0, 16) {
+                facts.invalidate_mutable_content();
+            }
+        }
+        base::memory::LOAD128 => {
+            let (_, destination_low, _, destination_high) = base_encoding::decode_load128(op.inst);
+            facts.clear_register(usize::from(destination_low));
+            facts.clear_register(usize::from(destination_high));
+        }
+        base::arithmetic::ADDI => {
+            let (_, destination, source, immediate) = base_encoding::decode_ri(op.inst);
+            let stack_offset = facts.stack_offsets[usize::from(source)]
+                .and_then(|offset| offset.checked_add(i64::from(immediate)));
+            if immediate == 0 {
+                facts.copy_register(usize::from(destination), usize::from(source));
+            } else {
+                facts.clear_register(usize::from(destination));
+            }
+            facts.stack_offsets[usize::from(destination)] = stack_offset;
+        }
+        base::control::BEQ
+        | base::control::BNE
+        | base::control::BLT
+        | base::control::BGE
+        | base::control::BLTU
+        | base::control::BGEU
+        | base::control::JMP
+        | base::control::JR
+        | base::control::HALT => {}
+        base::control::JAL | base::control::JALR => {
+            facts.clear_register(base::rd(op.inst));
+        }
+        base::control::JALS => {
+            facts.clear_register(1);
+        }
+        base::system::SCALL | base::system::SYSTEM => {
+            let number = IvmEngine::Baseline.syscall_number(op.inst)?;
+            return transfer_static_state_syscall(number, literals, facts, result);
+        }
+        _ => {
+            // A narrow whitelist is intentional. Any unmodelled register or
+            // memory transformation invalidates literal provenance.
+            facts.clear();
+        }
+    }
+    None
+}
+fn transfer_c10_static_state_facts(
+    op: &DecodedOp,
+    literals: &impl LiteralSource,
+    facts: &mut StaticStateFacts,
+    result: &mut StaticStateAccessAnalysis,
+) -> Option<StaticKeyDescriptor> {
+    let opcode = wide::opcode(op.inst);
+    match opcode {
+        wide::memory::LDLIT => {
+            let destination = wide::rd(op.inst);
+            let index = wide::literal_index(op.inst);
+            facts.clear_register(destination);
+            facts.names[destination] = literals.name(index).and_then(|_| u16::try_from(index).ok());
+            facts.paths[destination] = literals
+                .path(index)
+                .and_then(|_| u16::try_from(index).ok())
+                .map(StaticStatePath::Literal);
+            facts.pointer_literals[destination] = literals
+                .envelope(index)
+                .and_then(|_| u16::try_from(index).ok());
+            facts.norito_keys[destination] = literals
+                .payload(index)
+                .and_then(|_| u16::try_from(index).ok())
+                .map(StaticNoritoKey::LiteralPayload);
+        }
+        wide::memory::LDI64 => {
+            facts.clear_register(wide::rd(op.inst));
+        }
+        wide::memory::LOAD64 => {
+            let (_, destination, _, _) = encoding::wide::decode_load(op.inst);
+            facts.clear_register(usize::from(destination));
+        }
+        wide::memory::STORE64 => {
+            let (_, base, _, immediate) = encoding::wide::decode_store(op.inst);
+            if !facts.store_is_within_minimum_stack(usize::from(base), i64::from(immediate), 8) {
+                facts.invalidate_mutable_content();
+            }
+        }
+        wide::arithmetic::ADDI => {
+            let (_, destination, source, immediate) = encoding::wide::decode_ri(op.inst);
+            let stack_offset = facts.stack_offsets[usize::from(source)]
+                .and_then(|offset| offset.checked_add(i64::from(immediate)));
+            if immediate == 0 {
+                facts.copy_register(usize::from(destination), usize::from(source));
+            } else {
+                facts.clear_register(usize::from(destination));
+            }
+            facts.stack_offsets[usize::from(destination)] = stack_offset;
+        }
+        wide::control::BEQ
+        | wide::control::BNE
+        | wide::control::BLT
+        | wide::control::BGE
+        | wide::control::BLTU
+        | wide::control::BGEU
+        | wide::control::JMP
+        | wide::control::HALT => {}
+        wide::control::JAL => {
+            facts.clear_register(wide::rd(op.inst));
+        }
+        wide::control::JALS => {
+            facts.clear_register(1);
+        }
+        wide::control::JALR => {
+            facts.clear_register(wide::rd(op.inst));
+        }
+        wide::system::SCALL => {
+            let number = wide::syscall_number(op.inst);
+            return transfer_static_state_syscall(number, literals, facts, result);
+        }
+        _ => {
+            // A narrow whitelist is intentional. Any unmodelled register or
+            // memory transformation invalidates literal provenance.
+            facts.clear();
+        }
+    }
+    None
+}
+fn transfer_static_state_syscall(
+    number: u32,
+    literals: &impl LiteralSource,
+    facts: &mut StaticStateFacts,
+    result: &mut StaticStateAccessAnalysis,
+) -> Option<StaticKeyDescriptor> {
+    if number == crate::syscalls::SYSCALL_INPUT_PUBLISH_TLV {
+        facts.mark_content_mutable(10);
+        return None;
+    }
+    if number == crate::syscalls::SYSCALL_POINTER_TO_NORITO {
+        let pointer_literal = facts.pointer_literals[10];
+        facts.clear_register(10);
+        facts.norito_keys[10] = pointer_literal.map(StaticNoritoKey::PointerEnvelope);
+        facts.mark_content_mutable(10);
+        return None;
+    }
+    if number == crate::syscalls::SYSCALL_BUILD_PATH_KEY_NORITO {
+        let path = match (facts.names[10], facts.norito_keys[11]) {
+            (Some(base), Some(key)) => Some(StaticStatePath::MapChild { base, key }),
+            _ => None,
+        };
+        facts.clear_register(10);
+        facts.paths[10] = path;
+        facts.mark_content_mutable(10);
+        return None;
+    }
+    if number == crate::syscalls::SYSCALL_STATE_PATH_FROM_NAME {
+        let path = facts.names[10].map(StaticStatePath::FromName);
+        facts.clear_register(10);
+        facts.paths[10] = path;
+        facts.mark_content_mutable(10);
+        return None;
+    }
+    if matches!(
+        number,
+        crate::syscalls::SYSCALL_VALUE_ENCODE
+            | crate::syscalls::SYSCALL_BLOB_CONCAT
+            | crate::syscalls::SYSCALL_UTF8_VALIDATE
+            | crate::syscalls::SYSCALL_VALUE_TO_STRING
+            | crate::syscalls::SYSCALL_STATE_VALUE_ENCODE
+            | crate::syscalls::SYSCALL_STATE_VALUE_DECODE
+            | crate::syscalls::SYSCALL_STATE_MAP_KEY_AT
+    ) {
+        facts.clear_register(10);
+        return None;
+    }
+    let access = crate::syscalls::syscall_access(number);
+    if matches!(
+        access,
+        crate::syscalls::SyscallAccess::StateRead | crate::syscalls::SyscallAccess::StateWrite
+    ) {
+        match access {
+            crate::syscalls::SyscallAccess::StateRead => result.has_state_reads = true,
+            crate::syscalls::SyscallAccess::StateWrite => result.has_state_writes = true,
+            _ => unreachable!("state access was matched above"),
+        }
+        let key = facts.paths[10].and_then(|path| StaticKeyDescriptor::new(path, number, literals));
+        let exact = if facts.direct {
+            if key.is_none() {
+                result.complete = false;
+            }
+            key
+        } else {
+            result.complete = false;
+            None
+        };
+        facts.clear();
+        return exact;
+    }
+    // Host calls may publish output pointers or otherwise change the calling
+    // convention. A later exact target must establish fresh literal evidence.
+    facts.clear();
+    None
+}
 /// Default execution budgets for atomic multi-dataspace execution (NX-17).
 #[derive(Debug, Clone)]
 pub struct AmxLimits {
@@ -131,7 +701,6 @@ pub struct AmxLimits {
     /// Cost in nanoseconds per syscall invocation.
     pub per_syscall_ns: u64,
 }
-
 impl Default for AmxLimits {
     fn default() -> Self {
         Self {
@@ -143,7 +712,6 @@ impl Default for AmxLimits {
         }
     }
 }
-
 /// Estimated cost summary for AMX budgeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AmxCost {
@@ -152,7 +720,6 @@ pub struct AmxCost {
     /// Estimated group execution time across all dataspaces (nanoseconds).
     pub estimated_group_ns: u64,
 }
-
 /// Budget violation raised when AMX estimates exceed configured limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmxBudgetError {
@@ -171,7 +738,6 @@ pub enum AmxBudgetError {
         limit_ns: u64,
     },
 }
-
 /// Estimate the AMX execution cost and enforce per-dataspace/group budgets.
 pub fn enforce_amx_budget(
     analysis: &ProgramAnalysis,
@@ -180,252 +746,131 @@ pub fn enforce_amx_budget(
 ) -> Result<AmxCost, AmxBudgetError> {
     let per_ds_limit = limits.per_dataspace_budget_ms.saturating_mul(1_000_000);
     let group_limit = limits.group_budget_ms.saturating_mul(1_000_000);
-
-    let memory_accesses = analysis.memory.load64
-        + analysis.memory.store64
-        + analysis.memory.load128
-        + analysis.memory.store128;
-    let syscall_calls: u64 = analysis.syscalls.iter().map(|entry| entry.count).sum();
-
-    let estimated_ns = analysis
-        .instruction_count
-        .saturating_mul(limits.per_instruction_ns as usize) as u64
-        + memory_accesses.saturating_mul(limits.per_memory_access_ns)
-        + syscall_calls.saturating_mul(limits.per_syscall_ns);
-
+    let instruction_count = u64::try_from(analysis.instruction_count).unwrap_or(u64::MAX);
+    // The anchor's estimate: a C10 program has no 128-bit accesses, so its value is unchanged.
+    let memory_accesses = analysis
+        .memory
+        .load64
+        .saturating_add(analysis.memory.store64)
+        .saturating_add(analysis.memory.load128)
+        .saturating_add(analysis.memory.store128);
+    let syscall_calls = analysis
+        .syscalls
+        .iter()
+        .fold(0_u64, |total, entry| total.saturating_add(entry.count));
+    let estimated_ns = instruction_count
+        .saturating_mul(limits.per_instruction_ns)
+        .saturating_add(memory_accesses.saturating_mul(limits.per_memory_access_ns))
+        .saturating_add(syscall_calls.saturating_mul(limits.per_syscall_ns));
     if estimated_ns > per_ds_limit {
         return Err(AmxBudgetError::PerDataspaceBudgetExceeded {
             estimated_ns,
             limit_ns: per_ds_limit,
         });
     }
-
-    let group_estimated_ns = estimated_ns.saturating_mul(dataspace_count.get() as u64);
+    let dataspace_count = u64::try_from(dataspace_count.get()).unwrap_or(u64::MAX);
+    let group_estimated_ns = estimated_ns.saturating_mul(dataspace_count);
     if group_estimated_ns > group_limit {
         return Err(AmxBudgetError::GroupBudgetExceeded {
             estimated_ns: group_estimated_ns,
             limit_ns: group_limit,
         });
     }
-
     Ok(AmxCost {
         estimated_ns_per_dataspace: estimated_ns,
         estimated_group_ns: group_estimated_ns,
     })
 }
-
-struct ProgramAnalysisBuilder {
-    metadata: ProgramMetadata,
-    registers: RegisterUsage,
-    memory: MemoryAccesses,
-    instruction_count: usize,
-    syscall_table: BTreeMap<u8, u64>,
-}
-
-impl ProgramAnalysisBuilder {
-    fn new(metadata: ProgramMetadata) -> Self {
-        Self {
-            metadata,
-            registers: RegisterUsage::default(),
-            memory: MemoryAccesses::default(),
-            instruction_count: 0,
-            syscall_table: BTreeMap::new(),
-        }
-    }
-
-    fn finish(self) -> ProgramAnalysis {
-        let syscalls = self
-            .syscall_table
-            .into_iter()
-            .map(|(number, count)| SyscallUsage { number, count })
-            .collect();
-        ProgramAnalysis {
-            metadata: self.metadata,
-            instruction_count: self.instruction_count,
-            registers: self.registers,
-            memory: self.memory,
-            syscalls,
-        }
-    }
-
-    fn visit(&mut self, op: &DecodedOp) {
-        self.instruction_count += 1;
-        let opcode = wide::opcode(op.inst);
-        match opcode {
-            // ALU operations with two explicit sources.
-            wide::arithmetic::ADD
-            | wide::arithmetic::SUB
-            | wide::arithmetic::AND
-            | wide::arithmetic::OR
-            | wide::arithmetic::XOR
-            | wide::arithmetic::SLL
-            | wide::arithmetic::SRL
-            | wide::arithmetic::SRA
-            | wide::arithmetic::SLT
-            | wide::arithmetic::SLTU
-            | wide::arithmetic::CMOV
-            | wide::arithmetic::SEQ
-            | wide::arithmetic::SNE
-            | wide::arithmetic::MUL
-            | wide::arithmetic::MULH
-            | wide::arithmetic::MULHU
-            | wide::arithmetic::MULHSU
-            | wide::arithmetic::DIV
-            | wide::arithmetic::DIVU
-            | wide::arithmetic::REM
-            | wide::arithmetic::REMU
-            | wide::arithmetic::ROTL
-            | wide::arithmetic::ROTR
-            | wide::arithmetic::MIN
-            | wide::arithmetic::MAX
-            | wide::arithmetic::DIV_CEIL
-            | wide::arithmetic::GCD
-            | wide::arithmetic::MEAN => {
-                self.two_src_one_dst(op.inst);
-            }
-            // Unary ALU operations.
-            wide::arithmetic::NOT
-            | wide::arithmetic::NEG
-            | wide::arithmetic::POPCNT
-            | wide::arithmetic::CLZ
-            | wide::arithmetic::CTZ
-            | wide::arithmetic::ABS
-            | wide::arithmetic::ISQRT => {
-                self.one_src_one_dst(op.inst);
-            }
-            // Immediate ALU operations.
-            wide::arithmetic::ADDI
-            | wide::arithmetic::ANDI
-            | wide::arithmetic::ORI
-            | wide::arithmetic::XORI
-            | wide::arithmetic::CMOVI
-            | wide::arithmetic::ROTL_IMM
-            | wide::arithmetic::ROTR_IMM => {
-                self.one_src_one_dst(op.inst);
-            }
-            // Memory access instructions.
-            wide::memory::LOAD64 => {
-                self.memory.load64 += 1;
-                let (_, dest, base, _) = encoding::wide::decode_mem(op.inst);
-                self.write(dest);
-                self.read(base);
-            }
-            wide::memory::STORE64 => {
-                self.memory.store64 += 1;
-                let (_, base, value, _) = encoding::wide::decode_mem(op.inst);
-                self.read(base);
-                self.read(value);
-            }
-            wide::memory::LOAD128 => {
-                self.memory.load128 += 1;
-                let (_, rd_lo, base, rd_hi) = encoding::wide::decode_load128(op.inst);
-                self.write(rd_lo);
-                self.write(rd_hi);
-                self.read(base);
-            }
-            wide::memory::STORE128 => {
-                self.memory.store128 += 1;
-                let (_, base, rs_lo, rs_hi) = encoding::wide::decode_store128(op.inst);
-                self.read(base);
-                self.read(rs_lo);
-                self.read(rs_hi);
-            }
-            // Control flow.
-            wide::control::BEQ
-            | wide::control::BNE
-            | wide::control::BLT
-            | wide::control::BGE
-            | wide::control::BLTU
-            | wide::control::BGEU => {
-                let rs1 = u8::try_from(wide::rd(op.inst)).expect("register index fits in u8");
-                let rs2 = u8::try_from(wide::rs1(op.inst)).expect("register index fits in u8");
-                self.read(rs1);
-                self.read(rs2);
-            }
-            wide::control::JR => {
-                let rs = u8::try_from(wide::rd(op.inst)).expect("register index fits in u8");
-                self.read(rs);
-            }
-            wide::control::JALR => {
-                let rd = u8::try_from(wide::rd(op.inst)).expect("register index fits in u8");
-                let rs = u8::try_from(wide::rs1(op.inst)).expect("register index fits in u8");
-                self.write(rd);
-                self.read(rs);
-            }
-            wide::control::JAL | wide::control::JALS => {
-                let rd = u8::try_from(wide::rd(op.inst)).expect("register index fits in u8");
-                self.write(rd);
-            }
-            wide::control::JMP | wide::control::HALT => {}
-            // System helpers.
-            wide::system::GETGAS => {
-                let rd = u8::try_from(wide::rd(op.inst)).expect("register index fits in u8");
-                self.write(rd);
-            }
-            wide::system::SCALL => {
-                let number = wide::imm8(op.inst) as u8;
-                *self.syscall_table.entry(number).or_default() += 1;
-            }
-            wide::system::SYSTEM => {}
-            // Vector configuration.
-            wide::crypto::SETVL => {
-                let reg = u8::try_from(wide::rs2(op.inst)).expect("register index fits in u8");
-                if reg != 0 {
-                    self.read(reg);
-                }
-            }
-            wide::crypto::PARBEGIN | wide::crypto::PAREND => {}
-            // All remaining opcodes (crypto, ISO20022, ZK, vector ALU, etc.)
-            // follow the canonical rd/rs1/rs2 layout.
-            _ => {
-                self.two_src_one_dst(op.inst);
-            }
-        }
-    }
-
-    fn two_src_one_dst(&mut self, inst: u32) {
-        let rd = Self::reg(wide::rd(inst));
-        let rs1 = Self::reg(wide::rs1(inst));
-        let rs2 = Self::reg(wide::rs2(inst));
-        self.write(rd);
-        self.read(rs1);
-        self.read(rs2);
-    }
-
-    fn one_src_one_dst(&mut self, inst: u32) {
-        let rd = Self::reg(wide::rd(inst));
-        let rs = Self::reg(wide::rs1(inst));
-        self.write(rd);
-        self.read(rs);
-    }
-
-    fn read<R>(&mut self, reg: R)
-    where
-        R: Into<usize>,
-    {
-        let idx = reg.into();
-        debug_assert!(idx < self.registers.reads.len());
-        self.registers.reads[idx] = self.registers.reads[idx].saturating_add(1);
-    }
-
-    fn write<R>(&mut self, reg: R)
-    where
-        R: Into<usize>,
-    {
-        let idx = reg.into();
-        debug_assert!(idx < self.registers.writes.len());
-        self.registers.writes[idx] = self.registers.writes[idx].saturating_add(1);
-    }
-
-    fn reg(index: usize) -> u8 {
-        u8::try_from(index).expect("register index fits in u8")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{VmDeferral, VmTrap};
     use crate::{encoding::wide as wide_enc, instruction::wide};
+
+    #[test]
+    fn analysis_error_keeps_the_original_allocation_owner_and_vm_failure() {
+        let budget = iroha_allocation::AllocationBudget::new(1);
+        let occupied = budget.try_reserve_bytes(1).unwrap();
+        let refusal = budget.try_reserve_bytes(1).unwrap_err();
+        for metadata in [false, true] {
+            for original in [
+                VMError::Deferred(VmDeferral::AllocationDeferred(refusal.clone())),
+                VMError::Deferred(VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::AllocationUnavailable,
+                )),
+                VMError::Trap(VmTrap::InvalidMetadata),
+                VMError::Trap(VmTrap::DecodeError),
+            ] {
+                let expected = match &original {
+                    VMError::Deferred(VmDeferral::AllocationDeferred(_)) => 0,
+                    VMError::Deferred(VmDeferral::ExecutionDeferred(_)) => 1,
+                    VMError::Trap(VmTrap::InvalidMetadata) => 2,
+                    VMError::Trap(VmTrap::DecodeError) => 3,
+                    _ => unreachable!(),
+                };
+                let error = if metadata {
+                    ProgramAnalysisError::Metadata(original)
+                } else {
+                    ProgramAnalysisError::Decode(original)
+                };
+                match (expected, error.into_vm_error()) {
+                    (0, VMError::Deferred(VmDeferral::AllocationDeferred(actual))) => {
+                        assert_eq!(actual, refusal)
+                    }
+                    (1, VMError::Deferred(VmDeferral::ExecutionDeferred(reason))) => assert_eq!(
+                        reason,
+                        crate::error::ExecutionDeferral::AllocationUnavailable
+                    ),
+                    (2, VMError::Trap(VmTrap::InvalidMetadata))
+                    | (3, VMError::Trap(VmTrap::DecodeError)) => {}
+                    (_, other) => panic!("analysis changed the original failure: {other:?}"),
+                }
+            }
+        }
+        drop(occupied);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn analysis_borrowed_scan_matches_owned_instruction_analysis() {
+        let bytes = build_program(&[wide_enc::encode_halt()]);
+        let parsed = ProgramMetadata::parse(&bytes).unwrap();
+        let decoded =
+            crate::ivm_cache::IvmCache::decode_stream(&bytes[parsed.code_offset..]).unwrap();
+        let analysis = analyze_program(&bytes).unwrap();
+        let owned = aggregate::analyze(
+            IvmEngine::C10,
+            parsed.metadata,
+            || decoded.iter().copied(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(analysis.metadata.encode(), owned.metadata.encode());
+        assert_eq!(analysis.instruction_count, owned.instruction_count);
+        assert_eq!(analysis.registers, owned.registers);
+        assert_eq!(analysis.memory, owned.memory);
+        assert_eq!(analysis.syscalls, owned.syscalls);
+        assert_eq!(analysis.instruction_count, 1);
+    }
+
+    #[test]
+    fn analysis_canonical_metadata_refusal_is_local_and_retryable() {
+        let bytes = kotodama_lang::compiler::Compiler::new_c10()
+            .compile_source(
+                "seiyaku Analysis { view fn main() authorize(anyone) -> bool { true } }",
+            )
+            .unwrap();
+        let error = norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+            || analyze_program(&bytes),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ProgramAnalysisError::Metadata(_)));
+        assert!(
+            matches!(error.into_vm_error(), VMError::Deferred(VmDeferral::DecodeDeferred(original)) if original.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit)
+        );
+        assert!(analyze_program(&bytes).unwrap().instruction_count > 0);
+    }
 
     fn base_analysis(instruction_count: usize) -> ProgramAnalysis {
         ProgramAnalysis {
@@ -433,18 +878,270 @@ mod tests {
             instruction_count,
             registers: RegisterUsage::default(),
             memory: MemoryAccesses::default(),
-            syscalls: Vec::new(),
+            syscalls: SyscallUsages::default(),
         }
     }
-
     fn build_program(words: &[u32]) -> Vec<u8> {
-        let mut bytes = ProgramMetadata::default_for(1, 0, 1).encode();
+        let mut bytes = ProgramMetadata::default_for(1, 1, 1).encode();
         for word in words {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
         bytes
     }
-
+    #[test]
+    fn static_state_analysis_proves_compiler_literal_map_child() {
+        let source = r#"
+seiyaku StaticMapAnalysis { permission CanWrite;
+  state StateMap<int, int> Counters;
+  kotoage fn write_one() authorize(CanWrite) { Counters[1] = 10; }
+}
+"#;
+        let (program, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+            .compile_source_with_manifest(source)
+            .expect("compile literal StateMap access");
+        let prepared = crate::prepare_contract(std::sync::Arc::<[u8]>::from(program))
+            .expect("prepare literal StateMap access");
+        let analysis = analyze_prepared_static_state_accesses(
+            &prepared,
+            Some("write_one"),
+            &iroha_allocation::AllocationBudget::new(64 * 1024 * 1024),
+        )
+        .expect("fund static-state workspace")
+        .expect("analyze literal StateMap access");
+        let descriptor = manifest
+            .entrypoints
+            .as_deref()
+            .and_then(|entrypoints| {
+                entrypoints
+                    .iter()
+                    .find(|entrypoint| entrypoint.name == "write_one")
+            })
+            .expect("compiled entrypoint descriptor");
+        assert!(analysis.complete);
+        assert!(analysis.has_state_writes);
+        assert_eq!(
+            analysis.write_keys.iter().collect::<Vec<_>>(),
+            descriptor
+                .write_keys
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn static_state_analysis_keeps_user_helper_access_incomplete() {
+        // Kotodama moves a private helper with one call site into its caller,
+        // which would leave a direct, provable write. Two call sites keep
+        // `hidden_write` behind an ordinary protected call.
+        let source = r#"
+seiyaku HelperMapAnalysis { permission CanWrite;
+  state StateMap<int, int> Counters;
+  fn hidden_write() { Counters[1] = 10; }
+  kotoage fn helper_write() authorize(CanWrite) { hidden_write(); }
+  // Two live call sites retain the helper edge under single-use inlining.
+  kotoage fn second_helper_write() authorize(CanWrite) { hidden_write(); }
+}
+"#;
+        let program = kotodama_lang::compiler::Compiler::new_c10()
+            .compile_source(source)
+            .expect("compile helper-hidden StateMap access");
+        let prepared = crate::prepare_contract(std::sync::Arc::<[u8]>::from(program))
+            .expect("prepare helper-hidden StateMap access");
+        let entry_pc = prepared
+            .entrypoint_descriptor("helper_write")
+            .expect("helper_write entrypoint")
+            .entry_pc;
+        let helper_calls = prepared
+            .instructions()
+            .iter()
+            .filter_map(|op| direct_call_edges(IvmEngine::C10, &op))
+            .map(|(call_target, _)| call_target)
+            .collect::<Vec<_>>();
+        assert_eq!(helper_calls.len(), 2, "both helper call sites are retained");
+        assert!(
+            helper_calls
+                .iter()
+                .all(|target| *target == helper_calls[0] && *target != entry_pc),
+            "the state write stays in one separately compiled helper"
+        );
+        let analysis = analyze_prepared_static_state_accesses(
+            &prepared,
+            Some("helper_write"),
+            &iroha_allocation::AllocationBudget::new(64 * 1024 * 1024),
+        )
+        .expect("fund static-state workspace")
+        .expect("analyze helper-hidden StateMap access");
+        assert!(analysis.has_state_writes);
+        assert!(!analysis.complete);
+        assert!(analysis.write_keys.is_empty());
+    }
+    #[test]
+    fn static_state_analysis_marks_reachable_indirect_edge_incomplete() {
+        let source = r#"
+seiyaku IndirectStateAnalysis { permission CanRun;
+  kotoage fn run() authorize(CanRun) {}
+}
+"#;
+        let program = kotodama_lang::compiler::Compiler::new_c10()
+            .compile_source(source)
+            .expect("compile direct control-flow fixture");
+        let prepared = crate::prepare_contract(std::sync::Arc::<[u8]>::from(program))
+            .expect("prepare direct control-flow fixture");
+        let entry_pc = prepared
+            .entrypoint_descriptor("run")
+            .expect("run entrypoint")
+            .entry_pc;
+        let mut decoded = prepared.instructions().iter().collect::<Vec<_>>();
+        let entry = decoded
+            .iter_mut()
+            .find(|op| op.pc == entry_pc)
+            .expect("entrypoint instruction");
+        entry.inst = wide_enc::encode_rr(wide::control::JALR, 0, 2, 0);
+        let offset = prepared.code_offset() + entry_pc as usize;
+        let mut artifact = prepared.artifact().to_vec();
+        artifact[offset..offset + 4].copy_from_slice(&entry.inst.to_le_bytes());
+        let control_flow = crate::prepared::PreparedControlFlow::from_decoded(
+            &decoded,
+            None,
+            prepared.profile_id().engine(),
+        )
+        .expect("build adversarial indirect control flow");
+        let adversarial = crate::prepared::PreparedContract::from_parts(
+            crate::prepared::PreparedContractParts {
+                artifact: crate::cache_memory::SharedAllocation::from_boxed(
+                    artifact.into_boxed_slice(),
+                ),
+                metadata: prepared.metadata().clone(),
+                profile: prepared.profile_id(),
+                vector_length: prepared.vector_length(),
+                manifest: prepared.manifest().clone(),
+                header_len: prepared.header_len(),
+                code_offset: prepared.code_offset(),
+                code_hash: prepared.code_hash(),
+                contract_interface: prepared.shared_contract_interface(),
+                literal_table: prepared.literal_table().clone(),
+                prepared_program: prepared.prepared_program().clone(),
+                control_flow,
+            },
+            None,
+        )
+        .expect("construct analyzer-only adversarial contract");
+        let analysis = analyze_prepared_static_state_accesses(
+            &adversarial,
+            Some("run"),
+            &iroha_allocation::AllocationBudget::new(64 * 1024 * 1024),
+        )
+        .expect("fund static-state workspace")
+        .expect("analyze indirect control flow");
+        assert!(!analysis.complete);
+        assert!(!analysis.has_state_reads);
+        assert!(!analysis.has_state_writes);
+    }
+    #[test]
+    fn protected_contract_return_requires_exact_jalr_encoding() {
+        let op = |inst| DecodedOp { pc: 0, inst };
+        assert!(is_protected_contract_return(
+            IvmEngine::C10,
+            &op(wide_enc::encode_rr(wide::control::JALR, 0, 1, 0,))
+        ));
+        for inst in [
+            wide_enc::encode_rr(wide::control::JALR, 1, 1, 0),
+            wide_enc::encode_rr(wide::control::JALR, 0, 2, 0),
+            wide_enc::encode_ri(wide::control::JALR, 0, 1, 1),
+        ] {
+            assert!(!is_protected_contract_return(IvmEngine::C10, &op(inst)));
+        }
+    }
+    #[test]
+    fn static_state_analysis_invalidates_host_paths_across_unbounded_stores() {
+        let literals = static_state_literals::TestLiterals {
+            names: &[Some("Counters")],
+            paths: &[],
+            envelopes: &[],
+            payloads: &[Some(&[0])],
+        };
+        let stores = [wide_enc::encode_store(wide::memory::STORE64, 2, 3, 0)];
+        for store in stores {
+            let mut facts = StaticStateFacts::entrypoint();
+            facts.names[10] = Some(0);
+            facts.norito_keys[11] = Some(StaticNoritoKey::LiteralPayload(0));
+            let mut analysis = StaticStateAccessAnalysis {
+                complete: true,
+                ..StaticStateAccessAnalysis::default()
+            };
+            let _ = transfer_static_state_syscall(
+                crate::syscalls::SYSCALL_BUILD_PATH_KEY_NORITO,
+                &literals,
+                &mut facts,
+                &mut analysis,
+            );
+            assert!(facts.content_may_be_mutable[10]);
+            let _ = transfer_static_state_facts(
+                IvmEngine::C10,
+                &DecodedOp { pc: 0, inst: store },
+                &literals,
+                &mut facts,
+                &mut analysis,
+            );
+            let _ = transfer_static_state_syscall(
+                crate::syscalls::SYSCALL_STATE_SET,
+                &literals,
+                &mut facts,
+                &mut analysis,
+            );
+            assert!(analysis.has_state_writes);
+            assert!(!analysis.complete);
+            assert!(analysis.write_keys.is_empty());
+        }
+    }
+    #[test]
+    fn static_state_analysis_rejects_legacy_name_carrier() {
+        let literals = static_state_literals::TestLiterals {
+            names: &[Some("legacy")],
+            paths: &[],
+            envelopes: &[],
+            payloads: &[],
+        };
+        let mut facts = StaticStateFacts::entrypoint();
+        facts.names[10] = Some(0);
+        let mut analysis = StaticStateAccessAnalysis {
+            complete: true,
+            ..StaticStateAccessAnalysis::default()
+        };
+        let _ = transfer_static_state_syscall(
+            crate::syscalls::SYSCALL_STATE_SET,
+            &literals,
+            &mut facts,
+            &mut analysis,
+        );
+        assert!(analysis.has_state_writes);
+        assert!(!analysis.complete);
+        assert!(analysis.write_keys.is_empty());
+    }
+    #[test]
+    fn static_state_analysis_rejects_nested_scan_wildcard_claim() {
+        let literals = static_state_literals::TestLiterals {
+            names: &[],
+            paths: &[Some("Counters/00")],
+            envelopes: &[],
+            payloads: &[],
+        };
+        for syscall in [
+            crate::syscalls::SYSCALL_STATE_COUNT,
+            crate::syscalls::SYSCALL_STATE_SCAN,
+        ] {
+            let mut facts = StaticStateFacts::entrypoint();
+            facts.paths[10] = Some(StaticStatePath::Literal(0));
+            let mut analysis = StaticStateAccessAnalysis {
+                complete: true,
+                ..StaticStateAccessAnalysis::default()
+            };
+            let _ = transfer_static_state_syscall(syscall, &literals, &mut facts, &mut analysis);
+            assert!(analysis.has_state_reads);
+            assert!(!analysis.complete);
+            assert!(analysis.read_keys.is_empty());
+        }
+    }
     #[test]
     fn analysis_reports_registers_memory_and_syscalls() {
         let words = [
@@ -452,7 +1149,7 @@ mod tests {
             wide_enc::encode_load(wide::memory::LOAD64, 2, 1, 0),
             wide_enc::encode_store(wide::memory::STORE64, 3, 2, 8),
             wide_enc::encode_branch(wide::control::BEQ, 2, 1, 1),
-            wide_enc::encode_sys(wide::system::SCALL, 0x22),
+            wide_enc::encode_scall(0x22),
             wide_enc::encode_halt(),
         ];
         let program = build_program(&words);
@@ -473,14 +1170,41 @@ mod tests {
         assert!(report.registers.reads[1] >= 2);
         assert!(report.registers.reads[2] >= 1);
     }
-
+    #[test]
+    fn analysis_reports_extended_syscall_numbers() {
+        let syscall = crate::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS;
+        let words = [wide_enc::encode_scall(syscall), wide_enc::encode_halt()];
+        let program = build_program(&words);
+        let report = analyze_program(&program).expect("analysis succeeds");
+        assert_eq!(
+            &*report.syscalls,
+            &[SyscallUsage {
+                number: syscall,
+                count: 1
+            }]
+        );
+    }
     #[test]
     fn analysis_rejects_truncated_program() {
         let bytes = vec![0u8; 4];
         let err = analyze_program(&bytes).expect_err("metadata parse should fail");
         assert!(matches!(err, ProgramAnalysisError::Metadata(_)));
     }
-
+    #[test]
+    fn analysis_tracks_indexed_literal_and_implicit_far_link() {
+        let words = [
+            wide_enc::encode_literal(wide::memory::LDLIT, 22, 0x1234),
+            wide_enc::encode_literal(wide::memory::LDI64, 23, 0x5678),
+            wide_enc::encode_offset24(wide::control::JALS, 1),
+            wide_enc::encode_halt(),
+        ];
+        let program = build_program(&words);
+        let report = analyze_program(&program).expect("analysis succeeds");
+        assert_eq!(report.registers.writes[22], 1);
+        assert_eq!(report.registers.writes[23], 1);
+        assert_eq!(report.registers.writes[1], 1);
+        assert_eq!(report.registers.reads.iter().sum::<u64>(), 0);
+    }
     #[test]
     fn amx_budget_accepts_small_program() {
         let analysis = base_analysis(10_000);
@@ -488,7 +1212,6 @@ mod tests {
         let result = enforce_amx_budget(&analysis, NonZeroUsize::new(1).unwrap(), &limits).unwrap();
         assert!(result.estimated_ns_per_dataspace < limits.per_dataspace_budget_ms * 1_000_000);
     }
-
     #[test]
     fn amx_budget_rejects_large_program() {
         // 700k instructions * 50 ns = 35 ms > 30 ms per-dataspace budget.
@@ -501,7 +1224,6 @@ mod tests {
             AmxBudgetError::PerDataspaceBudgetExceeded { .. }
         ));
     }
-
     #[test]
     fn amx_budget_rejects_group_overflow() {
         // Fits per-dataspace budget (~27.5 ms) but violates group budget when scaled to 6 lanes.
@@ -510,5 +1232,27 @@ mod tests {
         let err =
             enforce_amx_budget(&analysis, NonZeroUsize::new(6).unwrap(), &limits).unwrap_err();
         assert!(matches!(err, AmxBudgetError::GroupBudgetExceeded { .. }));
+    }
+    #[test]
+    fn amx_budget_cost_overflow_fails_closed() {
+        let mut analysis = base_analysis(1);
+        analysis.memory.load64 = 1;
+        let limits = AmxLimits {
+            per_dataspace_budget_ms: 1,
+            group_budget_ms: 1,
+            per_instruction_ns: u64::MAX,
+            per_memory_access_ns: 1,
+            per_syscall_ns: 0,
+        };
+
+        let err = enforce_amx_budget(&analysis, NonZeroUsize::new(1).unwrap(), &limits)
+            .expect_err("overflowing aggregate work must exceed the budget");
+        assert_eq!(
+            err,
+            AmxBudgetError::PerDataspaceBudgetExceeded {
+                estimated_ns: u64::MAX,
+                limit_ns: 1_000_000,
+            }
+        );
     }
 }

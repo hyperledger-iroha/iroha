@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.android.client;
 
+import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -8,14 +9,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
+import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionActionRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionActionResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionListParams;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionListResponse;
+import org.hyperledger.iroha.android.subscriptions.SubscriptionJsonParser;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListParams;
@@ -32,9 +36,11 @@ public final class SubscriptionToriiClientTests {
       final String endpoint, final Runnable action) {
     try {
       action.run();
-    } catch (final UnsupportedOperationException expected) {
-      assert expected.getMessage().contains(endpoint) : "missing endpoint in error message";
-      assert expected.getMessage().contains("locally signed transaction")
+    } catch (final CompletionException expected) {
+      assert expected.getCause() instanceof SubscriptionToriiException
+          : "expected SubscriptionToriiException cause";
+      assert expected.getCause().getMessage().contains(endpoint) : "missing endpoint in error message";
+      assert expected.getCause().getMessage().contains("locally signed transaction")
           : "missing remediation in error message";
       return;
     }
@@ -43,6 +49,9 @@ public final class SubscriptionToriiClientTests {
 
   public static void main(final String[] args) {
     listPlansParsesResponse();
+    responseNumbersRejectUnsignedAndOverflowValues();
+    responseIdentifiersRejectNonStringValues();
+    responseTransactionHashesRequireIrohaHashOfMarker();
     createPlanBuildsBody();
     createPlanRejectsInsecureTransportForPrivateKeyBody();
     planJsonBuilderParses();
@@ -51,13 +60,114 @@ public final class SubscriptionToriiClientTests {
     getSubscriptionHandlesNotFound();
     getSubscriptionParsesResponse();
     subscriptionActionsAndUsagePostBodies();
-    listParamsRejectInvalidStatus();
-    usageRequestRejectsInvalidDelta();
+    listParamsUseTypedStatus();
+    usageRequestUsesCanonicalQuantityBoundary();
     propagatesNon2xxResponses();
     configBuildsSubscriptionToriiClient();
     configBuildsSubscriptionToriiClientDefault();
     transportBuildsSubscriptionToriiClient();
     System.out.println("[IrohaAndroid] SubscriptionToriiClientTests passed.");
+  }
+
+  private static void responseNumbersRejectUnsignedAndOverflowValues() {
+    assert SubscriptionJsonParser.parsePlanList(
+                "{\"total\":null,\"items\":[]}".getBytes(StandardCharsets.UTF_8))
+            .total()
+        == 0L : "null bounded-count total must retain the item-count fallback";
+    for (final String total : new String[] {"-1", "9223372036854775808"}) {
+      expectInvalidResponse(
+          () ->
+              SubscriptionJsonParser.parsePlanList(
+                  ("{\"total\":" + total + ",\"items\":[]}")
+                      .getBytes(StandardCharsets.UTF_8)),
+          "invalid plan-list total must be rejected");
+      expectInvalidResponse(
+          () ->
+              SubscriptionJsonParser.parseSubscriptionList(
+                  ("{\"total\":" + total + ",\"items\":[]}")
+                      .getBytes(StandardCharsets.UTF_8)),
+          "invalid subscription-list total must be rejected");
+      expectInvalidResponse(
+          () ->
+              SubscriptionJsonParser.parseSubscriptionCreateResponse(
+                  ("{"
+                          + "\"ok\":true,"
+                          + "\"subscription_id\":\"sub-1$subscriptions\","
+                          + "\"billing_trigger_id\":\"sub-1$subscriptions#billing\","
+                          + "\"usage_trigger_id\":null,"
+                          + "\"first_charge_ms\":"
+                          + total
+                          + ",\"tx_hash_hex\":\"00\"}")
+                      .getBytes(StandardCharsets.UTF_8)),
+          "invalid first-charge timestamp must be rejected");
+    }
+  }
+
+  private static void responseIdentifiersRejectNonStringValues() {
+    expectInvalidResponse(
+        () ->
+            SubscriptionJsonParser.parsePlanCreateResponse(
+                "{\"ok\":true,\"plan_id\":7,\"tx_hash_hex\":\"00\"}"
+                    .getBytes(StandardCharsets.UTF_8)),
+        "numeric plan identifier must be rejected");
+    expectInvalidResponse(
+        () ->
+            SubscriptionJsonParser.parseActionResponse(
+                "{\"ok\":true,\"subscription_id\":false,\"tx_hash_hex\":\"00\"}"
+                    .getBytes(StandardCharsets.UTF_8)),
+        "boolean subscription identifier must be rejected");
+  }
+
+  private static void responseTransactionHashesRequireIrohaHashOfMarker() {
+    final String canonical = "ab".repeat(32);
+    assert canonical.equals(
+        SubscriptionJsonParser.parsePlanCreateResponse(
+                ("{\"ok\":true,\"plan_id\":\"plan-1\",\"tx_hash_hex\":\""
+                        + canonical
+                        + "\"}")
+                    .getBytes(StandardCharsets.UTF_8))
+            .txHashHex());
+    assert canonical.equals(
+        SubscriptionJsonParser.parseSubscriptionCreateResponse(
+                ("{\"ok\":true,\"subscription_id\":\"sub-1\","
+                        + "\"billing_trigger_id\":\"bill-1\",\"usage_trigger_id\":null,"
+                        + "\"first_charge_ms\":1,\"tx_hash_hex\":\""
+                        + canonical
+                        + "\"}")
+                    .getBytes(StandardCharsets.UTF_8))
+            .txHashHex());
+    assert canonical.equals(
+        SubscriptionJsonParser.parseActionResponse(
+                ("{\"ok\":true,\"subscription_id\":\"sub-1\",\"tx_hash_hex\":\""
+                        + canonical
+                        + "\"}")
+                    .getBytes(StandardCharsets.UTF_8))
+            .txHashHex());
+    expectInvalidResponse(
+        () ->
+            SubscriptionJsonParser.parsePlanCreateResponse(
+                ("{\"ok\":true,\"plan_id\":\"plan-1\",\"tx_hash_hex\":\""
+                        + "aa".repeat(32)
+                        + "\"}")
+                    .getBytes(StandardCharsets.UTF_8)),
+        "even-marker plan transaction hash must be rejected");
+    expectInvalidResponse(
+        () ->
+            SubscriptionJsonParser.parseActionResponse(
+                ("{\"ok\":true,\"subscription_id\":\"sub-1\",\"tx_hash_hex\":\""
+                        + "aa".repeat(32)
+                        + "\"}")
+                    .getBytes(StandardCharsets.UTF_8)),
+        "even-marker action transaction hash must be rejected");
+  }
+
+  private static void expectInvalidResponse(final Runnable action, final String message) {
+    try {
+      action.run();
+    } catch (final IllegalStateException expected) {
+      return;
+    }
+    throw new AssertionError(message);
   }
 
   private static void listPlansParsesResponse() {
@@ -176,7 +286,7 @@ public final class SubscriptionToriiClientTests {
 
   private static void listSubscriptionsParsesResponse() {
     final String ownedBy =
-        "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB";
+        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
     final String providerId =
         "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
     final RecordingExecutor executor = new RecordingExecutor();
@@ -245,7 +355,7 @@ public final class SubscriptionToriiClientTests {
             client
                 .createSubscription(
                     SubscriptionCreateRequest.builder()
-                        .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+                        .authority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
                         .subscriptionId("sub-1$subscriptions")
                         .planId("aws_compute#commerce")
                         .billingTriggerId("sub-1$subscriptions#billing")
@@ -305,11 +415,11 @@ public final class SubscriptionToriiClientTests {
     final String subscriptionId = "sub-1$subscriptions";
     final SubscriptionActionRequest baseRequest =
         SubscriptionActionRequest.builder()
-            .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+            .authority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
             .build();
     final SubscriptionActionRequest chargeRequest =
         SubscriptionActionRequest.builder()
-            .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+            .authority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
             .chargeAtMs(1_700_000_000_000L)
             .build();
     assertServerSideSigningRemoved(
@@ -334,51 +444,66 @@ public final class SubscriptionToriiClientTests {
                 .recordSubscriptionUsage(
                     subscriptionId,
                     SubscriptionUsageRequest.builder()
-                        .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+                        .authority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
                         .unitKey("compute_ms")
-                        .delta("3600000")
+                        .delta(NumericV1.QuantityValue.parseCanonical("3600000"))
                         .usageTriggerId("sub-1$subscriptions#usage")
                         .build())
                 .join());
   }
 
-  private static void listParamsRejectInvalidStatus() {
-    try {
-      SubscriptionListParams.builder().status("unknown").build();
-      throw new AssertionError("expected invalid status to throw");
-    } catch (final IllegalArgumentException expected) {
-      // expected
-    }
+  private static void listParamsUseTypedStatus() {
+    final SubscriptionListParams params =
+        SubscriptionListParams.builder().status(SubscriptionStatus.PAUSED).build();
+    assert params.status() == SubscriptionStatus.PAUSED;
+    assert "paused".equals(params.toQueryParameters().get("status"));
   }
 
-  private static void usageRequestRejectsInvalidDelta() {
+  private static void usageRequestUsesCanonicalQuantityBoundary() {
+    final String[] canonicalValues = {
+      "0", "12.5", NumericV1.INT_MAX.toString(), "0." + repeat("0", 27) + "1"
+    };
+    for (final String canonical : canonicalValues) {
+      final NumericV1.QuantityValue quantity = NumericV1.decodeQuantityJson(canonical);
+      final SubscriptionUsageRequest request =
+          SubscriptionUsageRequest.builder()
+              .authority("alice")
+              .unitKey("compute_ms")
+              .delta(quantity)
+              .build();
+      assert quantity.equals(request.delta()) : "delta should retain its nominal Quantity type";
+      assert canonical.equals(request.toJsonMap().get("delta"))
+          : "delta should use canonical Quantity JSON";
+    }
+
+    final String[] invalidValues = {
+      "+1",
+      "01",
+      "00",
+      "00.1",
+      "1.0",
+      "1.20",
+      "0.0",
+      "-0",
+      "-1",
+      NumericV1.INT_MAX.add(BigInteger.ONE).toString(),
+      "0." + repeat("0", 28) + "1"
+    };
+    for (final String invalid : invalidValues) {
+      try {
+        NumericV1.decodeQuantityJson(invalid);
+        throw new AssertionError("expected non-canonical delta to throw: " + invalid);
+      } catch (final NumericV1.NumericException expected) {
+        // expected
+      }
+    }
+
     try {
-      SubscriptionUsageRequest.builder()
-          .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
-          .unitKey("compute_ms")
-          .delta("-1")
-          .build();
-      throw new AssertionError("expected negative delta to throw");
-    } catch (final IllegalArgumentException expected) {
+      NumericV1.decodeQuantityJsonValue(Long.valueOf(1));
+      throw new AssertionError("expected numeric JSON delta to throw");
+    } catch (final NumericV1.NumericException expected) {
       // expected
     }
-    try {
-      SubscriptionUsageRequest.builder()
-          .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
-          .unitKey("compute_ms")
-          .delta("invalid")
-          .build();
-      throw new AssertionError("expected invalid delta to throw");
-    } catch (final IllegalArgumentException expected) {
-      // expected
-    }
-    final SubscriptionUsageRequest request =
-        SubscriptionUsageRequest.builder()
-            .authority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
-            .unitKey("compute_ms")
-            .delta("12.5")
-            .build();
-    assert "12.5".equals(request.delta()) : "delta should preserve numeric literal";
   }
 
   private static void propagatesNon2xxResponses() {
@@ -475,6 +600,14 @@ public final class SubscriptionToriiClientTests {
     }
   }
 
+  private static String repeat(final String value, final int count) {
+    final StringBuilder repeated = new StringBuilder(value.length() * count);
+    for (int i = 0; i < count; i++) {
+      repeated.append(value);
+    }
+    return repeated.toString();
+  }
+
   private static final class RecordingExecutor implements HttpTransportExecutor {
     private final Queue<TransportResponse> responses = new ArrayDeque<>();
     private final Map<String, String> bodiesByPath = new LinkedHashMap<>();
@@ -484,7 +617,9 @@ public final class SubscriptionToriiClientTests {
     private void enqueue(final int status, final String body) {
       responses.add(
           new TransportResponse(
-              status, body.getBytes(StandardCharsets.UTF_8), "", java.util.Map.of()));
+              status, body.getBytes(StandardCharsets.UTF_8), "", java.util.Map.of(),
+              null,
+              false));
     }
 
     @Override

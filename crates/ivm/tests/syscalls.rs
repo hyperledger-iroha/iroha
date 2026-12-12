@@ -1,21 +1,27 @@
-use std::collections::BTreeMap;
-
-use iroha_crypto::{Hash, HashOf, MerkleProof};
-use iroha_data_model::{name::Name, prelude::AccountId};
-use ivm::{IVM, PointerType, VMError, encoding, instruction, syscalls};
-mod common;
-use common::assemble;
-
+use crate::common;
+use common::{assemble, assemble_zk};
+use iroha_crypto::{
+    Hash, HashOf, MerkleProof,
+    blake2::{Blake2b, digest::consts::U32},
+};
+use iroha_data_model::prelude::AccountId;
+use iroha_model_base::name::Name;
+use ivm::{
+    ExecutionSummary, IVM, IVMHost, PointerType, VMError, encoding, host::DefaultHost, instruction,
+    syscalls,
+};
+use ivm_abi::error::VmTrap;
+use sha2::Digest as Sha2Digest;
+use sha3_hash::{Digest as Sha3Digest, Keccak256, Sha3_256};
+use std::{cell::Cell, collections::BTreeMap};
 const HALT: [u8; 4] = encoding::wide::encode_halt().to_le_bytes();
-
-fn assemble_syscall(syscall: u8) -> Vec<u8> {
+fn assemble_syscall(syscall: u32) -> Vec<u8> {
     let mut code = Vec::with_capacity(8);
-    let word = encoding::wide::encode_sys(instruction::wide::system::SCALL, syscall);
+    let word = encoding::wide::encode_scall(syscall);
     code.extend_from_slice(&word.to_le_bytes());
     code.extend_from_slice(&HALT);
     assemble(&code)
 }
-
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let payload = PointerType::from_u16(type_id)
         .map(|pty| common::payload_for_type(pty, payload))
@@ -29,7 +35,6 @@ fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&h);
     out
 }
-
 fn sample_account() -> AccountId {
     AccountId::new(
         "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
@@ -37,47 +42,42 @@ fn sample_account() -> AccountId {
             .expect("public key"),
     )
 }
-
+fn raw_blake2b256(payload: &[u8]) -> [u8; 32] {
+    Blake2b::<U32>::digest(payload).into()
+}
 #[test]
 fn debug_print_is_handled_by_default_host() {
     let mut vm = IVM::new(u64::MAX);
     // Program: SCALL 0x00; HALT
-    let prog = assemble_syscall(syscalls::SYSCALL_DEBUG_PRINT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_DEBUG_PRINT);
     vm.load_program(&prog).unwrap();
     let result = vm.run();
     assert!(result.is_ok(), "debug_print should be handled");
 }
-
 #[test]
 fn syscall_policy_gating_allows_known_and_rejects_unknown_v1() {
     // Build a tiny program making a known allowed syscall (ALLOC)
     // and then HALT. Set ABI version to 1 in the header to exercise policy.
-    let mut bytes = assemble_syscall(syscalls::SYSCALL_ALLOC as u8);
-    // Header layout: magic(4) major(1) minor(1) mode(1) vl(1) max_cycles(8) abi(1)
-    // Set abi_version (last header byte) to 1
-    bytes[4 + 1 + 1 + 1 + 1 + 8] = 1;
+    let mut bytes = assemble_syscall(syscalls::SYSCALL_ALLOC);
+    // Header layout: magic(4) major(1) minor(1) mode(1) max_cycles(8) abi(1) abi_hash(32)
+    bytes[ivm::HEADER_ABI_VERSION_OFFSET] = 1;
     let mut vm = IVM::new(u64::MAX);
     vm.load_program(&bytes).unwrap();
     vm.run().expect("known syscall should be allowed under V1");
-
-    // Replace syscall with an unknown number and expect UnknownSyscall
+    // Unknown ABI numbers are rejected during authenticated program admission.
     let mut bad = assemble_syscall(0xDF);
-    bad[4 + 1 + 1 + 1 + 1 + 8] = 1; // ABI v1
+    bad[ivm::HEADER_ABI_VERSION_OFFSET] = 1; // ABI v1
     let mut vm2 = IVM::new(u64::MAX);
-    vm2.load_program(&bad).unwrap();
-    let res = vm2.run();
-    assert!(matches!(res, Err(VMError::UnknownSyscall(0xDF))));
+    assert!(
+        matches!(vm2.load_program(&bad), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (0xDF))
+    );
 }
-
 #[test]
 fn syscall_exit_halts_execution() {
     let mut vm = IVM::new(u64::MAX);
     vm.set_register(10, 5);
     let mut code = Vec::new();
-    let exit_sys = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        syscalls::SYSCALL_EXIT as u8,
-    );
+    let exit_sys = encoding::wide::encode_scall(syscalls::SYSCALL_EXIT);
     code.extend_from_slice(&exit_sys.to_le_bytes());
     let addi = encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 10, 0, 9);
     code.extend_from_slice(&addi.to_le_bytes());
@@ -87,16 +87,19 @@ fn syscall_exit_halts_execution() {
     vm.run().expect("exit syscall should halt");
     assert_eq!(vm.register(10), 5);
 }
-
 #[test]
 fn syscall_abort_marks_failure() {
     let mut vm = IVM::new(u64::MAX);
-    let prog = assemble_syscall(syscalls::SYSCALL_ABORT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_ABORT);
     vm.load_program(&prog).unwrap();
+    vm.set_register(10, 0xA11CE);
     let result = vm.run();
-    assert!(matches!(result, Err(VMError::AssertionFailed)));
+    assert!(matches!(
+        result,
+        Err(VMError::Trap(VmTrap::AssertionFailed))
+    ));
+    assert_eq!(vm.register(10), 0xA11CE, "abort code must survive in r10");
 }
-
 #[test]
 fn debug_log_accepts_json_tlv() {
     let mut vm = IVM::new(u64::MAX);
@@ -104,11 +107,40 @@ fn debug_log_accepts_json_tlv() {
     let tlv = make_tlv(PointerType::Json as u16, payload);
     let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
     vm.set_register(10, ptr);
-    let prog = assemble_syscall(syscalls::SYSCALL_DEBUG_LOG as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_DEBUG_LOG);
     vm.load_program(&prog).unwrap();
     vm.run().expect("debug log should succeed");
 }
-
+#[test]
+fn hash_syscalls_return_expected_digest_blobs() {
+    let message = b"ivm deterministic hash syscalls";
+    let sha256 = sha2::Sha256::digest(message).to_vec();
+    let sha3 = <Sha3_256 as Sha3Digest>::digest(message).to_vec();
+    let blake2b = raw_blake2b256(message).to_vec();
+    let keccak = <Keccak256 as Sha3Digest>::digest(message).to_vec();
+    let iroha_hash: [u8; 32] = Hash::new(message).into();
+    for (syscall, expected) in [
+        (syscalls::SYSCALL_SHA256_HASH, sha256),
+        (syscalls::SYSCALL_SHA3_HASH, sha3),
+        (syscalls::SYSCALL_BLAKE2B256_HASH, blake2b),
+        (syscalls::SYSCALL_KECCAK256_HASH, keccak),
+        (syscalls::SYSCALL_IROHA_HASH, iroha_hash.to_vec()),
+    ] {
+        let mut vm = IVM::new(10_000);
+        let tlv = make_tlv(PointerType::Blob as u16, message);
+        let ptr = vm.alloc_input_tlv(&tlv).expect("alloc input blob");
+        vm.set_register(10, ptr);
+        let prog = assemble_syscall(syscall);
+        vm.load_program(&prog).expect("load program");
+        vm.run().expect("hash syscall should succeed");
+        let out = vm
+            .memory
+            .validate_tlv(vm.register(10))
+            .expect("validate hash output");
+        assert_eq!(out.type_id, PointerType::Blob);
+        assert_eq!(out.payload, expected.as_slice());
+    }
+}
 #[test]
 fn get_public_input_returns_named_tlv() {
     let mut vm = IVM::new(u64::MAX);
@@ -120,46 +152,40 @@ fn get_public_input_returns_named_tlv() {
     let mut host = ivm::host::DefaultHost::new().with_public_inputs(BTreeMap::new());
     host.set_public_inputs(inputs);
     vm.set_host(host);
-
     let name_tlv = make_tlv(PointerType::Name as u16, name.as_ref().as_bytes());
     let ptr = vm.alloc_input_tlv(&name_tlv).expect("alloc tlv");
     vm.set_register(10, ptr);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_PUBLIC_INPUT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_PUBLIC_INPUT);
     vm.load_program(&prog).unwrap();
     vm.run().expect("get public input should succeed");
-
     let out_ptr = vm.register(10);
     let out_tlv = vm.memory.validate_tlv(out_ptr).expect("validate output");
     assert_eq!(out_tlv.type_id, PointerType::Blob);
     assert_eq!(out_tlv.payload, payload.as_slice());
 }
-
 #[test]
 fn get_public_input_missing_name_errors() {
     let mut vm = IVM::new(u64::MAX);
     let name: Name = "missing_key".parse().unwrap();
     vm.set_host(ivm::host::DefaultHost::new());
-
     let name_tlv = make_tlv(PointerType::Name as u16, name.as_ref().as_bytes());
     let ptr = vm.alloc_input_tlv(&name_tlv).expect("alloc tlv");
     vm.set_register(10, ptr);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_PUBLIC_INPUT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_PUBLIC_INPUT);
     vm.load_program(&prog).unwrap();
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::PermissionDenied)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::PermissionDenied))));
 }
-
 #[test]
 fn get_public_input_zero_pointer_errors() {
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(ivm::host::DefaultHost::new());
     vm.set_register(10, 0);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_PUBLIC_INPUT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_PUBLIC_INPUT);
     vm.load_program(&prog).unwrap();
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::NoritoInvalid)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::NoritoInvalid))));
 }
-
 #[test]
 fn add_signatory_syscall_accepts_account_and_json() {
     let mut vm = IVM::new(u64::MAX);
@@ -174,11 +200,10 @@ fn add_signatory_syscall_accepts_account_and_json() {
     let signatory_ptr = vm.alloc_input_tlv(&signatory_tlv).expect("alloc signatory");
     vm.set_register(10, account_ptr);
     vm.set_register(11, signatory_ptr);
-    let prog = assemble_syscall(syscalls::SYSCALL_ADD_SIGNATORY as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_ADD_SIGNATORY);
     vm.load_program(&prog).unwrap();
     vm.run().expect("add signatory should succeed");
 }
-
 #[test]
 fn remove_signatory_syscall_accepts_account_and_json() {
     let mut vm = IVM::new(u64::MAX);
@@ -193,11 +218,10 @@ fn remove_signatory_syscall_accepts_account_and_json() {
     let signatory_ptr = vm.alloc_input_tlv(&signatory_tlv).expect("alloc signatory");
     vm.set_register(10, account_ptr);
     vm.set_register(11, signatory_ptr);
-    let prog = assemble_syscall(syscalls::SYSCALL_REMOVE_SIGNATORY as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_REMOVE_SIGNATORY);
     vm.load_program(&prog).unwrap();
     vm.run().expect("remove signatory should succeed");
 }
-
 #[test]
 fn set_account_quorum_accepts_nonzero() {
     let mut vm = IVM::new(u64::MAX);
@@ -208,11 +232,10 @@ fn set_account_quorum_accepts_nonzero() {
     let account_ptr = vm.alloc_input_tlv(&account_tlv).expect("alloc account");
     vm.set_register(10, account_ptr);
     vm.set_register(11, 2);
-    let prog = assemble_syscall(syscalls::SYSCALL_SET_ACCOUNT_QUORUM as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_SET_ACCOUNT_QUORUM);
     vm.load_program(&prog).unwrap();
     vm.run().expect("set account quorum should succeed");
 }
-
 #[test]
 fn set_account_quorum_rejects_zero() {
     let mut vm = IVM::new(u64::MAX);
@@ -223,37 +246,47 @@ fn set_account_quorum_rejects_zero() {
     let account_ptr = vm.alloc_input_tlv(&account_tlv).expect("alloc account");
     vm.set_register(10, account_ptr);
     vm.set_register(11, 0);
-    let prog = assemble_syscall(syscalls::SYSCALL_SET_ACCOUNT_QUORUM as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_SET_ACCOUNT_QUORUM);
     vm.load_program(&prog).unwrap();
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::DecodeError)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::DecodeError))));
 }
-
 struct AddHost;
-
 impl ivm::IVMHost for AddHost {
-    fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+    fn prepare_syscall(
+        &self,
+        number: u32,
+        _vm: ivm::host::SyscallQuote<'_>,
+    ) -> Result<u64, VMError> {
         if number == 1 {
-            let a0 = vm.register(10);
-            let a1 = vm.register(11);
-            vm.set_register(10, a0.wrapping_add(a1));
             Ok(0)
         } else {
-            Err(VMError::UnknownSyscall(number))
+            Err(VMError::Trap(VmTrap::UnknownSyscall(number)))
         }
     }
-
+    fn syscall(
+        &mut self,
+        number: u32,
+        vm: &mut dyn ivm::host::SyscallContext,
+    ) -> Result<u64, VMError> {
+        if number == 1 {
+            let a0 = vm.public_register(10)?;
+            let a1 = vm.public_register(11)?;
+            vm.write_register(10, a0.wrapping_add(a1))?;
+            Ok(0)
+        } else {
+            Err(VMError::Trap(VmTrap::UnknownSyscall(number)))
+        }
+    }
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
     }
 }
-
 #[test]
 fn downcast_add_host() {
     let mut host: Box<dyn ivm::IVMHost> = Box::new(AddHost);
     assert!(host.as_any().downcast_mut::<AddHost>().is_some());
 }
-
 #[test]
 fn test_custom_syscall() {
     let mut vm = IVM::new(u64::MAX);
@@ -265,54 +298,128 @@ fn test_custom_syscall() {
     vm.run().expect("custom syscall failed");
     assert_eq!(vm.register(10), 12);
 }
-
 #[test]
 fn removed_hw_probe_syscalls_reject() {
-    let mut vm = IVM::new(u64::MAX);
-    let prog = assemble_syscall(0xF2);
-    vm.load_program(&prog).unwrap();
-    let res = vm.run();
-    assert!(matches!(res, Err(VMError::UnknownSyscall(0xF2))));
-
-    let mut vm2 = IVM::new(u64::MAX);
-    let prog2 = assemble_syscall(0xF3);
-    vm2.load_program(&prog2).unwrap();
-    let res2 = vm2.run();
-    assert!(matches!(res2, Err(VMError::UnknownSyscall(0xF3))));
-
-    let mut vm3 = IVM::new(u64::MAX);
-    let prog3 = assemble_syscall(0xF8);
-    vm3.load_program(&prog3).unwrap();
-    let res3 = vm3.run();
-    assert!(matches!(res3, Err(VMError::UnknownSyscall(0xF8))));
+    for number in [0xF2, 0xF3] {
+        let mut vm = IVM::new(u64::MAX);
+        let program = assemble_syscall(number);
+        assert!(
+            matches!(vm.load_program(&program), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == number)
+        );
+    }
 }
-
 #[test]
 fn test_verify_proof_syscall() {
     let mut vm = IVM::new(u64::MAX);
-    let prog = assemble_syscall(syscalls::SYSCALL_VERIFY_PROOF as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_VERIFY_PROOF);
     vm.load_program(&prog).unwrap();
+    let summary =
+        norito::to_bytes(&vm.execution_summary().unwrap()).expect("encode execution summary");
+    let proof_tlv = make_tlv(PointerType::NoritoBytes as u16, &summary);
+    let proof_pointer = vm
+        .alloc_input_tlv(&proof_tlv)
+        .expect("allocate proof input");
+    vm.set_register(10, proof_pointer);
     let err = vm.run().expect_err("VERIFY_PROOF should be unimplemented");
     assert!(matches!(
         err,
-        VMError::NotImplemented { syscall } if syscall == syscalls::SYSCALL_VERIFY_PROOF
+        VMError::Trap(VmTrap::NotImplemented { syscall }) if syscall == syscalls::SYSCALL_VERIFY_PROOF
     ));
+}
+#[test]
+fn test_execution_summary_syscall_returns_deterministic_summary() {
+    let mut vm = IVM::new(u64::MAX);
+    let prog = assemble_syscall(syscalls::SYSCALL_EXECUTION_SUMMARY);
+    vm.load_program(&prog).unwrap();
+    vm.run()
+        .expect("EXECUTION_SUMMARY should produce a summary");
+    assert_eq!(vm.register(11), 0);
+    let ptr = vm.register(10);
+    let tlv = vm.memory.validate_tlv(ptr).expect("summary TLV");
+    assert_eq!(tlv.type_id, PointerType::NoritoBytes);
+    let summary: ExecutionSummary = norito::decode_from_bytes(tlv.payload).expect("decode summary");
+    assert_eq!(summary.version, ivm::EXECUTION_SUMMARY_VERSION_V1);
+    assert_eq!(summary.code_hash, vm.code_hash());
+    assert!(summary.gas_used > 0);
+    let first_payload = tlv.payload.to_vec();
+    let mut vm_again = IVM::new(u64::MAX);
+    vm_again.load_program(&prog).unwrap();
+    vm_again.run().expect("second summary run");
+    let tlv_again = vm_again
+        .memory
+        .validate_tlv(vm_again.register(10))
+        .expect("second summary TLV");
+    assert_eq!(
+        first_payload, tlv_again.payload,
+        "execution summaries must be byte-identical for identical input"
+    );
 }
 
 #[test]
-fn test_prove_execution_syscall() {
-    let mut vm = IVM::new(u64::MAX);
-    let prog = assemble_syscall(syscalls::SYSCALL_PROVE_EXECUTION as u8);
-    vm.load_program(&prog).unwrap();
-    let err = vm
-        .run()
-        .expect_err("PROVE_EXECUTION should be unimplemented");
-    assert!(matches!(
-        err,
-        VMError::NotImplemented { syscall } if syscall == syscalls::SYSCALL_PROVE_EXECUTION
-    ));
-}
+fn traced_execution_summary_quotes_and_commits_the_invocation_register_log() {
+    struct RecordingSummaryHost {
+        inner: DefaultHost,
+        quote: Cell<Option<u64>>,
+        actual: Option<u64>,
+    }
 
+    impl IVMHost for RecordingSummaryHost {
+        fn prepare_syscall(
+            &self,
+            number: u32,
+            vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            let quote = self.inner.prepare_syscall(number, vm)?;
+            self.quote.set(Some(quote));
+            Ok(quote)
+        }
+
+        fn syscall(
+            &mut self,
+            number: u32,
+            vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            let actual = self.inner.syscall(number, vm)?;
+            self.actual = Some(actual);
+            Ok(actual)
+        }
+
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    let mut code = encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 5, 0, 7)
+        .to_le_bytes()
+        .to_vec();
+    code.extend_from_slice(
+        &encoding::wide::encode_scall(syscalls::SYSCALL_EXECUTION_SUMMARY).to_le_bytes(),
+    );
+    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    let program = assemble_zk(&code, 8);
+    let mut vm = IVM::new(u64::MAX);
+    vm.load_program(&program)
+        .expect("load traced summary program");
+    vm.set_zk_trace_enabled(true);
+    let mut host = RecordingSummaryHost {
+        inner: DefaultHost::new(),
+        quote: Cell::new(None),
+        actual: None,
+    };
+
+    vm.run_with_host(&mut host)
+        .expect("EXECUTION_SUMMARY should preserve the active invocation log");
+    assert_eq!(host.quote.get(), host.actual);
+    let tlv = vm
+        .memory
+        .validate_tlv(vm.register(10))
+        .expect("summary TLV");
+    let summary: ExecutionSummary = norito::decode_from_bytes(tlv.payload).expect("decode summary");
+    assert!(
+        summary.register_log_len > 0,
+        "summary generated inside the callback must include earlier register events"
+    );
+}
 #[test]
 fn test_get_merkle_path_syscall() {
     let mut vm = IVM::new(u64::MAX);
@@ -321,9 +428,9 @@ fn test_get_merkle_path_syscall() {
     vm.memory.commit();
     vm.set_register(10, addr);
     vm.set_register(11, ivm::Memory::OUTPUT_START);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_PATH as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_PATH);
     vm.load_program(&prog).unwrap();
-    let expected = vm.memory.merkle_path(addr);
+    let expected = vm.memory.merkle_path(addr).unwrap();
     vm.run().expect("merkle path syscall failed");
     let len = vm.register(10) as usize;
     assert_eq!(len, expected.len());
@@ -335,7 +442,6 @@ fn test_get_merkle_path_syscall() {
         assert_eq!(&out[i * 32..(i + 1) * 32], node);
     }
 }
-
 #[test]
 fn test_get_merkle_path_with_root_syscall() {
     let mut vm = IVM::new(u64::MAX);
@@ -346,15 +452,14 @@ fn test_get_merkle_path_with_root_syscall() {
     vm.set_register(10, addr);
     vm.set_register(11, ivm::Memory::OUTPUT_START);
     vm.set_register(12, root_out);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_PATH as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_PATH);
     vm.load_program(&prog).unwrap();
-    let expected_root = vm.memory.current_root();
+    let expected_root = vm.memory.root().unwrap();
     vm.run().expect("merkle path syscall failed");
     let mut out_root = [0u8; 32];
     vm.memory.load_bytes(root_out, &mut out_root).unwrap();
     assert_eq!(out_root, *expected_root.as_ref());
 }
-
 #[test]
 fn test_get_merkle_compact_syscall() {
     let mut vm = IVM::new(u64::MAX);
@@ -367,10 +472,10 @@ fn test_get_merkle_compact_syscall() {
     vm.set_register(11, out);
     vm.set_register(12, 16); // cap depth to 16
     vm.set_register(13, root_out);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_COMPACT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_COMPACT);
     vm.load_program(&prog).unwrap();
-    let path = vm.memory.merkle_path(addr);
-    let root = vm.memory.current_root();
+    let path = vm.memory.merkle_path(addr).unwrap();
+    let root = vm.memory.root().unwrap();
     vm.run().expect("merkle compact syscall failed");
     // Parse header
     let mut hdr = [0u8; 1 + 4 + 4];
@@ -405,13 +510,15 @@ fn test_get_merkle_compact_syscall() {
             }
         })
         .collect();
-    let proof = MerkleProof::from_audit_path(leaf_idx, siblings);
+    let proof = MerkleProof::from_audit_path(dirs, siblings);
     let mut chunk = [0u8; 32];
     vm.memory.load_bytes((addr / 32) * 32, &mut chunk).unwrap();
     let leaf_digest = ivm::merkle_utils::compute_memory_leaf_digest(&chunk);
     let leaf_hash = HashOf::<[u8; 32]>::from_untyped_unchecked(Hash::prehashed(leaf_digest));
     let expected_root = if depth < path.len() {
-        proof.compute_root_sha256(&leaf_hash, depth).unwrap_or(root)
+        proof
+            .compute_partial_root_sha256(&leaf_hash, depth)
+            .expect("proof height equals compact depth")
     } else {
         root
     };
@@ -419,7 +526,6 @@ fn test_get_merkle_compact_syscall() {
     // Basic sanity on dirs: at least has bits set within range
     assert_eq!(dirs >> depth, 0);
 }
-
 #[test]
 fn test_get_merkle_path_syscall_out_of_bounds() {
     let mut vm = IVM::new(u64::MAX);
@@ -429,12 +535,11 @@ fn test_get_merkle_path_syscall_out_of_bounds() {
         .saturating_add(ivm::Memory::STACK_SLOP);
     vm.set_register(10, max_addr);
     vm.set_register(11, ivm::Memory::OUTPUT_START);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_PATH as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_PATH);
     vm.load_program(&prog).unwrap();
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::MemoryOutOfBounds)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::MemoryOutOfBounds))));
 }
-
 #[test]
 fn test_get_merkle_compact_syscall_out_of_bounds() {
     let mut vm = IVM::new(u64::MAX);
@@ -448,12 +553,11 @@ fn test_get_merkle_compact_syscall_out_of_bounds() {
     vm.set_register(11, out);
     vm.set_register(12, 0);
     vm.set_register(13, root_out);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_COMPACT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_MERKLE_COMPACT);
     vm.load_program(&prog).unwrap();
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::MemoryOutOfBounds)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::MemoryOutOfBounds))));
 }
-
 #[test]
 fn test_get_register_merkle_compact_syscall_out_of_bounds() {
     let mut vm = IVM::new(u64::MAX);
@@ -463,8 +567,11 @@ fn test_get_register_merkle_compact_syscall_out_of_bounds() {
     vm.set_register(11, out);
     vm.set_register(12, 0);
     vm.set_register(13, root_out);
-    let prog = assemble_syscall(syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT as u8);
+    let prog = assemble_syscall(syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT);
     vm.load_program(&prog).unwrap();
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::RegisterOutOfBounds)));
+    assert!(matches!(
+        res,
+        Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
+    ));
 }

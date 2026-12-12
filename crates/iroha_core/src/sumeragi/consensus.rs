@@ -1,400 +1,113 @@
-//! Sumeragi core message types and helpers.
+//! Sumeragi bootstrap helpers.
 //!
-//! This module defines canonical, Norito-encoded types for QC voting
-//! (prepare/commit/new-view), evidence, and consensus helpers.
-//! It is used by the actor and related tooling.
+//! Native global messages and quorum certificates are owned by `iroha_sumeragi`.
+//! This module retains signed-genesis metadata and common lane evidence types.
 //!
 //! Mode separation (permissioned vs `NPoS`) is runtime-selectable via config/WSV.
 //! Build artifacts no longer hard‑code consensus mode; peers validate mode
 //! at handshake time using a mode tag provided by the running node.
-
 // BLS signatures are mandatory; consensus code must not be built without the `bls` feature.
 #[cfg(not(feature = "bls"))]
 compile_error!(
     "The `bls` feature is mandatory for iroha_core consensus; rebuild with `--features bls`"
 );
-
-use std::time::Duration;
-
-use iroha_config::parameters::actual::{
-    Common as CommonConfig, ConsensusMode, Sumeragi as SumeragiConfig,
-};
 #[cfg(test)]
 use iroha_crypto::HashOf;
-pub use iroha_data_model::block::consensus::{
-    CertPhase, ConsensusBlockHeader, ConsensusGenesisParams, Evidence, EvidenceKind,
-    EvidencePayload, ExecKv, ExecWitness, ExecWitnessMsg, Height, NPOS_TAG, NposGenesisParams,
-    PERMISSIONED_TAG, PROTO_VERSION, Proposal, Qc, QcAggregate, QcRef, QcVote, RbcChunk,
-    RbcChunkRequest, RbcDeliver, RbcInit, RbcInitRequest, RbcReady, RbcReadySignature, Reconfig,
-    ValidatorIndex, View, VrfCommit, VrfReveal,
+use iroha_data_model::block::consensus::{
+    ConsensusGenesisModeParams, ConsensusGenesisParams, NposGenesisParams,
 };
-
-// Transitional aliases to reduce churn while the QC terminology is removed.
-/// Commit-certificate phase (prepare/commit/new-view).
-pub type Phase = CertPhase;
-/// QC vote used for certificate aggregation.
-pub type Vote = QcVote;
-/// Reference to a QC header carried in hints.
-pub type QcHeaderRef = QcRef;
+pub use iroha_data_model::block::consensus::{Evidence, ExecKv, ExecWitness, ValidatorIndex};
+/// Live consensus protocol revision.
+pub const PROTO_VERSION: u32 = iroha_data_model::sumeragi::PROTOCOL_VERSION as u32;
+/// Permissioned Sumeragi v1 handshake and signing-domain tag.
+pub const PERMISSIONED_TAG: &str = iroha_data_model::block::consensus::PERMISSIONED_TAG;
+/// `NPoS` Sumeragi v1 handshake and signing-domain tag.
+pub const NPOS_TAG: &str = iroha_data_model::block::consensus::NPOS_TAG;
 use iroha_data_model::prelude::*;
-
-use crate::state::{StateView, WorldReadOnly};
-
-/// Count the number of validators encoded into a QC signer bitmap.
-pub fn qc_signer_count(qc: &Qc) -> usize {
-    qc.aggregate
-        .signers_bitmap
-        .iter()
-        .map(|byte| byte.count_ones() as usize)
-        .sum()
-}
-
-#[cfg(feature = "sumeragi-multiproof")]
-pub use iroha_data_model::block::consensus::{BlockMultiproof, ReadNode, TxReadSpan, WriteEntry};
-
-/// Build the canonical preimage for a QC vote signature under the given chain and mode tag.
-pub fn vote_preimage(chain_id: &ChainId, mode_tag: &str, v: &Vote) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + 32 * 3 + 8 * 3 + 1);
-    let domain = consensus_domain(chain_id, "Vote", b"v1", mode_tag);
-    out.extend_from_slice(&domain);
-    out.extend_from_slice(v.block_hash.as_ref().as_ref());
-    out.extend_from_slice(v.parent_state_root.as_ref());
-    out.extend_from_slice(v.post_state_root.as_ref());
-    out.extend_from_slice(&v.height.to_be_bytes());
-    out.extend_from_slice(&v.view.to_be_bytes());
-    out.extend_from_slice(&v.epoch.to_be_bytes());
-    out.push(v.phase as u8);
-    out
-}
-
-/// Canonical preimage helpers for BLS signing (same-message across signers).
-#[cfg(feature = "bls")]
-pub mod bls_preimage {
-    use super::*;
-
-    /// Build the canonical preimage for a Vote signature under the given chain and mode tag.
-    pub fn vote(chain_id: &ChainId, mode_tag: &str, v: &Vote) -> Vec<u8> {
-        super::vote_preimage(chain_id, mode_tag, v)
-    }
-
-    // QC vote preimages reuse `vote_preimage`.
-}
-
-/// Domain separation helper for signable payloads.
-/// Returns a 32‑byte Blake2b digest of the domain preimage.
-pub fn consensus_domain(
-    chain_id: &ChainId,
-    message_type_tag: &str,
-    extra: &[u8],
-    mode_tag: &str,
-) -> [u8; 32] {
-    use iroha_crypto::blake2::{Blake2b512, Digest as _};
-    let mut hasher = Blake2b512::new();
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, b"iroha2-consensus/v2");
-    iroha_crypto::blake2::digest::Update::update(
-        &mut hasher,
-        chain_id.clone().into_inner().as_bytes(),
-    );
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, mode_tag.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, &PROTO_VERSION.to_be_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, message_type_tag.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, extra);
-    let digest = iroha_crypto::blake2::Digest::finalize(hasher);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
-}
-
-/// Deterministic computation of the consensus fingerprint required by genesis.
-/// `blake2b32(MODE_TAG || canonical_json(consensus_params) || bls_domain || proto_versions || chain_id)`
-pub fn compute_consensus_fingerprint(
-    chain_id: &ChainId,
-    consensus_params_json: &str,
-    bls_domain: &str,
-    proto_versions: &[u32],
-    mode_tag: &str,
-) -> [u8; 32] {
-    use iroha_crypto::blake2::{Blake2b512, Digest as _};
-    let mut hasher = Blake2b512::new();
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, mode_tag.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, consensus_params_json.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, bls_domain.as_bytes());
-    for v in proto_versions {
-        iroha_crypto::blake2::digest::Update::update(&mut hasher, &v.to_be_bytes());
-    }
-    iroha_crypto::blake2::digest::Update::update(
-        &mut hasher,
-        chain_id.clone().into_inner().as_bytes(),
-    );
-    let digest = iroha_crypto::blake2::Digest::finalize(hasher);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
-}
-
-/// Deterministic computation of the consensus fingerprint from canonical params.
+/// Compute the genesis-embedded consensus-parameters fingerprint.
 ///
-/// Layout in the preimage:
-/// `MODE_TAG || PROTO_VERSION || chain_id || Norito(ConsensusGenesisParams)`
+/// Mode, cadence, block bound, signed DA/Nexus context, and the
+/// genesis-selected `NPoS` election inputs are the complete canonical Norito
+/// projection for the first release.
+/// Native signed configuration reporting is derived by
+/// [`crate::sumeragi::node::consensus_configuration_fingerprint`].
 ///
-/// This replaces the interim JSON used during scaffolding. The previous helper
-/// remains for transition, but call sites should migrate to this function.
-pub fn compute_consensus_fingerprint_from_params(
-    chain_id: &ChainId,
+/// # Errors
+///
+/// Returns an error if the signed genesis parameters violate the
+/// first-release consensus invariants.
+pub fn compute_consensus_parameters_fingerprint(
     params: &ConsensusGenesisParams,
-    mode_tag: &str,
-) -> [u8; 32] {
-    use iroha_crypto::blake2::{Blake2b512, Digest as _};
-    use norito::codec::Encode as _;
-    let mut hasher = Blake2b512::new();
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, mode_tag.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, &PROTO_VERSION.to_be_bytes());
-    iroha_crypto::blake2::digest::Update::update(
-        &mut hasher,
-        chain_id.clone().into_inner().as_bytes(),
-    );
-    let bytes = params.encode();
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, &bytes);
-    let digest = iroha_crypto::blake2::Digest::finalize(hasher);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
+) -> Result<[u8; 32], String> {
+    iroha_data_model::block::consensus::fingerprint::compute(params)
 }
-
-fn npos_timeout_base_for_handshake_fingerprint_ms(
-    sumeragi: &iroha_data_model::parameter::system::SumeragiParameters,
-) -> u64 {
-    // Handshake fingerprinting must remain stable across restarts and must not depend on
-    // adaptive runtime pacing, which can legitimately drift during congestion recovery.
-    let min_finality_ms = sumeragi.min_finality_ms().max(1);
-    sumeragi.block_time_ms().max(1).max(min_finality_ms)
-}
-
-/// Derive consensus handshake capabilities (mode tag, BLS domain, fingerprint) from a world
-/// snapshot, committed height, and local configuration.
-#[allow(clippy::too_many_lines)]
-pub fn compute_consensus_handshake_caps_from_world(
-    world: &impl WorldReadOnly,
-    height: u64,
-    common_config: &CommonConfig,
-    sumeragi_config: &SumeragiConfig,
-    config_caps: &iroha_p2p::ConsensusConfigCaps,
-) -> (String, String, iroha_p2p::ConsensusHandshakeCaps) {
-    let s_params = world.parameters();
-    let sumeragi = s_params.sumeragi();
-    let block = s_params.block();
-    let effective_mode = crate::sumeragi::effective_consensus_mode_for_height_from_world(
-        world,
-        height,
-        sumeragi_config.consensus_mode,
-    );
-    let (mode_tag, bls_domain) = match effective_mode {
-        ConsensusMode::Permissioned => (
-            PERMISSIONED_TAG.to_string(),
-            "bls-iroha2:permissioned-sumeragi:v1".to_string(),
-        ),
-        ConsensusMode::Npos => (
-            NPOS_TAG.to_string(),
-            "bls-iroha2:npos-sumeragi:v1".to_string(),
-        ),
+/// Build the exact first-release carrier for consensus-genesis parameters.
+///
+/// Runtime handshakes, genesis metadata generation, and startup validation all
+/// pass this carrier through the canonical fingerprint projection.
+///
+/// # Errors
+/// Returns an error when `NPoS` mode lacks its signed election parameters.
+pub fn consensus_genesis_params_from_parameters(
+    mode: iroha_data_model::block::consensus::ConsensusMode,
+    params: &iroha_data_model::parameter::Parameters,
+    sumeragi_context: iroha_data_model::block::consensus::SumeragiGenesisContextParameters,
+) -> Result<ConsensusGenesisParams, crate::execution_attempt::ExecutionAttemptError<String>> {
+    let sumeragi = params.sumeragi();
+    let block = params.block();
+    let npos_payload = crate::state::sumeragi_npos_parameters_from_parameters(params)?;
+    let mode = match mode {
+        iroha_data_model::block::consensus::ConsensusMode::Npos => {
+            let npos = npos_payload.ok_or("NPoS genesis requires `sumeragi_npos_parameters`")?;
+            ConsensusGenesisModeParams::Npos(NposGenesisParams {
+                epoch_length_blocks: npos.epoch_length_blocks(),
+                epoch_seed: npos.epoch_seed(),
+                max_validators: npos.max_validators(),
+                min_self_bond: npos.min_self_bond().clone(),
+                min_nomination_bond: npos.min_nomination_bond().clone(),
+                finality_margin_blocks: npos.finality_margin_blocks(),
+                evidence_horizon_blocks: npos.evidence_horizon_blocks(),
+                activation_lag_blocks: npos.activation_lag_blocks(),
+                slashing_delay_blocks: npos.slashing_delay_blocks(),
+            })
+        }
+        iroha_data_model::block::consensus::ConsensusMode::Permissioned => {
+            if npos_payload.is_some() {
+                return Err("permissioned genesis must omit `sumeragi_npos_parameters`".into());
+            }
+            ConsensusGenesisModeParams::Permissioned
+        }
     };
-    let (npos_params, epoch_length_blocks) = if matches!(effective_mode, ConsensusMode::Npos) {
-        let timeout_base_ms = npos_timeout_base_for_handshake_fingerprint_ms(sumeragi);
-        let npos_timeouts = sumeragi_config
-            .npos
-            .timeouts_overrides
-            .resolve(Duration::from_millis(timeout_base_ms));
-        let duration_ms = |d: Duration| -> u64 {
-            let ms = d.as_millis();
-            u64::try_from(ms).expect("NPoS timeout exceeds supported millisecond range")
-        };
-        world.sumeragi_npos_parameters().map_or_else(
-            || {
-                let npos_cfg = &sumeragi_config.npos;
-                let collectors_cfg = &sumeragi_config.collectors;
-                (
-                    Some(NposGenesisParams {
-                        block_time_ms: sumeragi.block_time_ms,
-                        timeout_propose_ms: duration_ms(npos_timeouts.propose),
-                        timeout_prevote_ms: duration_ms(npos_timeouts.prevote),
-                        timeout_precommit_ms: duration_ms(npos_timeouts.precommit),
-                        timeout_commit_ms: duration_ms(npos_timeouts.commit),
-                        timeout_da_ms: duration_ms(npos_timeouts.da),
-                        timeout_aggregator_ms: duration_ms(npos_timeouts.aggregator),
-                        k_aggregators: u16::try_from(collectors_cfg.k)
-                            .expect("sumeragi.collectors.k must fit into u16"),
-                        redundant_send_r: collectors_cfg.redundant_send_r,
-                        epoch_seed: super::chain_epoch_seed(&common_config.chain),
-                        vrf_commit_window_blocks: npos_cfg.vrf.commit_window_blocks,
-                        vrf_reveal_window_blocks: npos_cfg.vrf.reveal_window_blocks,
-                        max_validators: npos_cfg.election.max_validators,
-                        min_self_bond: npos_cfg.election.min_self_bond,
-                        min_nomination_bond: npos_cfg.election.min_nomination_bond,
-                        max_nominator_concentration_pct: npos_cfg
-                            .election
-                            .max_nominator_concentration_pct,
-                        seat_band_pct: npos_cfg.election.seat_band_pct,
-                        max_entity_correlation_pct: npos_cfg.election.max_entity_correlation_pct,
-                        finality_margin_blocks: npos_cfg.election.finality_margin_blocks,
-                        evidence_horizon_blocks: npos_cfg.reconfig.evidence_horizon_blocks,
-                        activation_lag_blocks: npos_cfg.reconfig.activation_lag_blocks,
-                        slashing_delay_blocks: npos_cfg.reconfig.slashing_delay_blocks,
-                    }),
-                    sumeragi_config.npos.epoch_length_blocks.max(1),
-                )
-            },
-            |npos| {
-                (
-                    Some(NposGenesisParams {
-                        block_time_ms: sumeragi.block_time_ms,
-                        timeout_propose_ms: duration_ms(npos_timeouts.propose),
-                        timeout_prevote_ms: duration_ms(npos_timeouts.prevote),
-                        timeout_precommit_ms: duration_ms(npos_timeouts.precommit),
-                        timeout_commit_ms: duration_ms(npos_timeouts.commit),
-                        timeout_da_ms: duration_ms(npos_timeouts.da),
-                        timeout_aggregator_ms: duration_ms(npos_timeouts.aggregator),
-                        k_aggregators: npos.k_aggregators(),
-                        redundant_send_r: npos.redundant_send_r(),
-                        epoch_seed: npos.epoch_seed(),
-                        vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
-                        vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
-                        max_validators: npos.max_validators(),
-                        min_self_bond: npos.min_self_bond(),
-                        min_nomination_bond: npos.min_nomination_bond(),
-                        max_nominator_concentration_pct: npos.max_nominator_concentration_pct(),
-                        seat_band_pct: npos.seat_band_pct(),
-                        max_entity_correlation_pct: npos.max_entity_correlation_pct(),
-                        finality_margin_blocks: npos.finality_margin_blocks(),
-                        evidence_horizon_blocks: npos.evidence_horizon_blocks(),
-                        activation_lag_blocks: npos.activation_lag_blocks(),
-                        slashing_delay_blocks: npos.slashing_delay_blocks(),
-                    }),
-                    npos.epoch_length_blocks().max(1),
-                )
-            },
-        )
-    } else {
-        (None, 0)
-    };
-
-    let canon = ConsensusGenesisParams {
-        block_time_ms: sumeragi.block_time_ms,
-        commit_time_ms: sumeragi.commit_time_ms,
-        min_finality_ms: sumeragi.min_finality_ms,
-        max_clock_drift_ms: sumeragi.max_clock_drift_ms,
-        collectors_k: sumeragi.collectors_k,
-        redundant_send_r: sumeragi.collectors_redundant_send_r,
-        block_max_transactions: block.max_transactions().get(),
-        da_enabled: sumeragi.da_enabled,
-        epoch_length_blocks,
-        bls_domain: bls_domain.clone(),
-        npos: npos_params,
-    };
-    let fingerprint =
-        compute_consensus_fingerprint_from_params(&common_config.chain, &canon, &mode_tag);
-
-    (
-        mode_tag.clone(),
-        bls_domain,
-        iroha_p2p::ConsensusHandshakeCaps {
-            mode_tag,
-            proto_version: PROTO_VERSION,
-            consensus_fingerprint: fingerprint,
-            config: *config_caps,
-        },
-    )
+    Ok(ConsensusGenesisParams {
+        block_cadence_ms: sumeragi.block_cadence_ms(),
+        block_max_transactions: block.max_transactions(),
+        mode,
+        protocol_version: u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION),
+        sumeragi_context,
+    })
 }
-
-/// Derive consensus handshake capabilities (mode tag, BLS domain, fingerprint) from the current
-/// state view and configuration.
-pub fn compute_consensus_handshake_caps_from_view(
-    view: &StateView<'_>,
-    common_config: &CommonConfig,
-    sumeragi_config: &SumeragiConfig,
-    config_caps: &iroha_p2p::ConsensusConfigCaps,
-) -> (String, String, iroha_p2p::ConsensusHandshakeCaps) {
-    let height = u64::try_from(view.height()).unwrap_or(u64::MAX);
-    compute_consensus_handshake_caps_from_world(
-        view.world(),
-        height,
-        common_config,
-        sumeragi_config,
-        config_caps,
-    )
-}
-
 /// Handshake gate structure for p2p checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandshakeGate {
-    /// Local chain id.
-    pub chain_id: ChainId,
+    /// Local exact genesis-derived network id.
+    pub network_id: NetworkId,
     /// Local runtime mode tag.
     pub mode_tag: String,
     /// Local protocol version.
     pub proto_version: u32,
-    /// Deterministic consensus fingerprint.
-    pub consensus_fingerprint: [u8; 32],
+    /// Deterministic genesis-embedded consensus-parameters fingerprint.
+    pub parameters_fingerprint: [u8; 32],
 }
-
-/// Build canonical preimage for signing an RBC READY message.
-pub fn rbc_ready_preimage(chain_id: &ChainId, mode_tag: &str, ready: &RbcReady) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + 32 + 8 * 3 + 4 + 32 + 32);
-    let domain = consensus_domain(chain_id, "RbcReady", b"v1", mode_tag);
-    out.extend_from_slice(&domain);
-    out.extend_from_slice(ready.block_hash.as_ref().as_ref());
-    out.extend_from_slice(&ready.height.to_be_bytes());
-    out.extend_from_slice(&ready.view.to_be_bytes());
-    out.extend_from_slice(&ready.epoch.to_be_bytes());
-    out.extend_from_slice(ready.roster_hash.as_ref());
-    out.extend_from_slice(ready.chunk_root.as_ref());
-    out.extend_from_slice(&ready.sender.to_be_bytes());
-    out
-}
-
-/// Build canonical preimage for signing an RBC DELIVER message.
-pub fn rbc_deliver_preimage(chain_id: &ChainId, mode_tag: &str, deliver: &RbcDeliver) -> Vec<u8> {
-    let ready_bytes = deliver
-        .ready_signatures
-        .iter()
-        .map(|entry| {
-            std::mem::size_of::<u32>()
-                .saturating_add(std::mem::size_of::<u32>())
-                .saturating_add(entry.signature.len())
-        })
-        .sum::<usize>();
-    let mut out = Vec::with_capacity(32 + 32 + 8 * 3 + 4 + 32 + 32 + 4 + ready_bytes);
-    let domain = consensus_domain(chain_id, "RbcDeliver", b"v1", mode_tag);
-    out.extend_from_slice(&domain);
-    out.extend_from_slice(deliver.block_hash.as_ref().as_ref());
-    out.extend_from_slice(&deliver.height.to_be_bytes());
-    out.extend_from_slice(&deliver.view.to_be_bytes());
-    out.extend_from_slice(&deliver.epoch.to_be_bytes());
-    out.extend_from_slice(deliver.roster_hash.as_ref());
-    out.extend_from_slice(deliver.chunk_root.as_ref());
-    out.extend_from_slice(&deliver.sender.to_be_bytes());
-    let ready_len = u32::try_from(deliver.ready_signatures.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&ready_len.to_be_bytes());
-    for entry in &deliver.ready_signatures {
-        out.extend_from_slice(&entry.sender.to_be_bytes());
-        let sig_len = u32::try_from(entry.signature.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&sig_len.to_be_bytes());
-        out.extend_from_slice(&entry.signature);
-    }
-    out
-}
-
 impl HandshakeGate {
-    /// Build a local handshake gate tuple from chain id and consensus fingerprint.
-    pub fn local(chain_id: ChainId, consensus_fingerprint: [u8; 32], mode_tag: &str) -> Self {
+    /// Build a local handshake gate from an exact network id and parameters fingerprint.
+    pub fn local(network_id: NetworkId, parameters_fingerprint: [u8; 32], mode_tag: &str) -> Self {
         Self {
-            chain_id,
+            network_id,
             mode_tag: mode_tag.to_string(),
             proto_version: PROTO_VERSION,
-            consensus_fingerprint,
+            parameters_fingerprint,
         }
     }
-
-    /// Validate a peer handshake tuple. Returns Ok(()) on exact match; Err otherwise.
     /// Validate peer parameters from the handshake.
     ///
     /// # Errors
@@ -402,15 +115,15 @@ impl HandshakeGate {
     /// configuration and the values reported by a peer.
     pub fn validate_peer(
         &self,
-        peer_chain: &ChainId,
+        peer_network_id: &NetworkId,
         peer_mode_tag: &str,
         peer_proto: u32,
-        peer_fingerprint: &[u8; 32],
+        peer_parameters_fingerprint: &[u8; 32],
     ) -> Result<(), String> {
-        if peer_chain != &self.chain_id {
+        if peer_network_id != &self.network_id {
             return Err(format!(
-                "handshake rejected: expected chain_id `{}`, got `{}`",
-                self.chain_id, peer_chain
+                "handshake rejected: expected network_id `{}`, got `{}`",
+                self.network_id, peer_network_id
             ));
         }
         if peer_mode_tag != self.mode_tag {
@@ -425,283 +138,85 @@ impl HandshakeGate {
                 self.proto_version, peer_proto
             ));
         }
-        if peer_fingerprint != &self.consensus_fingerprint {
-            let expected_hex = hex::encode(self.consensus_fingerprint);
-            let got_hex = hex::encode(peer_fingerprint);
+        if peer_parameters_fingerprint != &self.parameters_fingerprint {
+            let expected_hex = hex::encode(self.parameters_fingerprint);
+            let got_hex = hex::encode(peer_parameters_fingerprint);
             return Err(format!(
-                "handshake rejected: consensus fingerprint mismatch (expected {expected_hex}, got {got_hex})"
+                "handshake rejected: consensus-parameters fingerprint mismatch (expected {expected_hex}, got {got_hex})"
             ));
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{Algorithm, KeyPair};
-    use iroha_data_model::consensus::VALIDATOR_SET_HASH_VERSION_V1;
-
-    fn sample_validator_set(count: usize) -> Vec<PeerId> {
-        (0..count)
-            .map(|_| {
-                PeerId::new(
-                    KeyPair::random_with_algorithm(Algorithm::BlsNormal)
-                        .public_key()
-                        .clone(),
-                )
-            })
-            .collect()
+    fn test_network_id(seed: &str) -> NetworkId {
+        NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            iroha_crypto::Hash::new(seed.as_bytes()),
+        ))
     }
-
-    #[test]
-    fn qc_roundtrip_encode_decode() {
-        let validator_set = sample_validator_set(16);
-        let qc = Qc {
-            phase: Phase::Prepare,
-            subject_block_hash: HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
-                [0u8; 32],
-            )),
-            parent_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-            post_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-            height: 10,
-            view: 7,
-            epoch: 0,
-            mode_tag: PERMISSIONED_TAG.to_string(),
-            highest_qc: None,
-            validator_set_hash: HashOf::new(&validator_set),
-            validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set,
-            aggregate: QcAggregate {
-                signers_bitmap: vec![0xAA, 0x01],
-                bls_aggregate_signature: vec![1, 2, 3],
-            },
-        };
-        let bytes = qc.encode();
-        let dec = Qc::decode(&mut &bytes[..]).expect("decode qc");
-        assert_eq!(qc, dec);
+    fn permissioned_genesis_params() -> ConsensusGenesisParams {
+        ConsensusGenesisParams {
+            block_cadence_ms: core::num::NonZeroU64::new(1_000)
+                .expect("test cadence must be non-zero"),
+            block_max_transactions: core::num::NonZeroU64::new(1_024)
+                .expect("test block bound must be non-zero"),
+            mode: ConsensusGenesisModeParams::Permissioned,
+            protocol_version: PROTO_VERSION,
+            sumeragi_context:
+                iroha_data_model::block::consensus::SumeragiGenesisContextParameters::recommended(),
+        }
     }
-
     #[test]
-    fn qc_signer_count_counts_bits() {
-        let validator_set = sample_validator_set(16);
-        let qc = Qc {
-            phase: Phase::Commit,
-            subject_block_hash: HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
-                [1u8; 32],
-            )),
-            parent_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-            post_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-            height: 2,
-            view: 0,
-            epoch: 0,
-            mode_tag: PERMISSIONED_TAG.to_string(),
-            highest_qc: None,
-            validator_set_hash: HashOf::new(&validator_set),
-            validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set,
-            aggregate: QcAggregate {
-                signers_bitmap: vec![0b1010_0101, 0b0000_0011],
-                bls_aggregate_signature: vec![1, 2, 3],
-            },
-        };
-        assert_eq!(qc_signer_count(&qc), 6);
-    }
-
-    #[test]
-    fn qc_signer_count_empty_bitmap() {
-        let validator_set = sample_validator_set(0);
-        let qc = Qc {
-            phase: Phase::Commit,
-            subject_block_hash: HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
-                [2u8; 32],
-            )),
-            parent_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-            post_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-            height: 2,
-            view: 0,
-            epoch: 0,
-            mode_tag: PERMISSIONED_TAG.to_string(),
-            highest_qc: None,
-            validator_set_hash: HashOf::new(&validator_set),
-            validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set,
-            aggregate: QcAggregate {
-                signers_bitmap: Vec::new(),
-                bls_aggregate_signature: vec![9],
-            },
-        };
-        assert_eq!(qc_signer_count(&qc), 0);
-    }
-
-    #[test]
-    fn domain_depends_on_all_fields() {
-        let cid_a = ChainId::from("iroha:test:A");
-        let cid_b = ChainId::from("iroha:test:B");
-        let d1 = consensus_domain(&cid_a, "Vote", b"x", PERMISSIONED_TAG);
-        let d2 = consensus_domain(&cid_b, "Vote", b"x", PERMISSIONED_TAG);
-        assert_ne!(d1, d2);
-    }
-
-    #[test]
-    fn preimages_use_v1_domain_tags() {
-        let chain = ChainId::from("iroha:test:preimage-tags");
-        let block_hash = HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([7u8; 32]));
-        let roster_hash = iroha_crypto::Hash::prehashed([3u8; 32]);
-        let chunk_root = iroha_crypto::Hash::prehashed([4u8; 32]);
-
-        let vote = Vote {
-            block_hash,
-            parent_state_root: iroha_crypto::Hash::prehashed([1u8; 32]),
-            post_state_root: iroha_crypto::Hash::prehashed([2u8; 32]),
-            height: 11,
-            view: 2,
-            epoch: 0,
-            phase: Phase::Prepare,
-            highest_qc: None,
-            signer: 0,
-            bls_sig: Vec::new(),
-        };
-        let vote_preimage = vote_preimage(&chain, PERMISSIONED_TAG, &vote);
-        assert_eq!(
-            &vote_preimage[..32],
-            &consensus_domain(&chain, "Vote", b"v1", PERMISSIONED_TAG)
-        );
-        assert_ne!(
-            &vote_preimage[..32],
-            &consensus_domain(&chain, "Vote", b"v2", PERMISSIONED_TAG)
-        );
-
-        let ready = RbcReady {
-            block_hash,
-            height: 11,
-            view: 2,
-            epoch: 0,
-            roster_hash,
-            chunk_root,
-            sender: 1,
-            signature: vec![0xAA],
-        };
-        let ready_preimage = rbc_ready_preimage(&chain, PERMISSIONED_TAG, &ready);
-        assert_eq!(
-            &ready_preimage[..32],
-            &consensus_domain(&chain, "RbcReady", b"v1", PERMISSIONED_TAG)
-        );
-        assert_ne!(
-            &ready_preimage[..32],
-            &consensus_domain(&chain, "RbcReady", b"v2", PERMISSIONED_TAG)
-        );
-
-        let deliver = RbcDeliver {
-            block_hash,
-            height: 11,
-            view: 2,
-            epoch: 0,
-            roster_hash,
-            chunk_root,
-            sender: 1,
-            signature: vec![0xBB],
-            ready_signatures: Vec::new(),
-        };
-        let deliver_preimage = rbc_deliver_preimage(&chain, PERMISSIONED_TAG, &deliver);
-        assert_eq!(
-            &deliver_preimage[..32],
-            &consensus_domain(&chain, "RbcDeliver", b"v1", PERMISSIONED_TAG)
-        );
-        assert_ne!(
-            &deliver_preimage[..32],
-            &consensus_domain(&chain, "RbcDeliver", b"v2", PERMISSIONED_TAG)
-        );
-    }
-
-    #[test]
-    fn handshake_gate_validates_mismatches() {
-        let chain = ChainId::from("iroha:test:gate");
+    fn handshake_gate_rejects_same_name_same_config_different_genesis() {
+        let display_name = iroha_model_base::chain::ChainId::from("shared-display-name");
+        let chain = test_network_id("iroha:test:genesis-a");
         let fp = [9u8; 32];
-        let gate = HandshakeGate::local(chain.clone(), fp, PERMISSIONED_TAG);
+        let gate = HandshakeGate::local(chain, fp, PERMISSIONED_TAG);
         // OK path
         assert!(
             gate.validate_peer(&chain, PERMISSIONED_TAG, PROTO_VERSION, &fp)
                 .is_ok()
         );
         // Mismatch
-        let other = ChainId::from("iroha:test:other");
+        let other = test_network_id("iroha:test:genesis-b");
         let err = gate
             .validate_peer(&other, PERMISSIONED_TAG, PROTO_VERSION, &fp)
             .expect_err("chain id mismatch must be rejected");
-        assert_eq!(
-            err,
-            "handshake rejected: expected chain_id `iroha:test:gate`, got `iroha:test:other`"
-        );
+        assert!(err.starts_with("handshake rejected: expected network_id `"));
+        assert!(err.contains(&chain.to_string()));
+        assert!(err.contains(&other.to_string()));
+        assert_eq!(display_name.as_str(), "shared-display-name");
     }
-
     #[test]
     fn handshake_fingerprint_changes_with_mode() {
-        let chain = ChainId::from("iroha:test:cutover");
-        let permissioned_params = ConsensusGenesisParams {
-            block_time_ms: 1000,
-            commit_time_ms: 1000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 500,
-            collectors_k: 1,
-            redundant_send_r: 1,
-            block_max_transactions: 1024,
-            da_enabled: false,
-            epoch_length_blocks: 0,
-            bls_domain: "bls-iroha2:permissioned-sumeragi:v1".to_string(),
-            npos: None,
-        };
+        let chain = test_network_id("iroha:test:cutover");
+        let permissioned_params = permissioned_genesis_params();
         let npos_params = ConsensusGenesisParams {
-            block_time_ms: 1000,
-            commit_time_ms: 1000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 500,
-            collectors_k: 3,
-            redundant_send_r: 2,
-            block_max_transactions: 1024,
-            da_enabled: true,
-            epoch_length_blocks: 10,
-            bls_domain: "bls-iroha2:npos-sumeragi:v1".to_string(),
-            npos: Some(NposGenesisParams {
-                block_time_ms: 1000,
-                timeout_propose_ms: 300,
-                timeout_prevote_ms: 300,
-                timeout_precommit_ms: 250,
-                timeout_commit_ms: 200,
-                timeout_da_ms: 300,
-                timeout_aggregator_ms: 120,
-                k_aggregators: 3,
-                redundant_send_r: 2,
-                epoch_seed: [0u8; 32],
-                vrf_commit_window_blocks: 100,
-                vrf_reveal_window_blocks: 40,
-                max_validators: 32,
-                min_self_bond: 1,
-                min_nomination_bond: 1,
-                max_nominator_concentration_pct: 25,
-                seat_band_pct: 5,
-                max_entity_correlation_pct: 25,
+            mode: ConsensusGenesisModeParams::Npos(NposGenesisParams {
+                epoch_length_blocks: core::num::NonZeroU64::new(3_600)
+                    .expect("test epoch length must be non-zero"),
+                epoch_seed: [7; 32],
+                max_validators: 31,
+                min_self_bond: 1_u64.into(),
+                min_nomination_bond: 1_u64.into(),
                 finality_margin_blocks: 8,
                 evidence_horizon_blocks: 50,
                 activation_lag_blocks: 1,
                 slashing_delay_blocks: 9,
             }),
+            ..permissioned_params.clone()
         };
-
-        let fp_permissioned = compute_consensus_fingerprint_from_params(
-            &chain,
-            &permissioned_params,
-            PERMISSIONED_TAG,
-        );
-        let fp_npos = compute_consensus_fingerprint_from_params(&chain, &npos_params, NPOS_TAG);
-
+        let fp_permissioned = compute_consensus_parameters_fingerprint(&permissioned_params)
+            .expect("permissioned fixture must fingerprint");
+        let fp_npos = compute_consensus_parameters_fingerprint(&npos_params)
+            .expect("NPoS fixture must fingerprint");
         assert_ne!(
             fp_permissioned, fp_npos,
             "fingerprints must differ across mode tags/domains"
         );
-
-        let gate_permissioned =
-            HandshakeGate::local(chain.clone(), fp_permissioned, PERMISSIONED_TAG);
+        let gate_permissioned = HandshakeGate::local(chain, fp_permissioned, PERMISSIONED_TAG);
         assert!(
             gate_permissioned
                 .validate_peer(&chain, PERMISSIONED_TAG, PROTO_VERSION, &fp_permissioned)
@@ -714,8 +229,7 @@ mod tests {
                 .is_err(),
             "permissioned gate should reject NPoS tag/fingerprint"
         );
-
-        let gate_npos = HandshakeGate::local(chain.clone(), fp_npos, NPOS_TAG);
+        let gate_npos = HandshakeGate::local(chain, fp_npos, NPOS_TAG);
         assert!(
             gate_npos
                 .validate_peer(&chain, NPOS_TAG, PROTO_VERSION, &fp_npos)
@@ -729,136 +243,80 @@ mod tests {
             "npos gate should reject permissioned tag/fingerprint"
         );
     }
-
     #[test]
-    fn compute_fingerprint_stable() {
-        let chain = ChainId::from("iroha:test:fp");
-        let a = compute_consensus_fingerprint(
-            &chain,
-            "{}",
-            "bls-iroha2:test",
-            &[PROTO_VERSION],
-            PERMISSIONED_TAG,
-        );
-        let b = compute_consensus_fingerprint(
-            &chain,
-            "{}",
-            "bls-iroha2:test",
-            &[PROTO_VERSION],
-            PERMISSIONED_TAG,
-        );
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn canonical_fingerprint_changes_on_param_diff() {
-        let chain = ChainId::from("iroha:test:fpcanon");
-        let mut p = ConsensusGenesisParams {
-            block_time_ms: 2000,
-            commit_time_ms: 4000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 1000,
-            collectors_k: 1,
-            redundant_send_r: 1,
-            block_max_transactions: 1024,
-            da_enabled: false,
-            epoch_length_blocks: 0,
-            bls_domain: "bls-iroha2:permissioned-sumeragi:v1".to_string(),
-            npos: None,
+    fn canonical_fingerprint_binds_protocol_and_context() {
+        let params = permissioned_genesis_params();
+        let baseline = compute_consensus_parameters_fingerprint(&params)
+            .expect("canonical fixture must fingerprint");
+        let mut changed_context = params.clone();
+        changed_context.sumeragi_context.nexus_amx_context_hash[0] ^= 1;
+        let changed_context = compute_consensus_parameters_fingerprint(&changed_context)
+            .expect("changed signed context must remain valid");
+        let changed_protocol = ConsensusGenesisParams {
+            protocol_version: PROTO_VERSION.saturating_add(1),
+            ..params
         };
-        let a = compute_consensus_fingerprint_from_params(&chain, &p, PERMISSIONED_TAG);
-        p.collectors_k = 2; // change a single field
-        let b = compute_consensus_fingerprint_from_params(&chain, &p, PERMISSIONED_TAG);
-        assert_ne!(a, b);
+        assert_ne!(baseline, changed_context);
+        assert!(compute_consensus_parameters_fingerprint(&changed_protocol).is_err());
     }
-
     #[test]
-    fn canonical_fingerprint_changes_on_npos_param_diff() {
-        let chain = ChainId::from("iroha:test:fpcanon-npos");
+    fn canonical_npos_fingerprint_binds_election_seed() {
         let mut p = ConsensusGenesisParams {
-            block_time_ms: 2000,
-            commit_time_ms: 4000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 1000,
-            collectors_k: 3,
-            redundant_send_r: 2,
-            block_max_transactions: 1024,
-            da_enabled: true,
-            epoch_length_blocks: 3600,
-            bls_domain: "bls-iroha2:npos-sumeragi:v1".to_string(),
-            npos: Some(NposGenesisParams {
-                block_time_ms: 1_000,
-                timeout_propose_ms: 250,
-                timeout_prevote_ms: 250,
-                timeout_precommit_ms: 250,
-                timeout_commit_ms: 250,
-                timeout_da_ms: 300,
-                timeout_aggregator_ms: 150,
-                k_aggregators: 3,
-                redundant_send_r: 2,
+            mode: ConsensusGenesisModeParams::Npos(NposGenesisParams {
+                epoch_length_blocks: core::num::NonZeroU64::new(3_600)
+                    .expect("test epoch length must be non-zero"),
                 epoch_seed: [0u8; 32],
-                vrf_commit_window_blocks: 100,
-                vrf_reveal_window_blocks: 40,
-                max_validators: 128,
-                min_self_bond: 1_000,
-                min_nomination_bond: 1,
-                max_nominator_concentration_pct: 40,
-                seat_band_pct: 15,
-                max_entity_correlation_pct: 25,
+                max_validators: 31,
+                min_self_bond: 1_000_u64.into(),
+                min_nomination_bond: 1_u64.into(),
                 finality_margin_blocks: 8,
                 evidence_horizon_blocks: 7_200,
                 activation_lag_blocks: 1,
                 slashing_delay_blocks: 9,
             }),
+            ..permissioned_genesis_params()
         };
-        let a = compute_consensus_fingerprint_from_params(&chain, &p, NPOS_TAG);
-        if let Some(npos) = p.npos.as_mut() {
-            npos.timeout_commit_ms += 1;
-        }
-        let b = compute_consensus_fingerprint_from_params(&chain, &p, NPOS_TAG);
-        assert_ne!(a, b);
+        let ConsensusGenesisModeParams::Npos(npos) = &mut p.mode else {
+            unreachable!("fixture must use NPoS")
+        };
+        npos.epoch_seed = [7; 32];
+        let a =
+            compute_consensus_parameters_fingerprint(&p).expect("NPoS fixture must fingerprint");
+        let ConsensusGenesisModeParams::Npos(npos) = &mut p.mode else {
+            unreachable!("fixture must use NPoS")
+        };
+        npos.epoch_seed[0] ^= 1;
+        let election_seed_changed = compute_consensus_parameters_fingerprint(&p)
+            .expect("changed NPoS fixture must fingerprint");
+        assert_ne!(a, election_seed_changed);
     }
-
     #[test]
     fn handshake_gate_rejects_on_fingerprint_mismatch() {
-        let chain = ChainId::from("iroha:test:hshake");
-        let p1 = ConsensusGenesisParams {
-            block_time_ms: 2000,
-            commit_time_ms: 4000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 1000,
-            collectors_k: 1,
-            redundant_send_r: 1,
-            block_max_transactions: 1024,
-            da_enabled: false,
-            epoch_length_blocks: 0,
-            bls_domain: "bls-iroha2:permissioned-sumeragi:v1".to_string(),
-            npos: None,
-        };
-        let p2 = ConsensusGenesisParams {
-            collectors_k: 2,
-            ..p1.clone()
-        };
-        let f1 = compute_consensus_fingerprint_from_params(&chain, &p1, PERMISSIONED_TAG);
-        let f2 = compute_consensus_fingerprint_from_params(&chain, &p2, PERMISSIONED_TAG);
-        let gate = HandshakeGate::local(chain.clone(), f1, PERMISSIONED_TAG);
+        let chain = test_network_id("iroha:test:hshake");
+        let p1 = permissioned_genesis_params();
+        let mut p2 = p1.clone();
+        p2.sumeragi_context.nexus_amx_context_hash[0] ^= 1;
+        let f1 = compute_consensus_parameters_fingerprint(&p1)
+            .expect("baseline carrier must fingerprint");
+        let f2 = compute_consensus_parameters_fingerprint(&p2)
+            .expect("changed carrier must fingerprint");
+        let gate = HandshakeGate::local(chain, f1, PERMISSIONED_TAG);
         assert!(
             gate.validate_peer(&chain, PERMISSIONED_TAG, PROTO_VERSION, &f1)
                 .is_ok()
         );
         let err = gate
             .validate_peer(&chain, PERMISSIONED_TAG, PROTO_VERSION, &f2)
-            .expect_err("fingerprint mismatch must be rejected");
+            .expect_err("signed Nexus/AMX context mismatch must be rejected");
         let expected_hex = hex::encode(f1);
         let got_hex = hex::encode(f2);
         assert_eq!(
             err,
             format!(
-                "handshake rejected: consensus fingerprint mismatch (expected {expected_hex}, got {got_hex})"
+                "handshake rejected: consensus-parameters fingerprint mismatch (expected {expected_hex}, got {got_hex})"
             )
         );
     }
-
     #[test]
     fn exec_witness_roundtrip_codec() {
         // Build a small witness with two reads and one write

@@ -13,7 +13,6 @@
   "error.submit_transaction": "𒄷𒋾𒌋 𒁺 𒅁𒋾𒂊",
   "error.submit_transaction_debug": "𒄷𒋾𒌋 𒁺: {transaction}",
   "label.hash": "𒆥:",
-  "info.build_line": "𒅁𒋾𒂊 𒅗𒂵: {build_line}",
   "help.heading.usage": "𒊑𒁕:",
   "help.heading.commands": "𒌝:",
   "help.heading.options": "𒉌𒋼:",
@@ -31,7 +30,6 @@
   "info.listen_events_with_timeout": "𒄿𒁺 𒅗𒂵: {filter} 𒌓: {timeout}",
   "info.listen_blocks": "𒆍𒆳 𒄿𒈾: {height}",
   "info.listen_blocks_with_timeout": "𒆍𒆳 𒄿𒈾: {height} 𒌓: {timeout}",
-  "warning.normalize_no_local_selectors": "𒋗𒁺𒈾 𒆠𒇷𒁺 𒉌𒋼",
   "warning.normalize_skipped_address": "𒋗𒁺𒈾 {index}: {error}",
   "warning.local_selector_warning": "𒄿𒁺: {warning}"
 }

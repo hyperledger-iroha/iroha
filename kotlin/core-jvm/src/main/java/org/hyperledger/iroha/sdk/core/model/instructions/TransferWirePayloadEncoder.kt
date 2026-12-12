@@ -3,14 +3,10 @@
 
 package org.hyperledger.iroha.sdk.core.model.instructions
 
-import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.AccountIdController
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
-import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
-import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
-import org.hyperledger.iroha.sdk.address.algorithmForCurveId
-import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
-import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
@@ -19,7 +15,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
-import java.math.BigDecimal
+import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 
@@ -35,7 +31,7 @@ import java.nio.charset.StandardCharsets
  * The TransferBox::Asset variant contains:
  *
  * - source: AssetId (the asset to transfer from)
- * - object: Numeric (amount to transfer)
+ * - object: Quantity (amount to transfer)
  * - destination: AccountId (recipient account)
  */
 object TransferWirePayloadEncoder {
@@ -48,12 +44,11 @@ object TransferWirePayloadEncoder {
 
     /** TransferBox enum discriminant for Asset variant. */
     private const val TRANSFER_BOX_ASSET_DISCRIMINANT = 2
-    private const val MULTISIG_POLICY_VERSION_V1 = 1
 
-    private val STRING_ADAPTER: TypeAdapter<String> = NoritoAdapters.stringAdapter()
     private val UINT8_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(8)
     private val UINT16_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(16)
     private val UINT32_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(32)
+    private val BYTE_VECTOR_ADAPTER: TypeAdapter<ByteArray> = NoritoAdapters.byteVecAdapter()
 
     /**
      * Encodes an asset transfer instruction as a wire-framed InstructionBox.
@@ -61,7 +56,7 @@ object TransferWirePayloadEncoder {
      * @param assetId The internal asset balance-bucket literal
      * (`<base58-asset-definition-id>#<i105-account-id>` with an optional
      * `#dataspace:<id>` suffix; canonical asset-definition ids are Base58)
-     * @param amount The amount to transfer as a string (e.g., "10" or "10.50")
+     * @param amount The canonical quantity to transfer as a string (e.g., "10" or "10.5")
      * @param destinationAccountId The recipient's account ID
      * @return InstructionBox with wire payload ready for Norito encoding
      */
@@ -71,17 +66,100 @@ object TransferWirePayloadEncoder {
         return InstructionBox.fromWirePayload(WIRE_NAME, wirePayload)
     }
 
+    /** Encodes an asset transfer from a lossless validated quantity value. */
+    @JvmStatic
+    fun encodeAssetTransfer(
+        assetId: String,
+        quantity: KotodamaQuantity,
+        destinationAccountId: String,
+    ): InstructionBox = encodeAssetTransfer(assetId, quantity.toString(), destinationAccountId)
+
     /**
      * Encodes an `AccountId` bare payload using the same layout expected by transaction
-     * instruction fields.
+     * instruction fields and larger authenticated compact-Norito structures.
      */
     @JvmStatic
-    internal fun encodeAccountIdPayload(accountId: String): ByteArray {
+    fun encodeAccountIdPayload(accountId: String): ByteArray {
         val parsed = AccountId.parse(accountId)
         val encoder = NoritoEncoder(NoritoCodec.DEFAULT_FLAGS)
         AccountIdAdapter().encode(encoder, parsed)
         return encoder.toByteArray()
     }
+
+    /** Encodes a canonical `AssetDefinitionId` as a bare Norito payload. */
+    @JvmStatic
+    fun encodeAssetDefinitionIdPayload(assetDefinitionId: String): ByteArray {
+        val parsed = AssetDefinitionId.fromAddress(assetDefinitionId)
+        val encoder = NoritoEncoder(NoritoCodec.DEFAULT_FLAGS)
+        AssetDefinitionIdAdapter().encode(encoder, parsed)
+        return encoder.toByteArray()
+    }
+
+    /** Encodes a canonical non-negative `Quantity` as a bare Norito payload. */
+    @JvmStatic
+    fun encodeQuantityPayload(quantity: String): ByteArray {
+        val parsed = parseQuantityAmount(quantity)
+        val encoder = NoritoEncoder(NoritoCodec.DEFAULT_FLAGS)
+        QuantityAdapter().encode(encoder, parsed)
+        return encoder.toByteArray()
+    }
+
+    /** Encodes a lossless validated `Quantity` as a bare Norito payload. */
+    @JvmStatic
+    fun encodeQuantityPayload(quantity: KotodamaQuantity): ByteArray =
+        encodeQuantityPayload(quantity.toString())
+
+    /** Decode one bare canonical `Quantity` field without accepting alternate spellings. */
+    internal fun decodeQuantityPayload(
+        payload: ByteArray,
+        flags: Int = NoritoCodec.DEFAULT_FLAGS,
+    ): String {
+        val decoder = NoritoDecoder(payload, flags)
+        val quantity = QuantityAdapter().decode(decoder)
+        require(decoder.remaining() == 0) { "Trailing bytes after Quantity payload" }
+        val canonical = quantity.render()
+        val encoder = NoritoEncoder(flags)
+        QuantityAdapter().encode(encoder, quantity)
+        require(payload.contentEquals(encoder.toByteArray())) {
+            "Quantity payload is not canonical"
+        }
+        return canonical
+    }
+
+    /** Decodes a bare `AccountId` payload produced by [encodeAccountIdPayload]. */
+    @JvmStatic
+    internal fun decodeAccountIdPayload(
+        payload: ByteArray,
+        chainDiscriminant: Int,
+        flags: Int = NoritoCodec.DEFAULT_FLAGS,
+    ): String {
+        requireChainDiscriminant(chainDiscriminant)
+        val decoder = NoritoDecoder(payload, flags)
+        val accountId = AccountIdAdapter().decode(decoder)
+        require(decoder.remaining() == 0) { "Trailing bytes after AccountId payload" }
+        return accountId.renderI105(chainDiscriminant)
+    }
+
+    /** Decodes a Norito-framed `TransferBox::Asset` payload. */
+    @JvmStatic
+    internal fun decodeAssetTransferPayload(
+        wirePayload: ByteArray,
+        chainDiscriminant: Int,
+    ): DecodedAssetTransfer {
+        requireChainDiscriminant(chainDiscriminant)
+        val payload = NoritoCodec.decode(wirePayload, TransferAssetPayloadAdapter(), SCHEMA_PATH)
+        return DecodedAssetTransfer(
+            assetId = payload.source.render(chainDiscriminant),
+            amount = payload.amount.render(),
+            destinationAccountId = payload.destination.renderI105(chainDiscriminant),
+        )
+    }
+
+    internal data class DecodedAssetTransfer(
+        val assetId: String,
+        val amount: String,
+        val destinationAccountId: String,
+    )
 
     /**
      * Encodes a fixed-size byte array as per-element length-prefixed bytes for `[u8; N]`.
@@ -97,26 +175,31 @@ object TransferWirePayloadEncoder {
     }
 
     private fun encodeTransferBox(assetIdStr: String, amount: String, destinationAccountIdStr: String): ByteArray {
-        val numeric = parseNumericAmount(amount)
+        val quantity = parseQuantityAmount(amount)
         val assetId = AssetId.parse(assetIdStr)
         val destinationAccountId = AccountId.parse(destinationAccountIdStr)
         val payloadAdapter = TransferAssetPayloadAdapter()
-        val payload = TransferAssetPayload(assetId, numeric, destinationAccountId)
+        val payload = TransferAssetPayload(assetId, quantity, destinationAccountId)
         return NoritoCodec.encode(payload, SCHEMA_PATH, payloadAdapter)
     }
 
-    private fun parseNumericAmount(amount: String): NumericValue {
-        val decimal = BigDecimal(amount)
-        val scale = maxOf(0, decimal.scale())
-        require(scale <= 28) { "Numeric scale exceeds Iroha limit of 28: $scale" }
-        val mantissa = decimal.movePointRight(scale).toBigIntegerExact()
-        require(mantissa.bitLength() < 512) { "Numeric mantissa exceeds Iroha limit of 512 bits: ${mantissa.bitLength()}" }
-        return NumericValue(mantissa, scale)
+    private fun parseQuantityAmount(amount: String): QuantityValue {
+        val quantity = KotodamaQuantity.parseCanonical(amount)
+        return QuantityValue(quantity.mantissa, quantity.scale)
     }
 
-    private class NumericValue(val mantissa: BigInteger, val scale: Int)
+    private class QuantityValue(val mantissa: BigInteger, val scale: Int) {
+        init {
+            val canonical = KotodamaQuantity.of(mantissa, scale)
+            require(canonical.mantissa == mantissa && canonical.scale == scale) {
+                "Asset transfer quantity is not canonically encoded"
+            }
+        }
 
-    private class TransferAssetPayload(val source: AssetId, val amount: NumericValue, val destination: AccountId)
+        fun render(): String = KotodamaQuantity.of(mantissa, scale).toString()
+    }
+
+    private class TransferAssetPayload(val source: AssetId, val amount: QuantityValue, val destination: AccountId)
 
     private class AssetDefinitionId(definitionBytes: ByteArray) {
         private val _definitionBytes: ByteArray = definitionBytes.clone()
@@ -133,49 +216,25 @@ object TransferWirePayloadEncoder {
         }
     }
 
-    private class AccountController private constructor(
-        private val publicKeyMultihash: String?,
-        private val multisigPolicy: MultisigPolicyPayload?,
-    ) {
-        fun isSingle(): Boolean = publicKeyMultihash != null
-        fun publicKeyMultihash(): String = publicKeyMultihash!!
-        fun multisigPolicy(): MultisigPolicyPayload = multisigPolicy!!
-
-        companion object {
-            fun single(publicKeyMultihash: String): AccountController =
-                AccountController(publicKeyMultihash, null)
-            fun multisig(policy: MultisigPolicyPayload): AccountController =
-                AccountController(null, policy)
+    /** An instruction `AccountId`; [AccountIdCodec] owns its wire form and every read out of it. */
+    private class AccountId(val controller: AccountIdController) {
+        fun renderI105(chainDiscriminant: Int): String {
+            val account = AccountIdCodec.accountOf(controller)
+            return try {
+                account.toI105(chainDiscriminant)
+            } catch (e: AccountAddressException) {
+                throw IllegalArgumentException("Invalid AccountController payload", e)
+            }
         }
-    }
 
-    private class AccountId(val controller: AccountController) {
         companion object {
             fun parse(accountIdStr: String): AccountId {
-                val address: AccountAddress
-                try {
-                    address = AccountAddress.parseEncodedIgnoringCurveSupport(accountIdStr, null).address
+                val address = try {
+                    AccountIdCodec.parse(accountIdStr, null)
                 } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException(
-                        "AssetId.account must use canonical I105 form",
-                        e,
-                    )
+                    throw IllegalArgumentException("AssetId.account must use canonical I105 form", e)
                 }
-
-                try {
-                    val singleKey = address.singleKeyPayloadIgnoringCurveSupport()
-                    if (singleKey != null) {
-                        val multihash = encodePublicKeyMultihash(singleKey.curveId, singleKey.publicKey)
-                        return AccountId(AccountController.single(multihash))
-                    }
-                    val multisig = address.multisigPolicyPayloadIgnoringCurveSupport()
-                    if (multisig != null) {
-                        return AccountId(AccountController.multisig(multisig))
-                    }
-                } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException("Failed to extract controller from i105 address", e)
-                }
-                throw IllegalArgumentException("Address contains neither single-key nor multisig controller")
+                return AccountId(AccountIdCodec.controllerOf(address))
             }
         }
     }
@@ -197,6 +256,21 @@ object TransferWirePayloadEncoder {
 
         fun encodedAccountPayload(): ByteArray? = _encodedAccountPayload?.clone()
         fun scopePayload(): ByteArray = _scopePayload.clone()
+        fun render(chainDiscriminant: Int): String {
+            val accountId = account?.renderI105(chainDiscriminant)
+                ?: decodeAccountIdPayload(
+                    _encodedAccountPayload!!,
+                    chainDiscriminant,
+                    NoritoCodec.DEFAULT_FLAGS,
+                )
+            val definitionAddress = AssetDefinitionIdEncoder.encodeFromBytes(definition.definitionBytes())
+            val scope = decodeAssetBalanceScopePayload(_scopePayload)
+            return if (scope.isGlobal) {
+                "$definitionAddress#$accountId"
+            } else {
+                "$definitionAddress#$accountId#dataspace:${java.lang.Long.toUnsignedString(scope.dataspaceId)}"
+            }
+        }
 
         companion object {
             fun parse(assetIdStr: String): AssetId {
@@ -210,12 +284,17 @@ object TransferWirePayloadEncoder {
                 val scopePayload = if (parts.size == 2) {
                     globalScopePayload()
                 } else {
-                    val match = Regex("^dataspace:(\\d+)$").matchEntire(parts[2])
+                    val match = Regex("^dataspace:(0|[1-9][0-9]*)$").matchEntire(parts[2])
                         ?: throw IllegalArgumentException(
-                            "AssetId.scope must use 'dataspace:<id>' when present"
+                            "AssetId.scope must use a canonical 'dataspace:<u64>' suffix"
                         )
+                    val dataspaceId = try {
+                        java.lang.Long.parseUnsignedLong(match.groupValues[1])
+                    } catch (error: NumberFormatException) {
+                        throw IllegalArgumentException("AssetId.scope exceeds the u64 range", error)
+                    }
                     encodeAssetBalanceScopePayload(
-                        AssetBalanceScopePayload.dataspace(match.groupValues[1].toLong())
+                        AssetBalanceScopePayload.dataspace(dataspaceId)
                     )
                 }
                 return AssetId(accountId, assetDef, null, scopePayload)
@@ -238,7 +317,7 @@ object TransferWirePayloadEncoder {
 
         private fun encodeTransferStruct(encoder: NoritoEncoder, value: TransferAssetPayload) {
             encodeFieldWithLength(encoder, assetIdAdapter, value.source)
-            encodeFieldWithLength(encoder, NumericAdapter(), value.amount)
+            encodeFieldWithLength(encoder, QuantityAdapter(), value.amount)
             encodeFieldWithLength(encoder, accountIdAdapter, value.destination)
         }
 
@@ -251,7 +330,30 @@ object TransferWirePayloadEncoder {
         }
 
         override fun decode(decoder: NoritoDecoder): TransferAssetPayload =
-            throw UnsupportedOperationException("Decoding transfer payloads is not supported")
+            decodeTransferBox(decoder)
+
+        private fun decodeTransferBox(decoder: NoritoDecoder): TransferAssetPayload {
+            val discriminant = UINT32_ADAPTER.decode(decoder)
+            require(discriminant == TRANSFER_BOX_ASSET_DISCRIMINANT.toLong()) {
+                "Unsupported TransferBox discriminant: $discriminant"
+            }
+            val payloadLength = checkedLength(
+                decoder.readLength((decoder.flags and NoritoHeader.COMPACT_LEN) != 0),
+                "TransferBox::Asset payload",
+            )
+            val payload = decoder.readBytes(payloadLength)
+            val child = NoritoDecoder(payload, decoder.flags)
+            val transfer = decodeTransferStruct(child)
+            require(child.remaining() == 0) { "Trailing bytes after TransferBox::Asset payload" }
+            return transfer
+        }
+
+        private fun decodeTransferStruct(decoder: NoritoDecoder): TransferAssetPayload {
+            val source = decodeSizedTypedField(decoder, assetIdAdapter, "source")
+            val amount = decodeSizedTypedField(decoder, QuantityAdapter(), "amount")
+            val destination = decodeSizedTypedField(decoder, accountIdAdapter, "destination")
+            return TransferAssetPayload(source, amount, destination)
+        }
     }
 
     private class AssetDefinitionIdAdapter : TypeAdapter<AssetDefinitionId> {
@@ -260,78 +362,15 @@ object TransferWirePayloadEncoder {
         }
 
         override fun decode(decoder: NoritoDecoder): AssetDefinitionId =
-            throw UnsupportedOperationException("Decoding AssetDefinitionId is not supported")
+            AssetDefinitionId(decodeFixedByteArray(decoder, 16, "AssetDefinitionId"))
     }
 
     private class AccountIdAdapter : TypeAdapter<AccountId> {
-        private val controllerAdapter: TypeAdapter<AccountController> = AccountControllerAdapter()
-
         override fun encode(encoder: NoritoEncoder, value: AccountId) {
-            controllerAdapter.encode(encoder, value.controller)
+            AccountIdCodec.encode(encoder, value.controller)
         }
 
-        override fun decode(decoder: NoritoDecoder): AccountId =
-            throw UnsupportedOperationException("Decoding AccountId is not supported")
-    }
-
-    private class AccountControllerAdapter : TypeAdapter<AccountController> {
-        override fun encode(encoder: NoritoEncoder, value: AccountController) {
-            if (value.isSingle()) {
-                encodeSingle(encoder, value.publicKeyMultihash())
-            } else {
-                encodeMultisig(encoder, value.multisigPolicy())
-            }
-        }
-
-        private fun encodeSingle(encoder: NoritoEncoder, publicKeyMultihash: String) {
-            UINT32_ADAPTER.encode(encoder, 0L)
-            val child = encoder.childEncoder()
-            STRING_ADAPTER.encode(child, publicKeyMultihash)
-            val payload = child.toByteArray()
-            writePayloadLength(encoder, payload.size)
-            encoder.writeBytes(payload)
-        }
-
-        private fun encodeMultisig(encoder: NoritoEncoder, policy: MultisigPolicyPayload) {
-            validateMultisigPolicySemantics(policy.version, policy.threshold, policy.members)
-            UINT32_ADAPTER.encode(encoder, 1L)
-
-            val policyEncoder = encoder.childEncoder()
-            encodeSizedField(policyEncoder, UINT8_ADAPTER, policy.version.toLong())
-            encodeSizedField(policyEncoder, UINT16_ADAPTER, policy.threshold.toLong())
-            encodeMultisigMembers(policyEncoder, policy.members)
-
-            val policyPayload = policyEncoder.toByteArray()
-            writePayloadLength(encoder, policyPayload.size)
-            encoder.writeBytes(policyPayload)
-        }
-
-        private fun encodeMultisigMembers(encoder: NoritoEncoder, members: List<MultisigMemberPayload>) {
-            val sorted = members.sortedWith(Comparator { a, b -> compareUnsigned(canonicalSortKey(a), canonicalSortKey(b)) })
-            for (i in 1 until sorted.size) {
-                require(!canonicalSortKey(sorted[i - 1]).contentEquals(canonicalSortKey(sorted[i]))) {
-                    "Duplicate multisig member"
-                }
-            }
-
-            val vecEncoder = encoder.childEncoder()
-            vecEncoder.writeUInt(sorted.size.toLong(), 64)
-            for (member in sorted) {
-                val memberEncoder = vecEncoder.childEncoder()
-                val memberMultihash = encodePublicKeyMultihash(member.curveId, member.publicKey)
-                encodeSizedField(memberEncoder, STRING_ADAPTER, memberMultihash)
-                encodeSizedField(memberEncoder, UINT16_ADAPTER, member.weight.toLong())
-                val memberPayload = memberEncoder.toByteArray()
-                writePayloadLength(vecEncoder, memberPayload.size)
-                vecEncoder.writeBytes(memberPayload)
-            }
-            val vecPayload = vecEncoder.toByteArray()
-            writePayloadLength(encoder, vecPayload.size)
-            encoder.writeBytes(vecPayload)
-        }
-
-        override fun decode(decoder: NoritoDecoder): AccountController =
-            throw UnsupportedOperationException("Decoding AccountController is not supported")
+        override fun decode(decoder: NoritoDecoder): AccountId = AccountId(AccountIdCodec.decode(decoder))
     }
 
     private class AssetIdAdapter : TypeAdapter<AssetId> {
@@ -353,7 +392,12 @@ object TransferWirePayloadEncoder {
         }
 
         override fun decode(decoder: NoritoDecoder): AssetId =
-            throw UnsupportedOperationException("Decoding AssetId is not supported")
+            AssetId(
+                account = decodeSizedTypedField(decoder, accountIdAdapter, "AssetId.account"),
+                definition = decodeSizedTypedField(decoder, assetDefIdAdapter, "AssetId.definition"),
+                encodedAccountPayload = null,
+                scopePayload = decodeSizedRawField(decoder, "AssetId.scope"),
+            )
 
         private fun <T> encodeFieldWithLength(encoder: NoritoEncoder, adapter: TypeAdapter<T>, value: T) {
             val child = encoder.childEncoder()
@@ -364,14 +408,21 @@ object TransferWirePayloadEncoder {
         }
     }
 
-    private class NumericAdapter : TypeAdapter<NumericValue> {
-        override fun encode(encoder: NoritoEncoder, value: NumericValue) {
+    private class QuantityAdapter : TypeAdapter<QuantityValue> {
+        override fun encode(encoder: NoritoEncoder, value: QuantityValue) {
             encodeFieldBigInt(encoder, value.mantissa)
             encodeFieldU32(encoder, value.scale)
         }
 
-        override fun decode(decoder: NoritoDecoder): NumericValue =
-            throw UnsupportedOperationException("Decoding numeric values is not supported")
+        override fun decode(decoder: NoritoDecoder): QuantityValue =
+            decodeQuantity(decoder)
+
+        private fun decodeQuantity(decoder: NoritoDecoder): QuantityValue {
+            val mantissa = decodeFieldBigInt(decoder)
+            val scale = Math.toIntExact(decodeFieldU32(decoder))
+            require(scale in 0..28) { "Quantity scale exceeds Iroha limit of 28: $scale" }
+            return QuantityValue(mantissa, scale)
+        }
 
         private fun encodeFieldBigInt(encoder: NoritoEncoder, value: BigInteger) {
             val child = encoder.childEncoder()
@@ -390,6 +441,40 @@ object TransferWirePayloadEncoder {
             val twosCompBytes = toTwosComplementLittleEndian(value)
             encoder.writeUInt(twosCompBytes.size.toLong(), 32)
             encoder.writeBytes(twosCompBytes)
+        }
+
+        private fun decodeFieldBigInt(decoder: NoritoDecoder): BigInteger {
+            val payload = decodeSizedRawField(decoder, "quantity mantissa")
+            val child = NoritoDecoder(payload, decoder.flags)
+            val byteLength = checkedLength(child.readUInt(32), "quantity mantissa byte length")
+            val twosComplement = child.readBytes(byteLength)
+            require(child.remaining() == 0) { "Trailing bytes after quantity mantissa payload" }
+            val value = decodeBigInt(twosComplement)
+            require(toTwosComplementLittleEndian(value).contentEquals(twosComplement)) {
+                "Quantity mantissa is not canonical"
+            }
+            require(value.bitLength() < 512) {
+                "Quantity mantissa exceeds Iroha limit of 512 bits: ${value.bitLength()}"
+            }
+            return value
+        }
+
+        private fun decodeFieldU32(decoder: NoritoDecoder): Long {
+            val payload = decodeSizedRawField(decoder, "quantity scale")
+            require(payload.size == 4) { "quantity scale payload must be 4 bytes" }
+            val child = NoritoDecoder(payload, decoder.flags)
+            val value = UINT32_ADAPTER.decode(child)
+            require(child.remaining() == 0) { "Trailing bytes after quantity scale payload" }
+            return value
+        }
+
+        private fun decodeBigInt(payload: ByteArray): BigInteger {
+            if (payload.isEmpty()) return BigInteger.ZERO
+            val bigEndian = ByteArray(payload.size)
+            for (index in payload.indices) {
+                bigEndian[index] = payload[payload.size - 1 - index]
+            }
+            return BigInteger(bigEndian)
         }
 
         private fun toTwosComplementLittleEndian(value: BigInteger): ByteArray {
@@ -425,66 +510,62 @@ object TransferWirePayloadEncoder {
         encoder.writeLength(size.toLong(), (encoder.flags and NoritoHeader.COMPACT_LEN) != 0)
     }
 
+    private fun decodeSizedRawField(decoder: NoritoDecoder, fieldName: String): ByteArray {
+        val payloadLength = checkedLength(
+            decoder.readLength((decoder.flags and NoritoHeader.COMPACT_LEN) != 0),
+            "$fieldName payload",
+        )
+        return decoder.readBytes(payloadLength)
+    }
+
     private fun globalScopePayload(): ByteArray {
         val encoder = NoritoEncoder(0)
         UINT32_ADAPTER.encode(encoder, 0L)
         return encoder.toByteArray()
     }
 
-    private fun validateMultisigPolicySemantics(version: Int, threshold: Int, members: List<MultisigMemberPayload>) {
-        require(version == MULTISIG_POLICY_VERSION_V1) { "Invalid multisig policy: unsupported version $version" }
-        require(members.isNotEmpty()) { "Invalid multisig policy: zero members" }
-        var totalWeight = 0L
-        val sortKeys = mutableListOf<ByteArray>()
-        for (member in members) {
-            require(member.weight > 0) { "Invalid multisig policy: non-positive weight" }
-            require(member.publicKey.isNotEmpty()) { "Invalid multisig policy: empty public key" }
-            totalWeight += member.weight
-            sortKeys.add(canonicalSortKey(member))
-        }
-        require(threshold > 0) { "Invalid multisig policy: zero threshold" }
-        require(totalWeight >= threshold) { "Invalid multisig policy: threshold exceeds total weight" }
-        sortKeys.sortWith(::compareUnsigned)
-        for (i in 1 until sortKeys.size) {
-            require(!sortKeys[i - 1].contentEquals(sortKeys[i])) { "Invalid multisig policy: duplicate member" }
-        }
-    }
-
-    private fun canonicalSortKey(member: MultisigMemberPayload): ByteArray {
-        val algorithm = algorithmForCurveId(member.curveId)
-            ?: throw IllegalArgumentException("Invalid multisig policy: unknown curve id")
-        val algorithmBytes = algorithm.toByteArray(StandardCharsets.UTF_8)
-        val keyBytes = member.publicKey
-        val sortKey = ByteArray(algorithmBytes.size + 1 + keyBytes.size)
-        System.arraycopy(algorithmBytes, 0, sortKey, 0, algorithmBytes.size)
-        sortKey[algorithmBytes.size] = 0
-        System.arraycopy(keyBytes, 0, sortKey, algorithmBytes.size + 1, keyBytes.size)
-        return sortKey
-    }
-
-    private fun compareUnsigned(a: ByteArray, b: ByteArray): Int {
-        val len = minOf(a.size, b.size)
-        for (i in 0 until len) {
-            val cmp = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
-            if (cmp != 0) return cmp
-        }
-        return a.size.compareTo(b.size)
-    }
-
     private fun encodeAssetBalanceScopePayload(scope: AssetBalanceScopePayload): ByteArray {
         if (scope.isGlobal) return globalScopePayload()
         val encoder = NoritoEncoder(NoritoCodec.DEFAULT_FLAGS)
         UINT32_ADAPTER.encode(encoder, 1L)
-        writePayloadLength(encoder, 8)
-        encoder.writeUInt(scope.dataspaceId, 64)
+        val child = encoder.childEncoder()
+        writePayloadLength(child, 8)
+        child.writeUInt(scope.dataspaceId, 64)
+        val payload = child.toByteArray()
+        writePayloadLength(encoder, payload.size)
+        encoder.writeBytes(payload)
         return encoder.toByteArray()
+    }
+
+    private fun decodeAssetBalanceScopePayload(payload: ByteArray): AssetBalanceScopePayload {
+        val decoder = NoritoDecoder(payload, NoritoCodec.DEFAULT_FLAGS)
+        val tag = UINT32_ADAPTER.decode(decoder)
+        return when (tag) {
+            0L -> {
+                require(decoder.remaining() == 0) { "Trailing bytes after global asset scope" }
+                AssetBalanceScopePayload.global()
+            }
+            1L -> {
+                val field = decodeSizedRawField(decoder, "dataspace asset scope")
+                val child = NoritoDecoder(field, decoder.flags)
+                val idPayload = decodeSizedRawField(child, "dataspace asset scope id")
+                require(idPayload.size == 8) { "dataspace asset scope must contain a u64" }
+                val idDecoder = NoritoDecoder(idPayload, child.flags)
+                val dataspaceId = idDecoder.readUInt(64)
+                require(idDecoder.remaining() == 0) { "Trailing bytes after dataspace asset scope id payload" }
+                require(child.remaining() == 0) { "Trailing bytes after dataspace asset scope id" }
+                require(decoder.remaining() == 0) { "Trailing bytes after dataspace asset scope" }
+                AssetBalanceScopePayload.dataspace(dataspaceId)
+            }
+            else -> throw IllegalArgumentException("Unsupported AssetBalanceScope discriminant: $tag")
+        }
     }
 
     private fun <T> decodeSizedTypedField(decoder: NoritoDecoder, adapter: TypeAdapter<T>, fieldName: String): T {
         val payloadLength = checkedLength(
             decoder.readLength((decoder.flags and NoritoHeader.COMPACT_LEN) != 0), "$fieldName payload")
         val payload = decoder.readBytes(payloadLength)
-        val child = NoritoDecoder(payload, decoder.flags, decoder.flagsHint)
+        val child = NoritoDecoder(payload, decoder.flags)
         val value = adapter.decode(child)
         require(child.remaining() == 0) { "Trailing bytes after $fieldName payload" }
         return value
@@ -494,6 +575,22 @@ object TransferWirePayloadEncoder {
         require(length >= 0L) { "$fieldName must be non-negative" }
         require(length <= Int.MAX_VALUE) { "$fieldName too large" }
         return length.toInt()
+    }
+
+    private fun requireChainDiscriminant(value: Int): Int {
+        require(value in 0..0xffff) { "chainDiscriminant must fit in u16" }
+        return value
+    }
+
+    private fun decodeFixedByteArray(decoder: NoritoDecoder, length: Int, fieldName: String): ByteArray {
+        val out = ByteArray(length)
+        val compact = (decoder.flags and NoritoHeader.COMPACT_LEN) != 0
+        for (index in 0 until length) {
+            val elementLength = decoder.readLength(compact)
+            require(elementLength == 1L) { "$fieldName element $index must contain exactly one byte" }
+            out[index] = decoder.readByte().toByte()
+        }
+        return out
     }
 
     private class AssetBalanceScopePayload private constructor(val isGlobal: Boolean, val dataspaceId: Long) {

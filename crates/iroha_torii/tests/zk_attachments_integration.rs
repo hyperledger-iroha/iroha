@@ -1,50 +1,46 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration tests for /v1/zk/attachments endpoints (`app_api`).
 #![cfg(all(feature = "app_api", feature = "ws_integration_tests"))]
 #![allow(unexpected_cfgs)]
-
-use std::{convert::TryFrom, sync::Once};
-
 use axum::{
     Router,
     response::IntoResponse,
     routing::{get, post},
 };
 use http_body_util::BodyExt as _;
+use iroha_test_samples::{ALICE_ID, BOB_ID};
+use std::convert::TryFrom;
 use tower::ServiceExt as _;
-
+/// Install the in-process attachment configuration. Every call reinstalls it: the subprocess
+/// tests in the same binary install their own sanitizer, and the data-directory guard each
+/// test holds first serializes them.
 fn ensure_quota_config() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let mut allowed =
-            iroha_config::parameters::defaults::torii::attachments_allowed_mime_types();
-        allowed.push("application/octet-stream".to_string());
-        iroha_torii::zk_attachments::configure(
-            iroha_config::parameters::defaults::torii::ATTACHMENTS_TTL_SECS,
-            iroha_config::parameters::defaults::torii::ATTACHMENTS_MAX_BYTES,
-            iroha_config::parameters::defaults::torii::ATTACHMENTS_PER_TENANT_MAX_COUNT,
-            8 * 1024 * 1024, // tighten per-tenant bytes to keep tests lightweight
-            allowed,
-            iroha_config::parameters::defaults::torii::ATTACHMENTS_MAX_EXPANDED_BYTES,
-            iroha_config::parameters::defaults::torii::ATTACHMENTS_MAX_ARCHIVE_DEPTH,
-            iroha_config::parameters::actual::AttachmentSanitizerMode::InProcess,
-            iroha_config::parameters::defaults::torii::ATTACHMENTS_SANITIZE_TIMEOUT_MS,
-            None,
-            iroha_torii::MaybeTelemetry::disabled(),
-        );
-    });
+    let mut allowed = iroha_config::parameters::defaults::torii::attachments_allowed_mime_types();
+    allowed.push("application/octet-stream".to_string());
+    iroha_torii::zk_attachments::configure(
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_TTL_SECS,
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_MAX_BYTES,
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_PER_TENANT_MAX_COUNT,
+        8 * 1024 * 1024, // tighten per-tenant bytes to keep tests lightweight
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_GLOBAL_MAX_COUNT,
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_GLOBAL_MAX_BYTES,
+        allowed,
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_MAX_EXPANDED_BYTES,
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_MAX_ARCHIVE_DEPTH,
+        iroha_config::parameters::actual::AttachmentSanitizerMode::InProcess,
+        iroha_config::parameters::defaults::torii::ATTACHMENTS_SANITIZE_TIMEOUT_MS,
+        None,
+        iroha_torii::MaybeTelemetry::disabled(),
+    );
 }
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn attachments_post_get_list_delete_roundtrip() {
     // Use a temp dir for persistence
     let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     ensure_quota_config();
-    iroha_torii::zk_attachments::init_persistence();
-
-    // Token-specific uploads should hash tenant identity and remain distinct
-    let tenant_token_a = iroha_torii::zk_attachments::AttachmentTenant::from_api_token("tenant-A");
+    iroha_torii::zk_attachments::init_persistence().expect("attachment persistence preflight");
+    // Account-specific uploads should hash tenant identity and remain distinct.
+    let tenant_token_a = iroha_torii::zk_attachments::AttachmentTenant::from_account(&ALICE_ID);
     let meta_token_a: norito::json::Value = {
         let resp = iroha_torii::zk_attachments::handle_post_attachment(
             tenant_token_a.clone(),
@@ -57,7 +53,7 @@ async fn attachments_post_get_list_delete_roundtrip() {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         norito::json::from_slice(&bytes).unwrap()
     };
-    let tenant_token_b = iroha_torii::zk_attachments::AttachmentTenant::from_api_token("tenant-B");
+    let tenant_token_b = iroha_torii::zk_attachments::AttachmentTenant::from_account(&BOB_ID);
     let meta_token_b: norito::json::Value = {
         let resp = iroha_torii::zk_attachments::handle_post_attachment(
             tenant_token_b.clone(),
@@ -81,7 +77,7 @@ async fn attachments_post_get_list_delete_roundtrip() {
     assert_eq!(tenant_a, tenant_token_a.as_str());
     assert_eq!(tenant_b, tenant_token_b.as_str());
     assert_ne!(tenant_a, tenant_b);
-    // Cleanup token-scoped attachments so quota tests operate on a clean slate
+    // Cleanup account-scoped attachments so quota tests operate on a clean slate.
     let id_a = meta_token_a
         .get("id")
         .and_then(|v| v.as_str())
@@ -92,7 +88,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
         .and_then(|v| v.as_str())
         .unwrap()
         .to_string();
-
     // Cross-tenant access should be denied by storage isolation.
     let wrong_get = iroha_torii::zk_attachments::handle_get_attachment(
         tenant_token_b.clone(),
@@ -108,7 +103,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
     .await
     .into_response();
     assert_eq!(wrong_del.status(), http::StatusCode::NOT_FOUND);
-
     let _ = iroha_torii::zk_attachments::handle_delete_attachment(
         tenant_token_a.clone(),
         axum::extract::Path(id_a),
@@ -121,7 +115,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
     )
     .await
     .into_response();
-
     // Router with attachments handlers
     let anon_tenant = iroha_torii::zk_attachments::AttachmentTenant::anonymous();
     let app = Router::new()
@@ -171,13 +164,12 @@ async fn attachments_post_get_list_delete_roundtrip() {
                 }
             }),
         );
-
     // POST JSON attachment
     let body_json_value = iroha_torii::json_object(vec![
         iroha_torii::json_entry("backend", "demo"),
         iroha_torii::json_entry(
             "proof",
-            iroha_torii::json_object(vec![iroha_torii::json_entry("bytes", vec![7u8, 8u8, 9u8])]),
+            &iroha_torii::json_object(vec![iroha_torii::json_entry("bytes", &vec![7u8, 8u8, 9u8])]),
         ),
     ]);
     let body_json = norito::json::to_string(&body_json_value).expect("serialize attachment json");
@@ -192,7 +184,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
     let bytes = resp_post.into_body().collect().await.unwrap().to_bytes();
     let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
     let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
-
     // GET by id
     let req_get = http::Request::builder()
         .method("GET")
@@ -211,7 +202,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
     );
     let got_body = resp_get.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(String::from_utf8(got_body.to_vec()).unwrap(), body_json);
-
     // LIST
     let req_list = http::Request::builder()
         .method("GET")
@@ -226,7 +216,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
         arr.iter()
             .any(|m| m.get("id").and_then(|v| v.as_str()) == Some(&id))
     );
-
     // DELETE
     let req_del = http::Request::builder()
         .method("DELETE")
@@ -235,7 +224,6 @@ async fn attachments_post_get_list_delete_roundtrip() {
         .unwrap();
     let resp_del = app.clone().oneshot(req_del).await.unwrap();
     assert_eq!(resp_del.status(), http::StatusCode::NO_CONTENT);
-
     // GET after delete -> 404
     let req_get2 = http::Request::builder()
         .method("GET")
@@ -245,13 +233,11 @@ async fn attachments_post_get_list_delete_roundtrip() {
     let resp_get2 = app.clone().oneshot(req_get2).await.unwrap();
     assert_eq!(resp_get2.status(), http::StatusCode::NOT_FOUND);
 }
-
 #[tokio::test]
 async fn attachments_enforce_per_tenant_quota() {
     let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     ensure_quota_config();
-    iroha_torii::zk_attachments::init_persistence();
-
+    iroha_torii::zk_attachments::init_persistence().expect("attachment persistence preflight");
     // Seed enough attachments to exceed the per-tenant count limit (default 128)
     let mut ids = Vec::new();
     for i in 0..130u32 {
@@ -275,7 +261,6 @@ async fn attachments_enforce_per_tenant_quota() {
         ids.push(meta.get("id").and_then(|v| v.as_str()).unwrap().to_string());
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
-
     // Oldest entries should have been evicted (count capped at 128)
     let list_resp = iroha_torii::zk_attachments::handle_list_attachments(
         iroha_torii::zk_attachments::AttachmentTenant::anonymous(),
@@ -290,7 +275,6 @@ async fn attachments_enforce_per_tenant_quota() {
     assert!(!metas.iter().any(|m| m.id == ids[0] || m.id == ids[1]));
     assert!(metas.iter().any(|m| m.id == ids[2]));
     assert!(metas.iter().any(|m| m.id == *ids.last().unwrap()));
-
     // Exceed the per-tenant byte ceiling (8 MiB) with 1 MiB chunks
     let mut large_ids = Vec::new();
     for i in 0..10u32 {
@@ -309,7 +293,6 @@ async fn attachments_enforce_per_tenant_quota() {
         let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
         large_ids.push(meta.get("id").and_then(|v| v.as_str()).unwrap().to_string());
     }
-
     let metas_bytes = iroha_torii::zk_attachments::handle_list_attachments(
         iroha_torii::zk_attachments::AttachmentTenant::anonymous(),
     )

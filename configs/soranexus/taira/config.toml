@@ -1,16 +1,21 @@
 # Sora Taira (testnet) validator configuration
+# Whole-validator fixture, not a private DPN dataspace definition.
+# Private dataspace input: dataspaces/dpn.toml (iroha dataspace plan/apply/status).
+# Network and deployment overrides; omitted values use iroha_config defaults.
 # Network prefix: `taira`
-# Render a per-validator config first, then start with:
-# `irohad --sora --config <rendered-validator-config.toml>`
-# This is the checked-in peer-1 template. Runtime-only validator private keys,
-# onboarding/faucet authorities, and streaming identity keys must come from a
-# user-local `validator_secrets.local.toml` rendered through
-# `python3 scripts/render_taira_validator_bundle.py --roster ... --secrets ... --output-dir ...`.
+# This is a checked-in product-profile fixture consumed by Kagami and tests.
+# It is not an input to the disposable testnet workflow. Use
+# `python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`
+# for a fresh, guest-qualified loopback four-peer network.
+# Runtime deployments must inject every private key through their own secret
+# store; never add those values to this file.
 
-chain = "809574f5-fee7-5e69-bfcf-52451e42d50f"
+chain = "fc56984b-2be7-431d-840e-21514d1883f0"
 chain_discriminant = 369
 public_key = "ea01309060D021340617E9554CCBC2CF3CC3DB922A9BA323ABDF7C271FCC6EF69BE7A8DEBCA7D9E96C0F0089ABA22CDAADE4A2"
-private_key = "REPLACE_WITH_VALIDATOR_PRIVATE_KEY"
+private_key_file = "/run/secrets/iroha/taira-validator-private-key"
+soranet_transport_public_key = "REPLACE_WITH_SORANET_TRANSPORT_PUBLIC_KEY"
+soranet_transport_private_key_file = "/run/secrets/iroha/taira-soranet-transport-private-key"
 
 trusted_peers = [
   "ea01309060D021340617E9554CCBC2CF3CC3DB922A9BA323ABDF7C271FCC6EF69BE7A8DEBCA7D9E96C0F0089ABA22CDAADE4A2@taira-validator-1.sora.org:1337",
@@ -19,22 +24,111 @@ trusted_peers_pop = [
   { public_key = "ea01309060D021340617E9554CCBC2CF3CC3DB922A9BA323ABDF7C271FCC6EF69BE7A8DEBCA7D9E96C0F0089ABA22CDAADE4A2", pop_hex = "8515da750f81182aaba5c22fc9f03a01e81ed85e4495a2ca6b29a71c0c8549537e31e79cddf6ff285b9e22d0d9dc17ce0f46e7d0cf78b2ef9feab50c849a1ea8e1e4f07e966f6113faa8a999317545d9f111b8e08a7273913710b43a20b19c08" },
 ]
 
-[ivm.banner]
-show = true
-beep = true
+[sumeragi]
+role = "validator"
 
 [network]
 address = "addr:0.0.0.0:1337#BF18"
-public_address = "addr:taira-validator-1.sora.org:1337#D017"
-max_frame_bytes_tx_gossip = 1048576
+public_address = "addr:taira-validator-1.sora.org:1337#D426"
+max_frame_bytes = 23068700
+max_frame_bytes_block_sync = 23068672
+max_frame_bytes_tx_gossip = 13631488
+p2p_queue_cap_high = 65536
+p2p_queue_cap_low = 32768
+p2p_post_queue_cap = 65536
+p2p_outbound_frame_queue_max_high_frames = 65536
+p2p_outbound_frame_queue_max_low_frames = 32768
+p2p_subscriber_queue_cap = 65536
+deferred_send_max_per_peer = 8192
+deferred_send_max_bytes_per_peer = 268435456
+deferred_send_max_bytes_total = 134217728
+disconnect_on_post_overflow = false
+
+[network.soranet_vpn]
+# The disabled profile is still parsed. Bind its default operator identity to
+# this network explicitly so strict V1 account decoding never accepts a foreign prefix.
+operator_account_id = "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+
+[nts]
+enforcement_mode = "reject"
 
 [torii]
-address = "addr:0.0.0.0:18080#B922"
-max_content_len = 1_073_741_824
-deploy_rate_per_origin_per_sec = 4
-deploy_burst_per_origin = 8
-webhooks_enabled = false
-zk_attachments_enabled = false
+address = "addr:0.0.0.0:18080#2F16"
+# Inherit the canonical finite Torii rate and burst defaults so generated
+# deployments receive throughput improvements without stale template overrides.
+preauth_allow_cidrs = ["127.0.0.1/32", "207.254.29.242/32"]
+
+[torii.transport]
+# The public edge reaches Torii over loopback and appends the socket-observed
+# client address to X-Forwarded-For. Trust only that exact hop so downstream
+# pre-authentication, rate, and ban policy keep distinct public client IPs.
+trusted_proxy_cidrs = ["127.0.0.1/32"]
+
+# First-release Bootle/Lantern issuance is deliberately staged disabled in the
+# shared template. A deployment-owned peer-1 runtime config may enable it only
+# after binding the exact public provider policy and the governed on-chain
+# issuer policy. The provider owns all authentication and Falcon trapdoor
+# material; no secret is accepted in this file.
+[torii.privacy_bootle_lantern_issuer]
+enabled = false
+state_dir = "/var/lib/iroha/taira-validator-1/privacy/bootle-lantern/issuer"
+max_inflight = 2
+authorization_lifetime_blocks = 300
+max_records = 4096
+max_total_bytes = 13557760
+terminal_retention_blocks = 4096
+
+[torii.cors]
+enabled = true
+allowed_origins = [
+  "http://127.0.0.1:3000",
+  "http://localhost:3000",
+  "https://taira-explorer.sora.org",
+  "https://test.soraswap.org",
+  "https://dweb.link",
+  "https://ipfs.io",
+  "https://cloudflare-ipfs.com",
+  "https://w3s.link",
+  "https://nftstorage.link",
+  "https://bokolo.soramitsu.io",
+  "https://cbsi-banking.soramitsu.io",
+  "https://cbsi-core.soramitsu.io",
+  "https://bokolo-pob.soramitsu.io",
+  "https://bokolo-bred.soramitsu.io",
+  "https://bokolo-anz.soramitsu.io",
+  "https://bokolo-bsp.soramitsu.io",
+  "https://bokolo-m-selen.soramitsu.io",
+  "https://bokolo-ezipei.soramitsu.io",
+  "https://bpng.soramitsu.io",
+  "https://mibank.soramitsu.io",
+  "https://explorer-bpng.soramitsu.io",
+  "https://bokolo-explorer.soramitsu.io",
+  # SORA CARS on SoraFS; each release has its own CID host origin.
+  "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
+]
+allowed_methods = ["GET", "POST", "DELETE", "OPTIONS"]
+allowed_headers = [
+  "accept",
+  "authorization",
+  "content-type",
+  "idempotency-key",
+  "x-client-app",
+  "x-request-id",
+  "x-account-id",
+  "x-correlation-id",
+  "mcp-method",
+  "mcp-name",
+  "mcp-protocol-version",
+  "x-api-token",
+  "x-iroha-onboarding-token",
+  "x-iroha-account",
+  "x-iroha-signature",
+  "x-iroha-timestamp-ms",
+  "x-iroha-nonce",
+  "x-iroha-witness",
+  "x-iroha-public-key",
+]
+exposed_headers = ["etag", "location", "retry-after"]
 
 [torii.mcp]
 enabled = true
@@ -42,39 +136,87 @@ profile = "writer"
 expose_operator_routes = false
 allow_tool_prefixes = ["iroha."]
 
-[torii.onboarding]
-enabled = true
+[torii.account_onboarding]
 authority = "REPLACE_WITH_TAIRA_ONBOARDING_AUTHORITY"
-private_key = "REPLACE_WITH_TAIRA_ONBOARDING_PRIVATE_KEY"
-allowed_permissions = []
+private_key_file = "REPLACE_WITH_TAIRA_ONBOARDING_PRIVATE_KEY_FILE"
+lease_term_years = 1
+additional_permissions = []
+fee_sponsor_program_id = "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web"
+
+[[torii.account_onboarding.credentials]]
+id = "REPLACE_WITH_TAIRA_BOI_ONBOARDING_CREDENTIAL_ID"
+scope = { dataspace = "is2" }
+token_hash = "REPLACE_WITH_TAIRA_BOI_ONBOARDING_TOKEN_HASH"
+
+[[torii.account_onboarding.credentials]]
+id = "REPLACE_WITH_TAIRA_DPN_ONBOARDING_CREDENTIAL_ID"
+scope = { dataspace = "dpn" }
+token_hash = "REPLACE_WITH_TAIRA_DPN_ONBOARDING_TOKEN_HASH"
+
+# Runtime operators must provision this dedicated token for the public-reset
+# canary alias under the canonical Taira `universal` dataspace. The token
+# itself remains in owner-only runtime custody and is never stored here.
+[[torii.account_onboarding.credentials]]
+id = "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_CREDENTIAL_ID"
+scope = { dataspace = "universal" }
+token_hash = "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_TOKEN_HASH"
 
 [torii.faucet]
 enabled = true
 authority = "REPLACE_WITH_TAIRA_FAUCET_AUTHORITY"
-private_key = "REPLACE_WITH_TAIRA_FAUCET_PRIVATE_KEY"
+private_key_file = "REPLACE_WITH_TAIRA_FAUCET_PRIVATE_KEY_FILE"
 asset_definition_id = "xor#universal"
 amount = "25000"
-pow_difficulty_bits = 8
+pow_difficulty_bits = 4
 pow_scrypt_log_n = 13
 pow_scrypt_r = 8
 pow_scrypt_p = 1
+# Adaptive difficulty (specs/sccp.md §4.14.5 item 1). Torii counts the claims in
+# the 64 blocks ending at the claimant-chosen anchor, so the anchor age must stay
+# far below the lookback: a claimant pins the oldest accepted anchor, and only
+# its claims older than 6 blocks are counted. Every 2 counted claims add one bit,
+# up to 8 extra bits (12 total). An occasional claim costs 2^4 scrypt
+# evaluations; the cheapest burst of the 40 claims of one citizenship bond costs
+# 81 984 evaluations instead of 640. A solver must submit within 6 committed
+# blocks of its anchor (about 24 s while blocks come at the 4 s target, longer on
+# a quieter chain), or re-fetch the puzzle; see README.md "SORA Parliament
+# seating".
+# TODO(ws55): Torii (`faucet_pow_recent_claims`) should count adaptive claims up
+# to the current committed height, not up to the claimant-chosen anchor.
 pow_max_anchor_age_blocks = 6
 pow_adaptive_lookback_blocks = 64
-pow_adaptive_claims_per_extra_bit = 4
-pow_adaptive_max_extra_bits = 2
-pow_vrf_seed_enabled = true
+pow_adaptive_claims_per_extra_bit = 2
+pow_adaptive_max_extra_bits = 8
+# Fresh testnet generations have no finalized global threshold-beacon pulse
+# yet; keep the anchor-hash+scrypt faucet usable from genesis.
+pow_beacon_seed_enabled = false
+
+[sorafs.storage]
+# This shared profile does not run the embedded SoraFS provider. The capacity is
+# still an exact component of the canonical Nexus disk budget and is checked
+# before the fixed launcher starts a validator. A provider validator instead uses
+# the exact provider profile (12 GiB budget, 7.5 GiB cap); see
+# docs/source/taira_sorafs_activation.md.
+enabled = false
+max_capacity_bytes = 2684354560
 
 [sorafs.discovery]
 discovery_enabled = true
-known_capabilities = ["torii_gateway", "chunk_range_fetch"]
+known_capabilities = ["torii_gateway", "chunk_range_fetch", "potr_mldsa"]
 
 [sorafs.discovery.admission]
-envelopes_dir = "configs/soranexus/taira/sorafs_admission"
+# Each deployment must point this at its co-located `sorafs_admission`
+# directory under the operator's install root.
+enabled = true
 
-[sorafs.gateway.denylist]
-catalog_path = "configs/soranexus/taira/sorafs_gateway_denylist.catalog.json"
-opt_out_packs = []
-extra_packs = []
+[sorafs.discovery.publish]
+gateway_base_url = "https://taira.sora.org"
+pin_torii_urls = [
+  "https://taira-validator-1.sora.org",
+  "https://taira-validator-2.sora.org",
+  "https://taira-validator-3.sora.org",
+  "https://taira-validator-4.sora.org",
+]
 
 [sorafs.gateway.untrusted_hosting]
 enabled = true
@@ -85,36 +227,28 @@ redirect_html_only = true
 live = "sorafs.sora.org"
 taira = "sorafs.taira.sora.org"
 
-[sorafs.quota]
-storage_pin_max_events = 64
-storage_pin_window_secs = 3600
-
-[sorafs.repair]
-enabled = false
-# state_dir = "./storage/sorafs/repair"
-claim_ttl_secs = 900
-heartbeat_interval_secs = 60
-max_attempts = 3
-worker_concurrency = 4
-backoff_initial_secs = 5
-backoff_max_secs = 60
-
-[sorafs.gc]
-enabled = false
-# state_dir = "./storage/sorafs/gc"
-interval_secs = 900
-max_deletions_per_run = 500
-retention_grace_secs = 86400
-pre_admission_sweep = true
-
 [soracloud_runtime]
 production_mode = true
+# Artifact hydration workers and retained idle IVMs are independent resource pools.
+# Neither value controls the number of concurrently hosted Inrou guests.
+hydration_concurrency = 1
+prepared_runtime_cache_capacity = 1
 
-[soracloud_runtime.inrou]
-max_concurrent_vms = 8
-proxy_only = false
-start_grace_ms = 30000
-stop_grace_ms = 10000
+[soracloud_runtime.submission]
+fee_payer = "sponsor"
+fee_program_id = "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web"
+fee_program_revision = 1
+
+[soracloud_runtime.submission.signer]
+# Public binding only. The matching private key remains inside the runtime
+# provider named by `handle`; operators must replace every placeholder before
+# using this checked public profile.
+handle = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_HANDLE"
+authority = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_AUTHORITY"
+algorithm = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_ALGORITHM"
+public_key_hex = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_PUBLIC_KEY_HEX"
+revision = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_REVISION"
+policy_digest_hex = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_POLICY_DIGEST_HEX"
 
 [soracloud_runtime.egress]
 default_allow = false
@@ -122,107 +256,193 @@ allowed_hosts = []
 rate_per_minute = 600
 max_bytes_per_minute = 104857600
 
-[sumeragi.da]
+[soracloud_runtime.inrou]
+# PortableVM is the sole V1 backend and each validator hosts one VM.
+# Public-reset V1 cohosts all four validators and the edge on one host. Assign
+# distinct canonical UID/GID slots 0 through 3; this template shows slot 0.
 enabled = true
+portable_vm_uid = 70000
+portable_vm_gid = 70000
+# Replace both values with the exact operator-preseeded canonical guest artifact
+# before validating or starting any public validator.
+trusted_guest_manifest_digest_hex = "REPLACE_WITH_INROU_TRUSTED_GUEST_MANIFEST_DIGEST_HEX"
+trusted_guest_content_cid = "REPLACE_WITH_INROU_TRUSTED_GUEST_CONTENT_CID"
+# Immutable guest-image materialization is bounded independently from hosted
+# workloads' aggregate writable-storage capacity.
+guest_image_max_bytes = 1677721600
+max_cpu_millis = 1000
+max_memory_bytes = 805306368
+max_storage_bytes = 1694498816
+# Operator minima; each effective worker grace is the maximum of this value
+# and the corresponding workload-manifest lifecycle value.
+start_grace_ms = 30000
+stop_grace_ms = 10000
 
 [confidential]
 enabled = true
+# Confidential and ZK proof limits, windows, SCCP verifier-work limits and the
+# verification gas schedule are chain policy: the `zk_validity_policy_v1`
+# parameter of genesis.template.json sets them (8 MiB per confidential proof,
+# 16 MiB per block; every other value is the protocol default). A node
+# configuration cannot set them.
 
-[zk.halo2]
-enabled = true
-
-[pipeline.gas]
-# `gas_asset_id` transaction metadata is canonicalized to the Base58 asset
-# definition id before execution. The live XOR alias `xor#universal` resolves to
-# this id on Taira.
-accepted_assets = ["6TEAJqbb8oEPmLncoNiMRbLEK6tw"]
-[[pipeline.gas.units_per_gas]]
-asset = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
-# Nexus fees already charge gas via [nexus.fees].per_gas_unit_fee; this admits
-# explicit gas metadata without applying a second pipeline gas transfer.
-units_per_gas = 0
-twap_local_per_xor = "1"
-liquidity_profile = "tier1"
-volatility_class = "stable"
-
-[sumeragi.npos]
-use_stake_snapshot_roster = true
+# Pipeline gas assets, rates and fee receiver are committed in genesis.template.json.
 
 [genesis]
-public_key = "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+public_key = "ed0120403BA31890B09C40B7108A0AC1319D27C10FE5442027CF8333C5C3A09CBB0343"
+expected_hash_file = "/run/iroha/genesis.expected_hash"
 
 [streaming]
 identity_public_key = "REPLACE_WITH_STREAMING_IDENTITY_PUBLIC_KEY"
-identity_private_key = "REPLACE_WITH_STREAMING_IDENTITY_PRIVATE_KEY"
+identity_private_key_file = "/run/secrets/iroha/taira-streaming-identity-private-key"
 feature_bits = 0b11
 
-[crypto]
-enable_sm_openssl_preview = false
-default_hash = "blake2b-256"
-allowed_signing = ["ed25519", "secp256k1", "bls_normal"]
-sm2_distid_default = "1234567812345678"
-
-[crypto.curves]
-allowed_curve_ids = [1, 3, 4]
-
 [nexus]
-enabled = true
-lane_count = 3
+lane_count = 8
+
+[nexus.storage]
+# First-release Taira uses one exact 4 GiB aggregate disk budget per node:
+# 1 GiB Kura, 512 MiB snapshots and 2.5 GiB SoraFS. The SoraFS share holds
+# the 1600 MiB guest ceiling and 512 MiB bundle ceiling with 448 MiB headroom.
+local_budget_bytes = 4294967296
+max_wsv_memory_bytes = 268435456
+
+[nexus.storage.disk_budget_weights]
+# The fixed launcher requires this exact V1 split for every validator, including
+# provider validators, which use only the larger exact provider budget.
+kura_blocks_bps = 2500
+wsv_snapshots_bps = 1250
+sorafs_bps = 6250
+
+[nexus.registry]
+# Public Taira governance lanes require a manifest with explicit validator
+# account-to-peer bindings. Each deployment must point these paths at its
+# co-located `manifests` directory.
+manifest_directory = "configs/soranexus/taira/manifests"
+cache_directory = "configs/soranexus/taira/manifests"
+poll_interval_ms = 10000
+
+# The first-release catalog is fixed; no autoscale range can consume a participant lane.
 
 [nexus.staking]
+# Validator modes remain part of the genesis-pinned Nexus consensus policy.
+# Monetary terms, including SCCP liability floors, live in public_lane_staking_v1.
 public_validator_mode = "stake_elected"
 restricted_validator_mode = "admin_managed"
-min_validator_stake = 1
-stake_asset_id = "xor#universal"
-stake_escrow_account_id = "testuﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"
-slash_sink_account_id = "testuﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"
-
-[nexus.fees]
-fee_asset_id = "xor#universal"
-fee_sink_account_id = "testuﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"
-base_fee = "0"
-per_byte_fee = "0"
-per_instruction_fee = "0.001"
-per_gas_unit_fee = "0.00005"
-sponsorship_enabled = false
-sponsor_max_fee = "0"
 
 [[nexus.lane_catalog]]
 index = 0
 alias = "core"
 description = "Primary execution lane"
 dataspace = "universal"
+storage = "full_replica"
 metadata = {}
+visibility = "public"
 
 [[nexus.lane_catalog]]
 index = 1
 alias = "governance"
 description = "Governance & parliament traffic"
-dataspace = "governance"
-governance = "parliament"
+dataspace = "universal"
+storage = "full_replica"
 metadata = {}
+visibility = "public"
 
 [[nexus.lane_catalog]]
 index = 2
 alias = "zk"
 description = "Zero-knowledge attachments"
-dataspace = "zk"
+dataspace = "universal"
+storage = "full_replica"
 metadata = {}
+visibility = "public"
 
+[[nexus.lane_catalog]]
+index = 3
+alias = "dpn"
+description = "Digital payments network lane"
+dataspace = "dpn"
+storage = "full_replica"
+metadata = {}
+visibility = "restricted"
+governance = "parliament"
+
+[[nexus.lane_catalog]]
+index = 4
+alias = "is2"
+description = "Bank of Israel mobile-wallet lane"
+dataspace = "is2"
+storage = "full_replica"
+metadata = {}
+visibility = "restricted"
+governance = "parliament"
+
+[[nexus.lane_catalog]]
+index = 5
+alias = "bpng"
+description = "Bank of Papua New Guinea lane"
+dataspace = "bpng"
+storage = "full_replica"
+metadata = {}
+visibility = "public"
+
+[[nexus.lane_catalog]]
+index = 6
+alias = "cbsi"
+description = "Central-bank service integration lane"
+dataspace = "cbsi"
+storage = "full_replica"
+metadata = {}
+visibility = "restricted"
+governance = "parliament"
+
+[[nexus.lane_catalog]]
+index = 7
+alias = "is"
+description = "External proof-of-concept lane"
+dataspace = "is"
+storage = "full_replica"
+metadata = {}
+visibility = "restricted"
+governance = "parliament"
+
+# Physical dataspaces only. Each participant identity derives from the full
+# canonical SNS dataspace-alias hash retained in its genesis catalog.
 [[nexus.dataspace_catalog]]
 alias = "universal"
 id = 0
-description = "Single-lane data space"
+fault_tolerance = 1
+description = "Shared public dataspace for core, governance, and zero-knowledge lanes"
 
 [[nexus.dataspace_catalog]]
-alias = "governance"
-id = 1
-description = "Governance proposals & manifests"
+alias = "dpn"
+manifest_hash = "b1872b9105f32c896d9b9ca49fa97c9029b090c3905b7a2945260fbc5efc4c87"
+fault_tolerance = 1
+description = "Digital payments network dataspace"
 
 [[nexus.dataspace_catalog]]
-alias = "zk"
-id = 2
-description = "Zero-knowledge proofs and attachments"
+alias = "is2"
+manifest_hash = "9cb8505d4d519e868cf4be6116f1669bda3008c2a044f2b2fcf08a3000dc3670"
+fault_tolerance = 1
+description = "Bank of Israel mobile-wallet dataspace"
+
+[[nexus.dataspace_catalog]]
+alias = "bpng"
+manifest_hash = "2ba1d10b8f3505785f8fbeab47ff6d701d6134f62cd959a00d401d06e0727192"
+fault_tolerance = 1
+description = "Bank of Papua New Guinea dataspace"
+
+[[nexus.dataspace_catalog]]
+alias = "cbsi"
+manifest_hash = "fc4918b622c5eb60bf6cb1e3ef0e95425c04ec1d14c5bbd651a93631c8bae08e"
+fault_tolerance = 1
+description = "Central-bank service integration dataspace"
+
+[[nexus.dataspace_catalog]]
+alias = "is"
+manifest_hash = "4cbd76b725ef415ca759b86cc07bfb7e5e383309ab8394a3f77307fd057ff1e7"
+fault_tolerance = 1
+description = "External proof-of-concept dataspace"
 
 [nexus.governance]
 default_module = "parliament"
@@ -238,28 +458,49 @@ approval_flow = "jit"
 default_lane = 0
 default_dataspace = "universal"
 
+# Instruction routes and restricted-participant authority routes match the
+# generated Taira profile. Public BPNG traffic routes by target dataspace.
+
 [[nexus.routing_policy.rules]]
 lane = 1
-dataspace = "governance"
-[nexus.routing_policy.rules.matcher]
-instruction = "governance"
-description = "Route governance instructions to the governance lane"
+dataspace = "universal"
+matcher.instruction = "governance"
+matcher.description = "Route governance traffic to its canonical lane"
 
 [[nexus.routing_policy.rules]]
 lane = 2
-dataspace = "zk"
-[nexus.routing_policy.rules.matcher]
-instruction = "smartcontract::deploy"
-description = "Route contract deployments to the zk lane for proof tracking"
+dataspace = "universal"
+matcher.instruction = "smartcontract::deploy"
+matcher.description = "Route smartcontract::deploy traffic to its canonical lane"
+
+[[nexus.routing_policy.rules]]
+lane = 3
+dataspace = "dpn"
+matcher.account = "*@dpn"
+matcher.description = "Route *@dpn traffic to its canonical lane"
+
+[[nexus.routing_policy.rules]]
+lane = 4
+dataspace = "is2"
+matcher.account = "*@is2"
+matcher.description = "Route *@is2 traffic to its canonical lane"
+
+[[nexus.routing_policy.rules]]
+lane = 6
+dataspace = "cbsi"
+matcher.account = "*@cbsi"
+matcher.description = "Route *@cbsi traffic to its canonical lane"
+
+[[nexus.routing_policy.rules]]
+lane = 7
+dataspace = "is"
+matcher.account = "*@is"
+matcher.description = "Route *@is traffic to its canonical lane"
 
 [nexus.fusion]
 floor_teu = 2500
-exit_teu = 4000
-observation_slots = 2
+exit_teu = 50000000
 max_window_slots = 12
-
-[nexus.commit]
-window_slots = 2
 
 [nexus.da]
 q_in_slot_total = 1024
@@ -272,40 +513,74 @@ per_attester_shards = 16
 [nexus.da.audit]
 sample_size = 16
 window_count = 12
-interval_ms = 600000
 
 [nexus.da.recovery]
 request_timeout_ms = 43200000
 
 [nexus.da.rotation]
-max_hits_per_window = 4
 window_slots = 48
-seed_tag = "iroha:da:rotate:v1\u0000"
-latency_decay = 0.25
 
 [gov]
-plain_voting_enabled = false
+# SORA Parliament seating profile (specs/sccp.md §4.14.5, recommended Taira
+# profile). The Parliament is the only SCCP governance authority, and these
+# values are part of the consensus execution policy, so every validator uses
+# exactly this table. `iroha taira seat-parliament` copies the seating keys into
+# generated validator configs, and the reset tooling, `scripts/taira_devnet.py`
+# and `iroha taira doctor` refuse profiles that cannot seat every body.
+plain_voting_enabled = true
+min_bond_amount = "150"
+min_enactment_delay = 50
+window_span = 3600
+min_turnout = 1
 voting_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
 citizenship_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
-citizenship_bond_amount = 10000
+# 40 faucet claims of 25 000 XOR: citizenship must stay far beyond faucet reach.
+citizenship_bond_amount = "1000000"
+# Sample account whose test key ships in this repository. A seated network never
+# keeps it: `iroha taira seat-parliament` replaces it in every validator config
+# with a fresh escrow whose key it discards (core moves citizenship bonds
+# itself), and the reset tooling refuses an escrow with a published key.
 citizenship_escrow_account = "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
 bond_escrow_account = "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
 slash_receiver_account = "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
 viral_incentive_pool_account = "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
 viral_escrow_account = "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
-parliament_committee_size = 21
-parliament_term_blocks = 43200
-parliament_min_stake = 1
-parliament_eligibility_asset_id = "6Pxgx8TdkMxb1zPDUWKPnf34viNw"
-parliament_alternate_size = 21
-parliament_quorum_bps = 6667
-rules_committee_size = 7
-agenda_council_size = 9
-interest_panel_size = 11
-review_panel_size = 13
-policy_jury_size = 25
-oversight_committee_size = 7
+sorafs_pin_fee_treasury_account = "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+parliament_alternate_size = 3
+parliament_invitation_phase_blocks = 300
+parliament_public_finding_phase_blocks = 900
+# Every public-finding body seats five of the sixteen genesis citizens. The
+# MPC Committee (validation-fee proposals) follows the same profile.
+rules_committee_size = 5
+agenda_council_size = 5
+interest_panel_size = 5
+review_panel_size = 5
+coordination_council_size = 5
+mpc_committee_size = 5
 fma_committee_size = 5
+oversight_committee_size = 5
+# At most 20 decisive ballots never trigger the Confirmation Jury margin test.
+policy_jury_size = 9
+confirmation_jury_size = 7
+
+[gov.parliament_timed_ovn]
+# The registration and survivor-freeze windows must each cover the corpus.
+max_corpus_entries = 16
+registration_phase_blocks = 300
+survivor_freeze_phase_blocks = 100
+commitment_phase_blocks = 300
+release_delay_blocks = 50
+opening_phase_blocks = 300
+
+[gov.parliament_tle_key_lifecycle]
+# One TLE session covers every ballot registered while the roster is unchanged.
+max_fresh_ballots_per_session = 8
+session_lifetime_blocks = 7200
+
+[gov.sorafs_pin_policy]
+# Public SoraFS pinning is permissionless and fee-gated; do not require
+# governance/council signatures on user-submitted manifests.
+require_council_signatures = false
 
 [gov.sorafs_telemetry]
 submitters = ["testuﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T"]

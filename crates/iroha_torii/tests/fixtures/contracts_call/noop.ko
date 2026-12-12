@@ -1,0 +1,4 @@
+seiyaku ContractCallNoopTest {
+    permission CanEnactGovernance;
+    kotoage fn main() authorize(CanEnactGovernance) {}
+}

@@ -4,48 +4,82 @@
 //! Feature-gated behind `app_api`:
 //! - Stores webhooks in-memory, persisted to `./storage/torii/webhooks.json` by default.
 //!   Base directory is configured via `torii.data_dir`; tests may use `data_dir::OverrideGuard`.
+//!   The versioned registry durably retains its ID high-water mark and an opaque
+//!   generation for each registration so deleted IDs and queued deliveries are
+//!   never inherited by a later registration.
 //! - Exposes CRUD endpoints to create/list/delete webhooks.
 //! - Background worker scans a disk-backed queue and delivers payloads with
-//!   optional HMAC-SHA256 signature and exponential backoff retries.
+//!   optional HMAC-SHA256 signature and exponential backoff retries. Queue
+//!   admission, spool records, decoded bodies, and each scan batch have hard
+//!   bounds so a large or adversarial queue cannot grow worker memory without
+//!   limit.
+//! - Durable webhook storage uses retained native directories and owner-private files
+//!   on Apple, Linux and Windows. Unsupported hosts fail startup; existing unsafe
+//!   Windows permissions are refused without repair.
 //! - HTTPS delivery is supported when the `app_api_https` feature is enabled,
-//!   using `reqwest` + `rustls` with native roots. Otherwise, only `http://` is allowed.
+//!   using `reqwest` + `rustls` with native roots. WebSocket delivery requires
+//!   `app_api_wss`; plain `http://` delivery is always available.
 //!
 //! Endpoints (wired in `lib.rs` when `app_api` is enabled):
 //! - POST `/v1/webhooks` – Create a webhook.
 //! - GET  `/v1/webhooks` – List webhooks.
 //! - DELETE `/v1/webhooks/{id}` – Delete a webhook by id.
-
-use core::{convert::TryFrom, str::FromStr};
-#[cfg(test)]
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use crate::filter::filter_expr_to_value;
+use axum::{
+    extract::Path as AxumPath,
+    http::{HeaderName, HeaderValue, StatusCode},
+    response::IntoResponse,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use core::{convert::TryFrom, str::FromStr};
+use iroha_config::parameters::defaults;
+use iroha_data_model::{events::data::prelude as df, prelude::DataEvent};
+use iroha_futures::supervisor::ShutdownSignal;
+use sha2::{Digest, Sha256};
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+use std::ffi::{OsStr, OsString};
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::{
     collections::HashMap,
-    fs,
-    io::{Read as _, Write as _},
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-use axum::{extract::Path as AxumPath, http::StatusCode, response::IntoResponse};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use iroha_config::parameters::defaults;
-use iroha_data_model::{
-    events::data::prelude as df,
-    nexus::{DataSpaceId, LaneId},
-    prelude::DataEvent,
+#[cfg(any(test, target_vendor = "apple", target_os = "linux"))]
+use std::{
+    fs,
+    io::{Read as _, Write as _},
 };
-use sha2::{Digest, Sha256};
-use tokio::fs as tokio_fs;
 use url::{Host, Url};
-
-use crate::filter::filter_expr_to_value;
-
+const WEBHOOK_REGISTRY_MAX_ENTRIES: usize = 1_024;
+const WEBHOOK_REGISTRY_MAX_BYTES: usize = 8 * 1024 * 1024;
+const WEBHOOK_ENTRY_MAX_BYTES: usize = 64 * 1024;
+const WEBHOOK_REGISTRY_FORMAT_VERSION: u64 = 1;
+const WEBHOOK_GENERATION_BYTES: usize = 16;
+const WEBHOOK_HTTP_RESPONSE_HEADER_MAX_BYTES: u64 = 64 * 1024;
+const WEBHOOK_DNS_MAX_ADDRESSES: usize = 64;
+// The configured capacity may be lowered, but never raises this process-level
+// safety ceiling. This intentionally matches the shipped default.
+const WEBHOOK_QUEUE_HARD_CAPACITY: usize = 10_000;
+const WEBHOOK_DELIVERY_MAX_BYTES: usize = 1024 * 1024;
+const WEBHOOK_DELIVERY_METADATA_MAX_BYTES: usize = 64 * 1024;
+const WEBHOOK_DELIVERY_MAX_BASE64_BYTES: usize = WEBHOOK_DELIVERY_MAX_BYTES.div_ceil(3) * 4;
+// A 1 MiB body expands to about 1.34 MiB in base64; leave bounded room for the
+// delivery metadata while rejecting unexpectedly large on-disk records.
+const WEBHOOK_QUEUE_FILE_MAX_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+const WEBHOOK_QUEUE_SCAN_BATCH_SIZE: usize = 128;
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+const WEBHOOK_QUEUE_SCAN_WORK_ITEMS: usize = 1024;
+const WEBHOOK_QUEUE_ADMISSION_SCAN_WORK_ITEMS: usize = WEBHOOK_QUEUE_HARD_CAPACITY * 2;
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+const WEBHOOK_TEMP_FILE_RETRIES: usize = 32;
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::webhook::WebhookCreate")]
 #[derive(
     Debug,
     Clone,
@@ -62,7 +96,8 @@ pub struct WebhookCreate {
     /// Uses the same JSON DSL as app-facing APIs (see `crate::filter::FilterExpr`).
     pub filter: Option<crate::filter::FilterExpr>,
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::webhook::WebhookEntry")]
 #[derive(
     Debug,
     Clone,
@@ -78,66 +113,1089 @@ pub struct WebhookEntry {
     pub secret: Option<String>,
     pub filter: Option<crate::filter::FilterExpr>,
 }
-
-#[allow(dead_code, unused)]
-fn default_active() -> bool {
-    true
+#[derive(Clone)]
+struct RegisteredWebhook {
+    entry: WebhookEntry,
+    generation: [u8; WEBHOOK_GENERATION_BYTES],
 }
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RegistryInner {
     next_id: u64,
-    items: HashMap<u64, WebhookEntry>,
+    items: HashMap<u64, RegisteredWebhook>,
 }
-
 fn registry() -> &'static Mutex<RegistryInner> {
     static REG: OnceLock<Mutex<RegistryInner>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(RegistryInner::default()))
 }
-
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn lock_registry() -> std::sync::MutexGuard<'static, RegistryInner> {
+    lock_unpoisoned(registry())
+}
+fn webhook_delivery_attempt_lock(webhook_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<u64, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = lock_unpoisoned(LOCKS.get_or_init(|| Mutex::new(HashMap::new())));
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&webhook_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(webhook_id, Arc::downgrade(&lock));
+    lock
+}
 fn data_dir() -> PathBuf {
     crate::data_dir::base_dir()
 }
-
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
 fn registry_path() -> PathBuf {
     data_dir().join("webhooks.json")
 }
-
 fn queue_dir() -> PathBuf {
     data_dir().join("queue")
 }
 
+struct WebhookDirectory {
+    path: PathBuf,
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    file: fs::File,
+    #[cfg(windows)]
+    native: iroha_fs::OwnerDirectory,
+    #[cfg(windows)]
+    private: Option<iroha_fs::PrivateDirectory>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WebhookFileIdentity(iroha_fs::FileSnapshot);
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WebhookFileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WebhookFileIdentity;
+
+struct BoundedWebhookFile {
+    bytes: Vec<u8>,
+    identity: WebhookFileIdentity,
+}
+
+#[derive(Clone, Copy)]
+enum WebhookPublication {
+    CreateNew,
+    Replace,
+    ReplaceIdentity(WebhookFileIdentity),
+}
+
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+mod webhook_acl {
+    use std::{
+        ffi::{c_int, c_void},
+        fs, io,
+        os::fd::AsRawFd as _,
+        path::Path,
+        ptr,
+    };
+
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_DENY: c_int = 2;
+    type Acl = *mut c_void;
+    type AclEntry = *mut c_void;
+
+    unsafe extern "C" {
+        fn acl_free(object: *mut c_void) -> c_int;
+        fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
+        fn acl_get_tag_type(entry: AclEntry, tag_type: *mut c_int) -> c_int;
+        fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> Acl;
+        fn acl_init(count: c_int) -> Acl;
+        fn acl_set_fd_np(fd: c_int, acl: Acl, acl_type: c_int) -> c_int;
+        fn acl_valid(acl: Acl) -> c_int;
+    }
+
+    struct AclGuard(Acl);
+
+    impl Drop for AclGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: This guard exclusively owns the ACL object.
+                unsafe {
+                    acl_free(self.0);
+                }
+            }
+        }
+    }
+
+    fn file_acl(file: &fs::File, path: &Path) -> io::Result<Option<AclGuard>> {
+        // SAFETY: The descriptor remains live for the ACL query.
+        let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to inspect the macOS ACL for {}: {error}",
+                        path.display()
+                    ),
+                ))
+            };
+        }
+        let acl = AclGuard(acl);
+        // SAFETY: The guard owns a live ACL object.
+        if unsafe { acl_valid(acl.0) } != 0 {
+            return Err(io::Error::other(format!(
+                "invalid macOS ACL on {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(Some(acl))
+    }
+
+    fn entry_exhausted(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::InvalidInput
+    }
+
+    pub(super) fn validate_ancestor(file: &fs::File, path: &Path) -> io::Result<()> {
+        let Some(acl) = file_acl(file, path)? else {
+            return Ok(());
+        };
+        let mut entry_id = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry = ptr::null_mut();
+            // SAFETY: The ACL is live and `entry` is a valid out pointer.
+            if unsafe { acl_get_entry(acl.0, entry_id, &raw mut entry) } == 0 {
+                let mut tag_type = 0;
+                // SAFETY: A successful lookup returned a live entry.
+                if unsafe { acl_get_tag_type(entry, &raw mut tag_type) } != 0 {
+                    return Err(io::Error::other(format!(
+                        "failed to inspect the macOS ACL on {}: {}",
+                        path.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                if tag_type != ACL_EXTENDED_DENY {
+                    return Err(invalid_acl(path));
+                }
+                entry_id = ACL_NEXT_ENTRY;
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            return if entry_exhausted(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+    }
+
+    pub(super) fn validate_private(file: &fs::File, path: &Path) -> io::Result<()> {
+        let Some(acl) = file_acl(file, path)? else {
+            return Ok(());
+        };
+        let mut entry = ptr::null_mut();
+        // SAFETY: The ACL is live and `entry` is a valid out pointer.
+        if unsafe { acl_get_entry(acl.0, ACL_FIRST_ENTRY, &raw mut entry) } == 0 {
+            return Err(invalid_acl(path));
+        }
+        let error = io::Error::last_os_error();
+        if entry_exhausted(&error) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    pub(super) fn clear_private(file: &fs::File, path: &Path) -> io::Result<()> {
+        // SAFETY: Zero requests a valid ACL with no entries.
+        let acl = unsafe { acl_init(0) };
+        if acl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let acl = AclGuard(acl);
+        // SAFETY: The descriptor and initialized ACL remain live for the call.
+        if unsafe { acl_set_fd_np(file.as_raw_fd(), acl.0, ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        validate_private(file, path)
+    }
+
+    fn invalid_acl(path: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "webhook persistence object must not have an extended allow ACL: {}",
+                path.display()
+            ),
+        )
+    }
+}
+
+#[cfg(all(not(target_vendor = "apple"), target_os = "linux"))]
+mod webhook_acl {
+    use std::{fs, io, path::Path};
+
+    pub(super) fn validate_ancestor(_file: &fs::File, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    pub(super) fn validate_private(_file: &fs::File, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    pub(super) fn clear_private(_file: &fs::File, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn invalid_webhook_storage(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn unsupported_webhook_persistence() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "durable webhook persistence is unavailable on this platform because Torii cannot enforce descriptor-bound owner-private storage",
+    )
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn open_webhook_directory_chain(
+    path: &Path,
+    create: bool,
+    private_final: bool,
+) -> io::Result<Option<WebhookDirectory>> {
+    use std::{os::unix::fs::MetadataExt as _, path::Component};
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut components = Vec::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(component) => components.push(component.to_os_string()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(invalid_webhook_storage(format!(
+                    "webhook storage path must not contain parent-directory components: {}",
+                    absolute.display()
+                )));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(invalid_webhook_storage(
+            "the filesystem root cannot be used as webhook storage",
+        ));
+    }
+    let mut directory = fs::File::from(
+        rustix::fs::open(
+            Path::new("/"),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    webhook_acl::validate_ancestor(&directory, Path::new("/"))?;
+    let effective_uid = rustix::process::geteuid().as_raw();
+    let root_metadata = directory.metadata()?;
+    if !root_metadata.is_dir()
+        || (root_metadata.uid() != 0 && root_metadata.uid() != effective_uid)
+        || root_metadata.mode() & 0o022 != 0
+    {
+        return Err(invalid_webhook_storage(
+            "webhook filesystem root is not a trusted directory",
+        ));
+    }
+    let component_count = components.len();
+    let mut cursor = PathBuf::from("/");
+    for (index, component) in components.into_iter().enumerate() {
+        cursor.push(&component);
+        let created = match rustix::fs::statat(
+            &directory,
+            &component,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => false,
+            Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
+            Err(rustix::io::Errno::NOENT) => {
+                match rustix::fs::mkdirat(&directory, &component, rustix::fs::Mode::RWXU) {
+                    Ok(()) => true,
+                    Err(rustix::io::Errno::EXIST) => false,
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+            }
+            Err(error) => return Err(io::Error::from(error)),
+        };
+        let before = rustix::fs::statat(
+            &directory,
+            &component,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(io::Error::from)?;
+        let current = directory.metadata()?;
+        let file_type = rustix::fs::FileType::from_raw_mode(before.st_mode);
+        // macOS exposes /var and /tmp as root-owned symlinks. Permit only such immutable
+        // system aliases; user-owned or writable-parent symlinks remain fatal.
+        let trusted_system_symlink = file_type == rustix::fs::FileType::Symlink
+            && before.st_uid == 0
+            && current.uid() == 0
+            && current.mode() & 0o022 == 0;
+        if file_type != rustix::fs::FileType::Directory && !trusted_system_symlink {
+            return Err(invalid_webhook_storage(format!(
+                "webhook storage ancestor is a non-directory or untrusted symlink: {}",
+                cursor.display()
+            )));
+        }
+        let mut flags = rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::CLOEXEC;
+        if !trusted_system_symlink {
+            flags |= rustix::fs::OFlags::NOFOLLOW;
+        }
+        let next = fs::File::from(
+            rustix::fs::openat(&directory, &component, flags, rustix::fs::Mode::empty())
+                .map_err(io::Error::from)?,
+        );
+        if created {
+            rustix::fs::fchmod(&next, rustix::fs::Mode::RWXU).map_err(io::Error::from)?;
+            webhook_acl::clear_private(&next, &cursor)?;
+            next.sync_all()?;
+            directory.sync_all()?;
+        }
+        let opened = next.metadata()?;
+        let after = rustix::fs::statat(
+            &directory,
+            &component,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(io::Error::from)?;
+        let trusted_owner = opened.uid() == 0 || opened.uid() == effective_uid;
+        let trusted_sticky_root = opened.uid() == 0 && opened.mode() & 0o1000 != 0;
+        let stable_name = before.st_dev == after.st_dev
+            && before.st_ino == after.st_ino
+            && rustix::fs::FileType::from_raw_mode(after.st_mode) == file_type;
+        let opened_matches_name = trusted_system_symlink
+            || (u64::try_from(before.st_dev).ok() == Some(opened.dev())
+                && before.st_ino == opened.ino());
+        if !opened.is_dir()
+            || !trusted_owner
+            || (opened.mode() & 0o022 != 0 && !trusted_sticky_root)
+            || !stable_name
+            || !opened_matches_name
+        {
+            return Err(invalid_webhook_storage(format!(
+                "webhook storage ancestor is unsafe or changed while opening: {}",
+                cursor.display()
+            )));
+        }
+        if index + 1 == component_count {
+            if opened.uid() != effective_uid {
+                return Err(invalid_webhook_storage(format!(
+                    "webhook storage directory must be owned by the current user: {}",
+                    cursor.display()
+                )));
+            }
+            if private_final && opened.mode() & 0o7777 != 0o700 {
+                rustix::fs::fchmod(&next, rustix::fs::Mode::RWXU).map_err(io::Error::from)?;
+                webhook_acl::clear_private(&next, &cursor)?;
+                next.sync_all()?;
+                let tightened = next.metadata()?;
+                if tightened.uid() != effective_uid || tightened.mode() & 0o7777 != 0o700 {
+                    return Err(invalid_webhook_storage(format!(
+                        "webhook queue directory could not be made private: {}",
+                        cursor.display()
+                    )));
+                }
+            }
+            if private_final {
+                webhook_acl::validate_private(&next, &cursor)?;
+            } else {
+                webhook_acl::validate_ancestor(&next, &cursor)?;
+            }
+        } else {
+            webhook_acl::validate_ancestor(&next, &cursor)?;
+        }
+        directory = next;
+    }
+    Ok(Some(WebhookDirectory {
+        path: absolute,
+        file: directory,
+    }))
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn open_webhook_directory_chain(
+    _path: &Path,
+    _create: bool,
+    _private_final: bool,
+) -> io::Result<Option<WebhookDirectory>> {
+    Err(unsupported_webhook_persistence())
+}
+
+fn open_webhook_data_directory(create: bool) -> io::Result<Option<WebhookDirectory>> {
+    open_webhook_directory_chain(&data_dir(), create, false)
+}
+
+fn open_webhook_queue_directory(create: bool) -> io::Result<Option<WebhookDirectory>> {
+    open_webhook_directory_chain(&queue_dir(), create, true)
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+fn filename_in_webhook_directory<'a>(
+    directory: &WebhookDirectory,
+    path: &'a Path,
+) -> io::Result<&'a OsStr> {
+    if path.parent() != Some(directory.path.as_path()) {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence path escaped its pinned directory: {}",
+            path.display()
+        )));
+    }
+    path.file_name().ok_or_else(|| {
+        invalid_webhook_storage(format!(
+            "webhook persistence path has no file name: {}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn webhook_identity_from_stat(
+    stat: &rustix::fs::Stat,
+    path: &Path,
+) -> io::Result<WebhookFileIdentity> {
+    Ok(WebhookFileIdentity {
+        device: u64::try_from(stat.st_dev).map_err(|_| {
+            invalid_webhook_storage(format!("invalid device identity for {}", path.display()))
+        })?,
+        inode: stat.st_ino,
+    })
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn webhook_identity_from_metadata(metadata: &fs::Metadata) -> WebhookFileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+    WebhookFileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn inspect_private_webhook_file(
+    directory: &WebhookDirectory,
+    name: &OsStr,
+    maximum_bytes: Option<usize>,
+) -> io::Result<Option<(rustix::fs::Stat, WebhookFileIdentity)>> {
+    let path = directory.path.join(name);
+    let stat =
+        match rustix::fs::statat(&directory.file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(io::Error::from(error)),
+        };
+    let size = usize::try_from(stat.st_size).ok();
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o7777 != 0o600
+        || stat.st_nlink != 1
+        || maximum_bytes.is_some_and(|maximum| size.is_none_or(|size| size > maximum))
+    {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence entry must be a private, owned, single-link bounded regular file: {}",
+            path.display()
+        )));
+    }
+    let identity = webhook_identity_from_stat(&stat, &path)?;
+    let file = fs::File::from(
+        rustix::fs::openat(
+            &directory.file,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    if webhook_identity_from_metadata(&file.metadata()?) != identity {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence entry changed while validating permissions: {}",
+            path.display()
+        )));
+    }
+    webhook_acl::validate_private(&file, &path)?;
+    Ok(Some((stat, identity)))
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn read_private_webhook_file_bounded(
+    directory: &WebhookDirectory,
+    path: &Path,
+    maximum_bytes: usize,
+) -> io::Result<Option<BoundedWebhookFile>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let name = filename_in_webhook_directory(directory, path)?;
+    let Some((before, identity)) =
+        inspect_private_webhook_file(directory, name, Some(maximum_bytes))?
+    else {
+        return Ok(None);
+    };
+    let mut file = fs::File::from(
+        rustix::fs::openat(
+            &directory.file,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    let opened_before = file.metadata()?;
+    if !opened_before.is_file()
+        || opened_before.uid() != rustix::process::geteuid().as_raw()
+        || opened_before.mode() & 0o7777 != 0o600
+        || opened_before.nlink() != 1
+        || webhook_identity_from_metadata(&opened_before) != identity
+        || usize::try_from(opened_before.len()).map_or(true, |size| size > maximum_bytes)
+    {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence entry changed while opening: {}",
+            path.display()
+        )));
+    }
+    let capacity = usize::try_from(opened_before.len())
+        .unwrap_or(maximum_bytes)
+        .min(maximum_bytes);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
+    (&mut file)
+        .take(
+            u64::try_from(maximum_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > maximum_bytes {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence entry exceeds its byte bound: {}",
+            path.display()
+        )));
+    }
+    let opened_after = file.metadata()?;
+    let Some((named_after, named_identity)) =
+        inspect_private_webhook_file(directory, name, Some(maximum_bytes))?
+    else {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence entry disappeared while reading: {}",
+            path.display()
+        )));
+    };
+    if webhook_identity_from_metadata(&opened_after) != identity
+        || named_identity != identity
+        || opened_after.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+        || before.st_size != named_after.st_size
+        || before.st_mtime != named_after.st_mtime
+        || before.st_mtime_nsec != named_after.st_mtime_nsec
+        || before.st_ctime != named_after.st_ctime
+        || before.st_ctime_nsec != named_after.st_ctime_nsec
+    {
+        return Err(invalid_webhook_storage(format!(
+            "webhook persistence entry changed while reading: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(BoundedWebhookFile { bytes, identity }))
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn read_private_webhook_file_bounded(
+    _directory: &WebhookDirectory,
+    _path: &Path,
+    _maximum_bytes: usize,
+) -> io::Result<Option<BoundedWebhookFile>> {
+    Err(unsupported_webhook_persistence())
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn create_private_webhook_temp_file(
+    directory: &WebhookDirectory,
+) -> io::Result<(fs::File, OsString)> {
+    use rand::TryRng as _;
+
+    let mut rng = rand::rngs::SysRng;
+    for _ in 0..WEBHOOK_TEMP_FILE_RETRIES {
+        let mut nonce = [0_u8; 16];
+        rng.try_fill_bytes(&mut nonce).map_err(|error| {
+            io::Error::other(format!(
+                "failed to generate a webhook temporary-file name: {error}"
+            ))
+        })?;
+        let name = OsString::from(format!(".webhook-{}.tmp", hex::encode(nonce)));
+        match rustix::fs::openat(
+            &directory.file,
+            &name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        ) {
+            Ok(file) => {
+                let file = fs::File::from(file);
+                rustix::fs::fchmod(&file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)
+                    .map_err(io::Error::from)?;
+                webhook_acl::clear_private(&file, &directory.path.join(&name))?;
+                return Ok((file, name));
+            }
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate a collision-free webhook temporary file",
+    ))
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+fn publication_matches(
+    publication: WebhookPublication,
+    actual: Option<WebhookFileIdentity>,
+) -> bool {
+    match publication {
+        WebhookPublication::CreateNew => actual.is_none(),
+        WebhookPublication::Replace => true,
+        WebhookPublication::ReplaceIdentity(expected) => actual == Some(expected),
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn write_private_webhook_file_atomic(
+    directory: &WebhookDirectory,
+    path: &Path,
+    bytes: &[u8],
+    maximum_bytes: usize,
+    publication: WebhookPublication,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if bytes.len() > maximum_bytes {
+        return Err(invalid_webhook_storage(
+            "webhook persistence payload exceeds its byte bound",
+        ));
+    }
+    let name = filename_in_webhook_directory(directory, path)?;
+    let initial =
+        inspect_private_webhook_file(directory, name, None)?.map(|(_, identity)| identity);
+    if !publication_matches(publication, initial) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "webhook persistence destination changed before publication",
+        ));
+    }
+    let (mut temporary, temporary_name) = create_private_webhook_temp_file(directory)?;
+    let temporary_path = directory.path.join(&temporary_name);
+    let prepared = (|| {
+        temporary.write_all(bytes)?;
+        temporary.sync_all()?;
+        let temporary_metadata = temporary.metadata()?;
+        let Some((_, temporary_identity)) =
+            inspect_private_webhook_file(directory, &temporary_name, Some(maximum_bytes))?
+        else {
+            return Err(invalid_webhook_storage(
+                "webhook temporary file disappeared before publication",
+            ));
+        };
+        if !temporary_metadata.is_file()
+            || temporary_metadata.uid() != rustix::process::geteuid().as_raw()
+            || temporary_metadata.mode() & 0o7777 != 0o600
+            || temporary_metadata.nlink() != 1
+            || temporary_metadata.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+            || webhook_identity_from_metadata(&temporary_metadata) != temporary_identity
+        {
+            return Err(invalid_webhook_storage(
+                "webhook temporary file failed its private-file invariant",
+            ));
+        }
+        let current =
+            inspect_private_webhook_file(directory, name, None)?.map(|(_, identity)| identity);
+        let stable_destination = match publication {
+            WebhookPublication::CreateNew => current.is_none(),
+            WebhookPublication::Replace => current == initial,
+            WebhookPublication::ReplaceIdentity(expected) => current == Some(expected),
+        };
+        if !stable_destination {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "webhook persistence destination changed during publication",
+            ));
+        }
+        if current.is_none() {
+            rustix::fs::renameat_with(
+                &directory.file,
+                &temporary_name,
+                &directory.file,
+                name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(io::Error::from)?;
+        } else {
+            rustix::fs::renameat(&directory.file, &temporary_name, &directory.file, name)
+                .map_err(io::Error::from)?;
+        }
+        let Some((_, published_identity)) =
+            inspect_private_webhook_file(directory, name, Some(maximum_bytes))?
+        else {
+            return Err(invalid_webhook_storage(
+                "webhook publication disappeared after atomic replacement",
+            ));
+        };
+        if published_identity != temporary_identity {
+            return Err(invalid_webhook_storage(
+                "webhook publication changed after atomic replacement",
+            ));
+        }
+        directory.file.sync_all()
+    })();
+    if prepared.is_err()
+        && let Ok(Some((_, identity))) =
+            inspect_private_webhook_file(directory, &temporary_name, None)
+    {
+        let _ = unlink_private_webhook_entry(directory, &temporary_path, Some(identity), false);
+    }
+    prepared
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn write_private_webhook_file_atomic(
+    _directory: &WebhookDirectory,
+    _path: &Path,
+    _bytes: &[u8],
+    _maximum_bytes: usize,
+    _publication: WebhookPublication,
+) -> io::Result<()> {
+    Err(unsupported_webhook_persistence())
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn unlink_private_webhook_entry(
+    directory: &WebhookDirectory,
+    path: &Path,
+    expected: Option<WebhookFileIdentity>,
+    sync: bool,
+) -> io::Result<()> {
+    let name = filename_in_webhook_directory(directory, path)?;
+    if let Some(expected) = expected {
+        let Some((_, current)) = inspect_private_webhook_file(directory, name, None)? else {
+            return Ok(());
+        };
+        if current != expected {
+            return Err(invalid_webhook_storage(
+                "refusing to remove a replaced webhook persistence entry",
+            ));
+        }
+    }
+    rustix::fs::unlinkat(&directory.file, name, rustix::fs::AtFlags::empty())
+        .map_err(io::Error::from)?;
+    if sync {
+        directory.file.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn unlink_private_webhook_entry(
+    _directory: &WebhookDirectory,
+    _path: &Path,
+    _expected: Option<WebhookFileIdentity>,
+    _sync: bool,
+) -> io::Result<()> {
+    Err(unsupported_webhook_persistence())
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+fn is_webhook_temporary_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(nonce) = name
+        .strip_prefix(".webhook-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    nonce.len() == 32
+        && nonce
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn cleanup_webhook_temporary_files(
+    directory: &WebhookDirectory,
+    work_limit: usize,
+) -> io::Result<usize> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut entries = rustix::fs::Dir::read_from(&directory.file).map_err(io::Error::from)?;
+    let mut work = 0_usize;
+    let mut removed = 0_usize;
+    for entry in &mut entries {
+        let entry = entry.map_err(io::Error::from)?;
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        if work >= work_limit {
+            return Err(io::Error::other(
+                "webhook temporary-file recovery work limit reached",
+            ));
+        }
+        work = work.saturating_add(1);
+        let name = OsStr::from_bytes(bytes);
+        if !is_webhook_temporary_name(name) {
+            continue;
+        }
+        let path = directory.path.join(name);
+        let Some((_, identity)) = inspect_private_webhook_file(directory, name, None)? else {
+            continue;
+        };
+        unlink_private_webhook_entry(directory, &path, Some(identity), false)?;
+        removed = removed.saturating_add(1);
+    }
+    if removed != 0 {
+        directory.file.sync_all()?;
+    }
+    Ok(removed)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn cleanup_webhook_temporary_files(
+    _directory: &WebhookDirectory,
+    _work_limit: usize,
+) -> io::Result<usize> {
+    Err(unsupported_webhook_persistence())
+}
+
+fn recover_webhook_temporary_files() -> io::Result<()> {
+    let data = open_webhook_data_directory(true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook data directory is unavailable",
+        )
+    })?;
+    let queue = open_webhook_queue_directory(true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook queue directory is unavailable",
+        )
+    })?;
+    cleanup_webhook_temporary_files(&data, WEBHOOK_QUEUE_ADMISSION_SCAN_WORK_ITEMS)?;
+    cleanup_webhook_temporary_files(&queue, WEBHOOK_QUEUE_ADMISSION_SCAN_WORK_ITEMS)?;
+    Ok(())
+}
+
+fn effective_queue_capacity(policy: WebhookPolicy) -> usize {
+    policy.queue_capacity.get().min(WEBHOOK_QUEUE_HARD_CAPACITY)
+}
+#[cfg(test)]
+fn queue_depth_bounded(maximum: usize) -> std::io::Result<usize> {
+    let directory = open_webhook_queue_directory(true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook queue directory is unavailable",
+        )
+    })?;
+    queue_depth_bounded_in(&directory, maximum, WEBHOOK_QUEUE_ADMISSION_SCAN_WORK_ITEMS)
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn queue_depth_bounded_in(
+    directory: &WebhookDirectory,
+    maximum: usize,
+    work_limit: usize,
+) -> io::Result<usize> {
+    let mut count = 0_usize;
+    let mut work = 0_usize;
+    let mut entries = rustix::fs::Dir::read_from(&directory.file).map_err(io::Error::from)?;
+    for entry in &mut entries {
+        let entry = entry.map_err(io::Error::from)?;
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        if work >= work_limit {
+            return Err(io::Error::other(
+                "webhook queue admission scan work limit reached",
+            ));
+        }
+        work = work.saturating_add(1);
+        if !bytes.ends_with(b".json") {
+            continue;
+        }
+        count = count.saturating_add(1);
+        if count >= maximum {
+            return Ok(maximum);
+        }
+    }
+    Ok(count)
+}
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn queue_depth_bounded_in(
+    _directory: &WebhookDirectory,
+    _maximum: usize,
+    _work_limit: usize,
+) -> io::Result<usize> {
+    Err(unsupported_webhook_persistence())
+}
+#[cfg(test)]
+fn queue_depth_bounded_at(
+    root: &Path,
+    maximum: usize,
+    work_limit: usize,
+) -> std::io::Result<usize> {
+    let mut count = 0_usize;
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
+        if index >= work_limit {
+            return Err(std::io::Error::other(
+                "webhook queue admission scan work limit reached",
+            ));
+        }
+        let entry = entry?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        count = count.saturating_add(1);
+        if count >= maximum {
+            return Ok(maximum);
+        }
+    }
+    Ok(count)
+}
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
 fn queue_depth() -> usize {
-    match fs::read_dir(queue_dir()) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext == "json")
-            })
-            .count(),
+    match queue_depth_bounded(usize::MAX) {
+        Ok(depth) => depth,
         Err(err) => {
             iroha_logger::warn!(%err, "failed to read webhook queue directory");
             0
         }
     }
 }
-
-fn available_queue_slots(policy: WebhookPolicy) -> usize {
-    let used = queue_depth();
-    policy.queue_capacity.get().saturating_sub(used)
+fn queue_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
-
-fn persist_pending_delivery(pd: &PendingDelivery) -> std::io::Result<()> {
-    let path = queue_dir().join(format!("{}.json", pd.id));
+struct QueueAdmission {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    directory: WebhookDirectory,
+    remaining: usize,
+}
+impl QueueAdmission {
+    fn begin(policy: WebhookPolicy) -> std::io::Result<Self> {
+        ensure_dirs()?;
+        let guard = lock_unpoisoned(queue_write_lock());
+        let directory = open_webhook_queue_directory(true)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "webhook queue directory is unavailable",
+            )
+        })?;
+        let capacity = effective_queue_capacity(policy);
+        let used = queue_depth_bounded_in(
+            &directory,
+            capacity,
+            WEBHOOK_QUEUE_ADMISSION_SCAN_WORK_ITEMS,
+        )?;
+        Ok(Self {
+            _guard: guard,
+            directory,
+            remaining: capacity.saturating_sub(used),
+        })
+    }
+    fn is_full(&self) -> bool {
+        self.remaining == 0
+    }
+    fn persist(&mut self, pd: &PendingDelivery) -> std::io::Result<()> {
+        if self.is_full() {
+            return Err(std::io::Error::other("webhook queue hard capacity reached"));
+        }
+        let encoded = encode_pending_delivery(pd)?;
+        let path = self.directory.path.join(format!("{}.json", pd.id));
+        write_private_webhook_file_atomic(
+            &self.directory,
+            &path,
+            encoded.as_bytes(),
+            WEBHOOK_QUEUE_FILE_MAX_BYTES,
+            WebhookPublication::CreateNew,
+        )?;
+        self.remaining = self.remaining.saturating_sub(1);
+        Ok(())
+    }
+}
+fn encode_pending_delivery(pd: &PendingDelivery) -> std::io::Result<String> {
+    if pd.body.len() > WEBHOOK_DELIVERY_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "webhook delivery exceeds hard byte limit",
+        ));
+    }
+    if !delivery_metadata_is_bounded(&pd.id, &pd.url, &pd.content_type) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "webhook delivery metadata exceeds hard byte limit",
+        ));
+    }
+    if !delivery_content_type_is_valid(&pd.content_type) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "webhook delivery content type is not a valid HTTP header value",
+        ));
+    }
+    if pd
+        .signature
+        .as_deref()
+        .is_some_and(|signature| !delivery_signature_is_valid(signature))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "webhook delivery signature is invalid",
+        ));
+    }
     let mut payload = norito::json::Map::new();
     payload.insert("id".into(), norito::json::Value::from(pd.id.clone()));
     payload.insert(
         "webhook_id".into(),
         norito::json::Value::from(pd.webhook_id),
+    );
+    payload.insert(
+        "webhook_generation".into(),
+        norito::json::Value::from(hex::encode(pd.webhook_generation)),
     );
     payload.insert("url".into(), norito::json::Value::from(pd.url.clone()));
     payload.insert(
@@ -145,71 +1203,68 @@ fn persist_pending_delivery(pd: &PendingDelivery) -> std::io::Result<()> {
         norito::json::Value::from(pd.content_type.clone()),
     );
     payload.insert(
+        "signature".into(),
+        pd.signature
+            .clone()
+            .map_or(norito::json::Value::Null, norito::json::Value::from),
+    );
+    payload.insert(
         "body".into(),
         norito::json::Value::from(STANDARD.encode(&pd.body)),
     );
     payload.insert(
         "attempts".into(),
-        norito::json::Value::from(pd.attempts as u64),
+        norito::json::Value::from(u64::from(pd.attempts)),
     );
     payload.insert(
         "next_attempt_ms".into(),
         norito::json::Value::from(pd.next_attempt_ms),
     );
-    let s = norito::json::to_json_pretty(&payload).unwrap_or_else(|_| "{}".into());
-    let mut tmp = tempfile::NamedTempFile::new_in(queue_dir())?;
-    tmp.write_all(s.as_bytes())?;
-    tmp.flush()?;
-    tmp.persist(path)?;
-    Ok(())
+    let encoded = norito::json::to_json_pretty(&payload).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("failed to encode webhook delivery: {err}"),
+        )
+    })?;
+    if encoded.len() > WEBHOOK_QUEUE_FILE_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "webhook spool record exceeds hard byte limit",
+        ));
+    }
+    Ok(encoded)
 }
-
+fn delivery_metadata_is_bounded(id: &str, url: &str, content_type: &str) -> bool {
+    id.len()
+        .checked_add(url.len())
+        .and_then(|length| length.checked_add(content_type.len()))
+        .is_some_and(|length| length <= WEBHOOK_DELIVERY_METADATA_MAX_BYTES)
+}
+fn delivery_content_type_is_valid(content_type: &str) -> bool {
+    !content_type.is_empty() && HeaderValue::from_str(content_type).is_ok()
+}
+fn delivery_signature_is_valid(signature: &str) -> bool {
+    HeaderValue::from_str(signature).is_ok()
+        && signature.strip_prefix("sha256=").is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
 fn proof_id_from_json(value: &norito::json::Value) -> Option<iroha_data_model::proof::ProofId> {
     use iroha_data_model::proof::ProofId;
-
-    match value {
-        norito::json::Value::String(s) => ProofId::from_str(s).ok(),
-        norito::json::Value::Object(map) => {
-            let backend = map.get("backend")?.as_str()?;
-            let hash_value = map.get("proof_hash")?;
-            if let Some(hex) = hash_value.as_str() {
-                let combined = format!("{backend}:{hex}");
-                ProofId::from_str(&combined).ok()
-            } else if let Some(arr) = hash_value.as_array() {
-                if arr.len() != 32 {
-                    return None;
-                }
-                let mut bytes = [0u8; 32];
-                for (idx, item) in arr.iter().enumerate() {
-                    let raw = item.as_u64()?;
-                    let byte = u8::try_from(raw).ok()?;
-                    bytes[idx] = byte;
-                }
-                Some(ProofId {
-                    backend: backend.into(),
-                    proof_hash: bytes,
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    let literal = value.as_str()?;
+    let id = ProofId::from_str(literal).ok()?;
+    (id.to_string() == literal).then_some(id)
 }
-
 fn parse_account_id_literal(input: &str) -> Option<iroha_data_model::account::AccountId> {
-    iroha_data_model::account::AccountId::parse_encoded(input)
-        .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-        .ok()
+    let id = iroha_data_model::account::AccountId::parse_encoded(input).ok()?;
+    (id.to_string() == input).then_some(id)
 }
-
 #[derive(Clone, Copy, Debug)]
 pub struct HttpTimeoutConfig {
     pub connect: Duration,
     pub write: Duration,
     pub read: Duration,
 }
-
 impl Default for HttpTimeoutConfig {
     fn default() -> Self {
         Self {
@@ -219,26 +1274,23 @@ impl Default for HttpTimeoutConfig {
         }
     }
 }
-
 fn http_timeout_state() -> &'static Mutex<HttpTimeoutConfig> {
     static STATE: OnceLock<Mutex<HttpTimeoutConfig>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HttpTimeoutConfig::default()))
 }
-
 pub fn http_timeout_config() -> HttpTimeoutConfig {
     *http_timeout_state()
         .lock()
-        .expect("http timeout config lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
 pub fn set_http_timeout_config(config: HttpTimeoutConfig) {
     *http_timeout_state()
         .lock()
-        .expect("http timeout config lock") = config;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
 }
-
 #[derive(Clone, Copy, Debug)]
 pub struct WebhookPolicy {
+    /// Configured queue capacity, capped by the source-level hard ceiling.
     pub queue_capacity: NonZeroUsize,
     pub max_attempts: NonZeroU32,
     pub backoff_initial: Duration,
@@ -247,7 +1299,6 @@ pub struct WebhookPolicy {
     pub write_timeout: Duration,
     pub read_timeout: Duration,
 }
-
 impl Default for WebhookPolicy {
     fn default() -> Self {
         Self {
@@ -263,40 +1314,37 @@ impl Default for WebhookPolicy {
         }
     }
 }
-
 fn webhook_policy_state() -> &'static Mutex<WebhookPolicy> {
     static STATE: OnceLock<Mutex<WebhookPolicy>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WebhookPolicy::default()))
 }
-
 #[cfg(test)]
 fn webhook_policy_writer_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
-
 fn webhook_policy() -> WebhookPolicy {
-    *webhook_policy_state().lock().expect("webhook policy lock")
+    *webhook_policy_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
 fn apply_webhook_policy(policy: WebhookPolicy) {
-    *webhook_policy_state().lock().expect("webhook policy lock") = policy;
+    *webhook_policy_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     set_http_timeout_config(HttpTimeoutConfig {
         connect: policy.connect_timeout,
         write: policy.write_timeout,
         read: policy.read_timeout,
     });
 }
-
 pub fn set_webhook_policy(policy: WebhookPolicy) {
     #[cfg(test)]
     let _writer_guard = webhook_policy_writer_lock()
         .lock()
         .expect("webhook policy writer lock");
-
     apply_webhook_policy(policy);
 }
-
 /// Webhook destination security policy (SSRF guard rails).
 #[derive(Clone, Debug)]
 pub struct WebhookSecurityPolicy {
@@ -305,7 +1353,6 @@ pub struct WebhookSecurityPolicy {
     /// CIDR allow-list for webhook destination IPs.
     pub allow_nets: Vec<crate::limits::IpNet>,
 }
-
 impl Default for WebhookSecurityPolicy {
     fn default() -> Self {
         Self {
@@ -314,35 +1361,29 @@ impl Default for WebhookSecurityPolicy {
         }
     }
 }
-
 fn webhook_security_policy_state() -> &'static Mutex<WebhookSecurityPolicy> {
     static STATE: OnceLock<Mutex<WebhookSecurityPolicy>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WebhookSecurityPolicy::default()))
 }
-
 fn webhook_security_policy() -> WebhookSecurityPolicy {
     webhook_security_policy_state()
         .lock()
-        .expect("webhook security policy lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
-
 pub fn set_webhook_security_policy(policy: WebhookSecurityPolicy) {
     *webhook_security_policy_state()
         .lock()
-        .expect("webhook security policy lock") = policy;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
 }
-
 #[cfg(test)]
 type HttpPostOverrideFn =
     dyn Fn(&str, &[(&str, String)], &[u8]) -> std::io::Result<u16> + Send + Sync;
-
 #[cfg(test)]
 fn http_post_override_slot() -> &'static Mutex<Option<Arc<HttpPostOverrideFn>>> {
     static SLOT: OnceLock<Mutex<Option<Arc<HttpPostOverrideFn>>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
 }
-
 #[cfg(test)]
 fn http_post_override_handler() -> Option<Arc<HttpPostOverrideFn>> {
     http_post_override_slot()
@@ -350,11 +1391,9 @@ fn http_post_override_handler() -> Option<Arc<HttpPostOverrideFn>> {
         .ok()
         .and_then(|guard| guard.as_ref().cloned())
 }
-
 #[cfg(test)]
 #[must_use]
 pub struct HttpPostOverrideGuard;
-
 #[cfg(test)]
 impl Drop for HttpPostOverrideGuard {
     fn drop(&mut self) {
@@ -363,7 +1402,6 @@ impl Drop for HttpPostOverrideGuard {
         }
     }
 }
-
 #[cfg(test)]
 pub fn install_http_post_override<F>(handler: F) -> HttpPostOverrideGuard
 where
@@ -376,107 +1414,293 @@ where
     *guard = Some(Arc::new(handler));
     HttpPostOverrideGuard
 }
-
-fn ensure_dirs() {
-    if cfg!(test) {
-        let _ = fs::create_dir_all(queue_dir());
-        return;
-    }
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let _ = fs::create_dir_all(queue_dir());
-    });
+fn ensure_dirs() -> io::Result<()> {
+    open_webhook_data_directory(true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook data directory is unavailable",
+        )
+    })?;
+    open_webhook_queue_directory(true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook queue directory is unavailable",
+        )
+    })?;
+    Ok(())
 }
-
-fn persist_registry() {
-    let path = registry_path();
-    ensure_dirs();
-    if let Ok(mut tmp) =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
-    {
-        if let Ok(guard) = registry().lock() {
-            let mut arr = Vec::new();
-            for (_, e) in guard.items.iter() {
-                let mut m = norito::json::Map::new();
-                m.insert("id".into(), norito::json::Value::from(e.id));
-                m.insert("url".into(), norito::json::Value::from(e.url.clone()));
-                m.insert("active".into(), norito::json::Value::from(e.active));
-                if let Some(ref s) = e.secret {
-                    m.insert("secret".into(), norito::json::Value::from(s.clone()));
-                } else {
-                    m.insert("secret".into(), norito::json::Value::Null);
-                }
-                if let Some(ref expr) = e.filter {
-                    m.insert("filter".into(), filter_expr_to_value(expr));
-                } else {
-                    m.insert("filter".into(), norito::json::Value::Null);
-                }
-                arr.push(norito::json::Value::Object(m));
-            }
-            let body = norito::json::to_json_pretty(&norito::json::Value::Array(arr))
-                .unwrap_or_else(|_| "[]".into());
-            let _ = tmp.write_all(body.as_bytes());
-            let _ = tmp.flush();
-            if let Err(e) = tmp.persist(&path) {
-                iroha_logger::warn!(%e, "failed to persist webhook registry");
-            }
-        }
-    }
+fn webhook_generation_from_hex(value: &str) -> Option<[u8; WEBHOOK_GENERATION_BYTES]> {
+    let bytes = hex::decode(value).ok()?;
+    let generation: [u8; WEBHOOK_GENERATION_BYTES] = bytes.try_into().ok()?;
+    (hex::encode(generation) == value).then_some(generation)
 }
+fn new_webhook_generation() -> io::Result<[u8; WEBHOOK_GENERATION_BYTES]> {
+    use rand::TryRng as _;
 
-fn load_registry() {
-    let path = registry_path();
-    if let Ok(mut f) = fs::File::open(&path) {
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_ok() {
-            if let Ok(s) = String::from_utf8(buf) {
-                if let Ok(norito::json::Value::Array(arr)) =
-                    norito::json::from_str::<norito::json::Value>(&s)
-                {
-                    let mut guard = registry().lock().expect("poisoned");
-                    guard.items.clear();
-                    let mut max_id = 0u64;
-                    for v in arr {
-                        if let norito::json::Value::Object(m) = v {
-                            if let (Some(idv), Some(urlv), Some(activev)) = (
-                                m.get("id").and_then(norito::json::Value::as_u64),
-                                m.get("url")
-                                    .and_then(norito::json::Value::as_str)
-                                    .map(ToString::to_string),
-                                m.get("active").and_then(|v| match v {
-                                    norito::json::Value::Bool(b) => Some(*b),
-                                    _ => None,
-                                }),
-                            ) {
-                                let secret = m
-                                    .get("secret")
-                                    .and_then(norito::json::Value::as_str)
-                                    .map(ToString::to_string);
-                                let entry = WebhookEntry {
-                                    id: idv,
-                                    url: urlv,
-                                    active: activev,
-                                    secret,
-                                    filter: m.get("filter").and_then(value_to_filter_expr),
-                                };
-                                max_id = max_id.max(idv);
-                                guard.items.insert(idv, entry);
-                            }
-                        }
+    let mut generation = [0_u8; WEBHOOK_GENERATION_BYTES];
+    let mut rng = rand::rngs::SysRng;
+    rng.try_fill_bytes(&mut generation).map_err(|error| {
+        io::Error::other(format!(
+            "failed to generate webhook registration generation: {error}"
+        ))
+    })?;
+    Ok(generation)
+}
+fn persist_registry(registry: &RegistryInner) -> io::Result<()> {
+    ensure_dirs()?;
+    let mut entries: Vec<_> = registry.items.values().collect();
+    entries.sort_by_key(|registered| registered.entry.id);
+    let arr = entries
+        .into_iter()
+        .map(registered_webhook_to_storage_json)
+        .collect();
+    let mut document = norito::json::Map::new();
+    document.insert(
+        "version".into(),
+        norito::json::Value::from(WEBHOOK_REGISTRY_FORMAT_VERSION),
+    );
+    document.insert(
+        "next_id".into(),
+        norito::json::Value::from(registry.next_id),
+    );
+    document.insert("entries".into(), norito::json::Value::Array(arr));
+    let body =
+        norito::json::to_json_pretty(&norito::json::Value::Object(document)).map_err(|error| {
+            invalid_webhook_storage(format!("failed to encode webhook registry: {error}"))
+        })?;
+    if body.len() > WEBHOOK_REGISTRY_MAX_BYTES {
+        return Err(invalid_webhook_storage(format!(
+            "webhook registry is {} bytes; maximum is {WEBHOOK_REGISTRY_MAX_BYTES}",
+            body.len()
+        )));
+    }
+    let directory = open_webhook_data_directory(false)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook data directory disappeared before registry persistence",
+        )
+    })?;
+    let path = directory.path.join("webhooks.json");
+    write_private_webhook_file_atomic(
+        &directory,
+        &path,
+        body.as_bytes(),
+        WEBHOOK_REGISTRY_MAX_BYTES,
+        WebhookPublication::Replace,
+    )
+}
+fn load_registry() -> io::Result<()> {
+    let Some(directory) = open_webhook_data_directory(false)? else {
+        *lock_registry() = RegistryInner::default();
+        return Ok(());
+    };
+    let path = directory.path.join("webhooks.json");
+    let Some(file) =
+        read_private_webhook_file_bounded(&directory, &path, WEBHOOK_REGISTRY_MAX_BYTES)?
+    else {
+        *lock_registry() = RegistryInner::default();
+        return Ok(());
+    };
+    let value = norito::json::from_slice::<norito::json::Value>(&file.bytes).map_err(|error| {
+        invalid_webhook_storage(format!(
+            "failed to decode webhook registry {}: {error}",
+            path.display()
+        ))
+    })?;
+    let norito::json::Value::Object(mut document) = value else {
+        return Err(invalid_webhook_storage(format!(
+            "webhook registry is not a JSON object: {}",
+            path.display()
+        )));
+    };
+    let version = document
+        .remove("version")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| {
+            invalid_webhook_storage(format!(
+                "webhook registry has no valid format version: {}",
+                path.display()
+            ))
+        })?;
+    if version != WEBHOOK_REGISTRY_FORMAT_VERSION {
+        return Err(invalid_webhook_storage(format!(
+            "unsupported webhook registry format version {version}: {}",
+            path.display()
+        )));
+    }
+    let next_id = document
+        .remove("next_id")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| {
+            invalid_webhook_storage(format!(
+                "webhook registry has no valid next identifier: {}",
+                path.display()
+            ))
+        })?;
+    let Some(norito::json::Value::Array(arr)) = document.remove("entries") else {
+        return Err(invalid_webhook_storage(format!(
+            "webhook registry has no valid entries array: {}",
+            path.display()
+        )));
+    };
+    if arr.len() > WEBHOOK_REGISTRY_MAX_ENTRIES {
+        return Err(invalid_webhook_storage(format!(
+            "webhook registry contains {} entries; maximum is {WEBHOOK_REGISTRY_MAX_ENTRIES}",
+            arr.len()
+        )));
+    }
+    let policy = webhook_security_policy();
+    let mut loaded = RegistryInner::default();
+    for v in arr {
+        if let norito::json::Value::Object(m) = v {
+            let Some(idv) = m.get("id").and_then(norito::json::Value::as_u64) else {
+                continue;
+            };
+            if idv > next_id {
+                return Err(invalid_webhook_storage(format!(
+                    "webhook identifier {idv} exceeds durable next identifier {next_id}"
+                )));
+            }
+            let Some(generation) = m
+                .get("generation")
+                .and_then(norito::json::Value::as_str)
+                .and_then(webhook_generation_from_hex)
+            else {
+                iroha_logger::warn!(
+                    webhook_id = idv,
+                    "skipping persisted webhook with an invalid generation"
+                );
+                continue;
+            };
+            if let (Some(urlv), Some(activev)) = (
+                m.get("url")
+                    .and_then(norito::json::Value::as_str)
+                    .map(ToString::to_string),
+                m.get("active").and_then(|v| match v {
+                    norito::json::Value::Bool(b) => Some(*b),
+                    _ => None,
+                }),
+            ) {
+                let urlv = match validate_webhook_url_for_create(&urlv, &policy) {
+                    Ok(url) => url.to_string(),
+                    Err((_, error)) => {
+                        iroha_logger::warn!(
+                            webhook_id = idv,
+                            %error,
+                            "skipping persisted webhook with an invalid destination"
+                        );
+                        continue;
                     }
-                    guard.next_id = max_id;
+                };
+                let secret = m
+                    .get("secret")
+                    .and_then(norito::json::Value::as_str)
+                    .map(ToString::to_string);
+                let filter = match m.get("filter") {
+                    None | Some(norito::json::Value::Null) => None,
+                    Some(value) => {
+                        let Some(filter) = value_to_filter_expr(value) else {
+                            iroha_logger::warn!(
+                                webhook_id = idv,
+                                "skipping persisted webhook with malformed filter"
+                            );
+                            continue;
+                        };
+                        if let Err(error) = validate_webhook_filter(&filter) {
+                            iroha_logger::warn!(
+                                webhook_id = idv,
+                                %error,
+                                "skipping persisted webhook with invalid filter"
+                            );
+                            continue;
+                        }
+                        Some(filter)
+                    }
+                };
+                let entry = WebhookEntry {
+                    id: idv,
+                    url: urlv,
+                    active: activev,
+                    secret,
+                    filter,
+                };
+                let registered = RegisteredWebhook { entry, generation };
+                if loaded.items.insert(idv, registered).is_some() {
+                    return Err(invalid_webhook_storage(format!(
+                        "webhook registry contains duplicate identifier {idv}"
+                    )));
                 }
             }
         }
     }
+    loaded.next_id = next_id;
+    *lock_registry() = loaded;
+    Ok(())
 }
-
+fn webhook_entry_to_storage_json(entry: &WebhookEntry) -> norito::json::Value {
+    let mut map = norito::json::Map::new();
+    map.insert("id".into(), norito::json::Value::from(entry.id));
+    map.insert("url".into(), norito::json::Value::from(entry.url.clone()));
+    map.insert("active".into(), norito::json::Value::from(entry.active));
+    map.insert(
+        "secret".into(),
+        entry
+            .secret
+            .clone()
+            .map_or(norito::json::Value::Null, norito::json::Value::from),
+    );
+    map.insert(
+        "filter".into(),
+        entry
+            .filter
+            .as_ref()
+            .map_or(norito::json::Value::Null, filter_expr_to_value),
+    );
+    norito::json::Value::Object(map)
+}
+fn registered_webhook_to_storage_json(registered: &RegisteredWebhook) -> norito::json::Value {
+    let norito::json::Value::Object(mut map) = webhook_entry_to_storage_json(&registered.entry)
+    else {
+        unreachable!("webhook storage encoder always returns an object");
+    };
+    map.insert(
+        "generation".into(),
+        norito::json::Value::from(hex::encode(registered.generation)),
+    );
+    norito::json::Value::Object(map)
+}
+fn registered_webhook_encoded_len(
+    registered: &RegisteredWebhook,
+) -> Result<usize, norito::json::Error> {
+    norito::json::to_vec(&registered_webhook_to_storage_json(registered)).map(|bytes| bytes.len())
+}
+fn registry_can_retain(guard: &RegistryInner, candidate: &RegisteredWebhook) -> bool {
+    if guard.items.len() >= WEBHOOK_REGISTRY_MAX_ENTRIES {
+        return false;
+    }
+    let Ok(candidate_len) = registered_webhook_encoded_len(candidate) else {
+        return false;
+    };
+    if candidate_len > WEBHOOK_ENTRY_MAX_BYTES {
+        return false;
+    }
+    let retained = guard.items.values().try_fold(0_usize, |total, entry| {
+        registered_webhook_encoded_len(entry)
+            .ok()
+            .and_then(|len| total.checked_add(len.saturating_add(1)))
+    });
+    retained.is_some_and(|retained| {
+        retained
+            .checked_add(candidate_len.saturating_add(2))
+            .is_some_and(|total| total <= WEBHOOK_REGISTRY_MAX_BYTES)
+    })
+}
 /// Initialize persistence: create data dir and load registry from disk.
-pub fn init_persistence() {
-    ensure_dirs();
-    load_registry();
+pub fn init_persistence() -> io::Result<()> {
+    ensure_dirs()?;
+    recover_webhook_temporary_files()?;
+    load_registry()
 }
-
 fn webhook_entry_to_public_json(entry: &WebhookEntry) -> norito::json::Value {
     let mut m = norito::json::Map::new();
     m.insert("id".into(), norito::json::Value::from(entry.id));
@@ -493,7 +1717,6 @@ fn webhook_entry_to_public_json(entry: &WebhookEntry) -> norito::json::Value {
     }
     norito::json::Value::Object(m)
 }
-
 fn is_public_ipv4(v4: Ipv4Addr) -> bool {
     if v4.is_private()
         || v4.is_loopback()
@@ -505,7 +1728,6 @@ fn is_public_ipv4(v4: Ipv4Addr) -> bool {
     {
         return false;
     }
-
     let [a, b, ..] = v4.octets();
     // 0.0.0.0/8 (\"this network\")
     if a == 0 {
@@ -523,16 +1745,13 @@ fn is_public_ipv4(v4: Ipv4Addr) -> bool {
     if a >= 240 {
         return false;
     }
-
     true
 }
-
 fn is_documentation_ipv6(v6: Ipv6Addr) -> bool {
     // 2001:db8::/32
     let seg = v6.segments();
     seg[0] == 0x2001 && seg[1] == 0x0db8
 }
-
 fn is_public_ipv6(v6: Ipv6Addr) -> bool {
     if v6.is_loopback()
         || v6.is_unspecified()
@@ -548,35 +1767,45 @@ fn is_public_ipv6(v6: Ipv6Addr) -> bool {
     }
     true
 }
-
 fn is_public_destination_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_ipv4(v4),
         IpAddr::V6(v6) => is_public_ipv6(v6),
     }
 }
-
 fn is_destination_ip_allowed(ip: IpAddr, policy: &WebhookSecurityPolicy) -> bool {
     if crate::limits::cidr_contains(&policy.allow_nets, ip) {
         return true;
     }
     is_public_destination_ip(ip)
 }
-
 fn is_localhost_domain(domain: &str) -> bool {
     let domain = domain.trim_end_matches('.');
     domain.eq_ignore_ascii_case("localhost")
 }
-
 fn validate_webhook_url_for_create(
     raw: &str,
     policy: &WebhookSecurityPolicy,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<Url, (StatusCode, String)> {
     let url = Url::parse(raw)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid webhook url: {e}")))?;
-
+    validate_parsed_webhook_url(&url, policy)?;
+    Ok(url)
+}
+fn validate_parsed_webhook_url(
+    url: &Url,
+    policy: &WebhookSecurityPolicy,
+) -> Result<(), (StatusCode, String)> {
     match url.scheme() {
-        "http" | "https" | "ws" | "wss" => {}
+        "http" => {}
+        "https" if cfg!(feature = "app_api_https") => {}
+        "ws" | "wss" if cfg!(feature = "app_api_wss") => {}
+        unavailable @ ("https" | "ws" | "wss") => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("webhook scheme `{unavailable}` is unavailable in this build"),
+            ));
+        }
         other => {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -584,24 +1813,39 @@ fn validate_webhook_url_for_create(
             ));
         }
     }
-
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "webhook url must not contain user information".to_string(),
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "webhook url must not contain a fragment".to_string(),
+        ));
+    }
+    if url.port() == Some(0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "webhook url port must not be zero".to_string(),
+        ));
+    }
     let Some(host) = url.host() else {
         return Err((
             StatusCode::BAD_REQUEST,
             "webhook url must include a host".to_string(),
         ));
     };
-
     if policy.enabled {
-        if let Host::Domain(domain) = host {
-            if is_localhost_domain(domain) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "webhook url host `localhost` is not allowed".to_string(),
-                ));
-            }
+        if let Host::Domain(domain) = host
+            && is_localhost_domain(domain)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "webhook url host `localhost` is not allowed".to_string(),
+            ));
         }
-
         match host {
             Host::Ipv4(v4) => {
                 if !is_destination_ip_allowed(IpAddr::V4(v4), policy) {
@@ -622,46 +1866,93 @@ fn validate_webhook_url_for_create(
             Host::Domain(_) => {}
         }
     }
-
     Ok(())
 }
-
 /// POST /v1/webhooks – create a webhook entry.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_create_webhook(
     crate::utils::extractors::JsonOnly(req): crate::utils::extractors::JsonOnly<WebhookCreate>,
 ) -> axum::response::Response {
-    if let Some(ref expr) = req.filter {
-        if let Err(e) = crate::filter::validate_filter(expr) {
-            return (StatusCode::BAD_REQUEST, format!("invalid filter: {e}")).into_response();
-        }
+    if let Some(ref expr) = req.filter
+        && let Err(e) = validate_webhook_filter(expr)
+    {
+        return (StatusCode::BAD_REQUEST, format!("invalid filter: {e}")).into_response();
     }
     let policy = webhook_security_policy();
-    if let Err((status, message)) = validate_webhook_url_for_create(&req.url, &policy) {
-        return (status, message).into_response();
-    }
-    let mut guard = registry().lock().expect("poisoned");
-    guard.next_id += 1;
-    let id = guard.next_id;
+    let url = match validate_webhook_url_for_create(&req.url, &policy) {
+        Ok(url) => url.to_string(),
+        Err((status, message)) => return (status, message).into_response(),
+    };
+    let mut guard = lock_registry();
+    let Some(id) = guard.next_id.checked_add(1) else {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "webhook registry identifier space exhausted",
+        )
+            .into_response();
+    };
     let entry = WebhookEntry {
         id,
-        url: req.url,
+        url,
         active: req.active,
         secret: req.secret,
         filter: req.filter,
     };
-    guard.items.insert(id, entry.clone());
+    let generation = match new_webhook_generation() {
+        Ok(generation) => generation,
+        Err(error) => {
+            iroha_logger::error!(%error, "failed to create webhook registration generation");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "webhook registry persistence is unavailable",
+            )
+                .into_response();
+        }
+    };
+    let registered = RegisteredWebhook {
+        entry: entry.clone(),
+        generation,
+    };
+    if !registry_can_retain(&guard, &registered) {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "webhook registry capacity exceeded",
+        )
+            .into_response();
+    }
+    let mut candidate = guard.clone();
+    candidate.next_id = id;
+    candidate.items.insert(id, registered);
+    if let Err(error) = persist_registry(&candidate) {
+        iroha_logger::error!(%error, "failed to commit webhook registry update");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook registry persistence is unavailable",
+        )
+            .into_response();
+    }
+    *guard = candidate;
     drop(guard);
-    persist_registry();
     // Build Norito JSON response
     let body = norito::json::to_json_pretty(&webhook_entry_to_public_json(&entry))
         .unwrap_or_else(|_| "{}".into());
     (StatusCode::CREATED, body).into_response()
 }
-
 /// GET /v1/webhooks – list current webhook entries.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
 pub async fn handle_list_webhooks() -> impl IntoResponse {
-    let guard = registry().lock().expect("poisoned");
-    let mut entries: Vec<_> = guard.items.values().cloned().collect();
+    let guard = lock_registry();
+    let mut entries: Vec<_> = guard
+        .items
+        .values()
+        .map(|registered| registered.entry.clone())
+        .collect();
     entries.sort_by_key(|w| w.id);
     let mut arr = Vec::with_capacity(entries.len());
     for e in entries {
@@ -674,20 +1965,28 @@ pub async fn handle_list_webhooks() -> impl IntoResponse {
         .body(axum::body::Body::from(body))
         .unwrap()
 }
-
 /// DELETE /v1/webhooks/{id} – delete a webhook.
-pub async fn handle_delete_webhook(AxumPath(id): AxumPath<u64>) -> impl IntoResponse {
-    let mut guard = registry().lock().expect("poisoned");
-    let removed = guard.items.remove(&id).is_some();
-    drop(guard);
-    if removed {
-        persist_registry();
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+pub async fn handle_delete_webhook(AxumPath(id): AxumPath<u64>) -> axum::response::Response {
+    // Serialize deletion with the final registration check and network attempt.
+    // Once DELETE returns, no delivery using the deleted generation can start.
+    let delivery_lock = webhook_delivery_attempt_lock(id);
+    let _delivery_guard = delivery_lock.lock().await;
+    let mut guard = lock_registry();
+    let mut candidate = guard.clone();
+    if candidate.items.remove(&id).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
     }
+    if let Err(error) = persist_registry(&candidate) {
+        iroha_logger::error!(%error, webhook_id = id, "failed to commit webhook deletion");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook registry persistence is unavailable",
+        )
+            .into_response();
+    }
+    *guard = candidate;
+    StatusCode::NO_CONTENT.into_response()
 }
-
 /// Compute HMAC-SHA256 of `body` with `secret` and return lowercase hex string.
 fn hmac_sha256_hex(secret: &[u8], body: &[u8]) -> String {
     const BLOCK: usize = 64; // Sha256 block size
@@ -705,16 +2004,17 @@ fn hmac_sha256_hex(secret: &[u8], body: &[u8]) -> String {
         i_key_pad[i] = key[i] ^ 0x36;
     }
     let mut inner = Sha256::new();
-    inner.update(&i_key_pad);
+    inner.update(i_key_pad);
     inner.update(body);
     let inner_sum = inner.finalize();
     let mut outer = Sha256::new();
-    outer.update(&o_key_pad);
-    outer.update(&inner_sum);
+    outer.update(o_key_pad);
+    outer.update(inner_sum);
     let mac = outer.finalize();
     hex::encode(mac)
 }
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii::webhook::PendingDelivery")]
 #[derive(
     Debug,
     Clone,
@@ -726,72 +2026,62 @@ fn hmac_sha256_hex(secret: &[u8], body: &[u8]) -> String {
 struct PendingDelivery {
     id: String,
     webhook_id: u64,
+    webhook_generation: [u8; WEBHOOK_GENERATION_BYTES],
     url: String,
     content_type: String,
+    signature: Option<String>,
     body: Vec<u8>,
     attempts: u32,
     next_attempt_ms: u64,
 }
+fn new_delivery_id(webhook_id: u64, timestamp_ms: u64) -> io::Result<String> {
+    use rand::TryRng as _;
 
-#[allow(dead_code, unused)]
-pub fn enqueue_delivery_for_all(body: Vec<u8>, content_type: &str) {
-    ensure_dirs();
-    let policy = webhook_policy();
-    let mut remaining = available_queue_slots(policy);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let guard = match registry().lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    for (id, w) in guard.items.iter() {
-        if !w.active {
-            continue;
-        }
-        if remaining == 0 {
-            iroha_logger::warn!(
-                capacity = policy.queue_capacity.get(),
-                "webhook queue at capacity; dropping new deliveries"
-            );
-            break;
-        }
-        let pd = PendingDelivery {
-            id: format!("{}-{}", id, now),
-            webhook_id: *id,
-            url: w.url.clone(),
-            content_type: content_type.to_string(),
-            body: body.clone(),
-            attempts: 0,
-            next_attempt_ms: now,
-        };
-        if let Err(err) = persist_pending_delivery(&pd) {
-            iroha_logger::warn!(%err, "failed to persist webhook payload");
-            continue;
-        }
-        remaining = remaining.saturating_sub(1);
-    }
+    let mut nonce = [0_u8; 16];
+    let mut rng = rand::rngs::SysRng;
+    rng.try_fill_bytes(&mut nonce).map_err(|error| {
+        io::Error::other(format!("failed to generate webhook delivery id: {error}"))
+    })?;
+    Ok(format!(
+        "{webhook_id}-{timestamp_ms}-{}",
+        hex::encode(nonce)
+    ))
 }
-
 pub fn enqueue_event_for_matching_webhooks(
     event: &iroha_data_model::events::EventBox,
     content_type: &str,
 ) {
-    ensure_dirs();
-    let policy = webhook_policy();
-    let mut remaining = available_queue_slots(policy);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    // Snapshot registry to minimize lock duration
-    let entries: Vec<(u64, WebhookEntry)> = match registry().lock() {
-        Ok(g) => g.items.iter().map(|(k, v)| (*k, v.clone())).collect(),
-        Err(_) => return,
-    };
-
+    if !delivery_content_type_is_valid(content_type) {
+        iroha_logger::warn!("dropping webhook event with an invalid content type");
+        return;
+    }
+    // Select the active registrations that take this event before touching
+    // storage or encoding it: when none does there is no delivery to persist,
+    // and the ingest worker must not pay queue-directory and serialization
+    // work for every event the node publishes.
+    let entries = matching_webhooks(event);
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(error) = ensure_dirs() {
+        iroha_logger::warn!(%error, "failed to prepare webhook queue storage");
+        return;
+    }
+    if content_type.len() > WEBHOOK_DELIVERY_METADATA_MAX_BYTES {
+        iroha_logger::warn!(
+            actual = content_type.len(),
+            maximum = WEBHOOK_DELIVERY_METADATA_MAX_BYTES,
+            "dropping webhook event with oversized content type"
+        );
+        return;
+    }
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
     let json_val = crate::routing::event_to_json_value(event);
     let body = match norito::json::to_json(&json_val) {
         Ok(s) => s.into_bytes(),
@@ -800,994 +2090,990 @@ pub fn enqueue_event_for_matching_webhooks(
             return;
         }
     };
-
-    for (id, w) in entries {
-        if !w.active {
-            continue;
+    if body.len() > WEBHOOK_DELIVERY_MAX_BYTES {
+        iroha_logger::warn!(
+            actual = body.len(),
+            maximum = WEBHOOK_DELIVERY_MAX_BYTES,
+            "dropping oversized webhook event"
+        );
+        return;
+    }
+    let policy = webhook_policy();
+    let mut admission = match QueueAdmission::begin(policy) {
+        Ok(admission) => admission,
+        Err(err) => {
+            iroha_logger::warn!(%err, "failed to inspect webhook queue capacity");
+            return;
         }
-        if remaining == 0 {
+    };
+    for (id, registered) in entries {
+        let w = registered.entry;
+        if admission.is_full() {
             iroha_logger::warn!(
-                capacity = policy.queue_capacity.get(),
+                capacity = effective_queue_capacity(policy),
                 "webhook queue at capacity; dropping new deliveries"
             );
             break;
         }
-        if let Some(ref expr) = w.filter {
-            let (proof_backend, proof_call_hash, proof_envelope_hash) = parse_proof_filters(expr);
-            let has_proof_filters = crate::proof_filters::has_any_proof_filters(
-                proof_backend.as_ref(),
-                proof_call_hash.as_ref(),
-                proof_envelope_hash.as_ref(),
+        let delivery_id = match new_delivery_id(id, now) {
+            Ok(delivery_id) => delivery_id,
+            Err(error) => {
+                iroha_logger::warn!(%error, webhook_id = id, "failed to create webhook delivery id");
+                continue;
+            }
+        };
+        if !delivery_metadata_is_bounded(&delivery_id, &w.url, content_type) {
+            iroha_logger::warn!(
+                webhook_id = id,
+                maximum = WEBHOOK_DELIVERY_METADATA_MAX_BYTES,
+                "dropping webhook event with oversized metadata"
             );
-            let only_proof_filters = has_proof_filters && expr_contains_only_proof_filters(expr);
-            if !event_matches_filter(event, expr) && !only_proof_filters {
-                continue;
-            }
-            if has_proof_filters
-                && !crate::proof_filters::event_matches_proof_filters(
-                    event,
-                    proof_backend.as_ref(),
-                    proof_call_hash.as_ref(),
-                    proof_envelope_hash.as_ref(),
-                    only_proof_filters,
-                )
-            {
-                continue;
-            }
+            continue;
         }
         let pd = PendingDelivery {
-            id: format!("{}-{}", id, now),
+            id: delivery_id,
             webhook_id: id,
+            webhook_generation: registered.generation,
             url: w.url.clone(),
             content_type: content_type.to_string(),
+            signature: w
+                .secret
+                .as_deref()
+                .map(|secret| format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), &body))),
             body: body.clone(),
             attempts: 0,
             next_attempt_ms: now,
         };
-        if let Err(err) = persist_pending_delivery(&pd) {
+        if let Err(err) = admission.persist(&pd) {
             iroha_logger::warn!(%err, "failed to persist webhook payload");
-            continue;
         }
-        remaining = remaining.saturating_sub(1);
+    }
+}
+/// Snapshot of the active registrations whose filter accepts `event`, in the
+/// registry's iteration order. The snapshot keeps the registry lock short, and
+/// the event's filter rows are built only when a registration has a filter.
+fn matching_webhooks(event: &iroha_data_model::events::EventBox) -> Vec<(u64, RegisteredWebhook)> {
+    let entries: Vec<(u64, RegisteredWebhook)> = lock_registry()
+        .items
+        .iter()
+        .filter(|(_, registered)| registered.entry.active)
+        .map(|(id, registered)| (*id, registered.clone()))
+        .collect();
+    if entries
+        .iter()
+        .all(|(_, registered)| registered.entry.filter.is_none())
+    {
+        return entries;
+    }
+    let event_rows = webhook_event_rows(event);
+    entries
+        .into_iter()
+        .filter(|(_, registered)| {
+            registered
+                .entry
+                .filter
+                .as_ref()
+                .is_none_or(|expr| event_rows_match_filter(&event_rows, expr))
+        })
+        .collect()
+}
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum WebhookFilterValidationError {
+    #[error(transparent)]
+    Structure(#[from] crate::filter::ValidateError),
+    #[error("unsupported webhook filter field: {0}")]
+    UnsupportedField(String),
+    #[error("operator {operator} is not supported for webhook filter field {field}")]
+    UnsupportedOperator {
+        field: String,
+        operator: &'static str,
+    },
+    #[error("invalid webhook filter value for {field}: expected {expected}")]
+    InvalidValue {
+        field: String,
+        expected: &'static str,
+    },
+}
+
+fn invalid_webhook_filter_value(
+    field: &str,
+    expected: &'static str,
+) -> WebhookFilterValidationError {
+    WebhookFilterValidationError::InvalidValue {
+        field: field.to_owned(),
+        expected,
     }
 }
 
-fn parse_proof_filters(
-    expr: &crate::filter::FilterExpr,
-) -> (
-    Option<Vec<String>>,   // proof_backend
-    Option<Vec<[u8; 32]>>, // proof_call_hash
-    Option<Vec<[u8; 32]>>, // proof_envelope_hash
-) {
-    use crate::filter::FilterExpr as F;
-    let mut proof_backend: Option<Vec<String>> = None;
-    let mut proof_call_hash: Option<Vec<[u8; 32]>> = None;
-    let mut proof_envelope_hash: Option<Vec<[u8; 32]>> = None;
-
-    fn walk(
-        e: &crate::filter::FilterExpr,
-        proof_backend: &mut Option<Vec<String>>,
-        proof_call_hash: &mut Option<Vec<[u8; 32]>>,
-        proof_envelope_hash: &mut Option<Vec<[u8; 32]>>,
-    ) {
-        match e {
-            F::And(list) | F::Or(list) => {
-                for sub in list {
-                    walk(sub, proof_backend, proof_call_hash, proof_envelope_hash);
-                }
-            }
-            F::Not(inner) => walk(inner, proof_backend, proof_call_hash, proof_envelope_hash),
-            F::Eq(field, val) => {
-                if field.0 == "proof_backend" {
-                    if let Some(s) = val.as_str() {
-                        let v = proof_backend.get_or_insert_with(Vec::new);
-                        v.push(s.to_string());
-                    }
-                } else if field.0 == "proof_call_hash" || field.0 == "proof_envelope_hash" {
-                    if let Some(s) = val.as_str() {
-                        if s.len() == 64 {
-                            if let Ok(bytes) = hex::decode(s) {
-                                if bytes.len() == 32 {
-                                    let mut arr = [0u8; 32];
-                                    arr.copy_from_slice(&bytes);
-                                    if field.0 == "proof_call_hash" {
-                                        let v = proof_call_hash.get_or_insert_with(Vec::new);
-                                        v.push(arr);
-                                    } else {
-                                        let v = proof_envelope_hash.get_or_insert_with(Vec::new);
-                                        v.push(arr);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            F::In(field, vals) => {
-                if field.0 == "proof_backend" {
-                    for val in vals {
-                        if let Some(s) = val.as_str() {
-                            let v = proof_backend.get_or_insert_with(Vec::new);
-                            v.push(s.to_string());
-                        }
-                    }
-                } else if field.0 == "proof_call_hash" || field.0 == "proof_envelope_hash" {
-                    for val in vals {
-                        if let Some(s) = val.as_str() {
-                            if s.len() == 64 {
-                                if let Ok(bytes) = hex::decode(s) {
-                                    if bytes.len() == 32 {
-                                        let mut arr = [0u8; 32];
-                                        arr.copy_from_slice(&bytes);
-                                        if field.0 == "proof_call_hash" {
-                                            let v = proof_call_hash.get_or_insert_with(Vec::new);
-                                            v.push(arr);
-                                        } else {
-                                            let v =
-                                                proof_envelope_hash.get_or_insert_with(Vec::new);
-                                            v.push(arr);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    walk(
-        expr,
-        &mut proof_backend,
-        &mut proof_call_hash,
-        &mut proof_envelope_hash,
-    );
-    (proof_backend, proof_call_hash, proof_envelope_hash)
-}
-
-fn is_proof_field(name: &str) -> bool {
+fn webhook_filter_field_is_supported(field: &str) -> bool {
     matches!(
-        name,
-        "proof_backend" | "proof_call_hash" | "proof_envelope_hash"
+        field,
+        "tx_status"
+            | "tx_hash"
+            | "tx_block_height"
+            | "block_status"
+            | "block_height"
+            | "event_kind"
+            | "peer_id"
+            | "domain_id"
+            | "account_id"
+            | "asset_id"
+            | "asset_definition_id"
+            | "nft_id"
+            | "rwa_id"
+            | "data_trigger_id"
+            | "role_id"
+            | "proof_id"
+            | "peer_event"
+            | "domain_event"
+            | "account_event"
+            | "asset_event"
+            | "asset_definition_event"
+            | "nft_event"
+            | "rwa_event"
+            | "role_event"
+            | "configuration_event"
+            | "executor_event"
+            | "time_precommit"
+            | "execute_trigger_id"
+            | "execute_trigger_authority"
+            | "trigger_completed_id"
+            | "trigger_completed_outcome"
+            | "proof_backend"
+            | "proof_call_hash"
+            | "proof_envelope_hash"
     )
 }
 
-fn expr_contains_only_proof_filters(expr: &crate::filter::FilterExpr) -> bool {
-    use crate::filter::FilterExpr as F;
-    match expr {
-        F::And(list) | F::Or(list) => list.iter().all(expr_contains_only_proof_filters),
-        F::Not(inner) => expr_contains_only_proof_filters(inner),
-        F::Eq(field, _)
-        | F::Ne(field, _)
-        | F::Lt(field, _)
-        | F::Lte(field, _)
-        | F::Gt(field, _)
-        | F::Gte(field, _)
-        | F::Exists(field)
-        | F::IsNull(field)
-        | F::In(field, _)
-        | F::Nin(field, _) => is_proof_field(&field.0),
+fn validate_canonical_webhook_id<T>(
+    field: &str,
+    value: &norito::json::Value,
+    expected: &'static str,
+) -> Result<(), WebhookFilterValidationError>
+where
+    T: FromStr + ToString,
+{
+    let Some(literal) = value.as_str() else {
+        return Err(invalid_webhook_filter_value(field, expected));
+    };
+    let Ok(parsed) = literal.parse::<T>() else {
+        return Err(invalid_webhook_filter_value(field, expected));
+    };
+    if parsed.to_string() != literal {
+        return Err(invalid_webhook_filter_value(field, expected));
+    }
+    Ok(())
+}
+
+fn validate_webhook_filter_value(
+    field: &str,
+    value: &norito::json::Value,
+) -> Result<(), WebhookFilterValidationError> {
+    let string_matches = |allowed: &[&str], expected| {
+        value
+            .as_str()
+            .filter(|literal| allowed.contains(literal))
+            .map(|_| ())
+            .ok_or_else(|| invalid_webhook_filter_value(field, expected))
+    };
+    match field {
+        "tx_status" => string_matches(
+            &["Queued", "Expired", "Approved", "Rejected"],
+            "a transaction status",
+        ),
+        "block_status" => string_matches(
+            &["Created", "Approved", "Rejected", "Committed", "Applied"],
+            "a block status",
+        ),
+        "event_kind" => string_matches(
+            &[
+                "Pipeline",
+                "Data",
+                "Time",
+                "ExecuteTrigger",
+                "TriggerCompleted",
+            ],
+            "an event kind",
+        ),
+        "peer_event" => string_matches(&["Added", "Removed"], "a peer event"),
+        "domain_event" => string_matches(
+            &[
+                "Created",
+                "Deleted",
+                "AssetDefinition",
+                "Asset",
+                "Nft",
+                "Rwa",
+                "Account",
+                "AccountLinked",
+                "AccountUnlinked",
+                "MetadataInserted",
+                "MetadataRemoved",
+                "OwnerChanged",
+                "KaigiRosterSummary",
+                "KaigiRelayRegistered",
+                "KaigiRelayManifestUpdated",
+                "KaigiUsageSummary",
+                "KaigiRelayHealthUpdated",
+                "StreamingTicketReady",
+                "StreamingTicketRevoked",
+                "KaigiRelayUnregistered",
+                "KaigiStatusChanged",
+            ],
+            "a domain event",
+        ),
+        "account_event" => string_matches(
+            &[
+                "Created",
+                "Deleted",
+                "ControllerReplaced",
+                "PermissionAdded",
+                "PermissionRemoved",
+                "RoleGranted",
+                "RoleRevoked",
+                "MetadataInserted",
+                "MetadataRemoved",
+                "Recovery",
+                "Repo",
+            ],
+            "an account event",
+        ),
+        "asset_event" => string_matches(
+            &[
+                "Created",
+                "Deleted",
+                "Added",
+                "Removed",
+                "Transferred",
+                "MetadataInserted",
+                "MetadataRemoved",
+                "BatchTransferOutcome",
+            ],
+            "an asset event",
+        ),
+        "asset_definition_event" => string_matches(
+            &[
+                "Created",
+                "Deleted",
+                "MetadataInserted",
+                "MetadataRemoved",
+                "MintabilityChanged",
+                "MintabilityChangedDetailed",
+                "TotalQuantityChanged",
+                "OwnerChanged",
+            ],
+            "an asset-definition event",
+        ),
+        "nft_event" => string_matches(
+            &[
+                "Created",
+                "Deleted",
+                "MetadataInserted",
+                "MetadataRemoved",
+                "OwnerChanged",
+            ],
+            "an NFT event",
+        ),
+        "rwa_event" => string_matches(
+            &[
+                "Created",
+                "MetadataInserted",
+                "MetadataRemoved",
+                "OwnerChanged",
+                "Split",
+                "Merged",
+                "Redeemed",
+                "Frozen",
+                "Unfrozen",
+                "Held",
+                "Released",
+                "ForceTransferred",
+                "ControlsChanged",
+            ],
+            "an RWA event",
+        ),
+        "role_event" => string_matches(
+            &["Created", "Deleted", "PermissionAdded", "PermissionRemoved"],
+            "a role event",
+        ),
+        "configuration_event" => string_matches(&["Changed"], "a configuration event"),
+        "executor_event" => string_matches(&["Upgraded"], "an executor event"),
+        "trigger_completed_outcome" => string_matches(&["Success", "Failure"], "a trigger outcome"),
+        "time_precommit" => value
+            .as_bool()
+            .map(|_| ())
+            .ok_or_else(|| invalid_webhook_filter_value(field, "a boolean")),
+        "tx_block_height" => {
+            if value.is_null() || value.as_u64().is_some() {
+                Ok(())
+            } else {
+                Err(invalid_webhook_filter_value(
+                    field,
+                    "an unsigned integer or null",
+                ))
+            }
+        }
+        "block_height" => value
+            .as_u64()
+            .map(|_| ())
+            .ok_or_else(|| invalid_webhook_filter_value(field, "an unsigned integer")),
+        "proof_call_hash" | "proof_envelope_hash" => {
+            if value.is_null() {
+                return Ok(());
+            }
+            let Some(literal) = value.as_str() else {
+                return Err(invalid_webhook_filter_value(
+                    field,
+                    "64 lowercase hexadecimal digits or null",
+                ));
+            };
+            let Some(bytes) = hex::decode(literal).ok().filter(|bytes| bytes.len() == 32) else {
+                return Err(invalid_webhook_filter_value(
+                    field,
+                    "64 lowercase hexadecimal digits or null",
+                ));
+            };
+            if hex::encode(bytes) != literal {
+                return Err(invalid_webhook_filter_value(
+                    field,
+                    "64 lowercase hexadecimal digits or null",
+                ));
+            }
+            Ok(())
+        }
+        "proof_backend" => {
+            let Some(literal) = value.as_str() else {
+                return Err(invalid_webhook_filter_value(
+                    field,
+                    "a non-empty backend identifier",
+                ));
+            };
+            if literal.is_empty() || literal.trim() != literal {
+                return Err(invalid_webhook_filter_value(
+                    field,
+                    "a non-empty backend identifier",
+                ));
+            }
+            Ok(())
+        }
+        "tx_hash" => validate_canonical_webhook_id::<
+            iroha_crypto::HashOf<iroha_data_model::transaction::signed::SignedTransaction>,
+        >(field, value, "a canonical transaction hash"),
+        "peer_id" => validate_canonical_webhook_id::<iroha_model_base::peer::PeerId>(
+            field,
+            value,
+            "a canonical peer ID",
+        ),
+        "domain_id" => {
+            let Some(literal) = value.as_str() else {
+                return Err(invalid_webhook_filter_value(field, "a canonical domain ID"));
+            };
+            let Some(id) = iroha_model_base::domain::DomainId::parse_fully_qualified(literal).ok()
+            else {
+                return Err(invalid_webhook_filter_value(field, "a canonical domain ID"));
+            };
+            if id.to_string() != literal {
+                return Err(invalid_webhook_filter_value(field, "a canonical domain ID"));
+            }
+            Ok(())
+        }
+        "account_id" | "execute_trigger_authority" => {
+            let Some(literal) = value.as_str() else {
+                return Err(invalid_webhook_filter_value(
+                    field,
+                    "a canonical account ID",
+                ));
+            };
+            parse_account_id_literal(literal)
+                .map(|_| ())
+                .ok_or_else(|| invalid_webhook_filter_value(field, "a canonical account ID"))
+        }
+        "asset_id" => validate_canonical_webhook_id::<iroha_data_model::asset::AssetId>(
+            field,
+            value,
+            "a canonical asset ID",
+        ),
+        "asset_definition_id" => validate_canonical_webhook_id::<
+            iroha_data_model::asset::AssetDefinitionId,
+        >(field, value, "a canonical asset-definition ID"),
+        "nft_id" => validate_canonical_webhook_id::<iroha_data_model::nft::NftId>(
+            field,
+            value,
+            "a canonical NFT ID",
+        ),
+        "rwa_id" => validate_canonical_webhook_id::<iroha_data_model::rwa::RwaId>(
+            field,
+            value,
+            "a canonical RWA ID",
+        ),
+        "data_trigger_id" | "execute_trigger_id" | "trigger_completed_id" => {
+            validate_canonical_webhook_id::<iroha_data_model::trigger::TriggerId>(
+                field,
+                value,
+                "a canonical trigger ID",
+            )
+        }
+        "role_id" => validate_canonical_webhook_id::<iroha_data_model::role::RoleId>(
+            field,
+            value,
+            "a canonical role ID",
+        ),
+        "proof_id" => proof_id_from_json(value)
+            .map(|_| ())
+            .ok_or_else(|| invalid_webhook_filter_value(field, "a canonical proof ID")),
+        _ => Err(WebhookFilterValidationError::UnsupportedField(
+            field.to_owned(),
+        )),
     }
 }
 
-fn event_filter_boxes_from_expr(
+fn validate_webhook_filter(
     expr: &crate::filter::FilterExpr,
-) -> Vec<iroha_data_model::events::EventFilterBox> {
-    use std::num::NonZeroU64;
+) -> Result<(), WebhookFilterValidationError> {
+    fn validate_ordering(
+        field: &str,
+        value: &norito::json::Value,
+        operator: &'static str,
+    ) -> Result<(), WebhookFilterValidationError> {
+        if !matches!(field, "tx_block_height" | "block_height") {
+            return Err(WebhookFilterValidationError::UnsupportedOperator {
+                field: field.to_owned(),
+                operator,
+            });
+        }
+        value
+            .as_u64()
+            .map(|_| ())
+            .ok_or_else(|| invalid_webhook_filter_value(field, "an unsigned integer"))
+    }
+    fn visit(expr: &F) -> Result<(), WebhookFilterValidationError> {
+        match expr {
+            F::And(children) | F::Or(children) => {
+                for child in children {
+                    visit(child)?;
+                }
+                Ok(())
+            }
+            F::Not(inner) => visit(inner),
+            F::Eq(field, value) | F::Ne(field, value) => {
+                validate_webhook_filter_value(&field.0, value)
+            }
+            F::Lt(field, value) => validate_ordering(&field.0, value, "lt"),
+            F::Lte(field, value) => validate_ordering(&field.0, value, "lte"),
+            F::Gt(field, value) => validate_ordering(&field.0, value, "gt"),
+            F::Gte(field, value) => validate_ordering(&field.0, value, "gte"),
+            F::In(field, values) | F::Nin(field, values) => {
+                for value in values {
+                    validate_webhook_filter_value(&field.0, value)?;
+                }
+                Ok(())
+            }
+            F::Exists(field) | F::IsNull(field) => {
+                if webhook_filter_field_is_supported(&field.0) {
+                    Ok(())
+                } else {
+                    Err(WebhookFilterValidationError::UnsupportedField(
+                        field.0.clone(),
+                    ))
+                }
+            }
+        }
+    }
 
-    use iroha_data_model::events::{
-        EventFilterBox,
-        execute_trigger::prelude::ExecuteTriggerEventFilter,
-        pipeline::{BlockEventFilter, BlockStatus, TransactionEventFilter, TransactionStatus},
-        time::{ExecutionTime, TimeEventFilter},
-        trigger_completed::prelude::{TriggerCompletedEventFilter, TriggerCompletedOutcomeType},
+    use crate::filter::FilterExpr as F;
+
+    crate::filter::validate_filter(expr)?;
+
+    visit(expr)
+}
+
+fn insert_webhook_event_field(
+    fields: &mut norito::json::Map,
+    name: &str,
+    value: norito::json::Value,
+) {
+    fields.insert(name.to_owned(), value);
+}
+
+fn transaction_status_name(
+    status: &iroha_data_model::events::pipeline::TransactionStatus,
+) -> &'static str {
+    use iroha_data_model::events::pipeline::TransactionStatus;
+    match status {
+        TransactionStatus::Queued => "Queued",
+        TransactionStatus::Expired => "Expired",
+        TransactionStatus::Approved => "Approved",
+        TransactionStatus::Rejected(_) => "Rejected",
+    }
+}
+
+fn block_status_name(status: iroha_data_model::events::pipeline::BlockStatus) -> &'static str {
+    use iroha_data_model::events::pipeline::BlockStatus;
+    match status {
+        BlockStatus::Created => "Created",
+        BlockStatus::Approved => "Approved",
+        BlockStatus::Rejected(_) => "Rejected",
+        BlockStatus::Committed => "Committed",
+        BlockStatus::Applied => "Applied",
+    }
+}
+
+fn pipeline_webhook_event_fields(
+    event: &iroha_data_model::events::pipeline::PipelineEventBox,
+) -> norito::json::Map {
+    use iroha_data_model::events::pipeline::PipelineEventBox;
+
+    let mut fields = norito::json::Map::new();
+    insert_webhook_event_field(
+        &mut fields,
+        "event_kind",
+        norito::json::Value::from("Pipeline"),
+    );
+    match event {
+        PipelineEventBox::Transaction(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "tx_status",
+                norito::json::Value::from(transaction_status_name(&event.status)),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "tx_hash",
+                norito::json::Value::from(event.hash.to_string()),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "tx_block_height",
+                event
+                    .block_height
+                    .map_or(norito::json::Value::Null, |height| {
+                        norito::json::Value::from(height.get())
+                    }),
+            );
+        }
+        PipelineEventBox::Block(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "block_status",
+                norito::json::Value::from(block_status_name(event.status)),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "block_height",
+                norito::json::Value::from(event.header.height().get()),
+            );
+        }
+        PipelineEventBox::Warning(_) | PipelineEventBox::Witness(_) => {}
+    }
+    fields
+}
+
+fn insert_data_event_kind(fields: &mut norito::json::Map, field: &str, kind: &'static str) {
+    insert_webhook_event_field(fields, field, norito::json::Value::from(kind));
+}
+
+fn data_webhook_event_fields(event: &DataEvent) -> norito::json::Map {
+    use df::HasOrigin as _;
+    use iroha_data_model::events::data::proof::ProofEvent;
+
+    let mut fields = norito::json::Map::new();
+    insert_webhook_event_field(&mut fields, "event_kind", norito::json::Value::from("Data"));
+    match event {
+        DataEvent::Peer(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "peer_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+            let kind = match event {
+                df::PeerEvent::Added(_) => "Added",
+                df::PeerEvent::Removed(_) => "Removed",
+            };
+            insert_data_event_kind(&mut fields, "peer_event", kind);
+        }
+        DataEvent::Domain(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "domain_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+            let kind = match event {
+                df::DomainEvent::Created(_) => "Created",
+                df::DomainEvent::Deleted(_) => "Deleted",
+                df::DomainEvent::AssetDefinition(_) => "AssetDefinition",
+                df::DomainEvent::Asset(_) => "Asset",
+                df::DomainEvent::Nft(_) => "Nft",
+                df::DomainEvent::Rwa(_) => "Rwa",
+                df::DomainEvent::Account(_) => "Account",
+                df::DomainEvent::AccountLinked(_) => "AccountLinked",
+                df::DomainEvent::AccountUnlinked(_) => "AccountUnlinked",
+                df::DomainEvent::MetadataInserted(_) => "MetadataInserted",
+                df::DomainEvent::MetadataRemoved(_) => "MetadataRemoved",
+                df::DomainEvent::OwnerChanged(_) => "OwnerChanged",
+                df::DomainEvent::KaigiRosterSummary(_) => "KaigiRosterSummary",
+                df::DomainEvent::KaigiRelayRegistered(_) => "KaigiRelayRegistered",
+                df::DomainEvent::KaigiRelayManifestUpdated(_) => "KaigiRelayManifestUpdated",
+                df::DomainEvent::KaigiUsageSummary(_) => "KaigiUsageSummary",
+                df::DomainEvent::KaigiRelayHealthUpdated(_) => "KaigiRelayHealthUpdated",
+                df::DomainEvent::StreamingTicketReady(_) => "StreamingTicketReady",
+                df::DomainEvent::StreamingTicketRevoked(_) => "StreamingTicketRevoked",
+                df::DomainEvent::KaigiRelayUnregistered(_) => "KaigiRelayUnregistered",
+                df::DomainEvent::KaigiStatusChanged(_) => "KaigiStatusChanged",
+            };
+            insert_data_event_kind(&mut fields, "domain_event", kind);
+            match event {
+                df::DomainEvent::Nft(event) => {
+                    insert_webhook_event_field(
+                        &mut fields,
+                        "nft_id",
+                        norito::json::Value::from(event.origin().to_string()),
+                    );
+                    let kind = match event {
+                        df::NftEvent::Created(_) => "Created",
+                        df::NftEvent::Deleted(_) => "Deleted",
+                        df::NftEvent::MetadataInserted(_) => "MetadataInserted",
+                        df::NftEvent::MetadataRemoved(_) => "MetadataRemoved",
+                        df::NftEvent::OwnerChanged(_) => "OwnerChanged",
+                    };
+                    insert_data_event_kind(&mut fields, "nft_event", kind);
+                }
+                df::DomainEvent::Rwa(event) => {
+                    insert_webhook_event_field(
+                        &mut fields,
+                        "rwa_id",
+                        norito::json::Value::from(event.origin().to_string()),
+                    );
+                    let kind = match event {
+                        df::RwaEvent::Created(_) => "Created",
+                        df::RwaEvent::MetadataInserted(_) => "MetadataInserted",
+                        df::RwaEvent::MetadataRemoved(_) => "MetadataRemoved",
+                        df::RwaEvent::OwnerChanged(_) => "OwnerChanged",
+                        df::RwaEvent::Split(_) => "Split",
+                        df::RwaEvent::Merged(_) => "Merged",
+                        df::RwaEvent::Redeemed(_) => "Redeemed",
+                        df::RwaEvent::Frozen(_) => "Frozen",
+                        df::RwaEvent::Unfrozen(_) => "Unfrozen",
+                        df::RwaEvent::Held(_) => "Held",
+                        df::RwaEvent::Released(_) => "Released",
+                        df::RwaEvent::ForceTransferred(_) => "ForceTransferred",
+                        df::RwaEvent::ControlsChanged(_) => "ControlsChanged",
+                    };
+                    insert_data_event_kind(&mut fields, "rwa_event", kind);
+                }
+                _ => {}
+            }
+        }
+        DataEvent::Account(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "account_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+            let kind = match event {
+                df::AccountEvent::Created(_) => "Created",
+                df::AccountEvent::Deleted(_) => "Deleted",
+                df::AccountEvent::ControllerReplaced(_) => "ControllerReplaced",
+                df::AccountEvent::PermissionAdded(_) => "PermissionAdded",
+                df::AccountEvent::PermissionRemoved(_) => "PermissionRemoved",
+                df::AccountEvent::RoleGranted(_) => "RoleGranted",
+                df::AccountEvent::RoleRevoked(_) => "RoleRevoked",
+                df::AccountEvent::MetadataInserted(_) => "MetadataInserted",
+                df::AccountEvent::MetadataRemoved(_) => "MetadataRemoved",
+                df::AccountEvent::Recovery(_) => "Recovery",
+                df::AccountEvent::Repo(_) => "Repo",
+            };
+            insert_data_event_kind(&mut fields, "account_event", kind);
+        }
+        DataEvent::Asset(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "asset_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+            let kind = match event {
+                df::AssetEvent::Created(_) => "Created",
+                df::AssetEvent::Deleted(_) => "Deleted",
+                df::AssetEvent::Added(_) => "Added",
+                df::AssetEvent::Removed(_) => "Removed",
+                df::AssetEvent::Transferred(_) => "Transferred",
+                df::AssetEvent::MetadataInserted(_) => "MetadataInserted",
+                df::AssetEvent::MetadataRemoved(_) => "MetadataRemoved",
+                df::AssetEvent::BatchTransferOutcome(_) => "BatchTransferOutcome",
+            };
+            insert_data_event_kind(&mut fields, "asset_event", kind);
+        }
+        DataEvent::AssetDefinition(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "asset_definition_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+            let kind = match event {
+                df::AssetDefinitionEvent::Created(_) => "Created",
+                df::AssetDefinitionEvent::Deleted(_) => "Deleted",
+                df::AssetDefinitionEvent::MetadataInserted(_) => "MetadataInserted",
+                df::AssetDefinitionEvent::MetadataRemoved(_) => "MetadataRemoved",
+                df::AssetDefinitionEvent::MintabilityChanged(_) => "MintabilityChanged",
+                df::AssetDefinitionEvent::MintabilityChangedDetailed(_) => {
+                    "MintabilityChangedDetailed"
+                }
+                df::AssetDefinitionEvent::TotalQuantityChanged(_) => "TotalQuantityChanged",
+                df::AssetDefinitionEvent::OwnerChanged(_) => "OwnerChanged",
+            };
+            insert_data_event_kind(&mut fields, "asset_definition_event", kind);
+        }
+        DataEvent::Trigger(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "data_trigger_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+        }
+        DataEvent::Role(event) => {
+            insert_webhook_event_field(
+                &mut fields,
+                "role_id",
+                norito::json::Value::from(event.origin().to_string()),
+            );
+            let kind = match event {
+                df::RoleEvent::Created(_) => "Created",
+                df::RoleEvent::Deleted(_) => "Deleted",
+                df::RoleEvent::PermissionAdded(_) => "PermissionAdded",
+                df::RoleEvent::PermissionRemoved(_) => "PermissionRemoved",
+            };
+            insert_data_event_kind(&mut fields, "role_event", kind);
+        }
+        DataEvent::Configuration(event) => {
+            let kind = match event {
+                df::ConfigurationEvent::Changed(_) => "Changed",
+            };
+            insert_data_event_kind(&mut fields, "configuration_event", kind);
+        }
+        DataEvent::Executor(event) => {
+            let kind = match event {
+                df::ExecutorEvent::Upgraded(_) => "Upgraded",
+            };
+            insert_data_event_kind(&mut fields, "executor_event", kind);
+        }
+        DataEvent::Proof(event) => match event {
+            ProofEvent::Verified(event) => {
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_id",
+                    norito::json::Value::from(event.id.to_string()),
+                );
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_backend",
+                    norito::json::Value::from(event.id.backend.clone()),
+                );
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_call_hash",
+                    event.call_hash.map_or(norito::json::Value::Null, |hash| {
+                        norito::json::Value::from(hex::encode(hash))
+                    }),
+                );
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_envelope_hash",
+                    event
+                        .envelope_hash
+                        .map_or(norito::json::Value::Null, |hash| {
+                            norito::json::Value::from(hex::encode(hash))
+                        }),
+                );
+            }
+            ProofEvent::Rejected(event) => {
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_id",
+                    norito::json::Value::from(event.id.to_string()),
+                );
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_backend",
+                    norito::json::Value::from(event.id.backend.clone()),
+                );
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_call_hash",
+                    event.call_hash.map_or(norito::json::Value::Null, |hash| {
+                        norito::json::Value::from(hex::encode(hash))
+                    }),
+                );
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_envelope_hash",
+                    event
+                        .envelope_hash
+                        .map_or(norito::json::Value::Null, |hash| {
+                            norito::json::Value::from(hex::encode(hash))
+                        }),
+                );
+            }
+            ProofEvent::Pruned(event) => {
+                insert_webhook_event_field(
+                    &mut fields,
+                    "proof_backend",
+                    norito::json::Value::from(event.backend.clone()),
+                );
+            }
+        },
+        _ => {}
+    }
+    fields
+}
+
+fn webhook_event_rows(event: &iroha_data_model::events::EventBox) -> Vec<norito::json::Map> {
+    use iroha_data_model::events::EventBox;
+
+    match event {
+        EventBox::Pipeline(event) => vec![pipeline_webhook_event_fields(event)],
+        EventBox::PipelineBatch(events) => {
+            events.iter().map(pipeline_webhook_event_fields).collect()
+        }
+        EventBox::Data(event) => vec![data_webhook_event_fields(event.as_ref())],
+        EventBox::Time(_) => {
+            let mut fields = norito::json::Map::new();
+            insert_webhook_event_field(
+                &mut fields,
+                "event_kind",
+                norito::json::Value::from("Time"),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "time_precommit",
+                norito::json::Value::from(true),
+            );
+            vec![fields]
+        }
+        EventBox::ExecuteTrigger(event) => {
+            let mut fields = norito::json::Map::new();
+            insert_webhook_event_field(
+                &mut fields,
+                "event_kind",
+                norito::json::Value::from("ExecuteTrigger"),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "execute_trigger_id",
+                norito::json::Value::from(event.trigger_id().to_string()),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "execute_trigger_authority",
+                norito::json::Value::from(event.authority().to_string()),
+            );
+            vec![fields]
+        }
+        EventBox::TriggerCompleted(event) => {
+            use iroha_data_model::events::trigger_completed::TriggerCompletedOutcome;
+
+            let mut fields = norito::json::Map::new();
+            insert_webhook_event_field(
+                &mut fields,
+                "event_kind",
+                norito::json::Value::from("TriggerCompleted"),
+            );
+            insert_webhook_event_field(
+                &mut fields,
+                "trigger_completed_id",
+                norito::json::Value::from(event.trigger_id().to_string()),
+            );
+            let outcome = match event.outcome() {
+                TriggerCompletedOutcome::Success => "Success",
+                TriggerCompletedOutcome::Failure(_) => "Failure",
+            };
+            insert_webhook_event_field(
+                &mut fields,
+                "trigger_completed_outcome",
+                norito::json::Value::from(outcome),
+            );
+            vec![fields]
+        }
+    }
+}
+
+fn evaluate_webhook_filter(expr: &crate::filter::FilterExpr, fields: &norito::json::Map) -> bool {
+    use crate::filter::FilterExpr as F;
+
+    let numeric_order = |field: &crate::filter::FieldPath, expected: &norito::json::Value| {
+        let actual = fields.get(&field.0)?.as_u64()?;
+        let expected = expected.as_u64()?;
+        Some(actual.cmp(&expected))
     };
 
-    use crate::filter::FilterExpr as F;
-
-    #[derive(Clone)]
-    enum PF {
-        Tx(TransactionEventFilter),
-        Block(BlockEventFilter),
-    }
-
-    fn merge(a: PF, b: PF) -> Option<PF> {
-        match (a, b) {
-            (PF::Tx(mut x), PF::Tx(y)) => {
-                if let Some(st) = y.status() {
-                    x = x.for_status(st.clone());
-                }
-                if let Some(h) = y.block_height {
-                    x = x.for_block_height(h);
-                }
-                if let Some(hash) = y.hash() {
-                    x = x.for_hash(hash.clone());
-                }
-                Some(PF::Tx(x))
-            }
-            (PF::Block(mut x), PF::Block(y)) => {
-                if let Some(st) = y.status() {
-                    x = x.for_status(st.clone());
-                }
-                if let Some(h) = y.height() {
-                    x = x.for_height(h);
-                }
-                Some(PF::Block(x))
-            }
-            _ => None,
+    match expr {
+        F::And(children) => children
+            .iter()
+            .all(|child| evaluate_webhook_filter(child, fields)),
+        F::Or(children) => children
+            .iter()
+            .any(|child| evaluate_webhook_filter(child, fields)),
+        F::Not(inner) => !evaluate_webhook_filter(inner, fields),
+        F::Eq(field, expected) => fields
+            .get(&field.0)
+            .is_some_and(|actual| actual == expected),
+        F::Ne(field, expected) => fields.get(&field.0).is_none_or(|actual| actual != expected),
+        F::Lt(field, expected) => {
+            numeric_order(field, expected).is_some_and(|order| order == core::cmp::Ordering::Less)
         }
+        F::Lte(field, expected) => numeric_order(field, expected).is_some_and(|order| {
+            matches!(
+                order,
+                core::cmp::Ordering::Less | core::cmp::Ordering::Equal
+            )
+        }),
+        F::Gt(field, expected) => numeric_order(field, expected)
+            .is_some_and(|order| order == core::cmp::Ordering::Greater),
+        F::Gte(field, expected) => numeric_order(field, expected).is_some_and(|order| {
+            matches!(
+                order,
+                core::cmp::Ordering::Greater | core::cmp::Ordering::Equal
+            )
+        }),
+        F::In(field, expected) => fields
+            .get(&field.0)
+            .is_some_and(|actual| expected.iter().any(|candidate| candidate == actual)),
+        F::Nin(field, expected) => fields
+            .get(&field.0)
+            .is_none_or(|actual| expected.iter().all(|candidate| candidate != actual)),
+        F::Exists(field) => fields.contains_key(&field.0),
+        F::IsNull(field) => fields
+            .get(&field.0)
+            .is_none_or(norito::json::Value::is_null),
     }
-
-    fn to_event_boxes(pfs: Vec<PF>) -> Vec<EventFilterBox> {
-        pfs.into_iter()
-            .map(|pf| match pf {
-                PF::Tx(f) => EventFilterBox::Pipeline(f.into()),
-                PF::Block(f) => EventFilterBox::Pipeline(f.into()),
-            })
-            .collect()
-    }
-
-    fn parse_tx_status(s: &str) -> Option<TransactionStatus> {
-        match s {
-            "Queued" => Some(TransactionStatus::Queued),
-            "Expired" => Some(TransactionStatus::Expired),
-            "Approved" => Some(TransactionStatus::Approved),
-            "Rejected" => Some(TransactionStatus::Rejected(Box::new(
-                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                    iroha_data_model::ValidationFail::InternalError("filtered".into()),
-                ),
-            ))),
-            _ => None,
-        }
-    }
-
-    fn parse_block_status(s: &str) -> Option<BlockStatus> {
-        match s {
-            "Created" => Some(BlockStatus::Created),
-            "Approved" => Some(BlockStatus::Approved),
-            "Rejected" => Some(BlockStatus::Rejected(
-                iroha_data_model::block::error::BlockRejectionReason::ConsensusBlockRejection,
-            )),
-            "Committed" => Some(BlockStatus::Committed),
-            "Applied" => Some(BlockStatus::Applied),
-            _ => None,
-        }
-    }
-
-    fn build(expr: &crate::filter::FilterExpr) -> Vec<PF> {
-        match expr {
-            F::Eq(field, value) => match field.0.as_str() {
-                // Transaction fields
-                "tx_status" => value
-                    .as_str()
-                    .and_then(parse_tx_status)
-                    .map(|st| vec![PF::Tx(TransactionEventFilter::new().for_status(st))])
-                    .unwrap_or_default(),
-                "tx_hash" => value
-                    .as_str()
-                    .and_then(|s| {
-                        s.parse::<iroha_crypto::HashOf<
-                            iroha_data_model::transaction::signed::SignedTransaction,
-                        >>()
-                        .ok()
-                    })
-                    .map(|h| vec![PF::Tx(TransactionEventFilter::new().for_hash(h))])
-                    .unwrap_or_default(),
-                "tx_block_height" => value
-                    .as_u64()
-                    .and_then(NonZeroU64::new)
-                    .map(|h| {
-                        vec![PF::Tx(
-                            TransactionEventFilter::new().for_block_height(Some(h)),
-                        )]
-                    })
-                    .unwrap_or_default(),
-                // Block fields
-                "block_status" => value
-                    .as_str()
-                    .and_then(parse_block_status)
-                    .map(|st| vec![PF::Block(BlockEventFilter::new().for_status(st))])
-                    .unwrap_or_default(),
-                "block_height" => value
-                    .as_u64()
-                    .and_then(NonZeroU64::new)
-                    .map(|h| vec![PF::Block(BlockEventFilter::new().for_height(h))])
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            },
-            F::IsNull(field) if field.0.as_str() == "tx_block_height" => {
-                vec![PF::Tx(TransactionEventFilter::new().for_block_height(None))]
-            }
-            F::In(field, list) if field.0.as_str() == "tx_status" => {
-                let mut acc = Vec::new();
-                for v in list {
-                    if let Some(st) = v.as_str().and_then(parse_tx_status) {
-                        acc.push(PF::Tx(TransactionEventFilter::new().for_status(st)));
-                    }
-                }
-                acc
-            }
-            F::And(children) => {
-                let mut acc: Vec<PF> = vec![];
-                for c in children {
-                    let next = build(c);
-                    if acc.is_empty() {
-                        acc = next;
-                    } else {
-                        let mut merged = Vec::new();
-                        for a in &acc {
-                            for b in &next {
-                                if let Some(m) = merge(a.clone(), b.clone()) {
-                                    merged.push(m);
-                                }
-                            }
-                        }
-                        acc = merged;
-                    }
-                }
-                acc
-            }
-            F::Or(children) => {
-                let mut acc = Vec::new();
-                for c in children {
-                    acc.extend(build(c));
-                }
-                acc
-            }
-            F::Not(inner) => match &**inner {
-                F::Eq(f, v) if f.0.as_str() == "tx_status" => {
-                    let mut acc = Vec::new();
-                    if let Some(target) = v.as_str().and_then(parse_tx_status) {
-                        use iroha_data_model::events::pipeline::TransactionStatus as TS;
-                        let rejected = TS::Rejected(Box::new(
-                            iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                                iroha_data_model::ValidationFail::InternalError("filtered".into()),
-                            ),
-                        ));
-                        let all = [TS::Queued, TS::Expired, TS::Approved, rejected];
-                        for st in all.into_iter() {
-                            if core::mem::discriminant(&st) != core::mem::discriminant(&target) {
-                                acc.push(PF::Tx(TransactionEventFilter::new().for_status(st)));
-                            }
-                        }
-                    }
-                    acc
-                }
-                F::Eq(f, v) if f.0.as_str() == "block_status" => {
-                    let mut acc = Vec::new();
-                    if let Some(target) = v.as_str().and_then(parse_block_status) {
-                        use iroha_data_model::events::pipeline::BlockStatus as BS;
-                        let all = [
-                            BS::Created,
-                            BS::Approved,
-                            BS::Rejected(
-                                iroha_data_model::block::error::BlockRejectionReason::ConsensusBlockRejection,
-                            ),
-                            BS::Committed,
-                            BS::Applied,
-                        ];
-                        for st in all.into_iter() {
-                            if core::mem::discriminant(&st) != core::mem::discriminant(&target) {
-                                acc.push(PF::Block(BlockEventFilter::new().for_status(st)));
-                            }
-                        }
-                    }
-                    acc
-                }
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        }
-    }
-    // Map non-pipeline fields to event filters. For AND, merge compatible
-    // constraints (id + event set + coarse kind) into a single typed filter.
-    // For OR, return a union of child mappings.
-    fn map_non_pipeline(expr: &crate::filter::FilterExpr) -> Vec<EventFilterBox> {
-        match expr {
-            F::Eq(field, value) => match field.0.as_str() {
-                // Coarse event kind
-                "event_kind" => match value.as_str() {
-                    Some("Data" | "AnyData") => {
-                        vec![EventFilterBox::Data(df::DataEventFilter::Any)]
-                    }
-                    Some("ExecuteTrigger") => vec![EventFilterBox::ExecuteTrigger(
-                        ExecuteTriggerEventFilter::new(),
-                    )],
-                    Some("TriggerCompleted") => vec![EventFilterBox::TriggerCompleted(
-                        TriggerCompletedEventFilter::new(),
-                    )],
-                    Some("Time") => vec![EventFilterBox::Time(TimeEventFilter(
-                        ExecutionTime::PreCommit,
-                    ))],
-                    _ => Vec::new(),
-                },
-                // Data origins
-                "peer_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Peer(
-                            df::PeerEventFilter::new().for_peer(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "domain_id" => value
-                    .as_str()
-                    .and_then(|s| iroha_data_model::domain::DomainId::parse_fully_qualified(s).ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Domain(
-                            df::DomainEventFilter::new().for_domain(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "account_id" => value
-                    .as_str()
-                    .and_then(parse_account_id_literal)
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Account(
-                            df::AccountEventFilter::new().for_account(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "asset_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Asset(
-                            df::AssetEventFilter::new().for_asset(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "asset_definition_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::AssetDefinition(
-                            df::AssetDefinitionEventFilter::new().for_asset_definition(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "nft_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Nft(
-                            df::NftEventFilter::new().for_nft(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "rwa_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Rwa(
-                            df::RwaEventFilter::new().for_rwa(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "data_trigger_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Trigger(
-                            df::TriggerEventFilter::new().for_trigger(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "role_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Role(
-                            df::RoleEventFilter::new().for_role(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                "proof_id" => proof_id_from_json(value)
-                    .map(|id| {
-                        EventFilterBox::Data(df::DataEventFilter::Proof(
-                            df::ProofEventFilter::new().for_proof(id),
-                        ))
-                    })
-                    .into_iter()
-                    .collect(),
-                // Time events
-                "time_precommit" if value.as_bool() == Some(true) => vec![EventFilterBox::Time(
-                    TimeEventFilter(ExecutionTime::PreCommit),
-                )],
-                // Trigger execution
-                "execute_trigger_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::ExecuteTrigger(
-                            ExecuteTriggerEventFilter::new().for_trigger(id),
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
-                "execute_trigger_authority" => value
-                    .as_str()
-                    .and_then(parse_account_id_literal)
-                    .map(|acc: iroha_data_model::account::AccountId| {
-                        EventFilterBox::ExecuteTrigger(
-                            ExecuteTriggerEventFilter::new().under_authority(acc),
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
-                // Trigger completed
-                "trigger_completed_id" | "trigger_id" => value
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|id| {
-                        EventFilterBox::TriggerCompleted(
-                            TriggerCompletedEventFilter::new().for_trigger(id),
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
-                "trigger_completed_outcome" => value
-                    .as_str()
-                    .and_then(|s| match s {
-                        "Success" => Some(TriggerCompletedOutcomeType::Success),
-                        "Failure" => Some(TriggerCompletedOutcomeType::Failure),
-                        _ => None,
-                    })
-                    .map(|ty| {
-                        EventFilterBox::TriggerCompleted(
-                            TriggerCompletedEventFilter::new().for_outcome(ty),
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
-                _ => Vec::new(),
-            },
-            F::And(children) => {
-                // Collect constraints per category and synthesize merged filters
-                #[derive(Default)]
-                struct C {
-                    // Data categories
-                    peer_id: Option<iroha_data_model::peer::PeerId>,
-                    peer_set: Option<df::PeerEventSet>,
-                    domain_id: Option<iroha_data_model::domain::DomainId>,
-                    domain_set: Option<df::DomainEventSet>,
-                    account_id: Option<iroha_data_model::account::AccountId>,
-                    account_set: Option<df::AccountEventSet>,
-                    asset_id: Option<iroha_data_model::asset::AssetId>,
-                    asset_set: Option<df::AssetEventSet>,
-                    asset_def_id: Option<iroha_data_model::asset::AssetDefinitionId>,
-                    asset_def_set: Option<df::AssetDefinitionEventSet>,
-                    nft_id: Option<iroha_data_model::nft::NftId>,
-                    nft_set: Option<df::NftEventSet>,
-                    rwa_id: Option<iroha_data_model::rwa::RwaId>,
-                    rwa_set: Option<df::RwaEventSet>,
-                    role_id: Option<iroha_data_model::role::RoleId>,
-                    role_set: Option<df::RoleEventSet>,
-                    proof_id: Option<iroha_data_model::proof::ProofId>,
-                    proof_set: Option<iroha_data_model::events::data::proof::ProofEventSet>,
-                    cfg_set: Option<df::ConfigurationEventSet>,
-                    exec_set: Option<df::ExecutorEventSet>,
-                    // Time
-                    time_precommit: bool,
-                    // ExecuteTrigger / TriggerCompleted
-                    exec_trig_id: Option<iroha_data_model::trigger::TriggerId>,
-                    exec_trig_auth: Option<iroha_data_model::account::AccountId>,
-                    trigc_id: Option<iroha_data_model::trigger::TriggerId>,
-                    trigc_outcome: Option<TriggerCompletedOutcomeType>,
-                    // coarse kinds
-                    want_data_any: bool,
-                }
-
-                fn parse_event_list<T>(
-                    vals: &norito::json::Value,
-                    from_str: &dyn Fn(&str) -> Option<T>,
-                ) -> Option<T>
-                where
-                    T: core::ops::BitOr<Output = T> + Copy,
-                {
-                    if let Some(s) = vals.as_str() {
-                        return from_str(s);
-                    }
-                    if let Some(arr) = vals.as_array() {
-                        let mut acc: Option<T> = None;
-                        for v in arr {
-                            if let Some(s) = v.as_str() {
-                                if let Some(one) = from_str(s) {
-                                    acc = Some(acc.map_or(one, |a| a | one));
-                                }
-                            }
-                        }
-                        return acc;
-                    }
-                    None
-                }
-
-                fn apply_constraint(c: &mut C, f: &str, v: &norito::json::Value) {
-                    match f {
-                        // coarse kinds
-                        "event_kind" => {
-                            if v.as_str().is_some_and(|s| matches!(s, "Data" | "AnyData")) {
-                                c.want_data_any = true;
-                            } else if v.as_str() == Some("Time") {
-                                c.time_precommit = true;
-                            }
-                        }
-                        // data ids
-                        "peer_id" => c.peer_id = v.as_str().and_then(|s| s.parse().ok()),
-                        "domain_id" => {
-                            c.domain_id = v.as_str().and_then(|s| {
-                                iroha_data_model::domain::DomainId::parse_fully_qualified(s).ok()
-                            })
-                        }
-                        "account_id" => {
-                            c.account_id = v.as_str().and_then(parse_account_id_literal)
-                        }
-                        "asset_id" => c.asset_id = v.as_str().and_then(|s| s.parse().ok()),
-                        "asset_definition_id" => {
-                            c.asset_def_id = v.as_str().and_then(|s| s.parse().ok())
-                        }
-                        "nft_id" => c.nft_id = v.as_str().and_then(|s| s.parse().ok()),
-                        "rwa_id" => c.rwa_id = v.as_str().and_then(|s| s.parse().ok()),
-                        "role_id" => c.role_id = v.as_str().and_then(|s| s.parse().ok()),
-                        "proof_id" => {
-                            c.proof_id = proof_id_from_json(v);
-                        }
-                        // data event sets
-                        "peer_event" => {
-                            c.peer_set = parse_event_list(v, &|s| match s {
-                                "Added" => Some(df::PeerEventSet::Added),
-                                "Removed" => Some(df::PeerEventSet::Removed),
-                                _ => None,
-                            });
-                        }
-                        "domain_event" => {
-                            c.domain_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::DomainEventSet::Created),
-                                "Deleted" => Some(df::DomainEventSet::Deleted),
-                                "AssetDefinition" => Some(df::DomainEventSet::AnyAssetDefinition),
-                                "Nft" => Some(df::DomainEventSet::AnyNft),
-                                "Account" => Some(df::DomainEventSet::AnyAccount),
-                                "MetadataInserted" => Some(df::DomainEventSet::MetadataInserted),
-                                "MetadataRemoved" => Some(df::DomainEventSet::MetadataRemoved),
-                                "OwnerChanged" => Some(df::DomainEventSet::OwnerChanged),
-                                _ => None,
-                            });
-                        }
-                        "account_event" => {
-                            c.account_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::AccountEventSet::Created),
-                                "Deleted" => Some(df::AccountEventSet::Deleted),
-                                "Asset" => Some(df::AccountEventSet::AnyAsset),
-                                "PermissionAdded" => Some(df::AccountEventSet::PermissionAdded),
-                                "PermissionRemoved" => Some(df::AccountEventSet::PermissionRemoved),
-                                "RoleGranted" => Some(df::AccountEventSet::RoleGranted),
-                                "RoleRevoked" => Some(df::AccountEventSet::RoleRevoked),
-                                "MetadataInserted" => Some(df::AccountEventSet::MetadataInserted),
-                                "MetadataRemoved" => Some(df::AccountEventSet::MetadataRemoved),
-                                _ => None,
-                            });
-                        }
-                        "asset_event" => {
-                            c.asset_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::AssetEventSet::Created),
-                                "Deleted" => Some(df::AssetEventSet::Deleted),
-                                "Added" => Some(df::AssetEventSet::Added),
-                                "Removed" => Some(df::AssetEventSet::Removed),
-                                "MetadataInserted" => Some(df::AssetEventSet::MetadataInserted),
-                                "MetadataRemoved" => Some(df::AssetEventSet::MetadataRemoved),
-                                _ => None,
-                            });
-                        }
-                        "asset_definition_event" => {
-                            c.asset_def_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::AssetDefinitionEventSet::Created),
-                                "Deleted" => Some(df::AssetDefinitionEventSet::Deleted),
-                                "MetadataInserted" => {
-                                    Some(df::AssetDefinitionEventSet::MetadataInserted)
-                                }
-                                "MetadataRemoved" => {
-                                    Some(df::AssetDefinitionEventSet::MetadataRemoved)
-                                }
-                                "MintabilityChanged" => {
-                                    Some(df::AssetDefinitionEventSet::MintabilityChanged)
-                                }
-                                "MintabilityChangedDetailed" => {
-                                    Some(df::AssetDefinitionEventSet::MintabilityChangedDetailed)
-                                }
-                                "TotalQuantityChanged" => {
-                                    Some(df::AssetDefinitionEventSet::TotalQuantityChanged)
-                                }
-                                "OwnerChanged" => Some(df::AssetDefinitionEventSet::OwnerChanged),
-                                _ => None,
-                            });
-                        }
-                        "nft_event" => {
-                            c.nft_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::NftEventSet::Created),
-                                "Deleted" => Some(df::NftEventSet::Deleted),
-                                "OwnerChanged" => Some(df::NftEventSet::OwnerChanged),
-                                _ => None,
-                            });
-                        }
-                        "rwa_event" => {
-                            c.rwa_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::RwaEventSet::Created),
-                                "MetadataInserted" => Some(df::RwaEventSet::MetadataInserted),
-                                "MetadataRemoved" => Some(df::RwaEventSet::MetadataRemoved),
-                                "OwnerChanged" => Some(df::RwaEventSet::OwnerChanged),
-                                "Split" => Some(df::RwaEventSet::Split),
-                                "Merged" => Some(df::RwaEventSet::Merged),
-                                "Redeemed" => Some(df::RwaEventSet::Redeemed),
-                                "Frozen" => Some(df::RwaEventSet::Frozen),
-                                "Unfrozen" => Some(df::RwaEventSet::Unfrozen),
-                                "Held" => Some(df::RwaEventSet::Held),
-                                "Released" => Some(df::RwaEventSet::Released),
-                                "ForceTransferred" => Some(df::RwaEventSet::ForceTransferred),
-                                "ControlsChanged" => Some(df::RwaEventSet::ControlsChanged),
-                                _ => None,
-                            });
-                        }
-                        "role_event" => {
-                            c.role_set = parse_event_list(v, &|s| match s {
-                                "Created" => Some(df::RoleEventSet::Created),
-                                "Deleted" => Some(df::RoleEventSet::Deleted),
-                                "PermissionAdded" => Some(df::RoleEventSet::PermissionAdded),
-                                "PermissionRemoved" => Some(df::RoleEventSet::PermissionRemoved),
-                                _ => None,
-                            });
-                        }
-                        "configuration_event" => {
-                            c.cfg_set = parse_event_list(v, &|s| match s {
-                                "Changed" => Some(df::ConfigurationEventSet::Changed),
-                                _ => None,
-                            });
-                        }
-                        "executor_event" => {
-                            c.exec_set = parse_event_list(v, &|s| match s {
-                                "Upgraded" => Some(df::ExecutorEventSet::Upgraded),
-                                _ => None,
-                            });
-                        }
-                        // time
-                        "time_precommit" => c.time_precommit |= v.as_bool().unwrap_or(false),
-                        // execute trigger / trigger completed
-                        "execute_trigger_id" => {
-                            c.exec_trig_id = v.as_str().and_then(|s| s.parse().ok());
-                        }
-                        "execute_trigger_authority" => {
-                            c.exec_trig_auth = v.as_str().and_then(parse_account_id_literal);
-                        }
-                        "trigger_completed_id" | "trigger_id" => {
-                            c.trigc_id = v.as_str().and_then(|s| s.parse().ok());
-                        }
-                        "trigger_completed_outcome" => {
-                            c.trigc_outcome = v.as_str().and_then(|s| match s {
-                                "Success" => Some(TriggerCompletedOutcomeType::Success),
-                                "Failure" => Some(TriggerCompletedOutcomeType::Failure),
-                                _ => None,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-
-                let mut c = C::default();
-                for child in children {
-                    match child {
-                        F::Eq(f, v) => apply_constraint(&mut c, &f.0, v),
-                        F::And(grand) | F::Or(grand) => {
-                            // Flatten: apply constraints from nested groups as union for sets
-                            for g in grand {
-                                if let F::Eq(f, v) = g {
-                                    apply_constraint(&mut c, &f.0, v);
-                                }
-                            }
-                        }
-                        F::Not(inner) => {
-                            if let F::Eq(f, v) = inner.as_ref() {
-                                apply_constraint(&mut c, &f.0, v);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                let mut out: Vec<EventFilterBox> = Vec::new();
-                // Synthesize merged typed filters per category
-                if c.want_data_any {
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Any));
-                }
-                if c.peer_id.is_some() || c.peer_set.is_some() {
-                    let mut f = df::PeerEventFilter::new();
-                    if let Some(id) = c.peer_id {
-                        f = f.for_peer(id);
-                    }
-                    if let Some(set) = c.peer_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Peer(f)));
-                }
-                if c.domain_id.is_some() || c.domain_set.is_some() {
-                    let mut f = df::DomainEventFilter::new();
-                    if let Some(id) = c.domain_id {
-                        f = f.for_domain(id);
-                    }
-                    if let Some(set) = c.domain_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Domain(f)));
-                }
-                if c.account_id.is_some() || c.account_set.is_some() {
-                    let mut f = df::AccountEventFilter::new();
-                    if let Some(id) = c.account_id {
-                        f = f.for_account(id);
-                    }
-                    if let Some(set) = c.account_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Account(f)));
-                }
-                if c.asset_id.is_some() || c.asset_set.is_some() {
-                    let mut f = df::AssetEventFilter::new();
-                    if let Some(id) = c.asset_id {
-                        f = f.for_asset(id);
-                    }
-                    if let Some(set) = c.asset_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Asset(f)));
-                }
-                if c.asset_def_id.is_some() || c.asset_def_set.is_some() {
-                    let mut f = df::AssetDefinitionEventFilter::new();
-                    if let Some(id) = c.asset_def_id {
-                        f = f.for_asset_definition(id);
-                    }
-                    if let Some(set) = c.asset_def_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::AssetDefinition(
-                        f,
-                    )));
-                }
-                if c.nft_id.is_some() || c.nft_set.is_some() {
-                    let mut f = df::NftEventFilter::new();
-                    if let Some(id) = c.nft_id {
-                        f = f.for_nft(id);
-                    }
-                    if let Some(set) = c.nft_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Nft(f)));
-                }
-                if c.rwa_id.is_some() || c.rwa_set.is_some() {
-                    let mut f = df::RwaEventFilter::new();
-                    if let Some(id) = c.rwa_id {
-                        f = f.for_rwa(id);
-                    }
-                    if let Some(set) = c.rwa_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Rwa(f)));
-                }
-                if c.role_id.is_some() || c.role_set.is_some() {
-                    let mut f = df::RoleEventFilter::new();
-                    if let Some(id) = c.role_id {
-                        f = f.for_role(id);
-                    }
-                    if let Some(set) = c.role_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Role(f)));
-                }
-                if c.proof_id.is_some() || c.proof_set.is_some() {
-                    let mut f = df::ProofEventFilter::new();
-                    if let Some(id) = c.proof_id {
-                        f = f.for_proof(id);
-                    }
-                    if let Some(set) = c.proof_set {
-                        f = f.for_events(set);
-                    }
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Proof(f)));
-                }
-                if let Some(set) = c.cfg_set {
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Configuration(
-                        df::ConfigurationEventFilter::new().for_events(set),
-                    )));
-                }
-                if let Some(set) = c.exec_set {
-                    out.push(EventFilterBox::Data(df::DataEventFilter::Executor(
-                        df::ExecutorEventFilter::new().for_events(set),
-                    )));
-                }
-                if c.time_precommit {
-                    out.push(EventFilterBox::Time(TimeEventFilter(
-                        ExecutionTime::PreCommit,
-                    )));
-                }
-                if c.exec_trig_id.is_some() || c.exec_trig_auth.is_some() {
-                    let mut f = ExecuteTriggerEventFilter::new();
-                    if let Some(id) = c.exec_trig_id {
-                        f = f.for_trigger(id);
-                    }
-                    if let Some(a) = c.exec_trig_auth {
-                        f = f.under_authority(a);
-                    }
-                    out.push(EventFilterBox::ExecuteTrigger(f));
-                }
-                if c.trigc_id.is_some() || c.trigc_outcome.is_some() {
-                    let mut f = TriggerCompletedEventFilter::new();
-                    if let Some(id) = c.trigc_id {
-                        f = f.for_trigger(id);
-                    }
-                    if let Some(o) = c.trigc_outcome {
-                        f = f.for_outcome(o);
-                    }
-                    out.push(EventFilterBox::TriggerCompleted(f));
-                }
-                out
-            }
-            F::Or(children) => {
-                let mut out = Vec::new();
-                for c in children {
-                    out.extend(map_non_pipeline(c));
-                }
-                out
-            }
-            F::Not(inner) => map_non_pipeline(inner),
-            _ => Vec::new(),
-        }
-    }
-
-    let mut out = to_event_boxes(build(expr));
-    out.extend(map_non_pipeline(expr));
-    out
 }
 
+fn event_rows_match_filter(rows: &[norito::json::Map], expr: &crate::filter::FilterExpr) -> bool {
+    rows.iter()
+        .any(|fields| evaluate_webhook_filter(expr, fields))
+}
+
+#[cfg(test)]
 fn event_matches_filter(
     event: &iroha_data_model::events::EventBox,
     expr: &crate::filter::FilterExpr,
 ) -> bool {
-    #[cfg(feature = "transparent_api")]
-    {
-        use iroha_data_model::events::EventFilter as _;
-        let filters = event_filter_boxes_from_expr(expr);
-        return filters.iter().any(|f| f.matches(event));
-    }
-    #[allow(unreachable_code)]
-    false
+    event_rows_match_filter(&webhook_event_rows(event), expr)
 }
-
 fn value_to_filter_expr(v: &norito::json::Value) -> Option<crate::filter::FilterExpr> {
     let s = norito::json::to_json(v).ok()?;
     norito::json::from_str::<crate::filter::FilterExpr>(&s).ok()
 }
-
 fn io_timeout_error(operation: &str, duration: Duration) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        format!("{operation} timed out after {:?}", duration),
+        format!("{operation} timed out after {duration:?}"),
     )
 }
-
 fn io_invalid_input(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
-
 fn io_permission_denied(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, message.into())
 }
-
 async fn resolve_destination_addrs(
     url: &Url,
     policy: &WebhookSecurityPolicy,
@@ -1798,17 +3084,14 @@ async fn resolve_destination_addrs(
     let Some(port) = url.port_or_known_default() else {
         return Err(io_invalid_input("webhook url missing port"));
     };
-
-    if policy.enabled {
-        if let Host::Domain(domain) = host {
-            if is_localhost_domain(domain) {
-                return Err(io_permission_denied(
-                    "webhook destination host `localhost` is not allowed",
-                ));
-            }
-        }
+    if policy.enabled
+        && let Host::Domain(domain) = host
+        && is_localhost_domain(domain)
+    {
+        return Err(io_permission_denied(
+            "webhook destination host `localhost` is not allowed",
+        ));
     }
-
     match host {
         Host::Ipv4(v4) => {
             let ip = IpAddr::V4(v4);
@@ -1829,7 +3112,18 @@ async fn resolve_destination_addrs(
             Ok(vec![SocketAddr::new(ip, port)])
         }
         Host::Domain(domain) => {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port)).await?.collect();
+            let timeout = http_timeout_config().connect;
+            let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((domain, port)))
+                .await
+                .map_err(|_| io_timeout_error("dns resolution", timeout))??;
+            let addrs: Vec<SocketAddr> = resolved
+                .take(WEBHOOK_DNS_MAX_ADDRESSES.saturating_add(1))
+                .collect();
+            if addrs.len() > WEBHOOK_DNS_MAX_ADDRESSES {
+                return Err(io_invalid_input(format!(
+                    "webhook destination resolved to more than {WEBHOOK_DNS_MAX_ADDRESSES} addresses"
+                )));
+            }
             if addrs.is_empty() {
                 return Err(io_invalid_input(
                     "webhook destination resolved to no addresses",
@@ -1848,7 +3142,6 @@ async fn resolve_destination_addrs(
         }
     }
 }
-
 fn host_header_value(url: &Url) -> std::io::Result<String> {
     let Some(host) = url.host() else {
         return Err(io_invalid_input("webhook url missing host"));
@@ -1856,13 +3149,11 @@ fn host_header_value(url: &Url) -> std::io::Result<String> {
     let Some(port) = url.port_or_known_default() else {
         return Err(io_invalid_input("webhook url missing port"));
     };
-
     let known_default = match url.scheme() {
         "http" | "ws" => Some(80),
         "https" | "wss" => Some(443),
         _ => None,
     };
-
     let host = match host {
         Host::Domain(domain) => domain.to_string(),
         Host::Ipv4(v4) => v4.to_string(),
@@ -1875,7 +3166,6 @@ fn host_header_value(url: &Url) -> std::io::Result<String> {
     }
     Ok(out)
 }
-
 #[cfg(feature = "app_api_https")]
 fn https_delivery_dns_override(
     url: &Url,
@@ -1890,7 +3180,6 @@ fn https_delivery_dns_override(
         _ => None,
     }
 }
-
 #[cfg(feature = "app_api_wss")]
 fn websocket_pinned_connect_addr(
     url: &Url,
@@ -1903,7 +3192,6 @@ fn websocket_pinned_connect_addr(
         _ => None,
     }
 }
-
 async fn http_post_plain(
     url: &Url,
     connect_addr: SocketAddr,
@@ -1912,12 +3200,9 @@ async fn http_post_plain(
     body: &[u8],
 ) -> std::io::Result<u16> {
     // Very small plain HTTP/1.1 client for http:// (no TLS).
-    if url.scheme() != "http" {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "invalid scheme for plain HTTP client",
-        ))
-    } else {
+    if url.scheme() == "http" {
+        use tokio::{io::AsyncWriteExt, net::TcpStream};
+
         let mut path = url.path().to_string();
         if path.is_empty() {
             path = "/".to_string();
@@ -1927,10 +3212,6 @@ async fn http_post_plain(
             path.push_str(query);
         }
 
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpStream,
-        };
         let timeouts = http_timeout_config();
         let mut stream =
             match tokio::time::timeout(timeouts.connect, TcpStream::connect(connect_addr)).await {
@@ -1939,12 +3220,12 @@ async fn http_post_plain(
                 Err(_) => return Err(io_timeout_error("tcp connect", timeouts.connect)),
             };
         let mut req = Vec::new();
-        req.extend_from_slice(format!("POST {} HTTP/1.1\r\n", path).as_bytes());
-        req.extend_from_slice(format!("Host: {}\r\n", host_header).as_bytes());
+        req.extend_from_slice(format!("POST {path} HTTP/1.1\r\n").as_bytes());
+        req.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
         req.extend_from_slice(b"Connection: close\r\n");
         req.extend_from_slice(b"User-Agent: iroha-torii-webhook/1\r\n");
         for (k, v) in headers {
-            req.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+            req.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
         }
         req.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
         req.extend_from_slice(b"\r\n");
@@ -1956,24 +3237,168 @@ async fn http_post_plain(
         .await
         .map_err(|_| io_timeout_error("tcp write", timeouts.write))?;
         write_result?;
-        let mut buf = Vec::new();
-        let read_result = tokio::time::timeout(timeouts.read, stream.read_to_end(&mut buf))
+
+        tokio::time::timeout(timeouts.read, read_webhook_http_status(&mut stream))
             .await
-            .map_err(|_| io_timeout_error("tcp read", timeouts.read))?;
-        read_result?;
-        // Parse status code
-        if let Some(line) = buf.split(|&b| b == b'\n').next() {
-            let line = String::from_utf8_lossy(line);
-            if let Some(code_str) = line.split_whitespace().nth(1) {
-                if let Ok(code) = code_str.parse::<u16>() {
-                    return Ok(code);
-                }
-            }
-        }
-        Ok(0)
+            .map_err(|_| io_timeout_error("tcp read", timeouts.read))?
+    } else {
+        Err(std::io::Error::other(
+            "invalid scheme for plain HTTP client",
+        ))
     }
 }
+async fn read_webhook_http_status<R>(reader: R) -> io::Result<u16>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
+    async fn read_line<R>(reader: &mut R, consumed: &mut usize) -> io::Result<Vec<u8>>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        let mut line = Vec::new();
+        let read = reader.read_until(b'\n', &mut line).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "webhook response ended before its headers were complete",
+            ));
+        }
+        *consumed = consumed.checked_add(read).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "webhook response size overflow")
+        })?;
+        ensure_webhook_http_response_is_bounded(*consumed)?;
+        if !line.ends_with(b"\r\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "webhook response header line is not CRLF terminated",
+            ));
+        }
+        Ok(line)
+    }
+
+    let mut reader =
+        BufReader::new(reader.take(WEBHOOK_HTTP_RESPONSE_HEADER_MAX_BYTES.saturating_add(1)));
+    let mut consumed = 0_usize;
+    loop {
+        let status_line = read_line(&mut reader, &mut consumed).await?;
+        let status = parse_webhook_http_status_line(&status_line)?;
+        loop {
+            let line = read_line(&mut reader, &mut consumed).await?;
+            if line == b"\r\n" {
+                break;
+            }
+            validate_webhook_http_header_line(&line)?;
+        }
+        // RFC 9110 permits one or more informational responses before the
+        // final response. A protocol switch is itself final for this client.
+        if !(100..200).contains(&status) || status == 101 {
+            return Ok(status);
+        }
+    }
+}
+fn parse_webhook_http_status_line(line: &[u8]) -> io::Result<u16> {
+    let line = line.strip_suffix(b"\r\n").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response status line is not CRLF terminated",
+        )
+    })?;
+    let line = core::str::from_utf8(line).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response status line is not valid ASCII",
+        )
+    })?;
+    if !line.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response status line is not valid ASCII",
+        ));
+    }
+    let mut fields = line.splitn(3, ' ');
+    let version = fields.next().unwrap_or_default();
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response uses an unsupported HTTP version",
+        ));
+    }
+    let code = fields.next().unwrap_or_default();
+    if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response contains an invalid status code",
+        ));
+    }
+    let code = code.parse::<u16>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response contains an invalid status code",
+        )
+    })?;
+    if !(100..600).contains(&code) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response status code is outside the HTTP range",
+        ));
+    }
+    Ok(code)
+}
+fn validate_webhook_http_header_line(line: &[u8]) -> io::Result<()> {
+    let line = line.strip_suffix(b"\r\n").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response header line is not CRLF terminated",
+        )
+    })?;
+    let separator = line.iter().position(|byte| *byte == b':').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response contains a malformed header",
+        )
+    })?;
+    HeaderName::from_bytes(&line[..separator]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response contains an invalid header name",
+        )
+    })?;
+    HeaderValue::from_bytes(&line[separator + 1..]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "webhook response contains an invalid header value",
+        )
+    })?;
+    Ok(())
+}
+fn ensure_webhook_http_response_is_bounded(length: usize) -> std::io::Result<()> {
+    if u64::try_from(length).unwrap_or(u64::MAX) > WEBHOOK_HTTP_RESPONSE_HEADER_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "webhook response headers exceeded the {WEBHOOK_HTTP_RESPONSE_HEADER_MAX_BYTES}-byte protocol limit"
+            ),
+        ));
+    }
+    Ok(())
+}
+#[cfg(feature = "app_api_https")]
+fn webhook_https_client_builder() -> reqwest::ClientBuilder {
+    let timeouts = http_timeout_config();
+    reqwest::Client::builder()
+        .timeout(timeouts.connect + timeouts.write + timeouts.read)
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.read)
+        .http1_only()
+        // Proxy environment variables would let the proxy resolve and contact
+        // a destination independently of the address set vetted below.
+        .no_proxy()
+        // The destination policy and DNS pin apply to exactly one URL. Following
+        // a redirect would let the remote endpoint choose an unvetted host.
+        .redirect(reqwest::redirect::Policy::none())
+}
 #[cfg(feature = "app_api_https")]
 async fn http_post_https(
     url: &Url,
@@ -1982,33 +3407,24 @@ async fn http_post_https(
     body: &[u8],
 ) -> std::io::Result<u16> {
     use reqwest::header::{HeaderName, HeaderValue};
-
-    let mut client_builder = reqwest::Client::builder()
-        .timeout(
-            http_timeout_config().connect
-                + http_timeout_config().write
-                + http_timeout_config().read,
-        )
-        .http1_only();
+    let mut client_builder = webhook_https_client_builder();
     if let Some((domain, pinned_addrs)) = https_delivery_dns_override(url, connect_addrs) {
         client_builder = client_builder.resolve_to_addrs(&domain, &pinned_addrs);
     }
     let client = client_builder
         .build()
         .map_err(|e| std::io::Error::other(format!("https client build: {e}")))?;
-
     let mut req = client
         .post(url.as_str())
         .header("User-Agent", "iroha-torii-webhook/1")
         .header("Connection", "close");
     for (k, v) in headers {
-        if let Ok(name) = HeaderName::from_str(k) {
-            if let Ok(value) = HeaderValue::from_str(v) {
-                req = req.header(name, value);
-            }
-        }
+        let name = HeaderName::from_str(k)
+            .map_err(|error| io_invalid_input(format!("invalid webhook header name: {error}")))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|error| io_invalid_input(format!("invalid webhook header value: {error}")))?;
+        req = req.header(name, value);
     }
-
     let resp = req
         .body(body.to_vec())
         .send()
@@ -2016,17 +3432,22 @@ async fn http_post_https(
         .map_err(|e| std::io::Error::other(format!("https req: {e}")))?;
     Ok(resp.status().as_u16())
 }
-
 async fn http_post(url: &str, headers: &[(&str, String)], body: &[u8]) -> std::io::Result<u16> {
+    validate_webhook_outbound_headers(headers)?;
+    let parsed = Url::parse(url).map_err(|e| io_invalid_input(format!("bad url: {e}")))?;
+    let policy = webhook_security_policy();
+    validate_parsed_webhook_url(&parsed, &policy).map_err(|(status, message)| {
+        if status == StatusCode::FORBIDDEN {
+            io_permission_denied(message)
+        } else {
+            io_invalid_input(message)
+        }
+    })?;
     #[cfg(test)]
     if let Some(handler) = http_post_override_handler() {
         return handler(url, headers, body);
     }
-
-    let parsed = Url::parse(url).map_err(|e| io_invalid_input(format!("bad url: {e}")))?;
     let scheme = parsed.scheme();
-    let policy = webhook_security_policy();
-
     if scheme == "https" {
         #[cfg(feature = "app_api_https")]
         {
@@ -2062,13 +3483,11 @@ async fn http_post(url: &str, headers: &[(&str, String)], body: &[u8]) -> std::i
             "WS/WSS not supported; enable feature app_api_wss",
         ));
     }
-
     if scheme != "http" {
         return Err(io_invalid_input(format!(
             "unsupported webhook scheme `{scheme}`"
         )));
     }
-
     let addrs = resolve_destination_addrs(&parsed, &policy).await?;
     let Some(connect_addr) = addrs.into_iter().next() else {
         return Err(io_invalid_input(
@@ -2078,7 +3497,19 @@ async fn http_post(url: &str, headers: &[(&str, String)], body: &[u8]) -> std::i
     let host_header = host_header_value(&parsed)?;
     http_post_plain(&parsed, connect_addr, &host_header, headers, body).await
 }
-
+fn validate_webhook_outbound_headers(headers: &[(&str, String)]) -> io::Result<()> {
+    for (name, value) in headers {
+        HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+            io_invalid_input(format!("invalid webhook header name `{name}`: {error}"))
+        })?;
+        HeaderValue::from_str(value).map_err(|error| {
+            io_invalid_input(format!(
+                "invalid webhook header value for `{name}`: {error}"
+            ))
+        })?;
+    }
+    Ok(())
+}
 #[cfg(feature = "app_api_wss")]
 async fn ws_send(
     url: &Url,
@@ -2086,59 +3517,65 @@ async fn ws_send(
     headers: &[(&str, String)],
     body: &[u8],
 ) -> std::io::Result<u16> {
-    use std::str::FromStr;
-
     use futures::SinkExt as _;
+    use std::str::FromStr;
     use tokio_tungstenite::{client_async_tls_with_config, connect_async};
-    use tungstenite::{Message, client::IntoClientRequest, http::HeaderName};
-
+    use tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        http::{HeaderName, HeaderValue},
+    };
     let mut req = url.as_str().into_client_request().map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad url: {e}"))
     })?;
     for (k, v) in headers {
-        if let Ok(name) = HeaderName::from_str(k) {
-            if let Ok(val) = v.parse() {
-                req.headers_mut().insert(name, val);
-            }
-        }
+        let name = HeaderName::from_str(k)
+            .map_err(|error| io_invalid_input(format!("invalid webhook header name: {error}")))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|error| io_invalid_input(format!("invalid webhook header value: {error}")))?;
+        req.headers_mut().insert(name, value);
     }
+    let timeouts = http_timeout_config();
     let (mut ws, _resp) = match connect_addr {
         Some(addr) => {
             use tokio::net::TcpStream;
-            let timeouts = http_timeout_config();
             let stream = tokio::time::timeout(timeouts.connect, TcpStream::connect(addr))
                 .await
                 .map_err(|_| io_timeout_error("tcp connect", timeouts.connect))??;
-            client_async_tls_with_config(req, stream, None, None)
-                .await
-                .map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::Other, format!("ws connect: {e}"))
-                })?
+            tokio::time::timeout(
+                timeouts.connect,
+                client_async_tls_with_config(req, stream, None, None),
+            )
+            .await
+            .map_err(|_| io_timeout_error("websocket handshake", timeouts.connect))?
+            .map_err(|e| std::io::Error::other(format!("ws connect: {e}")))?
         }
-        None => connect_async(req).await.map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("ws connect: {e}"))
-        })?,
+        None => tokio::time::timeout(timeouts.connect, connect_async(req))
+            .await
+            .map_err(|_| io_timeout_error("websocket connect", timeouts.connect))?
+            .map_err(|e| std::io::Error::other(format!("ws connect: {e}")))?,
     };
-    ws.send(Message::Binary(body.to_vec().into()))
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("ws send: {e}")))?;
-    let _ = ws.close(None).await;
+    tokio::time::timeout(
+        timeouts.write,
+        ws.send(Message::Binary(body.to_vec().into())),
+    )
+    .await
+    .map_err(|_| io_timeout_error("websocket write", timeouts.write))?
+    .map_err(|e| std::io::Error::other(format!("ws send: {e}")))?;
+    let _ = tokio::time::timeout(timeouts.write, ws.close(None)).await;
     Ok(200)
 }
-
 fn backoff_delay(policy: &WebhookPolicy, attempts: u32) -> Duration {
     let base_ms = policy.backoff_initial.as_millis().max(1);
     let max_ms = policy.backoff_max.as_millis().max(base_ms);
     let pow = attempts.saturating_sub(1).min(31);
     let delay_ms = base_ms.saturating_mul(1u128 << pow).min(max_ms);
-    Duration::from_millis(delay_ms as u64)
+    Duration::from_millis(u64::try_from(delay_ms).unwrap_or(u64::MAX))
 }
-
-async fn try_deliver(pd: &mut PendingDelivery, secret: Option<&str>) -> bool {
+async fn try_deliver(pd: &PendingDelivery) -> bool {
     let mut headers = vec![("Content-Type", pd.content_type.clone())];
-    if let Some(sec) = secret {
-        let sig = hmac_sha256_hex(sec.as_bytes(), &pd.body);
-        headers.push(("X-Iroha-Webhook-Signature", format!("sha256={sig}")));
+    if let Some(signature) = &pd.signature {
+        headers.push(("X-Iroha-Webhook-Signature", signature.clone()));
     }
     match http_post(&pd.url, &headers, &pd.body).await {
         Ok(code) if (200..300).contains(&code) => true,
@@ -2167,129 +3604,481 @@ async fn try_deliver(pd: &mut PendingDelivery, secret: Option<&str>) -> bool {
         }
     }
 }
-
-/// Spawn the background delivery worker. Idempotent.
-pub fn start_delivery_worker() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
-        return;
-    }
-    ensure_dirs();
+/// Spawn the background delivery worker after persistence initialization.
+pub fn start_delivery_worker(
+    shutdown: ShutdownSignal,
+) -> tokio::task::JoinHandle<crate::ToriiCriticalWorkerExit> {
     tokio::spawn(async move {
         loop {
-            let delay = process_queue_once().await;
+            let delay = tokio::select! {
+                () = shutdown.receive() => {
+                    return crate::ToriiCriticalWorkerExit::StoppedByShutdown;
+                }
+                delay = process_queue_once() => delay,
+            };
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    () = shutdown.receive() => {
+                        return crate::ToriiCriticalWorkerExit::StoppedByShutdown;
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         }
-    });
+    })
 }
+#[cfg(test)]
+struct QueueScanState {
+    root: PathBuf,
+    capacity: usize,
+    entries: fs::ReadDir,
+    retained: usize,
+}
+#[cfg(test)]
+#[derive(Default)]
+struct QueueScanCursor {
+    state: Option<QueueScanState>,
+}
+struct QueueScanBatch {
+    directory: Option<Arc<WebhookDirectory>>,
+    paths: Vec<PathBuf>,
+    overflow_paths: Vec<PathBuf>,
+    sweep_complete: bool,
+}
+#[cfg(test)]
+fn discover_queue_batch_at(
+    cursor: &mut QueueScanCursor,
+    root: &Path,
+    capacity: usize,
+    batch_limit: usize,
+    work_limit: usize,
+) -> std::io::Result<QueueScanBatch> {
+    if cursor
+        .state
+        .as_ref()
+        .is_none_or(|state| state.root != root || state.capacity != capacity)
+    {
+        cursor.state = Some(QueueScanState {
+            root: root.to_path_buf(),
+            capacity,
+            entries: fs::read_dir(root)?,
+            retained: 0,
+        });
+    }
+    let mut paths = Vec::with_capacity(batch_limit);
+    let mut overflow_paths = Vec::new();
+    let mut work = 0_usize;
+    let mut sweep_complete = false;
+    while paths.len().saturating_add(overflow_paths.len()) < batch_limit && work < work_limit {
+        let next = cursor
+            .state
+            .as_mut()
+            .expect("queue scan state initialized")
+            .entries
+            .next();
+        let Some(entry) = next else {
+            cursor.state = None;
+            sweep_complete = true;
+            break;
+        };
+        work = work.saturating_add(1);
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                cursor.state = None;
+                return Err(err);
+            }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let state = cursor
+            .state
+            .as_mut()
+            .expect("queue scan state remains initialized");
+        if state.retained < capacity {
+            state.retained = state.retained.saturating_add(1);
+            paths.push(path);
+        } else {
+            // Overflow records are removed without reading or decoding them.
+            overflow_paths.push(path);
+        }
+    }
+    paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    overflow_paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    Ok(QueueScanBatch {
+        directory: None,
+        paths,
+        overflow_paths,
+        sweep_complete,
+    })
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+struct SecureQueueScanState {
+    root: PathBuf,
+    capacity: usize,
+    directory: Arc<WebhookDirectory>,
+    entries: rustix::fs::Dir,
+    retained: usize,
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[derive(Default)]
+struct SecureQueueScanCursor {
+    state: Option<SecureQueueScanState>,
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn secure_queue_scan_cursor() -> &'static Mutex<SecureQueueScanCursor> {
+    static CURSOR: OnceLock<Mutex<SecureQueueScanCursor>> = OnceLock::new();
+    CURSOR.get_or_init(|| Mutex::new(SecureQueueScanCursor::default()))
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn discover_queue_batch(policy: WebhookPolicy) -> std::io::Result<QueueScanBatch> {
+    use std::os::unix::ffi::OsStrExt as _;
 
+    let root = queue_dir();
+    let capacity = effective_queue_capacity(policy);
+    let mut cursor = lock_unpoisoned(secure_queue_scan_cursor());
+    if cursor
+        .state
+        .as_ref()
+        .is_none_or(|state| state.root != root || state.capacity != capacity)
+    {
+        let directory = Arc::new(open_webhook_queue_directory(true)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "webhook queue directory is unavailable",
+            )
+        })?);
+        let entries = rustix::fs::Dir::read_from(&directory.file).map_err(io::Error::from)?;
+        cursor.state = Some(SecureQueueScanState {
+            root: root.clone(),
+            capacity,
+            directory,
+            entries,
+            retained: 0,
+        });
+    }
+    let directory = Arc::clone(
+        &cursor
+            .state
+            .as_ref()
+            .expect("secure queue scan state initialized")
+            .directory,
+    );
+    let mut paths = Vec::with_capacity(WEBHOOK_QUEUE_SCAN_BATCH_SIZE);
+    let mut overflow_paths = Vec::new();
+    let mut work = 0_usize;
+    let mut sweep_complete = false;
+    while paths.len().saturating_add(overflow_paths.len()) < WEBHOOK_QUEUE_SCAN_BATCH_SIZE
+        && work < WEBHOOK_QUEUE_SCAN_WORK_ITEMS
+    {
+        let next = cursor
+            .state
+            .as_mut()
+            .expect("secure queue scan state initialized")
+            .entries
+            .next();
+        let Some(entry) = next else {
+            cursor.state = None;
+            sweep_complete = true;
+            break;
+        };
+        work = work.saturating_add(1);
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                cursor.state = None;
+                return Err(io::Error::from(error));
+            }
+        };
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        let name = OsStr::from_bytes(bytes);
+        if Path::new(name).extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let path = directory.path.join(name);
+        let state = cursor
+            .state
+            .as_mut()
+            .expect("secure queue scan state remains initialized");
+        if state.retained < capacity {
+            state.retained = state.retained.saturating_add(1);
+            paths.push(path);
+        } else {
+            overflow_paths.push(path);
+        }
+    }
+    paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    overflow_paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    Ok(QueueScanBatch {
+        directory: Some(directory),
+        paths,
+        overflow_paths,
+        sweep_complete,
+    })
+}
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn discover_queue_batch(_policy: WebhookPolicy) -> std::io::Result<QueueScanBatch> {
+    Err(unsupported_webhook_persistence())
+}
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+fn prune_verified_queue_overflow(
+    paths: Vec<PathBuf>,
+    policy: WebhookPolicy,
+) -> std::io::Result<usize> {
+    let directory = open_webhook_queue_directory(true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "webhook queue directory is unavailable",
+        )
+    })?;
+    prune_verified_queue_overflow_in(&directory, paths, policy)
+}
+fn prune_verified_queue_overflow_in(
+    directory: &WebhookDirectory,
+    paths: Vec<PathBuf>,
+    policy: WebhookPolicy,
+) -> std::io::Result<usize> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    // Hold admission while re-counting and pruning. Files may have been
+    // delivered since this streaming cursor classified the paths, so only the
+    // currently verified excess is removed.
+    let _guard = lock_unpoisoned(queue_write_lock());
+    let capacity = effective_queue_capacity(policy);
+    let observed = queue_depth_bounded_in(
+        directory,
+        capacity.saturating_add(paths.len()),
+        WEBHOOK_QUEUE_ADMISSION_SCAN_WORK_ITEMS,
+    )?;
+    let mut remaining_excess = observed.saturating_sub(capacity).min(paths.len());
+    let mut removed = 0_usize;
+    for path in paths {
+        if remaining_excess == 0 {
+            break;
+        }
+        match unlink_private_webhook_entry(directory, &path, None, false) {
+            Ok(()) => {
+                remaining_excess = remaining_excess.saturating_sub(1);
+                removed = removed.saturating_add(1);
+                iroha_logger::warn!(
+                    ?path,
+                    capacity,
+                    "removed webhook queue record beyond hard capacity"
+                );
+            }
+            Err(err) => {
+                iroha_logger::warn!(%err, ?path, "failed to remove excess webhook payload");
+            }
+        }
+    }
+    if removed != 0 {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        directory.file.sync_all()?;
+        #[cfg(windows)]
+        directory.native_sync()?;
+    }
+    Ok(removed)
+}
+async fn read_queue_file_bounded(
+    directory: Arc<WebhookDirectory>,
+    path: PathBuf,
+) -> std::io::Result<BoundedWebhookFile> {
+    run_queue_filesystem_operation(move || {
+        read_private_webhook_file_bounded(&directory, &path, WEBHOOK_QUEUE_FILE_MAX_BYTES)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "webhook spool disappeared"))
+    })
+    .await
+}
+async fn remove_queue_file(
+    directory: Arc<WebhookDirectory>,
+    path: PathBuf,
+    expected: Option<WebhookFileIdentity>,
+) -> io::Result<()> {
+    run_queue_filesystem_operation(move || {
+        unlink_private_webhook_entry(&directory, &path, expected, true)
+    })
+    .await
+}
+async fn replace_queue_file(
+    directory: Arc<WebhookDirectory>,
+    path: PathBuf,
+    expected: WebhookFileIdentity,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
+    run_queue_filesystem_operation(move || {
+        write_private_webhook_file_atomic(
+            &directory,
+            &path,
+            &bytes,
+            WEBHOOK_QUEUE_FILE_MAX_BYTES,
+            WebhookPublication::ReplaceIdentity(expected),
+        )
+    })
+    .await
+}
+async fn run_queue_filesystem_operation<T>(
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+{
+    crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
+        operation,
+    ))
+    .await
+    .map_err(io::Error::other)?
+}
+fn decode_pending_delivery(bytes: &[u8]) -> Option<PendingDelivery> {
+    if bytes.len() > WEBHOOK_QUEUE_FILE_MAX_BYTES {
+        return None;
+    }
+    let norito::json::Value::Object(map) =
+        norito::json::from_slice::<norito::json::Value>(bytes).ok()?
+    else {
+        return None;
+    };
+    let id = map.get("id")?.as_str()?;
+    let webhook_id = map.get("webhook_id")?.as_u64()?;
+    let webhook_generation = map
+        .get("webhook_generation")?
+        .as_str()
+        .and_then(webhook_generation_from_hex)?;
+    let url = map.get("url")?.as_str()?;
+    let content_type = map.get("content_type")?.as_str()?;
+    if !delivery_metadata_is_bounded(id, url, content_type)
+        || !delivery_content_type_is_valid(content_type)
+    {
+        return None;
+    }
+    let signature = match map.get("signature")? {
+        norito::json::Value::Null => None,
+        norito::json::Value::String(signature) if delivery_signature_is_valid(signature) => {
+            Some(signature.clone())
+        }
+        _ => return None,
+    };
+    let encoded_body = map.get("body")?.as_str()?;
+    if encoded_body.len() > WEBHOOK_DELIVERY_MAX_BASE64_BYTES {
+        return None;
+    }
+    let body = STANDARD.decode(encoded_body).ok()?;
+    if body.len() > WEBHOOK_DELIVERY_MAX_BYTES {
+        return None;
+    }
+    let attempts = match map.get("attempts") {
+        None => 0,
+        Some(value) => u32::try_from(value.as_u64()?).ok()?,
+    };
+    let next_attempt_ms = map
+        .get("next_attempt_ms")
+        .and_then(norito::json::Value::as_u64)
+        .unwrap_or(0);
+    Some(PendingDelivery {
+        id: id.to_string(),
+        webhook_id,
+        webhook_generation,
+        url: url.to_string(),
+        content_type: content_type.to_string(),
+        signature,
+        body,
+        attempts,
+        next_attempt_ms,
+    })
+}
+fn pending_delivery_registration_is_current(pd: &PendingDelivery) -> bool {
+    lock_registry()
+        .items
+        .get(&pd.webhook_id)
+        .is_some_and(|registered| {
+            registered.entry.active && registered.generation == pd.webhook_generation
+        })
+}
 async fn process_queue_once() -> Duration {
-    // Scan queue directory
-    let mut read_dir = match tokio_fs::read_dir(queue_dir()).await {
-        Ok(rd) => rd,
-        Err(e) => {
-            iroha_logger::warn!(%e, "failed to read webhook queue directory");
+    let policy = webhook_policy();
+    let batch = match discover_queue_batch(policy) {
+        Ok(batch) => batch,
+        Err(err) => {
+            iroha_logger::warn!(%err, "failed to iterate webhook queue directory");
             return Duration::from_secs(5);
         }
     };
-    let mut entries = Vec::new();
-    let mut read_dir_failed = false;
-    loop {
-        match read_dir.next_entry().await {
-            Ok(Some(entry)) => entries.push(entry),
-            Ok(None) => break,
-            Err(e) => {
-                iroha_logger::warn!(%e, "failed to iterate webhook queue directory");
-                read_dir_failed = true;
-                break;
+    let directory = match batch.directory {
+        Some(directory) => directory,
+        None => match open_webhook_queue_directory(true) {
+            Ok(Some(directory)) => Arc::new(directory),
+            Ok(None) => return Duration::from_secs(5),
+            Err(error) => {
+                iroha_logger::warn!(%error, "failed to pin webhook queue directory");
+                return Duration::from_secs(5);
             }
-        }
+        },
+    };
+    let batch_had_entries = !batch.paths.is_empty() || !batch.overflow_paths.is_empty();
+    if let Err(err) = prune_verified_queue_overflow_in(&directory, batch.overflow_paths, policy) {
+        iroha_logger::warn!(%err, "failed to verify webhook queue overflow");
     }
-    if read_dir_failed {
-        return Duration::from_secs(5);
-    }
-    if entries.is_empty() {
-        return Duration::from_secs(1);
-    }
-    entries.sort_by_key(tokio::fs::DirEntry::file_name);
-    let policy = webhook_policy();
-    for e in entries {
-        let path = e.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let bytes = match tokio_fs::read(&path).await {
-            Ok(b) => b,
+    let mut next_due = None;
+    for path in batch.paths {
+        let file = match read_queue_file_bounded(Arc::clone(&directory), path.clone()).await {
+            Ok(file) => file,
             Err(e) => {
                 iroha_logger::warn!(%e, ?path, "failed to read pending webhook delivery");
-                continue;
-            }
-        };
-        let mut pd: PendingDelivery = match String::from_utf8(bytes)
-            .ok()
-            .and_then(|s| norito::json::from_str::<norito::json::Value>(&s).ok())
-            .and_then(|v| match v {
-                norito::json::Value::Object(m) => {
-                    let id = m
-                        .get("id")
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_default();
-                    let webhook_id = m
-                        .get("webhook_id")
-                        .and_then(norito::json::Value::as_u64)
-                        .unwrap_or(0);
-                    let url = m
-                        .get("url")
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_default();
-                    let content_type = m
-                        .get("content_type")
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_default();
-                    let body = m
-                        .get("body")
-                        .and_then(norito::json::Value::as_str)
-                        .and_then(|s| STANDARD.decode(s).ok())
-                        .unwrap_or_default();
-                    let attempts = m
-                        .get("attempts")
-                        .and_then(norito::json::Value::as_u64)
-                        .unwrap_or(0) as u32;
-                    let next_attempt_ms = m
-                        .get("next_attempt_ms")
-                        .and_then(norito::json::Value::as_u64)
-                        .unwrap_or(0);
-                    Some(PendingDelivery {
-                        id,
-                        webhook_id,
-                        url,
-                        content_type,
-                        body,
-                        attempts,
-                        next_attempt_ms,
-                    })
-                }
-                _ => None,
-            }) {
-            Some(p) => p,
-            None => {
-                if let Err(e) = tokio_fs::remove_file(&path).await {
-                    iroha_logger::warn!(%e, ?path, "failed to remove invalid webhook payload");
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    && let Err(remove_err) =
+                        remove_queue_file(Arc::clone(&directory), path.clone(), None).await
+                {
+                    iroha_logger::warn!(
+                        %remove_err,
+                        ?path,
+                        "failed to remove invalid webhook payload"
+                    );
                 }
                 continue;
             }
         };
+        let mut pd = if let Some(p) = decode_pending_delivery(&file.bytes) {
+            p
+        } else {
+            if let Err(e) =
+                remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity)).await
+            {
+                iroha_logger::warn!(%e, ?path, "failed to remove invalid webhook payload");
+            }
+            continue;
+        };
+        if !pending_delivery_registration_is_current(&pd) {
+            iroha_logger::info!(
+                webhook_id = pd.webhook_id,
+                "dropping webhook payload for a deleted or replaced registration"
+            );
+            if let Err(error) =
+                remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity)).await
+            {
+                iroha_logger::warn!(
+                    %error,
+                    ?path,
+                    "failed to remove invalidated webhook payload"
+                );
+            }
+            continue;
+        }
         // Wait until next_attempt
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         if now_ms < pd.next_attempt_ms {
+            let delay = Duration::from_millis(pd.next_attempt_ms.saturating_sub(now_ms));
+            next_due = Some(next_due.map_or(delay, |current: Duration| current.min(delay)));
             continue;
         }
         if pd.attempts >= policy.max_attempts.get() {
@@ -2298,19 +4087,37 @@ async fn process_queue_once() -> Duration {
                 webhook_id = pd.webhook_id,
                 "dropping webhook payload that exceeded max attempts"
             );
-            if let Err(e) = tokio_fs::remove_file(&path).await {
+            if let Err(e) =
+                remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity)).await
+            {
                 iroha_logger::warn!(%e, ?path, "failed to remove over-attempted webhook payload");
             }
             continue;
         }
-        // Lookup secret (if present)
-        let secret = registry()
-            .lock()
-            .ok()
-            .and_then(|g| g.items.get(&pd.webhook_id).cloned())
-            .and_then(|w| w.secret);
-        if try_deliver(&mut pd, secret.as_deref()).await {
-            if let Err(e) = tokio_fs::remove_file(&path).await {
+        let delivery_lock = webhook_delivery_attempt_lock(pd.webhook_id);
+        let delivery_guard = delivery_lock.lock().await;
+        if !pending_delivery_registration_is_current(&pd) {
+            drop(delivery_guard);
+            iroha_logger::info!(
+                webhook_id = pd.webhook_id,
+                "dropping webhook payload for a deleted or replaced registration"
+            );
+            if let Err(error) =
+                remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity)).await
+            {
+                iroha_logger::warn!(
+                    %error,
+                    ?path,
+                    "failed to remove invalidated webhook payload"
+                );
+            }
+            continue;
+        }
+        let delivered = try_deliver(&pd).await;
+        if delivered {
+            if let Err(e) =
+                remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity)).await
+            {
                 iroha_logger::warn!(%e, ?path, "failed to remove delivered webhook payload");
             }
         } else {
@@ -2321,1016 +4128,83 @@ async fn process_queue_once() -> Duration {
                     webhook_id = pd.webhook_id,
                     "dropping webhook payload after max attempts"
                 );
-                if let Err(e) = tokio_fs::remove_file(&path).await {
+                if let Err(e) =
+                    remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity))
+                        .await
+                {
                     iroha_logger::warn!(%e, ?path, "failed to remove failed webhook payload");
                 }
                 continue;
             }
             let delay = backoff_delay(&policy, pd.attempts);
-            let next = SystemTime::now()
-                .checked_add(delay)
-                .unwrap_or_else(SystemTime::now)
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
+            let next = u64::try_from(
+                SystemTime::now()
+                    .checked_add(delay)
+                    .unwrap_or_else(SystemTime::now)
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
             pd.next_attempt_ms = next;
-            let mut m = norito::json::Map::new();
-            m.insert("id".into(), norito::json::Value::from(pd.id.clone()));
-            m.insert(
-                "webhook_id".into(),
-                norito::json::Value::from(pd.webhook_id),
-            );
-            m.insert("url".into(), norito::json::Value::from(pd.url.clone()));
-            m.insert(
-                "content_type".into(),
-                norito::json::Value::from(pd.content_type.clone()),
-            );
-            m.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(&pd.body)),
-            );
-            m.insert(
-                "attempts".into(),
-                norito::json::Value::from(pd.attempts as u64),
-            );
-            m.insert(
-                "next_attempt_ms".into(),
-                norito::json::Value::from(pd.next_attempt_ms),
-            );
-            let s = norito::json::to_json_pretty(&m).unwrap_or_else(|_| "{}".into());
-            if let Err(e) = tokio_fs::write(&path, s.as_bytes()).await {
-                iroha_logger::warn!(%e, ?path, "failed to persist pending webhook delivery");
+            match encode_pending_delivery(&pd) {
+                Ok(encoded) => {
+                    if let Err(e) = replace_queue_file(
+                        Arc::clone(&directory),
+                        path.clone(),
+                        file.identity,
+                        encoded.into_bytes(),
+                    )
+                    .await
+                    {
+                        iroha_logger::warn!(
+                            %e,
+                            ?path,
+                            "failed to persist pending webhook delivery"
+                        );
+                    }
+                }
+                Err(err) => {
+                    iroha_logger::warn!(
+                        %err,
+                        ?path,
+                        "dropping webhook delivery that exceeded spool bounds"
+                    );
+                    if let Err(remove_err) =
+                        remove_queue_file(Arc::clone(&directory), path.clone(), Some(file.identity))
+                            .await
+                    {
+                        iroha_logger::warn!(
+                            %remove_err,
+                            ?path,
+                            "failed to remove oversized webhook payload"
+                        );
+                    }
+                }
             }
         }
+        drop(delivery_guard);
     }
-    Duration::from_millis(0)
+    if batch.sweep_complete {
+        next_due
+            .unwrap_or(Duration::from_secs(1))
+            .min(Duration::from_secs(1))
+    } else if batch_had_entries {
+        Duration::ZERO
+    } else {
+        // A work-bounded scan containing only unrelated files must yield
+        // before continuing the persistent directory cursor.
+        Duration::from_millis(1)
+    }
 }
-
 #[cfg(test)]
-mod tests {
-    use std::{
-        convert::TryFrom,
-        fs,
-        sync::{Arc, Mutex, MutexGuard},
-    };
-
-    use http_body_util::BodyExt as _;
-    use iroha_crypto::Hash;
-    use iroha_data_model::events::EventFilter; // bring .matches()
-    use iroha_data_model::events::{
-        EventBox,
-        pipeline::{TransactionEvent, TransactionStatus},
-    };
-    use tokio::{
-        runtime::Runtime,
-        time::{Duration, sleep},
-    };
-
-    use super::*;
-    use crate::test_utils::TestDataDirGuard;
-
-    struct TimeoutOverride(super::HttpTimeoutConfig);
-
-    impl TimeoutOverride {
-        fn new(config: super::HttpTimeoutConfig) -> Self {
-            let previous = super::http_timeout_config();
-            super::set_http_timeout_config(config);
-            Self(previous)
-        }
-    }
-
-    impl Drop for TimeoutOverride {
-        fn drop(&mut self) {
-            super::set_http_timeout_config(self.0);
-        }
-    }
-
-    struct WebhookPolicyGuard {
-        previous: super::WebhookPolicy,
-        _writer_guard: MutexGuard<'static, ()>,
-    }
-
-    impl WebhookPolicyGuard {
-        fn new(policy: super::WebhookPolicy) -> Self {
-            let writer_guard = super::webhook_policy_writer_lock()
-                .lock()
-                .expect("webhook policy writer lock");
-            let previous = super::webhook_policy();
-            super::apply_webhook_policy(policy);
-            Self {
-                previous,
-                _writer_guard: writer_guard,
-            }
-        }
-    }
-
-    impl Drop for WebhookPolicyGuard {
-        fn drop(&mut self) {
-            super::apply_webhook_policy(self.previous);
-        }
-    }
-
-    fn expect_json_object(value: norito::json::Value, context: &str) -> norito::json::Map {
-        match value {
-            norito::json::Value::Object(map) => map,
-            _ => panic!("expected object for {context}", context = context),
-        }
-    }
-
-    #[test]
-    fn proof_id_parsing_supports_string_and_object_forms() {
-        use hex::encode;
-        use iroha_data_model::proof::ProofId;
-
-        let proof = ProofId {
-            backend: "halo2/ipa".into(),
-            proof_hash: [0xAB; 32],
-        };
-
-        let string_value = norito::json::Value::from(proof.to_string());
-        assert_eq!(
-            super::proof_id_from_json(&string_value),
-            Some(proof.clone())
-        );
-
-        let mut map = norito::json::Map::new();
-        map.insert("backend".into(), norito::json::Value::from("halo2/ipa"));
-        map.insert(
-            "proof_hash".into(),
-            norito::json::Value::from(format!("0x{}", encode(proof.proof_hash))),
-        );
-        let object_value = norito::json::Value::Object(map);
-        assert_eq!(
-            super::proof_id_from_json(&object_value),
-            Some(proof.clone())
-        );
-
-        let mut map_array = norito::json::Map::new();
-        map_array.insert("backend".into(), norito::json::Value::from("halo2/ipa"));
-        let array = proof
-            .proof_hash
-            .iter()
-            .map(|b| norito::json::Value::from(u64::from(*b)))
-            .collect();
-        map_array.insert("proof_hash".into(), norito::json::Value::Array(array));
-        let array_value = norito::json::Value::Object(map_array);
-        assert_eq!(super::proof_id_from_json(&array_value), Some(proof));
-    }
-
-    #[test]
-    fn delivery_worker_processes_queue() {
-        let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
-        let rt = Runtime::new().expect("tokio runtime");
-
-        rt.block_on(async {
-            let deliveries = Arc::new(Mutex::new(Vec::new()));
-            let deliveries_clone = Arc::clone(&deliveries);
-            let _http_guard = super::install_http_post_override(move |url, _headers, body| {
-                deliveries_clone
-                    .lock()
-                    .expect("deliveries lock")
-                    .push((url.to_string(), body.to_vec()));
-                Ok(200)
-            });
-
-            let target_url = "http://local.test/webhook";
-
-            let webhook_id = {
-                let mut g = registry().lock().unwrap();
-                g.next_id = 1;
-                g.items.insert(
-                    1,
-                    WebhookEntry {
-                        id: 1,
-                        url: target_url.to_string(),
-                        active: true,
-                        secret: None,
-                        filter: None,
-                    },
-                );
-                1
-            };
-
-            let queue_file = super::queue_dir().join("pending-delivery.json");
-            let mut payload = norito::json::Map::new();
-            payload.insert("id".into(), norito::json::Value::from("test-id"));
-            payload.insert(
-                "webhook_id".into(),
-                norito::json::Value::from(
-                    u64::try_from(webhook_id).expect("webhook id should be non-negative"),
-                ),
-            );
-            payload.insert("url".into(), norito::json::Value::from(target_url));
-            payload.insert(
-                "content_type".into(),
-                norito::json::Value::from("application/json"),
-            );
-            payload.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(b"{\"ok\":true}")),
-            );
-            payload.insert("attempts".into(), norito::json::Value::from(0u64));
-            payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-            let payload = norito::json::to_json_pretty(&payload).expect("serialize payload");
-            std::fs::write(&queue_file, payload).expect("write queue file");
-
-            let mut delivered = false;
-            for _ in 0..50 {
-                let _ = super::process_queue_once().await;
-                if !queue_file.exists() {
-                    delivered = true;
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-            assert!(delivered, "queued delivery should be processed and removed");
-
-            let recorded = deliveries.lock().expect("deliveries lock");
-            assert_eq!(recorded.len(), 1, "expected exactly one delivery attempt");
-            let (url, body) = &recorded[0];
-            assert_eq!(url, target_url);
-            assert!(
-                body.windows(b"\"ok\":true".len())
-                    .any(|w| w == b"\"ok\":true")
-            );
-
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        });
-    }
-
-    #[test]
-    fn queue_capacity_limits_enqueued_payloads() {
-        let _env = TestDataDirGuard::new();
-        let _ = fs::remove_dir_all(super::queue_dir());
-        super::ensure_dirs();
-        let _policy_guard = WebhookPolicyGuard::new(super::WebhookPolicy {
-            queue_capacity: NonZeroUsize::new(1).unwrap(),
-            max_attempts: NonZeroU32::new(3).unwrap(),
-            backoff_initial: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(1),
-            connect_timeout: Duration::from_secs(1),
-            write_timeout: Duration::from_secs(1),
-            read_timeout: Duration::from_secs(1),
-        });
-        {
-            let mut g = registry().lock().unwrap();
-            g.items.clear();
-            g.items.insert(
-                1,
-                WebhookEntry {
-                    id: 1,
-                    url: "http://example.test/webhook".to_string(),
-                    active: true,
-                    secret: None,
-                    filter: None,
-                },
-            );
-        }
-
-        super::enqueue_delivery_for_all(b"first".to_vec(), "text/plain");
-        super::enqueue_delivery_for_all(b"second".to_vec(), "text/plain");
-
-        assert_eq!(super::queue_depth(), 1);
-    }
-
-    #[test]
-    fn payload_dropped_after_max_attempts() {
-        let _env = TestDataDirGuard::new();
-        let _ = fs::remove_dir_all(super::queue_dir());
-        super::ensure_dirs();
-        let _policy_guard = WebhookPolicyGuard::new(super::WebhookPolicy {
-            queue_capacity: NonZeroUsize::new(10).unwrap(),
-            max_attempts: NonZeroU32::new(2).unwrap(),
-            backoff_initial: Duration::from_millis(10),
-            backoff_max: Duration::from_millis(20),
-            connect_timeout: Duration::from_secs(1),
-            write_timeout: Duration::from_secs(1),
-            read_timeout: Duration::from_secs(1),
-        });
-        {
-            let mut g = registry().lock().unwrap();
-            g.items.clear();
-            g.items.insert(
-                1,
-                WebhookEntry {
-                    id: 1,
-                    url: "http://local.test/webhook".to_string(),
-                    active: true,
-                    secret: None,
-                    filter: None,
-                },
-            );
-        }
-        let pending_path = super::queue_dir().join("pending-drop.json");
-        let mut payload = norito::json::Map::new();
-        payload.insert("id".into(), norito::json::Value::from("pending-drop"));
-        payload.insert("webhook_id".into(), norito::json::Value::from(1u64));
-        payload.insert(
-            "url".into(),
-            norito::json::Value::from("http://local.test/webhook"),
-        );
-        payload.insert(
-            "content_type".into(),
-            norito::json::Value::from("application/json"),
-        );
-        payload.insert(
-            "body".into(),
-            norito::json::Value::from(STANDARD.encode(b"payload")),
-        );
-        payload.insert("attempts".into(), norito::json::Value::from(1u64));
-        payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-        let json = norito::json::to_json_pretty(&payload).expect("serialize pending payload");
-        fs::write(&pending_path, json.as_bytes()).expect("write pending payload");
-
-        let _http_guard = super::install_http_post_override(|_, _, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "intentional failure",
-            ))
-        });
-        let rt = Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            super::process_queue_once().await;
-        });
-
-        assert_eq!(super::queue_depth(), 0);
-    }
-
-    #[test]
-    fn delivery_worker_times_out_and_continues() {
-        let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
-        let rt = Runtime::new().expect("tokio runtime");
-        let _timeout_guard = TimeoutOverride::new(super::HttpTimeoutConfig {
-            connect: Duration::from_millis(200),
-            write: Duration::from_millis(200),
-            read: Duration::from_millis(200),
-        });
-
-        rt.block_on(async {
-            let hung_url = "http://local.test/hung/".to_string();
-            let success_url = "http://local.test/success/".to_string();
-            let hung_attempts = Arc::new(AtomicU32::new(0));
-            let success_hits = Arc::new(AtomicU32::new(0));
-            let hung_attempts_clone = Arc::clone(&hung_attempts);
-            let success_hits_clone = Arc::clone(&success_hits);
-            let closure_hung_url = hung_url.clone();
-            let closure_success_url = success_url.clone();
-            let _http_guard = super::install_http_post_override(move |url, _headers, _body| {
-                if url == closure_hung_url {
-                    hung_attempts_clone.fetch_add(1, Ordering::SeqCst);
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "simulated timeout",
-                    ))
-                } else if url == closure_success_url {
-                    success_hits_clone.fetch_add(1, Ordering::SeqCst);
-                    Ok(200)
-                } else {
-                    Ok(200)
-                }
-            });
-
-            {
-                let mut g = registry().lock().unwrap();
-                g.next_id = 2;
-                g.items.insert(
-                    1,
-                    WebhookEntry {
-                        id: 1,
-                        url: hung_url.clone(),
-                        active: true,
-                        secret: None,
-                        filter: None,
-                    },
-                );
-                g.items.insert(
-                    2,
-                    WebhookEntry {
-                        id: 2,
-                        url: success_url.clone(),
-                        active: true,
-                        secret: None,
-                        filter: None,
-                    },
-                );
-            }
-
-            let queue_dir = super::queue_dir();
-            let hung_file = queue_dir.join("0001-timeout.json");
-            let success_file = queue_dir.join("0002-success.json");
-
-            let mut hung_payload = norito::json::Map::new();
-            hung_payload.insert("id".into(), norito::json::Value::from("timeout-job"));
-            hung_payload.insert("webhook_id".into(), norito::json::Value::from(1u64));
-            hung_payload.insert("url".into(), norito::json::Value::from(hung_url.clone()));
-            hung_payload.insert(
-                "content_type".into(),
-                norito::json::Value::from("application/json"),
-            );
-            hung_payload.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(b"{\"timeout\":true}")),
-            );
-            hung_payload.insert("attempts".into(), norito::json::Value::from(0u64));
-            hung_payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-            let hung_payload =
-                norito::json::to_json_pretty(&hung_payload).expect("serialize timeout payload");
-            std::fs::write(&hung_file, hung_payload).expect("write timeout payload");
-
-            let mut success_payload = norito::json::Map::new();
-            success_payload.insert("id".into(), norito::json::Value::from("success-job"));
-            success_payload.insert("webhook_id".into(), norito::json::Value::from(2u64));
-            success_payload.insert("url".into(), norito::json::Value::from(success_url.clone()));
-            success_payload.insert(
-                "content_type".into(),
-                norito::json::Value::from("application/json"),
-            );
-            success_payload.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(b"{\"ok\":true}")),
-            );
-            success_payload.insert("attempts".into(), norito::json::Value::from(0u64));
-            success_payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-            let success_payload =
-                norito::json::to_json_pretty(&success_payload).expect("serialize success payload");
-            std::fs::write(&success_file, success_payload).expect("write success payload");
-
-            let mut success_delivered = false;
-            for _ in 0..50 {
-                let _ = super::process_queue_once().await;
-                if !success_file.exists() {
-                    success_delivered = true;
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-            assert!(success_delivered, "successful delivery should be removed");
-
-            let mut timeout_recorded = false;
-            for _ in 0..50 {
-                let _ = super::process_queue_once().await;
-                if let Ok(contents) = std::fs::read_to_string(&hung_file) {
-                    if contents.contains("\"attempts\": 1") {
-                        timeout_recorded = true;
-                        break;
-                    }
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-            assert!(
-                timeout_recorded,
-                "timeout job should record a failed attempt"
-            );
-
-            let hung_contents =
-                std::fs::read_to_string(&hung_file).expect("read timeout payload after retry");
-            let hung_value: norito::json::Value =
-                norito::json::from_str(&hung_contents).expect("valid timeout payload json");
-            let hung_map = expect_json_object(hung_value, "timeout payload");
-            assert_eq!(
-                hung_map
-                    .get("attempts")
-                    .and_then(norito::json::Value::as_u64),
-                Some(1)
-            );
-            let next_attempt = hung_map
-                .get("next_attempt_ms")
-                .and_then(norito::json::Value::as_u64)
-                .unwrap_or(0);
-            assert!(next_attempt > 0);
-
-            assert!(
-                hung_attempts.load(Ordering::SeqCst) >= 1,
-                "expected at least one timeout attempt",
-            );
-            assert!(
-                success_hits.load(Ordering::SeqCst) >= 1,
-                "expected success webhook to be attempted",
-            );
-
-            std::fs::remove_file(&hung_file).expect("cleanup timeout payload");
-
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        });
-    }
-
-    fn expect_json_array(value: norito::json::Value, context: &str) -> Vec<norito::json::Value> {
-        match value {
-            norito::json::Value::Array(arr) => arr,
-            _ => panic!("expected array for {context}", context = context),
-        }
-    }
-
-    #[test]
-    fn create_list_delete_roundtrip() {
-        let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
-        let data_dir = super::data_dir();
-        let rt = Runtime::new().expect("tokio runtime");
-
-        let (entry_id, entry_url) = rt.block_on(async {
-            let created_resp =
-                super::handle_create_webhook(crate::utils::extractors::JsonOnly(WebhookCreate {
-                    url: "https://example.com/hook".into(),
-                    secret: Some("s".into()),
-                    active: true,
-                    filter: None,
-                }))
-                .await;
-            let created_resp = created_resp.into_response();
-            assert_eq!(created_resp.status(), StatusCode::CREATED);
-            let bytes = created_resp.into_body().collect().await.unwrap().to_bytes();
-            let created_value: norito::json::Value =
-                norito::json::from_slice(&bytes).expect("valid json body");
-            let created_map = expect_json_object(created_value, "created webhook");
-            assert!(!created_map.contains_key("secret"));
-            assert_eq!(
-                created_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(true)
-            );
-            let id = created_map
-                .get("id")
-                .and_then(norito::json::Value::as_u64)
-                .expect("webhook id in response");
-            let url = created_map
-                .get("url")
-                .and_then(norito::json::Value::as_str)
-                .expect("webhook url in response")
-                .to_string();
-
-            let list_resp = super::handle_list_webhooks().await.into_response();
-            assert_eq!(list_resp.status(), StatusCode::OK);
-            let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
-            let list_value: norito::json::Value =
-                norito::json::from_slice(&list_bytes).expect("valid list json");
-            let list_array = expect_json_array(list_value, "webhook list");
-            assert_eq!(list_array.len(), 1);
-            let list_entry_map = expect_json_object(
-                list_array.into_iter().next().expect("one entry"),
-                "list entry",
-            );
-            assert!(!list_entry_map.contains_key("secret"));
-            assert_eq!(
-                list_entry_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(true)
-            );
-            (id, url)
-        });
-
-        let persisted = std::fs::read_to_string(data_dir.join("webhooks.json")).unwrap();
-        assert!(persisted.contains(&entry_url));
-
-        rt.block_on(async {
-            let del_status = super::handle_delete_webhook(AxumPath(entry_id)).await;
-            assert_eq!(del_status.into_response().status(), StatusCode::NO_CONTENT);
-        });
-
-        rt.block_on(async {
-            let del_status = super::handle_delete_webhook(AxumPath(entry_id)).await;
-            assert_eq!(del_status.into_response().status(), StatusCode::NOT_FOUND);
-        });
-
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-    }
-
-    #[test]
-    fn responses_report_secret_presence_without_exposing_value() {
-        let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
-        let rt = Runtime::new().expect("tokio runtime");
-
-        rt.block_on(async {
-            let no_secret_resp =
-                super::handle_create_webhook(crate::utils::extractors::JsonOnly(WebhookCreate {
-                    url: "https://no-secret.example".into(),
-                    secret: None,
-                    active: true,
-                    filter: None,
-                }))
-                .await
-                .into_response();
-            let no_secret_bytes = no_secret_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let no_secret_map = expect_json_object(
-                norito::json::from_slice(&no_secret_bytes).expect("valid no-secret json"),
-                "create webhook without secret",
-            );
-            assert!(!no_secret_map.contains_key("secret"));
-            assert_eq!(
-                no_secret_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(false)
-            );
-
-            let with_secret_resp =
-                super::handle_create_webhook(crate::utils::extractors::JsonOnly(WebhookCreate {
-                    url: "https://with-secret.example".into(),
-                    secret: Some("super-secret".into()),
-                    active: true,
-                    filter: None,
-                }))
-                .await
-                .into_response();
-            let with_secret_bytes = with_secret_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let with_secret_map = expect_json_object(
-                norito::json::from_slice(&with_secret_bytes).expect("valid with-secret json"),
-                "create webhook with secret",
-            );
-            assert!(!with_secret_map.contains_key("secret"));
-            assert_eq!(
-                with_secret_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(true)
-            );
-
-            let list_resp = super::handle_list_webhooks().await.into_response();
-            assert_eq!(list_resp.status(), StatusCode::OK);
-            let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
-            let list_entries = expect_json_array(
-                norito::json::from_slice(&list_bytes).expect("valid list json"),
-                "list after secret variations",
-            );
-            assert_eq!(list_entries.len(), 2);
-
-            let mut seen = Vec::new();
-            for entry in list_entries {
-                let map = expect_json_object(entry, "list entry secret check");
-                assert!(!map.contains_key("secret"));
-                let url = map
-                    .get("url")
-                    .and_then(norito::json::Value::as_str)
-                    .expect("url present")
-                    .to_string();
-                let has_secret = map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool)
-                    .expect("has_secret present");
-                seen.push((url, has_secret));
-            }
-
-            assert!(
-                seen.iter()
-                    .any(|(url, has)| url == "https://no-secret.example" && !has)
-            );
-            assert!(
-                seen.iter()
-                    .any(|(url, has)| url == "https://with-secret.example" && *has)
-            );
-        });
-
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-    }
-
-    #[test]
-    fn hmac_known_vector() {
-        // RFC 4231 Test Case 1
-        let key = [0x0b_u8; 20];
-        let data = b"Hi There";
-        let mac = super::hmac_sha256_hex(&key, data);
-        assert_eq!(
-            mac,
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-    }
-
-    #[test]
-    fn enqueue_respects_filter() {
-        let _env = TestDataDirGuard::new();
-        super::init_persistence();
-
-        // Insert 2 webhooks: one for Queued, one for Approved
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-            g.next_id += 1;
-            let id1 = g.next_id;
-            g.items.insert(
-                id1,
-                WebhookEntry {
-                    id: id1,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(crate::filter::FilterExpr::Eq(
-                        crate::filter::FieldPath("tx_status".into()),
-                        norito::json::Value::String("Queued".into()),
-                    )),
-                },
-            );
-            g.next_id += 1;
-            let id2 = g.next_id;
-            g.items.insert(
-                id2,
-                WebhookEntry {
-                    id: id2,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(crate::filter::FilterExpr::Eq(
-                        crate::filter::FieldPath("tx_status".into()),
-                        norito::json::Value::String("Approved".into()),
-                    )),
-                },
-            );
-        }
-
-        // Event with tx_status = Queued
-        let ev = EventBox::from(TransactionEvent {
-            hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(
-                [7u8; Hash::LENGTH],
-            )),
-            block_height: None,
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-            status: TransactionStatus::Queued,
-        });
-
-        enqueue_event_for_matching_webhooks(&ev, "application/json");
-
-        let files = std::fs::read_dir(queue_dir()).unwrap();
-        let count = files
-            .filter(|e| {
-                if let Ok(f) = e {
-                    if let Some(ext) = f.path().extension() {
-                        return ext == "json";
-                    }
-                }
-                false
-            })
-            .count();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn enqueue_respects_proof_envelope_hash_filter() {
-        use iroha_data_model::events::data::{
-            prelude::DataEvent,
-            proof::{ProofEvent, ProofVerified},
-        };
-
-        use crate::filter::{FieldPath, FilterExpr};
-
-        let _env = TestDataDirGuard::new();
-        super::init_persistence();
-
-        // Two webhooks: one matches specific envelope hash, one with different hash
-        let match_id: u64;
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-            // matching: proof_envelope_hash == 0xCC..CC
-            g.next_id += 1;
-            let id1 = g.next_id;
-            match_id = id1;
-            g.items.insert(
-                id1,
-                WebhookEntry {
-                    id: id1,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(FilterExpr::Eq(
-                        FieldPath("proof_envelope_hash".into()),
-                        norito::json::Value::String(hex::encode([0xCCu8; 32])),
-                    )),
-                },
-            );
-            // non-matching: proof_envelope_hash == 0xDD..DD
-            g.next_id += 1;
-            let id2 = g.next_id;
-            g.items.insert(
-                id2,
-                WebhookEntry {
-                    id: id2,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(FilterExpr::Eq(
-                        FieldPath("proof_envelope_hash".into()),
-                        norito::json::Value::String(hex::encode([0xDDu8; 32])),
-                    )),
-                },
-            );
-        }
-
-        // Event with envelope_hash = 0xCC..CC
-        let ev = iroha_data_model::events::EventBox::Data(
-            iroha_data_model::events::SharedDataEvent::from(DataEvent::Proof(
-                ProofEvent::Verified(ProofVerified {
-                    id: iroha_data_model::proof::ProofId {
-                        backend: "halo2/ipa".into(),
-                        proof_hash: [0xA1; 32],
-                    },
-                    vk_ref: None,
-                    vk_commitment: None,
-                    call_hash: None,
-                    envelope_hash: Some([0xCC; 32]),
-                }),
-            )),
-        );
-
-        enqueue_event_for_matching_webhooks(&ev, "application/json");
-
-        // Exactly one delivery (matching id1) should be enqueued; also assert webhook_id matches
-        let files: Vec<_> = std::fs::read_dir(queue_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
-            .collect();
-        assert_eq!(files.len(), 1);
-        let content = std::fs::read_to_string(files[0].path()).unwrap();
-        let v: norito::json::Value = norito::json::from_str(&content).unwrap();
-        let got_id = v
-            .as_object()
-            .and_then(|m| m.get("webhook_id"))
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        assert_eq!(got_id, match_id);
-    }
-
-    #[test]
-    fn proof_id_eq_builds_matching_filter() {
-        use crate::filter::{FieldPath, FilterExpr};
-        // Build a ProofId and event record wrapper
-        let id = iroha_data_model::proof::ProofId {
-            backend: "halo2/ipa".into(),
-            proof_hash: [0xAA; 32],
-        };
-        let id_str = format!("{}", id);
-        use iroha_data_model::events::data::{
-            prelude::DataEvent,
-            proof::{ProofEvent, ProofVerified},
-        };
-        let ev: iroha_data_model::events::EventBox = iroha_data_model::events::EventBox::Data(
-            iroha_data_model::events::SharedDataEvent::from(DataEvent::Proof(
-                ProofEvent::Verified(ProofVerified {
-                    id: id.clone(),
-                    vk_ref: None,
-                    vk_commitment: None,
-                    call_hash: None,
-                    envelope_hash: None,
-                }),
-            )),
-        );
-
-        let expr = FilterExpr::Eq(
-            FieldPath("proof_id".into()),
-            norito::json::Value::String(id_str),
-        );
-        let filters = event_filter_boxes_from_expr(&expr);
-        assert!(!filters.is_empty());
-        assert!(filters.iter().any(|f| f.matches(&ev)));
-    }
-
-    #[test]
-    fn webhook_url_validation_rejects_localhost_when_enabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
-        let err = super::validate_webhook_url_for_create("http://localhost/callback", &policy)
-            .expect_err("localhost must be rejected");
-        assert_eq!(err.0, StatusCode::FORBIDDEN);
-    }
-
-    #[test]
-    fn webhook_url_validation_allows_localhost_when_disabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: false,
-            allow_nets: Vec::new(),
-        };
-        super::validate_webhook_url_for_create("http://localhost/callback", &policy)
-            .expect("localhost allowed when guard rails disabled");
-    }
-
-    #[test]
-    fn webhook_url_validation_rejects_private_ip_literal_when_enabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
-        let err = super::validate_webhook_url_for_create("http://127.0.0.1:8080/callback", &policy)
-            .expect_err("loopback must be rejected");
-        assert_eq!(err.0, StatusCode::FORBIDDEN);
-    }
-
-    #[test]
-    fn webhook_url_validation_allows_allowlisted_ip_literal_when_enabled() {
-        let allow = crate::limits::parse_cidr("127.0.0.1/32").expect("valid cidr");
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: vec![allow],
-        };
-        super::validate_webhook_url_for_create("http://127.0.0.1:8080/callback", &policy)
-            .expect("allow-listed loopback allowed");
-    }
-
-    #[test]
-    fn webhook_delivery_guard_rejects_private_ip_literal_when_enabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
-        let url = Url::parse("http://127.0.0.1:1/callback").expect("valid url");
-        let rt = Runtime::new().expect("tokio runtime");
-        let err = rt
-            .block_on(super::resolve_destination_addrs(&url, &policy))
-            .expect_err("private destination rejected");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-
-    #[cfg(feature = "app_api_https")]
-    #[test]
-    fn https_delivery_dns_override_pins_vetted_domain_addresses() {
-        let url = Url::parse("https://example.test/hook").expect("valid url");
-        let addrs = vec![
-            "203.0.113.10:443".parse().expect("addr"),
-            "203.0.113.11:443".parse().expect("addr"),
-        ];
-
-        let override_addrs =
-            super::https_delivery_dns_override(&url, &addrs).expect("domain override");
-
-        assert_eq!(override_addrs.0, "example.test");
-        assert_eq!(override_addrs.1, addrs);
-    }
-
-    #[cfg(feature = "app_api_https")]
-    #[test]
-    fn https_delivery_dns_override_skips_ip_literals() {
-        let url = Url::parse("https://203.0.113.10/hook").expect("valid url");
-        let addrs = vec!["203.0.113.10:443".parse().expect("addr")];
-
-        assert!(
-            super::https_delivery_dns_override(&url, &addrs).is_none(),
-            "ip-literal URLs should not install a DNS override"
-        );
-    }
-
-    #[cfg(feature = "app_api_wss")]
-    #[test]
-    fn websocket_pinned_connect_addr_pins_secure_delivery_when_guarded() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
-        let url = Url::parse("wss://example.test/socket").expect("valid url");
-        let addrs = vec!["203.0.113.20:443".parse().expect("addr")];
-
-        assert_eq!(
-            super::websocket_pinned_connect_addr(&url, &policy, &addrs),
-            addrs.first().copied()
-        );
-    }
-}
+mod tests;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{
+    cleanup_webhook_temporary_files, discover_queue_batch, open_webhook_directory_chain,
+    queue_depth_bounded_in, read_private_webhook_file_bounded, unlink_private_webhook_entry,
+    write_private_webhook_file_atomic,
+};

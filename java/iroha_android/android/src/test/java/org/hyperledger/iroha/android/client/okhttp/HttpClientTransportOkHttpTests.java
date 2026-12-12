@@ -22,6 +22,8 @@ import org.hyperledger.iroha.android.client.AccountAliasResolution;
 import org.hyperledger.iroha.android.client.ClientConfig;
 import org.hyperledger.iroha.android.client.ClientObserver;
 import org.hyperledger.iroha.android.client.ClientResponse;
+import org.hyperledger.iroha.android.client.TransactionCompatibilityTestSupport;
+import org.hyperledger.iroha.android.client.WireFormatPreference;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
@@ -32,10 +34,13 @@ import org.junit.Test;
 
 /** OkHttp-backed submission/parity tests for {@link org.hyperledger.iroha.android.client.HttpClientTransport}. */
 public final class HttpClientTransportOkHttpTests {
+  private static final String CANONICAL_ALICE_ACCOUNT_ID =
+      "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 
   @Test
   public void submitsTransactionWithOkHttpExecutorAndNotifiesObservers() throws Exception {
     try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(TransactionCompatibilityTestSupport.compatibleCapabilitiesResponse());
       server.enqueue(new MockResponse().setResponseCode(202).setBody("{\"status\":\"accepted\"}"));
       server.start();
 
@@ -54,15 +59,21 @@ public final class HttpClientTransportOkHttpTests {
 
       final TransactionPayload payload =
           TransactionPayload.builder()
-              .setChainId("00000001")
-              .setAuthority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+              .setFeePayment(
+                  org.hyperledger.iroha.android.model.FeePaymentIntent.authority(
+                      java.util.Collections.emptyList(), 1L))
+              .setNetworkId(
+                  org.hyperledger.iroha.android.testing.TestNetworkIds.canonical())
+              .setAuthority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
               .setCreationTimeMs(1_700_000_000_000L)
               .setInstructionBytes("payload".getBytes(StandardCharsets.UTF_8))
               .setTimeToLiveMs(5_000L)
               .setNonce(1)
               .setMetadata(java.util.Map.of("note", "okhttp"))
               .build();
-      final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter();
+      final NoritoJavaCodecAdapter codec =
+          new NoritoJavaCodecAdapter(
+              org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT);
       final byte[] encodedPayload;
       try {
         encodedPayload = codec.encodeTransaction(payload);
@@ -83,15 +94,18 @@ public final class HttpClientTransportOkHttpTests {
       assertEquals(202, response.statusCode());
       assertEquals(SignedTransactionHasher.hashHex(tx), response.hashHex().orElse(null));
       observer.assertNoFailure();
-      assertEquals(1, observer.requestsCount());
-      assertEquals(1, observer.responsesCount());
+      assertEquals(2, observer.requestsCount());
+      assertEquals(2, observer.responsesCount());
 
+      final RecordedRequest capabilities = server.takeRequest(1, TimeUnit.SECONDS);
+      TransactionCompatibilityTestSupport.assertCompatibleCapabilitiesRequest(capabilities);
       final RecordedRequest recorded = server.takeRequest(1, TimeUnit.SECONDS);
       assertNotNull(recorded);
-      assertEquals("/transaction", recorded.getPath());
+      assertEquals("/v1/pipeline/transactions", recorded.getPath());
       assertEquals("POST", recorded.getMethod());
       assertEquals("application/x-norito", recorded.getHeader("Content-Type"));
-      assertEquals("application/x-norito, application/json", recorded.getHeader("Accept"));
+      assertEquals(
+          WireFormatPreference.NORITO_PREFERRED.acceptHeader(), recorded.getHeader("Accept"));
       assertEquals("ok", recorded.getHeader("X-Test"));
       assertArrayEquals(SignedTransactionEncoder.encodeVersioned(tx), recorded.getBody().readByteArray());
     }
@@ -105,7 +119,9 @@ public final class HttpClientTransportOkHttpTests {
               .setResponseCode(200)
               .setBody(
                   "{\"alias\":\"alice@universal\","
-                      + "\"account_id\":\"sorauaccount\","
+                      + "\"account_id\":\""
+                      + CANONICAL_ALICE_ACCOUNT_ID
+                      + "\","
                       + "\"index\":3,"
                       + "\"source\":\"directory\"}"));
       server.start();
@@ -124,8 +140,8 @@ public final class HttpClientTransportOkHttpTests {
       assertTrue("account alias resolution must be present", response.isPresent());
       final AccountAliasResolution resolution = response.orElseThrow();
       assertEquals("alice@universal", resolution.alias());
-      assertEquals("sorauaccount", resolution.accountId());
-      assertEquals(Long.valueOf(3L), resolution.index());
+      assertEquals(CANONICAL_ALICE_ACCOUNT_ID, resolution.accountId());
+      assertEquals(java.math.BigInteger.valueOf(3L), resolution.index());
       assertEquals("directory", resolution.source());
 
       final RecordedRequest recorded = server.takeRequest(1, TimeUnit.SECONDS);
@@ -173,7 +189,9 @@ public final class HttpClientTransportOkHttpTests {
               .setResponseCode(200)
               .setBody(
                   "{\"alias\":\"banking@centralbank.universal\","
-                      + "\"account_id\":\"aid:banking-123\","
+                      + "\"account_id\":\""
+                      + CANONICAL_ALICE_ACCOUNT_ID
+                      + "\","
                       + "\"source\":\"rekey_record\"}"));
       server.start();
 
@@ -192,7 +210,7 @@ public final class HttpClientTransportOkHttpTests {
       assertTrue("account alias resolution must be present", response.isPresent());
       final AccountAliasResolution resolution = response.orElseThrow();
       assertEquals("banking@centralbank.universal", resolution.alias());
-      assertEquals("aid:banking-123", resolution.accountId());
+      assertEquals(CANONICAL_ALICE_ACCOUNT_ID, resolution.accountId());
       assertNull("index must be null when omitted", resolution.index());
       assertEquals("rekey_record", resolution.source());
 

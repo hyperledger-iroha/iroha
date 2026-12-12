@@ -1,25 +1,24 @@
 //! Hidden-function-backed identifier policy instruction handlers.
-
+use super::prelude::*;
 use iroha_crypto::{
-    Hash, RamLfeBackend, RamLfeVerificationMode, decode_bfv_programmed_public_parameters,
-    identifier_hashes_from_output_hash,
+    Hash, RamLfeBackend, RamLfeVerificationMode, identifier_hashes_from_output_hash,
 };
 use iroha_data_model::{
-    identifier::{IdentifierClaimRecord, IdentifierPolicy, IdentifierResolutionReceipt},
+    identifier::{
+        IdentifierClaimRecord, IdentifierNormalization, IdentifierPolicy,
+        IdentifierResolutionReceipt,
+    },
     prelude::*,
-    proof::VerifyingKeyBox,
-    ram_lfe::{RamLfeExecutionReceiptPayload, RamLfeProgramPolicy, RamLfeReceiptAttestation},
-    zk::OpenVerifyEnvelope,
+    ram_lfe::{
+        RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeProgramPolicy,
+        RamLfeReceiptAttestation,
+    },
 };
 use iroha_telemetry::metrics;
-
-use super::prelude::*;
-
 /// Execution handlers for identifier-policy ISIs.
 pub mod isi {
     use super::*;
     use crate::state::StateTransaction;
-
     impl Execute for iroha_data_model::isi::identifier::RegisterIdentifierPolicy {
         #[metrics(+"register_identifier_policy")]
         fn execute(
@@ -45,6 +44,7 @@ pub mod isi {
                     format!("Identifier policy {} is already registered", policy.id).into(),
                 ));
             }
+            validate_phone_retail_policy_registration(&policy, state_transaction)?;
             state_transaction
                 .world
                 .identifier_policies
@@ -52,7 +52,6 @@ pub mod isi {
             Ok(())
         }
     }
-
     impl Execute for iroha_data_model::isi::identifier::ActivateIdentifierPolicy {
         #[metrics(+"activate_identifier_policy")]
         fn execute(
@@ -85,7 +84,6 @@ pub mod isi {
             Ok(())
         }
     }
-
     impl Execute for iroha_data_model::isi::identifier::ClaimIdentifier {
         #[metrics(+"claim_identifier")]
         fn execute(
@@ -123,6 +121,7 @@ pub mod isi {
                         .into(),
                     )
                 })?;
+            validate_phone_retail_policy_registration(&policy, state_transaction)?;
             ensure_policy_authorized(authority, &policy, Some(&self.account))?;
             if !policy.active {
                 return Err(Error::InvariantViolation(
@@ -138,143 +137,193 @@ pub mod isi {
                     .into(),
                 ));
             }
-            if let Some(expires_at_ms) = receipt.expires_at_ms()
-                && expires_at_ms <= receipt.resolved_at_ms()
-            {
-                return Err(Error::InvariantViolation(
-                    "identifier receipt expiry must be greater than resolved_at_ms"
-                        .to_owned()
-                        .into(),
-                ));
-            }
-            if receipt_payload.receipt_hash == Hash::prehashed([0; Hash::LENGTH]) {
-                return Err(Error::InvariantViolation(
-                    "Identifier receipt hash must not be zero".to_owned().into(),
-                ));
-            }
-            validate_program_receipt(&receipt, &policy, &program_policy)?;
-
-            let uaid = *state_transaction
-                .world
-                .account(&self.account)
-                .map_err(Error::from)?
-                .uaid()
-                .ok_or_else(|| {
-                    Error::InvariantViolation(
-                        format!("Account {} does not have a UAID", self.account).into(),
-                    )
-                })?;
-            if receipt_payload.account_id != self.account {
-                return Err(Error::InvariantViolation(
-                    format!(
-                        "Identifier receipt account {} does not match claim account {}",
-                        receipt_payload.account_id, self.account
-                    )
-                    .into(),
-                ));
-            }
-            if receipt_payload.uaid != uaid {
-                return Err(Error::InvariantViolation(
-                    format!(
-                        "Identifier receipt UAID {} does not match account {} UAID {uaid}",
-                        receipt_payload.uaid, self.account
-                    )
-                    .into(),
-                ));
-            }
+            validate_identifier_receipt_metadata(&receipt)?;
             let now_ms = state_transaction.block_unix_timestamp_ms();
-            if receipt.resolved_at_ms() > now_ms {
-                return Err(Error::InvariantViolation(
-                    format!(
-                        "Identifier receipt for policy {} was issued in the future ({}) relative to block time ({now_ms})",
-                        policy.id,
-                        receipt.resolved_at_ms()
-                    )
-                    .into(),
-                ));
-            }
-            if receipt
-                .expires_at_ms()
-                .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
-            {
-                return Err(Error::InvariantViolation(
-                    format!(
-                        "Identifier receipt for policy {} expired at or before block time {now_ms}",
-                        policy.id
-                    )
-                    .into(),
-                ));
-            }
-            evict_expired_identifier_binding(
-                state_transaction,
-                &receipt_payload.opaque_id,
+            validate_program_receipt(
+                &receipt,
+                &policy,
+                &program_policy,
+                state_transaction.network_id(),
                 now_ms,
+                crate::zk_guardrails::guardrails_from_config(&state_transaction.zk),
             )?;
-            if let Some(existing_uaid) = state_transaction
-                .world
-                .opaque_uaids
-                .get(&receipt_payload.opaque_id)
-            {
-                if existing_uaid != &uaid {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "Opaque identifier {} is already bound to UAID {existing_uaid}",
-                            receipt_payload.opaque_id
-                        )
-                        .into(),
-                    ));
-                }
-            }
-
-            if let Some(existing_claim) = state_transaction
-                .world
-                .identifier_claims
-                .get(&receipt_payload.opaque_id)
-            {
-                if existing_claim.policy_id != receipt_payload.policy_id
-                    || existing_claim.uaid != uaid
-                    || existing_claim.account_id != self.account
-                {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "Opaque identifier {} is already claimed under a different binding",
-                            receipt_payload.opaque_id
-                        )
-                        .into(),
-                    ));
-                }
-            }
-
-            let details = state_transaction
-                .world
-                .account_mut(&self.account)
-                .map_err(Error::from)?;
-            let mut opaque_ids = details.opaque_ids().to_vec();
-            if !opaque_ids.contains(&receipt_payload.opaque_id) {
-                opaque_ids.push(receipt_payload.opaque_id);
-                details.set_opaque_ids(opaque_ids);
-            }
-
-            state_transaction
-                .world
-                .opaque_uaids
-                .insert(receipt_payload.opaque_id, uaid);
-            state_transaction.world.identifier_claims.insert(
-                receipt_payload.opaque_id,
-                IdentifierClaimRecord {
-                    policy_id: receipt_payload.policy_id,
-                    opaque_id: receipt_payload.opaque_id,
-                    receipt_hash: receipt_payload.receipt_hash,
-                    uaid,
-                    account_id: self.account,
-                    verified_at_ms: receipt.resolved_at_ms(),
-                    expires_at_ms: receipt.expires_at_ms(),
-                },
-            );
-            Ok(())
+            apply_verified_identifier_claim(
+                self.account,
+                VerifiedIdentifierClaim { receipt, policy },
+                state_transaction,
+            )
         }
     }
 
+    fn validate_identifier_receipt_metadata(
+        receipt: &IdentifierResolutionReceipt,
+    ) -> Result<(), Error> {
+        if let Some(expires_at_ms) = receipt.expires_at_ms()
+            && expires_at_ms <= receipt.resolved_at_ms()
+        {
+            return Err(Error::InvariantViolation(
+                "identifier receipt expiry must be greater than resolved_at_ms"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if receipt.payload.receipt_hash == Hash::prehashed([0; Hash::LENGTH]) {
+            return Err(Error::InvariantViolation(
+                "Identifier receipt hash must not be zero".to_owned().into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Constructed only after policy, authority and execution validation above.
+    // Keeping the private binding transition separate allows index/lifetime
+    // invariants to remain testable independently of the native owner evaluator.
+    struct VerifiedIdentifierClaim {
+        receipt: IdentifierResolutionReceipt,
+        policy: IdentifierPolicy,
+    }
+
+    fn apply_verified_identifier_claim(
+        account: AccountId,
+        verified: VerifiedIdentifierClaim,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let VerifiedIdentifierClaim { receipt, policy } = verified;
+        let receipt_payload = receipt.payload.clone();
+        let now_ms = state_transaction.block_unix_timestamp_ms();
+        let uaid = *state_transaction
+            .world
+            .account(&account)
+            .map_err(Error::from)?
+            .uaid()
+            .ok_or_else(|| {
+                Error::InvariantViolation(format!("Account {account} does not have a UAID").into())
+            })?;
+        if receipt_payload.account_id != account {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Identifier receipt account {} does not match claim account {}",
+                    receipt_payload.account_id, account
+                )
+                .into(),
+            ));
+        }
+        if receipt_payload.uaid != uaid {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Identifier receipt UAID {} does not match account {} UAID {uaid}",
+                    receipt_payload.uaid, account
+                )
+                .into(),
+            ));
+        }
+        if receipt.resolved_at_ms() > now_ms {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Identifier receipt for policy {} was issued in the future ({}) relative to block time ({now_ms})",
+                    policy.id,
+                    receipt.resolved_at_ms()
+                )
+                .into(),
+            ));
+        }
+        if receipt_payload.opening.payload.opened_at_ms > now_ms {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Identifier output opening for policy {} was issued in the future ({}) relative to block time ({now_ms})",
+                    policy.id, receipt_payload.opening.payload.opened_at_ms
+                )
+                .into(),
+            ));
+        }
+        if receipt
+            .expires_at_ms()
+            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+        {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Identifier receipt for policy {} expired at or before block time {now_ms}",
+                    policy.id
+                )
+                .into(),
+            ));
+        }
+        if receipt_payload
+            .opening
+            .payload
+            .expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+        {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Identifier output opening for policy {} expired at or before block time {now_ms}",
+                    policy.id
+                )
+                .into(),
+            ));
+        }
+        evict_expired_identifier_binding(state_transaction, &receipt_payload.opaque_id, now_ms)?;
+        if let Some(existing_uaid) = state_transaction
+            .world
+            .opaque_uaids
+            .get(&receipt_payload.opaque_id)
+            && existing_uaid != &uaid
+        {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Opaque identifier {} is already bound to UAID {existing_uaid}",
+                    receipt_payload.opaque_id
+                )
+                .into(),
+            ));
+        }
+        if let Some(existing_claim) = state_transaction
+            .world
+            .identifier_claims
+            .get(&receipt_payload.opaque_id)
+            && (existing_claim.policy_id != receipt_payload.policy_id
+                || existing_claim.uaid != uaid
+                || existing_claim.account_id != account)
+        {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "Opaque identifier {} is already claimed under a different binding",
+                    receipt_payload.opaque_id
+                )
+                .into(),
+            ));
+        }
+        let details = state_transaction
+            .world
+            .account_mut(&account)
+            .map_err(Error::from)?;
+        let mut opaque_ids = details.opaque_ids().to_vec();
+        if !opaque_ids.contains(&receipt_payload.opaque_id) {
+            opaque_ids.push(receipt_payload.opaque_id);
+            details.set_opaque_ids(opaque_ids);
+        }
+        state_transaction
+            .world
+            .opaque_uaids
+            .insert(receipt_payload.opaque_id, uaid);
+        state_transaction.world.identifier_claims.insert(
+            receipt_payload.opaque_id,
+            IdentifierClaimRecord {
+                policy_id: receipt_payload.policy_id,
+                opaque_id: receipt_payload.opaque_id,
+                receipt_hash: receipt_payload.receipt_hash,
+                phone_retail_nullifier: receipt
+                    .phone_retail_canonicality
+                    .as_ref()
+                    .map(|attestation| attestation.payload.canonical_phone_nullifier),
+                uaid,
+                account_id: account,
+                verified_at_ms: receipt.resolved_at_ms(),
+                expires_at_ms: receipt.expires_at_ms(),
+            },
+        );
+        Ok(())
+    }
     impl Execute for iroha_data_model::isi::identifier::RevokeIdentifier {
         #[metrics(+"revoke_identifier")]
         fn execute(
@@ -301,7 +350,6 @@ pub mod isi {
                     .into(),
                 ));
             }
-
             let policy = state_transaction
                 .world
                 .identifier_policies
@@ -316,7 +364,6 @@ pub mod isi {
                         .into(),
                 ));
             }
-
             let details = state_transaction
                 .world
                 .account_mut(&claim.account_id)
@@ -328,7 +375,6 @@ pub mod isi {
                 .filter(|opaque| opaque != &self.opaque_id)
                 .collect();
             details.set_opaque_ids(retained);
-
             state_transaction.world.opaque_uaids.remove(self.opaque_id);
             state_transaction
                 .world
@@ -337,7 +383,6 @@ pub mod isi {
             Ok(())
         }
     }
-
     fn ensure_policy_authorized(
         authority: &AccountId,
         policy: &IdentifierPolicy,
@@ -352,7 +397,102 @@ pub mod isi {
                 .into(),
         ))
     }
-
+    fn validate_phone_retail_policy_registration(
+        policy: &IdentifierPolicy,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        validate_phone_retail_policy(
+            policy,
+            state_transaction
+                .world
+                .ram_lfe_program_policies
+                .get(&policy.program_id),
+        )
+    }
+    /// Enforce the same phone policy contract on registration, claims and restored state.
+    pub(crate) fn validate_phone_retail_policy(
+        policy: &IdentifierPolicy,
+        program: Option<&RamLfeProgramPolicy>,
+    ) -> Result<(), Error> {
+        let is_phone = policy.id.kind.as_ref() == "phone"
+            || policy.normalization == IdentifierNormalization::PhoneE164
+            || policy.program_id.to_string() == "phone_retail";
+        if !is_phone {
+            if policy.phone_retail_attestor_public_key.is_some() {
+                return Err(Error::InvariantViolation(
+                    "phone attestor key is only valid for phone#retail"
+                        .to_owned()
+                        .into(),
+                ));
+            }
+            return Ok(());
+        }
+        if !policy.id.is_phone_retail()
+            || policy.normalization != IdentifierNormalization::PhoneE164
+            || policy.program_id.to_string() != "phone_retail"
+        {
+            return Err(Error::InvariantViolation(
+                "first-release phone bindings require exactly phone#retail with PhoneE164 and program phone_retail"
+                    .to_owned().into(),
+            ));
+        }
+        if policy.phone_retail_attestor_public_key.is_none() {
+            return Err(Error::InvariantViolation(
+                "phone#retail requires an explicit pinned canonicality attestor key"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        let program = program.ok_or_else(|| {
+            Error::InvariantViolation(
+                "phone#retail requires its pinned RAM-LFE program to be registered first"
+                    .to_owned()
+                    .into(),
+            )
+        })?;
+        // Preserve early rejection of diagnostic backends before HKDF metadata.
+        program
+            .backend
+            .require_production_support()
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        program
+            .commitment
+            .backend
+            .require_production_support()
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        if program.program_id != policy.program_id
+            || program.owner != policy.owner
+            || program.backend != RamLfeBackend::HkdfSha3_512PrfV1
+            || program.commitment.backend != program.backend
+            || program.verification_mode != RamLfeVerificationMode::Signed
+        {
+            return Err(Error::InvariantViolation(
+                "phone#retail requires one owner-pinned signed native HKDF policy"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        let attestor = policy
+            .phone_retail_attestor_public_key
+            .as_ref()
+            .ok_or_else(|| {
+                Error::InvariantViolation(
+                    "phone#retail requires its pinned attestor"
+                        .to_owned()
+                        .into(),
+                )
+            })?;
+        if attestor == &program.resolver_public_key
+            || attestor == &program.output_opening_public_key
+        {
+            return Err(Error::InvariantViolation(
+                "phone attestor must be independent of the resolver and opener"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        crate::smartcontracts::isi::ram_lfe::validate_program_policy(program)
+    }
     fn evict_expired_identifier_binding(
         state_transaction: &mut StateTransaction<'_, '_>,
         opaque_id: &OpaqueAccountId,
@@ -366,13 +506,12 @@ pub mod isi {
         else {
             return Ok(());
         };
-        if !existing_claim
+        if existing_claim
             .expires_at_ms
-            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+            .is_none_or(|expires_at_ms| expires_at_ms > now_ms)
         {
             return Ok(());
         }
-
         let retained: Vec<_> = state_transaction
             .world
             .account(&existing_claim.account_id)
@@ -387,109 +526,119 @@ pub mod isi {
             .account_mut(&existing_claim.account_id)
             .map_err(Error::from)?
             .set_opaque_ids(retained);
-
-        state_transaction
-            .world
-            .opaque_uaids
-            .remove(opaque_id.clone());
-        state_transaction
-            .world
-            .identifier_claims
-            .remove(opaque_id.clone());
+        state_transaction.world.opaque_uaids.remove(*opaque_id);
+        state_transaction.world.identifier_claims.remove(*opaque_id);
         Ok(())
     }
-
     fn validate_program_receipt(
         receipt: &IdentifierResolutionReceipt,
         policy: &IdentifierPolicy,
         program_policy: &RamLfeProgramPolicy,
+        network_id: &iroha_data_model::NetworkId,
+        now_ms: u64,
+        _guardrails: crate::zk::ZkVerifyGuardrails,
     ) -> Result<(), Error> {
+        // Refuse insecure diagnostic backends before any metadata/private decoding.
+        program_policy
+            .backend
+            .require_production_support()
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        program_policy
+            .commitment
+            .backend
+            .require_production_support()
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        crate::smartcontracts::isi::ram_lfe::validate_program_policy(program_policy)?;
         let execution = &receipt.payload.execution;
-        if execution.program_id != policy.program_id
-            || execution.program_id != program_policy.program_id
+        if receipt.payload.network_id != *network_id
+            || receipt.payload.policy_id != policy.id
+            || policy.owner != program_policy.owner
+            || policy.program_id != program_policy.program_id
+            || execution.program_id != policy.program_id
+            || execution.backend != RamLfeBackend::HkdfSha3_512PrfV1
+            || execution.backend != program_policy.backend
+            || execution.verification_mode != RamLfeVerificationMode::Signed
         {
             return Err(Error::InvariantViolation(
-                format!(
-                    "Identifier receipt program {} does not match identifier policy {} program {}",
-                    execution.program_id, policy.id, policy.program_id
-                )
-                .into(),
+                "Identifier receipt differs from the current network, policy, owner or signed HKDF program".to_owned().into(),
             ));
         }
-        if execution.backend != program_policy.backend {
+        let expected = iroha_data_model::identifier::hkdf_identifier_execution_metadata_v1(
+            &program_policy.commitment,
+        )
+        .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        let program_bytes = norito::encode_canonical(&program_policy.program_id)
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        if (
+            execution.program_digest,
+            execution.parameter_digest,
+            execution.evaluation_key_digest,
+        ) != expected
+            || execution.associated_data_hash != Hash::new(&program_bytes)
+            || execution.input_ciphertext_hash == Hash::prehashed([0; Hash::LENGTH])
+            || execution.output_hash == Hash::prehashed([0; Hash::LENGTH])
+            || execution.output_hash != execution.output_ciphertext_hash
+        {
             return Err(Error::InvariantViolation(
-                format!(
-                    "Identifier receipt backend {} does not match program policy {} backend {}",
-                    execution.backend.as_str(),
-                    program_policy.program_id,
-                    program_policy.backend.as_str()
-                )
-                .into(),
+                "Identifier receipt metadata differs from its current pinned HKDF policy and opaque output".to_owned().into(),
             ));
         }
-        if execution.verification_mode != program_policy.verification_mode {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "Identifier receipt verification mode does not match program policy {}",
-                    program_policy.program_id
-                )
-                .into(),
-            ));
-        }
-        if program_policy.commitment.backend != program_policy.backend {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "RAM-LFE program policy {} backend does not match its commitment backend",
-                    program_policy.program_id
-                )
-                .into(),
-            ));
-        }
-
-        let public_parameters = match program_policy.backend {
-            RamLfeBackend::BfvProgrammedSha3_256V1 => decode_bfv_programmed_public_parameters(
-                &program_policy.commitment.public_parameters,
+        let original = &receipt.payload.opening.payload;
+        let expires = original.expires_at_ms.ok_or_else(|| {
+            Error::InvariantViolation(
+                "Identifier owner opening requires its original bounded expiry"
+                    .to_owned()
+                    .into(),
             )
-            .map_err(|err| {
+        })?;
+        // Consensus validation samples only the deterministic block clock.
+        if now_ms == 0
+            || original.opened_at_ms == 0
+            || original.opened_at_ms > now_ms
+            || expires <= now_ms
+            || expires <= original.opened_at_ms
+            || expires - original.opened_at_ms > 120_000
+            || execution.executed_at_ms != original.opened_at_ms
+            || execution.expires_at_ms != Some(expires)
+            || original.opened_output_hash != execution.output_hash
+        {
+            return Err(Error::InvariantViolation(
+                "Identifier receipt changed its original opening, opaque output or bounded lease"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        validate_output_opening(&receipt.payload.opening, execution, program_policy)?;
+        let phone_nullifier = validate_phone_retail_canonicality(
+            receipt,
+            policy,
+            program_policy,
+            network_id,
+            now_ms,
+        )?;
+        validate_identifier_output_binding(receipt, policy, phone_nullifier.as_ref())?;
+        if !matches!(&receipt.attestation, RamLfeReceiptAttestation::Signed(_)) {
+            return Err(Error::InvariantViolation(
+                "Identifier receipt requires the pinned resolver signature"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        receipt
+            .verify(&program_policy.resolver_public_key)
+            .map_err(|error| {
                 Error::InvariantViolation(
-                    format!(
-                        "RAM-LFE program policy {} has invalid programmed public parameters: {err}",
-                        program_policy.program_id
-                    )
-                    .into(),
+                    format!("Identifier receipt signature is invalid: {error}").into(),
                 )
-            })?,
-            _ => {
-                return Err(Error::InvariantViolation(
-                    format!(
-                        "RAM-LFE program policy {} uses unsupported backend {} for identifier claims",
-                        program_policy.program_id,
-                        program_policy.backend.as_str()
-                    )
-                    .into(),
-                ));
-            }
-        };
-        if public_parameters.hidden_program_digest != execution.program_digest {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "Identifier receipt program digest does not match program policy {}",
-                    program_policy.program_id
-                )
-                .into(),
-            ));
-        }
-        if public_parameters.verification_mode != program_policy.verification_mode {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "RAM-LFE program policy {} verification metadata is inconsistent",
-                    program_policy.program_id
-                )
-                .into(),
-            ));
-        }
-
-        let expected_hashes = expected_identifier_hashes(policy, execution)?;
+            })
+    }
+    fn validate_identifier_output_binding(
+        receipt: &IdentifierResolutionReceipt,
+        policy: &IdentifierPolicy,
+        phone_nullifier: Option<&Hash>,
+    ) -> Result<(), Error> {
+        let expected_hashes =
+            expected_identifier_hashes(policy, &receipt.payload.opening, phone_nullifier)?;
         if receipt.payload.opaque_id != OpaqueAccountId::from(expected_hashes.0) {
             return Err(Error::InvariantViolation(
                 format!(
@@ -508,67 +657,18 @@ pub mod isi {
                 .into(),
             ));
         }
-
-        match program_policy.verification_mode {
-            RamLfeVerificationMode::Signed => {
-                if !matches!(&receipt.attestation, RamLfeReceiptAttestation::Signed(_)) {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "Identifier receipt for policy {} must carry a signed attestation",
-                            policy.id
-                        )
-                        .into(),
-                    ));
-                }
-                receipt
-                    .verify(&program_policy.resolver_public_key)
-                    .map_err(|err| {
-                        Error::InvariantViolation(
-                            format!(
-                                "Identifier receipt signature is invalid for policy {}: {err}",
-                                policy.id
-                            )
-                            .into(),
-                        )
-                    })?;
-            }
-            RamLfeVerificationMode::Proof => {
-                let RamLfeReceiptAttestation::Proof(proof) = &receipt.attestation else {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "Identifier receipt for policy {} must carry a proof attestation",
-                            policy.id
-                        )
-                        .into(),
-                    ));
-                };
-                verify_execution_proof(
-                    proof,
-                    execution,
-                    public_parameters.proof_verifier.as_ref().ok_or_else(|| {
-                        Error::InvariantViolation(
-                            format!(
-                                "RAM-LFE program policy {} is missing proof verifier metadata",
-                                program_policy.program_id
-                            )
-                            .into(),
-                        )
-                    })?,
-                )?;
-            }
-        }
-
         Ok(())
     }
 
     fn expected_identifier_hashes(
         policy: &IdentifierPolicy,
-        execution: &RamLfeExecutionReceiptPayload,
+        opening: &RamLfeOutputOpening,
+        phone_nullifier: Option<&Hash>,
     ) -> Result<(Hash, Hash), Error> {
-        let program_id_bytes = norito::to_bytes(&policy.program_id).map_err(|err| {
+        let program_id_bytes = norito::encode_canonical(&policy.program_id).map_err(|err| {
             Error::InvariantViolation(
                 format!(
-                    "Failed to encode RAM-LFE program id {} for identifier policy {}: {err}",
+                    "Failed to canonically encode RAM-LFE program id {} for identifier policy {}: {err}",
                     policy.program_id, policy.id
                 )
                 .into(),
@@ -576,752 +676,365 @@ pub mod isi {
         })?;
         Ok(identifier_hashes_from_output_hash(
             &program_id_bytes,
-            &execution.output_hash,
+            phone_nullifier.unwrap_or(&opening.payload.opened_output_hash),
         ))
     }
-
-    fn verify_execution_proof(
-        proof: &iroha_data_model::proof::ProofBox,
-        execution: &RamLfeExecutionReceiptPayload,
-        verifier: &iroha_crypto::RamLfeProofVerifierMetadata,
-    ) -> Result<(), Error> {
-        let envelope: OpenVerifyEnvelope =
-            norito::decode_from_bytes(&proof.bytes).map_err(|_| {
-                Error::InvariantViolation(
-                    "RAM-LFE proof receipt must use an OpenVerifyEnvelope payload"
+    fn validate_phone_retail_canonicality(
+        receipt: &IdentifierResolutionReceipt,
+        policy: &IdentifierPolicy,
+        program_policy: &RamLfeProgramPolicy,
+        network_id: &iroha_data_model::NetworkId,
+        now_ms: u64,
+    ) -> Result<Option<Hash>, Error> {
+        if !policy.id.is_phone_retail() {
+            if receipt.phone_retail_canonicality.is_some() {
+                return Err(Error::InvariantViolation(
+                    "canonical phone attestation is only valid for phone#retail"
                         .to_owned()
                         .into(),
-                )
-            })?;
-        if proof.backend.as_str() != verifier.proof_backend {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "RAM-LFE proof backend {} does not match verifier backend {}",
-                    proof.backend.as_str(),
-                    verifier.proof_backend
-                )
-                .into(),
-            ));
+                ));
+            }
+            return Ok(None);
         }
-        if envelope.circuit_id != verifier.circuit_id {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "RAM-LFE proof circuit {} does not match verifier circuit {}",
-                    envelope.circuit_id, verifier.circuit_id
-                )
-                .into(),
-            ));
-        }
-        if Hash::new(&envelope.public_inputs) != verifier.public_inputs_schema_hash {
-            return Err(Error::InvariantViolation(
-                "RAM-LFE proof public-input schema hash does not match verifier metadata"
-                    .to_owned()
-                    .into(),
-            ));
-        }
-
-        let verifying_key = VerifyingKeyBox::new(
-            verifier.proof_backend.clone().into(),
-            verifier.verifying_key_bytes.clone(),
-        );
-        if envelope.vk_hash != crate::zk::hash_vk(&verifying_key) {
-            return Err(Error::InvariantViolation(
-                "RAM-LFE verifier metadata contains a mismatched verifying key"
-                    .to_owned()
-                    .into(),
-            ));
-        }
-        let expected_instances =
-            expected_execution_payload_hash_instances(execution.payload_hash().map_err(|err| {
-                Error::InvariantViolation(
-                    format!("Failed to encode RAM-LFE execution receipt payload: {err}").into(),
-                )
-            })?);
-        let actual_instances = crate::zk::extract_pasta_instance_columns_bytes(
-            &envelope.proof_bytes,
-        )
-        .ok_or_else(|| {
+        let attestation = receipt.phone_retail_canonicality.as_ref().ok_or_else(|| {
             Error::InvariantViolation(
-                "RAM-LFE proof does not expose the expected Halo2 public instances"
+                "phone#retail requires a trusted canonical E.164 nullifier attestation"
                     .to_owned()
                     .into(),
             )
         })?;
-        if actual_instances != expected_instances {
+        let pinned_key = policy
+            .phone_retail_attestor_public_key
+            .as_ref()
+            .ok_or_else(|| {
+                Error::InvariantViolation(
+                    "phone#retail attestor key is not pinned".to_owned().into(),
+                )
+            })?;
+        let statement = &attestation.payload;
+        let execution = &receipt.payload.execution;
+        let opening = &receipt.payload.opening.payload;
+        if statement.network_id != *network_id
+            || statement.policy_id != policy.id
+            || statement.program_id != policy.program_id
+            || statement.program_id != program_policy.program_id
+            || statement.input_ciphertext_hash != execution.input_ciphertext_hash
+            || statement.output_ciphertext_hash != execution.output_ciphertext_hash
+            || statement.opened_output_hash != opening.opened_output_hash
+            || statement.uaid != receipt.payload.uaid
+            || statement.account_id != receipt.payload.account_id
+        {
             return Err(Error::InvariantViolation(
-                "RAM-LFE proof public instances do not match the execution payload hash"
+                "phone#retail canonicality statement differs from network, program, ciphertext, opening, or beneficiary"
+                    .to_owned().into(),
+            ));
+        }
+        if pinned_key == &program_policy.resolver_public_key
+            || pinned_key == &program_policy.output_opening_public_key
+            || statement.canonical_phone_nullifier != opening.opened_output_hash
+            || statement.issued_at_ms != opening.opened_at_ms
+            || Some(statement.expires_at_ms) != opening.expires_at_ms
+            || statement.canonical_phone_nullifier == Hash::prehashed([0; Hash::LENGTH])
+            || statement.issued_at_ms > now_ms
+            || statement.expires_at_ms <= now_ms
+            || statement.expires_at_ms <= statement.issued_at_ms
+        {
+            return Err(Error::InvariantViolation(
+                "phone#retail canonicality nullifier or validity window is invalid"
                     .to_owned()
                     .into(),
             ));
         }
-        if !crate::zk::verify_backend(&verifier.proof_backend, proof, Some(&verifying_key)) {
+        attestation.verify(pinned_key).map_err(|err| {
+            Error::InvariantViolation(
+                format!("phone#retail canonicality signature is invalid: {err}").into(),
+            )
+        })?;
+        Ok(Some(statement.canonical_phone_nullifier))
+    }
+    fn validate_output_opening(
+        opening: &RamLfeOutputOpening,
+        execution: &RamLfeExecutionReceiptPayload,
+        program_policy: &RamLfeProgramPolicy,
+    ) -> Result<(), Error> {
+        let payload = &opening.payload;
+        if payload.program_id != execution.program_id {
             return Err(Error::InvariantViolation(
-                "RAM-LFE proof verification failed".to_owned().into(),
+                format!(
+                    "RAM-LFE output opening program {} does not match execution program {}",
+                    payload.program_id, execution.program_id
+                )
+                .into(),
             ));
         }
-        Ok(())
-    }
-
-    fn expected_execution_payload_hash_instances(payload_hash: Hash) -> Vec<Vec<[u8; 32]>> {
-        let bytes: &[u8; 32] = payload_hash.as_ref();
-        (0..4)
-            .map(|index| {
-                let mut scalar = [0u8; 32];
-                let start = index * 8;
-                let end = start + 8;
-                scalar[..8].copy_from_slice(&bytes[start..end]);
-                vec![scalar]
+        if payload.input_ciphertext_hash != execution.input_ciphertext_hash {
+            return Err(Error::InvariantViolation(
+                "RAM-LFE output opening input ciphertext hash does not match execution receipt"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if payload.output_ciphertext_hash != execution.output_ciphertext_hash {
+            return Err(Error::InvariantViolation(
+                "RAM-LFE output opening output ciphertext hash does not match execution receipt"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if payload.parameter_digest != execution.parameter_digest {
+            return Err(Error::InvariantViolation(
+                "RAM-LFE output opening parameter digest does not match execution receipt"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if payload.evaluation_key_digest != execution.evaluation_key_digest {
+            return Err(Error::InvariantViolation(
+                "RAM-LFE output opening evaluation-key digest does not match execution receipt"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if payload.opened_output_hash == Hash::prehashed([0; Hash::LENGTH]) {
+            return Err(Error::InvariantViolation(
+                "RAM-LFE output opening hash must not be zero"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if payload
+            .expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms <= payload.opened_at_ms)
+        {
+            return Err(Error::InvariantViolation(
+                "RAM-LFE output opening expiry must be greater than opened_at_ms"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        opening
+            .verify_signature(&program_policy.output_opening_public_key)
+            .map_err(|err| {
+                Error::InvariantViolation(
+                    format!(
+                        "RAM-LFE output opening signature is invalid for program {}: {err}",
+                        program_policy.program_id
+                    )
+                    .into(),
+                )
             })
-            .collect()
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use iroha_crypto::{
-        BfvParameters, Hash, KeyPair, RamLfeBackend, RamLfeVerificationMode, Signature,
-        SignatureOf, bfv_programmed_policy_commitment_with_program,
-        bfv_programmed_public_parameters_with_program, decode_bfv_programmed_public_parameters,
-        default_bfv_programmed_hidden_program, derive_identifier_key_material_from_seed,
-        identifier_hashes_from_output_hash, ram_lfe_output_hash,
-    };
-    use iroha_data_model::{
-        IntoKeyValue,
-        account::{Account, AccountId, OpaqueAccountId},
-        block::BlockHeader,
-        domain::DomainId,
-        identifier::{
-            IdentifierNormalization, IdentifierPolicy, IdentifierPolicyId,
-            IdentifierResolutionReceipt, IdentifierResolutionReceiptPayload,
-        },
-        isi::identifier::{
-            ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,
-        },
-        isi::ram_lfe::{ActivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy},
-        metadata::Metadata,
-        nexus::UniversalAccountId,
-        prelude::Domain,
-        ram_lfe::{
-            RamLfeExecutionReceiptPayload, RamLfeProgramId, RamLfeProgramPolicy,
-            RamLfeReceiptAttestation,
-        },
-    };
-    use mv::storage::StorageReadOnly;
-    use nonzero_ext::nonzero;
-
-    use crate::{
-        kura::Kura, prelude::World, query::store::LiveQueryStore, smartcontracts::Execute,
-        state::State,
-    };
-
-    fn test_state() -> State {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        State::new_for_testing(World::default(), kura, query)
-    }
-
-    fn seed_domain(state: &mut State, domain_id: &DomainId, owner: &AccountId) {
-        let domain = Domain {
-            id: domain_id.clone(),
-            logo: None,
-            metadata: Metadata::default(),
-            owned_by: owner.clone(),
+    #[cfg(test)]
+    mod proof_tests {
+        use super::*;
+        use iroha_crypto::RamLfeProofVerifierMetadata;
+        use iroha_data_model::{
+            proof::{ProofBox, VerifyingKeyBox},
+            zk::{BackendTag, OpenVerifyEnvelope},
         };
-        state.world.domains.insert(domain_id.clone(), domain);
-    }
+        /// Start from an admitted signed HKDF receipt, then test the proof-mode refusal.
+        fn validate_proof_mode_identifier_receipt(
+            proof: &ProofBox,
+            guardrails: crate::zk::ZkVerifyGuardrails,
+        ) -> Result<(), Error> {
+            let (policy, mut program, mut receipt, network, _) =
+                super::tests::current_owner_prf_receipt_fixture();
+            validate_program_receipt(&receipt, &policy, &program, &network, 1_001, guardrails)
+                .expect("signed HKDF control must pass the actual identifier receipt boundary");
+            program.verification_mode = RamLfeVerificationMode::Proof;
+            receipt.payload.execution.verification_mode = RamLfeVerificationMode::Proof;
+            receipt.attestation = RamLfeReceiptAttestation::Proof(proof.clone());
+            validate_program_receipt(&receipt, &policy, &program, &network, 1_001, guardrails)
+        }
+        fn sample_proof_verifier() -> RamLfeProofVerifierMetadata {
+            RamLfeProofVerifierMetadata {
+                proof_backend: crate::zk::ZK_BACKEND_NATIVE_PIPA_R.to_owned(),
+                circuit_id: crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID
+                    .to_owned(),
+                public_inputs_schema_hash: Hash::new(b"identifier-ram-lfe-proof-schema"),
+                verifying_key_bytes: b"identifier-ram-lfe-proof-vk".to_vec(),
+            }
+        }
+        #[test]
+        fn identifier_execution_relation_rejects_a_valid_unrelated_native_proof() {
+            let fixture = crate::zk::test_utils::stark_public_binding_fixture_envelope();
+            let proof = fixture.proof_box(crate::zk::ZK_BACKEND_STARK_FRI_V1);
+            let key = fixture
+                .vk_box(crate::zk::ZK_BACKEND_STARK_FRI_V1)
+                .expect("key");
+            crate::zk::verify_for_relation(
+                crate::zk::ProofRelation::PublicInputBinding,
+                &proof,
+                &key,
+                test_guardrails(),
+            )
+            .map_err(|error| match error {
+                iroha_core_zk::VerificationAttemptError::Rejected(error) => error,
+                iroha_core_zk::VerificationAttemptError::Deferred(original) => {
+                    panic!("unexpected local verification refusal: {original}")
+                }
+            })
+            .expect("control is a valid native public-input binding proof");
+            let error = validate_proof_mode_identifier_receipt(&proof, test_guardrails())
+                .expect_err("a valid binding proof cannot establish hidden program execution");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no compiled program-execution proof relation"),
+                "unexpected error: {error}"
+            );
+        }
+        fn test_guardrails() -> crate::zk::ZkVerifyGuardrails {
+            crate::zk::ZkVerifyGuardrails {
+                pipa_r_enabled: true,
+                pipa_r_max_envelope_bytes: usize::MAX,
+                pipa_r_max_proof_bytes: usize::MAX,
 
-    fn seed_account_with_uaid(
-        state: &mut State,
-        account_id: &AccountId,
-        domain_id: &DomainId,
-        uaid: UniversalAccountId,
-    ) {
-        let account = Account {
-            id: account_id.clone(),
-            metadata: Metadata::default(),
-            label: None,
-            uaid: Some(uaid),
-            opaque_ids: Vec::new(),
-        };
-        let (account_id, account_value) = account.into_key_value();
-        let _ = domain_id;
-        state
-            .world
-            .accounts
-            .insert(account_id.clone(), account_value);
-        state.world.uaid_accounts.insert(uaid, account_id.clone());
-    }
-
-    fn claim_receipt(
-        policy_id: &IdentifierPolicyId,
-        program_policy: &RamLfeProgramPolicy,
-        resolver: &KeyPair,
-        uaid: UniversalAccountId,
-        account_id: &AccountId,
-        resolved_at_ms: u64,
-        expires_at_ms: Option<u64>,
-        output_seed: &[u8],
-    ) -> IdentifierResolutionReceipt {
-        let programmed_parameters =
-            decode_bfv_programmed_public_parameters(&program_policy.commitment.public_parameters)
-                .expect("decode programmed parameters");
-        let output_hash = ram_lfe_output_hash(output_seed);
-        let program_id_bytes =
-            norito::to_bytes(&program_policy.program_id).expect("encode program id");
-        let (opaque_id, receipt_hash) =
-            identifier_hashes_from_output_hash(&program_id_bytes, &output_hash);
-        let execution = RamLfeExecutionReceiptPayload {
-            program_id: program_policy.program_id.clone(),
-            program_digest: programmed_parameters.hidden_program_digest,
-            backend: program_policy.backend,
-            verification_mode: program_policy.verification_mode,
-            output_hash,
-            associated_data_hash: Hash::new([]),
-            executed_at_ms: resolved_at_ms,
-            expires_at_ms,
-        };
-        let payload = IdentifierResolutionReceiptPayload {
-            policy_id: policy_id.clone(),
-            execution,
-            opaque_id: OpaqueAccountId::from(opaque_id),
-            receipt_hash,
-            uaid,
-            account_id: account_id.clone(),
-        };
-        let signature: Signature = SignatureOf::new(resolver.private_key(), &payload).into();
-        IdentifierResolutionReceipt {
-            payload,
-            attestation: RamLfeReceiptAttestation::Signed(signature),
+                stark_enabled: true,
+                stark_max_envelope_bytes: usize::MAX,
+                stark_max_proof_bytes: usize::MAX,
+            }
+        }
+        fn sample_proof_box(
+            verifier: &RamLfeProofVerifierMetadata,
+            mutate: impl FnOnce(&mut OpenVerifyEnvelope),
+        ) -> ProofBox {
+            let vk = VerifyingKeyBox::new(
+                verifier.proof_backend.clone(),
+                verifier.verifying_key_bytes.clone(),
+            );
+            let mut envelope = OpenVerifyEnvelope {
+                backend: BackendTag::NativePipaRPasta,
+                circuit_id: verifier.circuit_id.clone(),
+                vk_hash: crate::zk::hash_vk(&vk),
+                public_inputs: b"identifier-ram-lfe-proof-schema".to_vec(),
+                proof_bytes: vec![0xCA, 0xFE],
+                aux: Vec::new(),
+            };
+            mutate(&mut envelope);
+            ProofBox::new(
+                verifier.proof_backend.clone(),
+                norito::encode_canonical(&envelope).expect("encode canonical OpenVerifyEnvelope"),
+            )
+        }
+        #[test]
+        fn identifier_verify_execution_proof_rejects_noncanonical_envelope_metadata() {
+            let verifier = sample_proof_verifier();
+            let bad_backend = sample_proof_box(&verifier, |envelope| {
+                envelope.backend = BackendTag::Stark;
+            });
+            let err = validate_proof_mode_identifier_receipt(&bad_backend, test_guardrails())
+                .expect_err("wrong envelope backend tag must reject before proof parsing");
+            let message = err.to_string();
+            assert!(
+                message.contains("no compiled program-execution proof relation"),
+                "unexpected error: {message}"
+            );
+            for (backend, expected_message) in [
+                (
+                    "halo2/ipa:production-ready",
+                    "no compiled program-execution proof relation",
+                ),
+                (
+                    "stark/fri/poseidon-x7-goldilocks-6x64-v1",
+                    "no compiled program-execution proof relation",
+                ),
+            ] {
+                let mut backend_verifier = verifier.clone();
+                backend_verifier.proof_backend = backend.to_owned();
+                let backend_proof = sample_proof_box(&backend_verifier, |_| {});
+                let err = validate_proof_mode_identifier_receipt(&backend_proof, test_guardrails())
+                    .expect_err(
+                        "unexpected RAM-LFE verifier backend must reject before proof parsing",
+                    );
+                let message = err.to_string();
+                assert!(
+                    message.contains(expected_message),
+                    "backend {backend}: expected {expected_message:?}, got {message:?}"
+                );
+            }
+            let aux = sample_proof_box(&verifier, |envelope| {
+                envelope.aux = b"unbound-identifier-proof-metadata".to_vec();
+            });
+            let err = validate_proof_mode_identifier_receipt(&aux, test_guardrails())
+                .expect_err("non-empty auxiliary bytes must reject before proof parsing");
+            let message = err.to_string();
+            assert!(
+                message.contains("no compiled program-execution proof relation"),
+                "unexpected error: {message}"
+            );
+            let zero_vk_hash = sample_proof_box(&verifier, |envelope| {
+                envelope.vk_hash = [0u8; Hash::LENGTH];
+            });
+            let err = validate_proof_mode_identifier_receipt(&zero_vk_hash, test_guardrails())
+                .expect_err("zero verifier-key hash must reject before proof parsing");
+            let message = err.to_string();
+            assert!(
+                message.contains("no compiled program-execution proof relation"),
+                "unexpected error: {message}"
+            );
+            let schema_drift = sample_proof_box(&verifier, |envelope| {
+                envelope.public_inputs.extend_from_slice(b":schema-drift");
+            });
+            let err = validate_proof_mode_identifier_receipt(&schema_drift, test_guardrails())
+                .expect_err("public-input schema drift must reject before proof parsing");
+            let message = err.to_string();
+            assert!(
+                message.contains("no compiled program-execution proof relation"),
+                "unexpected error: {message}"
+            );
+            let wrong_vk_hash = sample_proof_box(&verifier, |envelope| {
+                envelope.vk_hash = [0xA5; Hash::LENGTH];
+            });
+            let err = validate_proof_mode_identifier_receipt(&wrong_vk_hash, test_guardrails())
+                .expect_err("wrong verifier-key hash must reject before proof parsing");
+            let message = err.to_string();
+            assert!(
+                message.contains("no compiled program-execution proof relation"),
+                "unexpected error: {message}"
+            );
+        }
+        #[test]
+        fn identifier_verify_execution_proof_rejects_alternate_norito_layout() {
+            let verifier = sample_proof_verifier();
+            let canonical = sample_proof_box(&verifier, |_| {});
+            let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(&canonical.bytes)
+                .expect("decode canonical identifier proof envelope");
+            let alternate_flags =
+                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+            let alternate_bytes = {
+                let _guard = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+                norito::to_bytes(&envelope)
+                    .expect("encode alternate-layout identifier proof envelope")
+            };
+            assert_ne!(alternate_bytes, canonical.bytes);
+            let alternate = ProofBox::new(canonical.backend, alternate_bytes);
+            let err = validate_proof_mode_identifier_receipt(&alternate, test_guardrails())
+                .expect_err("alternate-layout identifier proof envelope must reject");
+            assert!(
+                err.to_string()
+                    .contains("no compiled program-execution proof relation"),
+                "unexpected error: {err}"
+            );
+        }
+        #[test]
+        fn identifier_verify_execution_proof_refuses_even_when_backend_is_disabled() {
+            let verifier = sample_proof_verifier();
+            let proof = sample_proof_box(&verifier, |_| {});
+            let mut guardrails = test_guardrails();
+            guardrails.pipa_r_enabled = false;
+            let err = validate_proof_mode_identifier_receipt(&proof, guardrails).expect_err(
+                "unavailable proof-mode receipt must refuse even with native PIPA-R disabled",
+            );
+            assert!(
+                err.to_string()
+                    .contains("no compiled program-execution proof relation"),
+                "unexpected error: {err}"
+            );
         }
     }
-
-    fn sample_program_policy(
-        owner: &AccountId,
-        resolver: &KeyPair,
-        program_id: &RamLfeProgramId,
-    ) -> RamLfeProgramPolicy {
-        let secret = b"resolver-secret";
-        let params = BfvParameters {
-            polynomial_degree: 64,
-            ciphertext_modulus: 1_u64 << 52,
-            plaintext_modulus: 256,
-            decomposition_base_log: 12,
-        };
-        let hidden_program = default_bfv_programmed_hidden_program();
-        let (encryption, _, _) = derive_identifier_key_material_from_seed(
-            &params,
-            63,
-            secret,
-            program_id.to_string().as_bytes(),
-        )
-        .expect("derive programmed public parameters");
-        let public_parameters = bfv_programmed_public_parameters_with_program(
-            encryption,
-            &hidden_program,
-            RamLfeVerificationMode::Signed,
-            None,
-        );
-        let encoded_public_parameters =
-            norito::to_bytes(&public_parameters).expect("encode programmed public parameters");
-        let commitment = bfv_programmed_policy_commitment_with_program(
-            secret,
-            &encoded_public_parameters,
-            &hidden_program,
-        )
-        .expect("build programmed policy commitment");
-        RamLfeProgramPolicy::new(
-            program_id.clone(),
-            owner.clone(),
-            RamLfeBackend::BfvProgrammedSha3_256V1,
-            RamLfeVerificationMode::Signed,
-            commitment,
-            resolver.public_key().clone(),
-        )
-    }
-
-    fn register_and_activate_program_policy(
-        owner: &AccountId,
-        tx: &mut crate::state::StateTransaction<'_, '_>,
-        policy: RamLfeProgramPolicy,
-    ) {
-        RegisterRamLfeProgramPolicy {
-            policy: policy.clone(),
-        }
-        .execute(owner, tx)
-        .expect("register program policy");
-        ActivateRamLfeProgramPolicy {
-            program_id: policy.program_id,
-        }
-        .execute(owner, tx)
-        .expect("activate program policy");
-    }
-
-    #[test]
-    fn identifier_claim_and_revoke_update_indexes() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = AccountId::new(KeyPair::random().public_key().clone());
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-owner"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = KeyPair::random();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy {
-            policy: policy.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
-        let receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            uaid,
-            &owner,
-            0,
-            Some(1_800_000_000),
-            b"+15551234567",
-        );
-        let opaque_id = receipt.payload.opaque_id;
-        ClaimIdentifier {
-            account: owner.clone(),
-            receipt,
-        }
-        .execute(&owner, &mut tx)
-        .expect("claim identifier");
-        tx.apply();
-        block.commit().expect("commit block");
-
-        let claims = state.world.identifier_claims.view();
-        let claim = claims.get(&opaque_id).expect("claim should be indexed");
-        assert_eq!(claim.policy_id, policy_id);
-        assert_eq!(claim.uaid, uaid);
-        assert_eq!(claim.account_id, owner);
-        assert_ne!(claim.receipt_hash, Hash::prehashed([0; Hash::LENGTH]));
-        assert_eq!(
-            state.world.opaque_uaids.view().get(&opaque_id),
-            Some(&uaid),
-            "opaque id should resolve to the seeded UAID"
-        );
-        assert!(
-            state
-                .world
-                .accounts
-                .view()
-                .get(&owner)
-                .expect("account exists")
-                .opaque_ids()
-                .contains(&opaque_id),
-            "account should advertise claimed opaque id"
-        );
-
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        RevokeIdentifier {
-            policy_id: claim.policy_id.clone(),
-            opaque_id,
-        }
-        .execute(&owner, &mut tx)
-        .expect("revoke identifier");
-        tx.apply();
-        block.commit().expect("commit block");
-
-        assert!(
-            state
-                .world
-                .identifier_claims
-                .view()
-                .get(&opaque_id)
-                .is_none(),
-            "claim index should be cleared after revoke"
-        );
-        assert!(
-            state.world.opaque_uaids.view().get(&opaque_id).is_none(),
-            "opaque index should be cleared after revoke"
-        );
-        assert!(
-            !state
-                .world
-                .accounts
-                .view()
-                .get(&owner)
-                .expect("account exists")
-                .opaque_ids()
-                .contains(&opaque_id),
-            "account should no longer advertise revoked opaque id"
-        );
-    }
-
-    #[test]
-    fn claim_identifier_rejects_accounts_without_uaid() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = AccountId::new(KeyPair::random().public_key().clone());
-        seed_domain(&mut state, &domain_id, &owner);
-        let account = Account {
-            id: owner.clone(),
-            metadata: Metadata::default(),
-            label: None,
-            uaid: None,
-            opaque_ids: Vec::new(),
-        };
-        let (account_id, account_value) = account.into_key_value();
-        state
-            .world
-            .accounts
-            .insert(account_id.clone(), account_value);
-
-        let resolver = KeyPair::random();
-        let policy_id: IdentifierPolicyId = "email#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "email_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::EmailAddress,
-            program_id.clone(),
-        );
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
-        let receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            UniversalAccountId::from_hash(Hash::new(b"uaid-missing")),
-            &owner,
-            0,
-            None,
-            b"alice@example.com",
-        );
-        let err = ClaimIdentifier {
-            account: owner.clone(),
-            receipt,
-        }
-        .execute(&owner, &mut tx)
-        .expect_err("accounts without a UAID must be rejected");
-
-        assert!(
-            err.to_string().contains("does not have a UAID"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn claim_identifier_rejects_invalid_receipt_signature() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = AccountId::new(KeyPair::random().public_key().clone());
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-invalid-signature"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = KeyPair::random();
-        let wrong_resolver = KeyPair::random();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
-
-        let err = ClaimIdentifier {
-            account: owner.clone(),
-            receipt: claim_receipt(
-                &policy_id,
-                &program_policy,
-                &wrong_resolver,
-                uaid,
-                &owner,
-                0,
-                Some(60_000),
-                b"+15551234567",
-            ),
-        }
-        .execute(&owner, &mut tx)
-        .expect_err("claim must reject a receipt signed by a different resolver");
-
-        assert!(
-            err.to_string().contains("signature is invalid"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn claim_identifier_rejects_zero_receipt_hash() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = AccountId::new(KeyPair::random().public_key().clone());
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-zero-receipt-hash"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = KeyPair::random();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
-
-        let mut receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            uaid,
-            &owner,
-            0,
-            Some(60_000),
-            b"+15551234567",
-        );
-        receipt.payload.receipt_hash = Hash::prehashed([0; Hash::LENGTH]);
-        receipt.attestation = RamLfeReceiptAttestation::Signed(
-            SignatureOf::new(resolver.private_key(), &receipt.payload).into(),
-        );
-        let err = ClaimIdentifier {
-            account: owner.clone(),
-            receipt,
-        }
-        .execute(&owner, &mut tx)
-        .expect_err("claim must reject a zero receipt hash");
-
-        assert!(
-            err.to_string().contains("receipt hash must not be zero"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn claim_identifier_rejects_expired_receipts() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = AccountId::new(KeyPair::random().public_key().clone());
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-expired-receipt"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = KeyPair::random();
-        let policy_id: IdentifierPolicyId = "email#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "email_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::EmailAddress,
-            program_id.clone(),
-        );
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 11, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
-
-        let err = ClaimIdentifier {
-            account: owner.clone(),
-            receipt: claim_receipt(
-                &policy_id,
-                &program_policy,
-                &resolver,
-                uaid,
-                &owner,
-                5,
-                Some(10),
-                b"alice@example.com",
-            ),
-        }
-        .execute(&owner, &mut tx)
-        .expect_err("claim must reject a receipt that is already expired");
-
-        assert!(
-            err.to_string().contains("expired at or before block time"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn expired_identifier_claim_can_be_reclaimed_by_new_uaid() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = AccountId::new(KeyPair::random().public_key().clone());
-        let replacement = AccountId::new(KeyPair::random().public_key().clone());
-        let owner_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-owner-expired"));
-        let replacement_uaid =
-            UniversalAccountId::from_hash(Hash::new(b"uaid-replacement-expired"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, owner_uaid);
-        seed_account_with_uaid(&mut state, &replacement, &domain_id, replacement_uaid);
-
-        let resolver = KeyPair::random();
-        let policy_id: IdentifierPolicyId = "email#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "email_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::EmailAddress,
-            program_id.clone(),
-        );
-        let output_seed = b"shared-identifier-value";
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
-        let expired_receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            owner_uaid,
-            &owner,
-            0,
-            Some(50),
-            output_seed,
-        );
-        let opaque_id = expired_receipt.payload.opaque_id;
-        ClaimIdentifier {
-            account: owner.clone(),
-            receipt: expired_receipt,
-        }
-        .execute(&owner, &mut tx)
-        .expect("claim initial identifier");
-        tx.apply();
-        block.commit().expect("commit first block");
-
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 100, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        let replacement_receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            replacement_uaid,
-            &replacement,
-            100,
-            Some(200),
-            output_seed,
-        );
-        ClaimIdentifier {
-            account: replacement.clone(),
-            receipt: replacement_receipt,
-        }
-        .execute(&replacement, &mut tx)
-        .expect("reclaim expired identifier");
-        tx.apply();
-        block.commit().expect("commit second block");
-
-        let claim = state
-            .world
-            .identifier_claims
-            .view()
-            .get(&opaque_id)
-            .cloned()
-            .expect("claim should be re-bound");
-        assert_eq!(claim.account_id, replacement);
-        assert_eq!(claim.uaid, replacement_uaid);
-        assert_eq!(claim.expires_at_ms, Some(200));
-        assert_eq!(
-            state.world.opaque_uaids.view().get(&opaque_id),
-            Some(&replacement_uaid),
-            "opaque index should point at the replacement UAID"
-        );
-        assert!(
-            !state
-                .world
-                .accounts
-                .view()
-                .get(&owner)
-                .expect("owner exists")
-                .opaque_ids()
-                .contains(&opaque_id),
-            "expired owner binding should be removed from the old account"
-        );
-        assert!(
-            state
-                .world
-                .accounts
-                .view()
-                .get(&replacement)
-                .expect("replacement exists")
-                .opaque_ids()
-                .contains(&opaque_id),
-            "replacement account should advertise the reclaimed opaque identifier"
-        );
+    #[cfg(test)]
+    mod tests {
+        include!("identifier_tests.rs");
     }
 }

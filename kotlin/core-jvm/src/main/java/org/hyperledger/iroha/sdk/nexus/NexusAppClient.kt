@@ -1,0 +1,492 @@
+package org.hyperledger.iroha.sdk.nexus
+
+import org.hyperledger.iroha.sdk.address.SingleKeyPayload
+import org.hyperledger.iroha.sdk.address.algorithmForCurveId
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import java.util.concurrent.CompletionException
+import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.client.ClientResponse
+import org.hyperledger.iroha.sdk.client.IrohaClient
+import org.hyperledger.iroha.sdk.client.TransactionFinality
+import org.hyperledger.iroha.sdk.core.model.Executable
+import org.hyperledger.iroha.sdk.core.model.JsonValue
+import org.hyperledger.iroha.sdk.core.model.TransactionPayload
+import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
+import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.tx.SignedTransaction
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
+import org.hyperledger.iroha.sdk.tx.norito.NoritoCodecAdapter
+import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
+
+const val NEXUS_SIGNATURE_ALGORITHM_ED25519: String = "ed25519"
+
+/** Typed error raised by [NexusAppClient]. */
+class NexusAppError(
+    @JvmField val code: String,
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+/** App-role Connect dependency used by [NexusAppClient]. */
+interface NexusConnectTransport {
+    fun startConnect(options: NexusConnectOptions, config: NexusAppConfig): NexusConnectSession
+
+    fun awaitApproval(session: NexusConnectSession, config: NexusAppConfig): NexusApprovedAccount
+
+    fun requestSignature(
+        session: NexusConnectSession,
+        signable: NexusSignableTransaction,
+        config: NexusAppConfig,
+    ): NexusWalletSignature
+}
+
+/** High-level SORA Nexus app facade for Connect wallet transfer flows. */
+class NexusAppClient @JvmOverloads constructor(
+    private val config: NexusAppConfig,
+    private val connectTransport: NexusConnectTransport? = null,
+    private val codecAdapter: NoritoCodecAdapter =
+        NoritoJavaCodecAdapter(config.chainDiscriminant),
+    private val toriiClient: IrohaClient? = null,
+) {
+
+    fun startConnect(options: NexusConnectOptions = NexusConnectOptions()): NexusConnectSession {
+        val transport = connectTransport ?: throw NexusAppError(
+            "connect_transport_unavailable",
+            "Connect transport is required to start a Nexus Connect session",
+        )
+        return transport.startConnect(options, config)
+    }
+
+    fun awaitApproval(session: NexusConnectSession): NexusApprovedAccount {
+        val transport = connectTransport ?: throw NexusAppError(
+            "connect_transport_unavailable",
+            "Connect transport is required to await wallet approval",
+        )
+        val approved = transport.awaitApproval(session, config)
+        if (approved.session != null) {
+            throw NexusAppError(
+                "approval_session_mismatch",
+                "wallet approval must not replace the caller's Connect session",
+            )
+        }
+        if (approved.accountId.isBlank()) {
+            throw NexusAppError("approval_missing_account", "wallet approval did not include an account")
+        }
+        val accountId = requireCanonicalAccountId(
+            approved.accountId,
+            "wallet approval account",
+        )
+        for ((context, assertedAccount) in listOf(
+            "configured authority" to config.authority,
+            "Connect session approved account" to session.approvedAccount,
+        )) {
+            assertedAccount?.let {
+                requireCanonicalAccountId(it, context)
+            }
+            if (assertedAccount != null && assertedAccount != accountId) {
+                throw NexusAppError(
+                    "approval_account_mismatch",
+                    "$context does not match the wallet approval account",
+                )
+            }
+        }
+        val controller = requireAccountSigningKey(
+            accountId,
+            "wallet approval account",
+            "wallet approval signingPublicKey" to approved.signingPublicKey,
+            "Connect session signingPublicKey" to session.signingPublicKey,
+            "config.signingPublicKey" to config.signingPublicKey,
+        )
+        val approvedSession = NexusConnectSession(
+            sessionId = session.sessionId,
+            walletLaunchUri = session.walletLaunchUri,
+            appId = session.appId,
+            relayUrl = session.relayUrl,
+            node = session.node,
+            metadata = session.metadata,
+            approvedAccount = accountId,
+            signingPublicKey = controller.publicKey,
+        )
+        return NexusApprovedAccount(
+            accountId = accountId,
+            signingPublicKey = controller.publicKey,
+            session = approvedSession,
+        )
+    }
+
+    fun buildTransferDraft(input: NexusTransferInput): NexusTransferDraft {
+        config.authority?.let {
+            requireCanonicalAccountId(it, "configured authority")
+        }
+        val authority = input.authority ?: config.authority ?: throw NexusAppError(
+            "missing_authority",
+            "transfer authority is required",
+        )
+        requireCanonicalAccountId(authority, "transfer authority")
+        requireCanonicalAccountId(input.destinationAccountId, "transfer destination account")
+        requireCanonicalAccountId(
+            sourceAssetOwner(input.sourceAssetId),
+            "transfer source asset owner",
+        )
+        val controller = requireAccountSigningKey(
+            authority,
+            "transfer authority",
+            "transfer input signingPublicKey" to input.signingPublicKey,
+            "config.signingPublicKey" to config.signingPublicKey,
+        )
+        val normalized = NexusTransferInput(
+            sourceAssetId = input.sourceAssetId,
+            quantity = input.quantity,
+            destinationAccountId = input.destinationAccountId,
+            feePayment = input.feePayment,
+            creationTimeMs = input.creationTimeMs,
+            ttlMs = input.ttlMs,
+            nonce = input.nonce,
+            metadata = input.metadata,
+            authority = authority,
+            signingPublicKey = controller.publicKey,
+        )
+        val instruction = TransferWirePayloadEncoder.encodeAssetTransfer(
+            normalized.sourceAssetId,
+            normalized.quantity,
+            normalized.destinationAccountId,
+        )
+        val payload = TransactionPayload(
+            networkId = config.networkId,
+            authority = authority,
+            creationTimeMs = normalized.creationTimeMs ?: System.currentTimeMillis(),
+            executable = Executable.instructions(listOf(instruction)),
+            timeToLiveMs = normalized.ttlMs,
+            nonce = normalized.nonce,
+            feePayment = normalized.feePayment,
+
+            metadata = normalized.metadata.mapValues { JsonValue.string(it.value) },
+        )
+        val payloadBytes = codecAdapter.encodeTransaction(payload)
+        val signable = NexusSignableTransaction(
+            payloadBytes = payloadBytes,
+            authority = authority,
+            signingPublicKey = controller.publicKey,
+            signatureAlgorithm = checkNotNull(algorithmForCurveId(controller.curveId)),
+        )
+        return NexusTransferDraft(normalized, signable)
+    }
+
+    fun requestSignature(
+        session: NexusConnectSession,
+        signable: NexusSignableTransaction,
+    ): NexusWalletSignature {
+        val transport = connectTransport ?: throw NexusAppError(
+            "connect_transport_unavailable",
+            "Connect transport is required to request a wallet signature",
+        )
+        requireCanonicalAccountId(signable.authority, "signable authority")
+        config.authority?.let {
+            requireCanonicalAccountId(it, "configured authority")
+        }
+        session.approvedAccount?.let {
+            requireCanonicalAccountId(it, "Connect session approved account")
+        }
+        for ((context, assertedAccount) in listOf(
+            "configured authority" to config.authority,
+            "Connect session approved account" to session.approvedAccount,
+        )) {
+            if (assertedAccount != null && assertedAccount != signable.authority) {
+                throw NexusAppError(
+                    "approval_account_mismatch",
+                    "$context does not match the signable authority",
+                )
+            }
+        }
+        val controller = requireAccountSigningKey(
+            signable.authority,
+            "signable authority",
+            "signable signingPublicKey" to signable.signingPublicKey,
+            "Connect session signingPublicKey" to session.signingPublicKey,
+            "config.signingPublicKey" to config.signingPublicKey,
+        )
+        val algorithm = requireTransactionSigner(controller, signable)
+        val signature = transport.requestSignature(session, signable, config)
+        verifyWalletSignature(algorithm, signable, signature)
+        return signature
+    }
+
+    fun finalizeAndSubmit(
+        signable: NexusSignableTransaction,
+        signature: NexusWalletSignature,
+        options: NexusFinalizeOptions = NexusFinalizeOptions(),
+    ): NexusTransferReceipt {
+        val controller = requireAccountSigningKey(
+            signable.authority,
+            "signable authority",
+            "signable signingPublicKey" to signable.signingPublicKey,
+            "config.signingPublicKey" to config.signingPublicKey,
+        )
+        val algorithm = requireTransactionSigner(controller, signable)
+        verifyWalletSignature(algorithm, signable, signature)
+
+        val signed = SignedTransaction.builder()
+            .setEncodedPayload(signable.payloadBytes)
+            .setSignature(signature.signature)
+            .setPublicKey(signable.signingPublicKey)
+            .setSchemaName(codecAdapter.schemaName())
+            .build()
+        val transactionHashHex = SignedTransactionHasher.hashHex(signed)
+        val client = toriiClient ?: throw NexusAppError(
+            "torii_client_unavailable",
+            "Torii client is required to submit a signed Nexus transfer",
+        )
+        val submission = joinClientFuture("submit_failed", "failed to submit signed transfer to Torii") {
+            client.submitTransaction(signed).join()
+        }
+        val submittedHash = submission.hashHex()
+        if (submittedHash != null && submittedHash != transactionHashHex) {
+            throw NexusAppError(
+                "transaction_hash_mismatch",
+                "Torii returned transaction hash $submittedHash but local hash is $transactionHashHex",
+            )
+        }
+        val finalStatus = if (options.waitForFinalStatus) {
+            joinClientFuture("status_wait_failed", "failed while waiting for Torii pipeline status") {
+                client.waitForTransactionStatus(transactionHashHex, options.pipelineStatusOptions).join()
+            }
+        } else {
+            null
+        }
+        if (finalStatus != null) {
+            try {
+                TransactionFinality.requireApplied(finalStatus, transactionHashHex)
+            } catch (error: IllegalStateException) {
+                throw NexusAppError(
+                    "status_wait_non_applied",
+                    "Torii status waiter returned without authoritative Applied execution finality",
+                    error,
+                )
+            }
+        }
+        return NexusTransferReceipt(transactionHashHex, signed, submission, finalStatus)
+    }
+
+    fun transferWithWallet(
+        session: NexusConnectSession,
+        input: NexusTransferInput,
+        options: NexusFinalizeOptions = NexusFinalizeOptions(),
+    ): NexusTransferReceipt {
+        for ((context, account) in listOf(
+            "Connect session approved account" to session.approvedAccount,
+            "transfer authority" to input.authority,
+            "configured authority" to config.authority,
+        )) {
+            account?.let { requireCanonicalAccountId(it, context) }
+        }
+        val authority = input.authority
+            ?: session.approvedAccount
+            ?: config.authority
+            ?: throw NexusAppError("missing_authority", "transfer authority is required")
+        if (session.approvedAccount != null && input.authority != null && session.approvedAccount != input.authority) {
+            throw NexusAppError(
+                "approval_account_mismatch",
+                "transfer authority does not match the approved wallet account",
+            )
+        }
+        val controller = requireAccountSigningKey(
+            authority,
+            "transfer authority",
+            "transfer input signingPublicKey" to input.signingPublicKey,
+            "Connect session signingPublicKey" to session.signingPublicKey,
+            "config.signingPublicKey" to config.signingPublicKey,
+        )
+        val draft = buildTransferDraft(
+            NexusTransferInput(
+                sourceAssetId = input.sourceAssetId,
+                quantity = input.quantity,
+                destinationAccountId = input.destinationAccountId,
+                feePayment = input.feePayment,
+                creationTimeMs = input.creationTimeMs,
+                ttlMs = input.ttlMs,
+                nonce = input.nonce,
+                metadata = input.metadata,
+                authority = authority,
+                signingPublicKey = controller.publicKey,
+            ),
+        )
+        val walletSignature = requestSignature(session, draft.signable)
+        return finalizeAndSubmit(draft.signable, walletSignature, options)
+    }
+
+    private fun requireCanonicalAccountId(value: String, context: String): String {
+        if (value != value.trim()) {
+            throw NexusAppError(
+                "invalid_account_id",
+                "$context must be an exact canonical I105 account for chain discriminant ${config.chainDiscriminant}",
+            )
+        }
+        val address = try {
+            AccountAddress.parseEncoded(
+                value,
+                config.chainDiscriminant,
+            )
+        } catch (error: Exception) {
+            throw NexusAppError(
+                "invalid_account_id",
+                "$context must be an exact canonical I105 account for chain discriminant ${config.chainDiscriminant}",
+                error,
+            )
+        }
+        val canonical = try {
+            address.toI105(config.chainDiscriminant)
+        } catch (error: Exception) {
+            throw NexusAppError(
+                "invalid_account_id",
+                "$context could not be rendered for chain discriminant ${config.chainDiscriminant}",
+                error,
+            )
+        }
+        if (canonical != value) {
+            throw NexusAppError(
+                "invalid_account_id",
+                "$context must use its exact canonical I105 representation",
+            )
+        }
+        return value
+    }
+
+    private fun requireAccountSigningKey(
+        accountId: String,
+        context: String,
+        vararg sources: Pair<String, ByteArray?>,
+    ): SingleKeyPayload {
+        val address = try {
+            AccountAddress.parseEncoded(
+                requireCanonicalAccountId(accountId, context),
+                config.chainDiscriminant,
+            )
+        } catch (error: NexusAppError) {
+            throw error
+        } catch (error: Exception) {
+            throw NexusAppError(
+                "missing_signing_public_key",
+                "$context must encode one signing-key controller",
+                error,
+            )
+        }
+        val controller = try {
+            address.singleKeyPayload()
+        } catch (error: Exception) {
+            throw NexusAppError(
+                "missing_signing_public_key",
+                "$context must encode one signing-key controller",
+                error,
+            )
+        }
+        if (controller == null) {
+            throw NexusAppError(
+                "missing_signing_public_key",
+                "$context must encode one signing-key controller",
+            )
+        }
+        val controllerKey = controller.publicKey
+        var supplied = false
+        for ((field, value) in sources) {
+            if (value == null) continue
+            supplied = true
+            if (controller.curveId == 0x01) validateEd25519PublicKey(value)
+            if (!value.contentEquals(controllerKey)) {
+                throw NexusAppError(
+                    "approval_account_mismatch",
+                    "$field does not control $context",
+                )
+            }
+        }
+        if (!supplied) {
+            throw NexusAppError(
+                "missing_signing_public_key",
+                "$context did not provide a signing public key",
+            )
+        }
+        return controller
+    }
+
+    private fun requireTransactionSigner(controller: SingleKeyPayload, signable: NexusSignableTransaction): SigningAlgorithm {
+        val algorithm = nexusSigningAlgorithm(signable.signatureAlgorithm)
+        if (algorithmForCurveId(controller.curveId) != algorithm.wireName) {
+            throw NexusAppError("unsupported_signature_algorithm", "Transaction algorithm does not match its authority")
+        }
+        val payload = try {
+            val bytes = signable.payloadBytes
+            codecAdapter.decodeTransaction(bytes).also { decoded ->
+                if (!codecAdapter.encodeTransaction(decoded).contentEquals(bytes)) {
+                    throw NexusAppError("invalid_signature", "Wallet transaction payload is not canonical")
+                }
+            }
+        } catch (error: org.hyperledger.iroha.sdk.tx.norito.NoritoException) {
+            throw NexusAppError("invalid_signature", "Wallet transaction payload is malformed", error)
+        }
+        if (payload.authority != signable.authority || payload.networkId != config.networkId ||
+            (config.authority != null && config.authority != payload.authority)) {
+            throw NexusAppError("approval_account_mismatch", "Transaction payload does not match the authorized account and network")
+        }
+        return algorithm
+    }
+
+    private fun sourceAssetOwner(sourceAssetId: String): String {
+        val parts = sourceAssetId.split('#', limit = 4)
+        if (parts.size !in 2..3 || parts[1].isEmpty()) {
+            throw NexusAppError(
+                "invalid_account_id",
+                "transfer source asset must contain one canonical owner account",
+            )
+        }
+        if (parts.size == 3 && !isCanonicalDataspaceScope(parts[2])) {
+            throw NexusAppError(
+                "invalid_account_id",
+                "transfer source asset scope must be a canonical dataspace:<u64> suffix",
+            )
+        }
+        return parts[1]
+    }
+
+    private fun isCanonicalDataspaceScope(scope: String): Boolean {
+        val prefix = "dataspace:"
+        if (!scope.startsWith(prefix)) return false
+        val value = scope.substring(prefix.length)
+        if (value.isEmpty() || value.any { it !in '0'..'9' }) return false
+        if (value.length > 1 && value[0] == '0') return false
+        val maxU64 = "18446744073709551615"
+        return value.length < maxU64.length ||
+            (value.length == maxU64.length && value <= maxU64)
+    }
+}
+
+private fun validateEd25519PublicKey(publicKey: ByteArray) {
+    if (!Ed25519PublicKeyAdmission.isValid(publicKey)) {
+        throw NexusAppError(
+            "invalid_signing_public_key",
+            "Ed25519 signing public key must be a canonical point in the prime-order subgroup",
+        )
+    }
+}
+
+private fun verifyWalletSignature(algorithm: SigningAlgorithm, signable: NexusSignableTransaction, signature: NexusWalletSignature) {
+    if (signature.algorithm != algorithm.wireName) {
+        throw NexusAppError("unsupported_signature_algorithm", "Wallet signature algorithm does not match the transaction authority")
+    }
+    if (signature.signature.isEmpty() || !NativeSignerBridge.verifyDetached(
+            algorithm, signable.signingPublicKey, IrohaHash.prehash(signable.payloadBytes), signature.signature
+        )) {
+        throw NexusAppError("invalid_signature", "Wallet signature does not verify for this transaction payload and authority")
+    }
+}
+
+private fun <T> joinClientFuture(code: String, message: String, block: () -> T): T {
+    try {
+        return block()
+    } catch (ex: CompletionException) {
+        val cause = ex.cause ?: ex
+        throw NexusAppError(code, "$message: ${cause.message ?: cause.javaClass.simpleName}", cause)
+    } catch (ex: RuntimeException) {
+        throw NexusAppError(code, "$message: ${ex.message ?: ex.javaClass.simpleName}", ex)
+    }
+}

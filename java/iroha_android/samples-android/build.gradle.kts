@@ -4,7 +4,7 @@ plugins {
     id("com.android.application")
 }
 
-val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0-SNAPSHOT")
+val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0")
 val repoUrlProp = providers.gradleProperty("irohaAndroidRepoUrl").orNull
 val repoDirProp = providers.gradleProperty("irohaAndroidRepoDir").orNull
 val defaultRepoDir = rootProject.layout.projectDirectory.dir("../artifacts/android/maven")
@@ -27,7 +27,7 @@ val resolvedRepoDir = repoDirProp ?: sampleRepoDir.get()
 
 android {
     namespace = "org.hyperledger.iroha.android.samples"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "org.hyperledger.iroha.android.samples"
@@ -83,6 +83,6 @@ dependencies {
     } else {
         implementation(project(":android"))
     }
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     testImplementation("junit:junit:4.13.2")
 }

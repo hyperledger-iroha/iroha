@@ -5,24 +5,26 @@
       "bound_by": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
       "bound_epoch": 12,
       "expiry_epoch": 36,
-      "manifest_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manifest_digest_hex": "2f7eee182ae699cc7245b363040fdc395c9adc36bf5d192b07fb9ec21d4daa44",
       "name": "docs",
       "namespace": "sora",
-      "proof_b64": "TlJUMAAAJ4ldaNYT6P8niV1o1hPo/wAAAQAAAAAAABgUfRX5TG54AkYKCXNvcmEvZG9jcyggAAAAAAAAAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqCAwAAAAAAAAACCQAAAAAAAAAIIW6l+xjihHfPGq0ZFym9cAt14zh1GsYyo/1VSvnCaolCAwAAAAAAAAACADxU2UAAAAACIBCVWUAAAAACAAAAAAAAAAAcwEAAAAAAAAAaiDQSrIydCu0qzoTaL1GFeTm0CJKtxoBa6+FIKMyyXeHN0hAAAAAAAAAAEscw7Jb9A+tNIzqVotDKEM+swMLOXD2PQ3I8dVab5Cd8qEvkM0gzJ/ArXCoCKkhyUS5eV5j/L8EyD6hiaUg2AU="
+      "proof_b64": "TlJUMAAAd/ds21b4nd9f6PTnOiscpQAEAQAAAAAAALCJd5GFJrLqAkoKCXNvcmEvZG9jcywkAAAAAAAAAAFxHyCqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqggMAAAAAAAAAAgkAAAAAAAAACCNj3x29lWXnIoAvaPcbSN9RwStFH48vgKrNHFVWRB4iwgMAAAAAAAAAAgA8VNlAAAAAAiAQlVlAAAAAAgAAAAAAAAAAHMBAAAAAAAAAGog0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzdIQAAAAAAAAAB1WXVRfo5aRxlqzKuD9SexiiQUmmWN4EsMAR2CsIr6h9hwmV2sbWE2qgfXQh55zrStqBJ1lix4OBZXtSilXM8E"
     }
   ],
   "manifests": [
     {
       "alias_label": "sora/docs",
+      "approved_epoch": 5,
       "chunk_digest_sha3_256_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
       "chunker_handle": "sorafs.sf1@1.0.0",
-      "council_envelope_digest_hex": "1b36081cc4502d4d8b61880fadaf85b86cd1936db9c3c9c86b58a3a25c9e8669",
-      "digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "council_envelope_digest_hex": "41f51a641f8084a20ad3c9cc8add377c498e4e911e176ce415ec258c3585fc80",
+      "digest_hex": "2f7eee182ae699cc7245b363040fdc395c9adc36bf5d192b07fb9ec21d4daa44",
       "policy": {
         "min_replicas": 3,
-        "retention_epoch": 42,
+        "retention_epoch": 86442,
         "storage_class": "hot"
       },
+      "root_cid_hex": "01711f20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "status": "approved",
       "status_epoch": 5,
       "submitted_by": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
@@ -31,6 +33,7 @@
   ],
   "replication_orders": [
     {
+      "assignment_revision": 1,
       "assignments": [
         {
           "provider_id_hex": "5151515151515151515151515151515151515151515151515151515151515151",
@@ -45,13 +48,58 @@
           "slice_gib": 512
         }
       ],
-      "canonical_order_b64": "TlJUMAAA2Mwcpetyx7PYzByl63LHswA3AQAAAAAAAHNp6bgMcd4FAgEBIEREREREREREREREREREREREREREREREREREREREREREIRkAAAAAAAAAYmFmeXJlcGxpY2FleGFtcGxlY2lkcm9vdCCqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqhEQc29yYWZzLnNmMUAxLjAuMAIDAI8BAwAAAAAAAAAsIFFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRCAACAAAAAAAAAQAsIFJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSCAACAAAAAAAAAQAsIFNTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTCAACAAAAAAAAAQAIAPFTZQAAAAAIgEJVZQAAAAAPBIBRAQAErIQBAATQfgEACAAAAAAAAAAA",
+      "canonical_order_b64": "TlJUMAAA6bea6uRlsXOvwA7O+YmP3ABCAQAAAAAAAH16CBPm+FPLAgEBIERERERERERERERERERERERERERERERERERERERERERELCQAAAAAAAAAAXEfIKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqIC9+7hgq5pnMckWzYwQP3Dlcmtw2v10ZKwf7nsIdTapEERBzb3JhZnMuc2YxQDEuMC4wAgMAjwEDAAAAAAAAACwgUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVEIAAIAAAAAAAABACwgUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlIIAAIAAAAAAAABACwgU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1MIAAIAAAAAAAABAAgUAAAAAAAAAAgcAAAAAAAAAA8ECAAAAASshAEABNB+AQAIAAAAAAAAAAA=",
       "deadline_epoch": 28,
       "issued_by": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
       "issued_epoch": 20,
-      "manifest_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manifest_digest_hex": "2f7eee182ae699cc7245b363040fdc395c9adc36bf5d192b07fb9ec21d4daa44",
+      "manifest_root_cid_hex": "01711f20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "order_id_hex": "4444444444444444444444444444444444444444444444444444444444444444",
-      "sla_ingest_deadline_secs": 86400,
+      "provider_completions": [
+        {
+          "assignment_revision": 1,
+          "completed_by": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "completion_epoch": 25,
+          "completion_signer": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "expected_owner": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "finalized_block_hash_hex": "ea3836e741974dfa44f4802bb107ca4db9ea7b62c9bf023d0c6dabdf100de0b1",
+          "finalized_height": 1,
+          "provider_id_hex": "5151515151515151515151515151515151515151515151515151515151515151",
+          "signer_policy_digest_hex": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "signer_policy_id_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "signer_policy_predecessor_digest_hex": null,
+          "signer_policy_revision": 1
+        },
+        {
+          "assignment_revision": 1,
+          "completed_by": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "completion_epoch": 25,
+          "completion_signer": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "expected_owner": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "finalized_block_hash_hex": "ea3836e741974dfa44f4802bb107ca4db9ea7b62c9bf023d0c6dabdf100de0b1",
+          "finalized_height": 1,
+          "provider_id_hex": "5252525252525252525252525252525252525252525252525252525252525252",
+          "signer_policy_digest_hex": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "signer_policy_id_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "signer_policy_predecessor_digest_hex": null,
+          "signer_policy_revision": 1
+        },
+        {
+          "assignment_revision": 1,
+          "completed_by": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "completion_epoch": 25,
+          "completion_signer": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "expected_owner": "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+          "finalized_block_hash_hex": "ea3836e741974dfa44f4802bb107ca4db9ea7b62c9bf023d0c6dabdf100de0b1",
+          "finalized_height": 1,
+          "provider_id_hex": "5353535353535353535353535353535353535353535353535353535353535353",
+          "signer_policy_digest_hex": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "signer_policy_id_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "signer_policy_predecessor_digest_hex": null,
+          "signer_policy_revision": 1
+        }
+      ],
+      "sla_ingest_deadline_secs": 8,
       "sla_min_availability_percent_milli": 99500,
       "sla_min_por_success_percent_milli": 98000,
       "status": "completed",

@@ -31,11 +31,6 @@ public final class HttpClientTransportHarnessTests {
   public static void main(final String[] args) throws Exception {
     sorafsGatewayClientSharesConfig();
     noritoRpcClientUsesTransportExecutor();
-    if (!ToriiMockServer.isSupported()) {
-      System.out.println(
-          "[IrohaAndroid] HTTP client harness tests skipped (mock server cannot bind in this environment).");
-      return;
-    }
     submitSurfacedRejectCode();
     submitAndPollAgainstMockTorii();
     statusRetryContinuesAfter404();
@@ -44,12 +39,7 @@ public final class HttpClientTransportHarnessTests {
   }
 
   private static void submitAndPollAgainstMockTorii() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println("[IrohaAndroid] submit/poll harness skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       final HttpClientTransport transport =
           new HttpClientTransport(
               new UrlConnectionTransportExecutor(),
@@ -67,8 +57,8 @@ public final class HttpClientTransportHarnessTests {
               202,
               new byte[] {0x01, 0x02, 0x03},
               Map.of("Content-Type", "application/x-norito")));
-      server.enqueueStatusResponse(hashHex, MockResponse.json(202, statusPayload("Pending")));
-      server.enqueueStatusResponse(hashHex, MockResponse.json(200, statusPayload("Committed")));
+      server.enqueueStatusResponse(hashHex, MockResponse.json(200, statusPayload(hashHex, "Queued")));
+      server.enqueueStatusResponse(hashHex, MockResponse.json(200, statusPayload(hashHex, "Applied")));
 
       final ClientResponse response = transport.submitTransaction(transaction).join();
       assert response.statusCode() == 202 : "Submission should succeed via mock server";
@@ -80,13 +70,13 @@ public final class HttpClientTransportHarnessTests {
               .waitForTransactionStatus(
                   hashHex, PipelineStatusOptions.builder().intervalMillis(0L).build())
               .join();
-      assert "Committed".equals(PipelineStatusExtractor.extractStatusKind(status).orElse(null))
-          : "Status polling should observe committed payload";
+      assert "Applied".equals(PipelineStatusExtractor.extractStatusKind(status).orElse(null))
+          : "Status polling should observe the authoritative applied payload";
 
       final var submissions = server.submittedTransactions();
       assert submissions.size() == 1 : "Server must record submissions";
       final var submission = submissions.get(0);
-      assert "/transaction".equals(submission.path())
+      assert "/v1/pipeline/transactions".equals(submission.path())
           : "Submission should target Torii pipeline route";
       assert Arrays.equals(submission.body(), SignedTransactionEncoder.encodeVersioned(transaction))
           : "Serialized payload should match Norito encoding";
@@ -97,12 +87,7 @@ public final class HttpClientTransportHarnessTests {
   }
 
   private static void submitSurfacedRejectCode() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println("[IrohaAndroid] reject-code harness skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       final HttpClientTransport transport =
           new HttpClientTransport(
               new UrlConnectionTransportExecutor(),
@@ -138,7 +123,9 @@ public final class HttpClientTransportHarnessTests {
             .build();
     executor.setResponse(
         new TransportResponse(
-            200, "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8), "OK", Map.of()));
+            200, "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8), "OK", Map.of(),
+            null,
+            false));
     final HttpClientTransport transport = HttpClientTransport.withExecutor(executor, transportConfig);
 
     final SorafsGatewayClient gatewayClient =
@@ -166,14 +153,14 @@ public final class HttpClientTransportHarnessTests {
             .putDefaultHeader("Authorization", "Bearer executor")
             .addObserver(observer)
             .build();
-    executor.setResponse(new TransportResponse(204, new byte[0], "", Map.of()));
+    executor.setResponse(new TransportResponse(204, new byte[0], "", Map.of(), null, false));
     final HttpClientTransport transport =
         HttpClientTransport.withExecutor(executor, transportConfig);
     final NoritoRpcClient rpcClient = transport.newNoritoRpcClient();
-    rpcClient.call("/transaction", new byte[0]);
+    rpcClient.call("/v1/pipeline/transactions", new byte[0]);
     final TransportRequest recorded =
         Objects.requireNonNull(executor.lastRequest(), "RPC request must be captured");
-    assert "https://rpc.example/transaction"
+    assert "https://rpc.example/v1/pipeline/transactions"
         .equals(recorded.uri().toString()) : "RPC path should use base URI";
     assert recorded.headers().getOrDefault("Authorization", java.util.List.of())
         .contains("Bearer executor") : "Default headers must apply to RPC calls";
@@ -184,12 +171,7 @@ public final class HttpClientTransportHarnessTests {
   }
 
   private static void statusRetryContinuesAfter404() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println("[IrohaAndroid] status retry harness skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       final HttpClientTransport transport =
           new HttpClientTransport(
               new UrlConnectionTransportExecutor(),
@@ -203,7 +185,7 @@ public final class HttpClientTransportHarnessTests {
 
       server.enqueueSubmitResponse(MockResponse.json(202, "{}"));
       server.enqueueStatusResponse(hashHex, MockResponse.empty(404));
-      server.enqueueStatusResponse(hashHex, MockResponse.json(200, statusPayload("Committed")));
+      server.enqueueStatusResponse(hashHex, MockResponse.json(200, statusPayload(hashHex, "Applied")));
 
       transport.submitTransaction(transaction).join();
       final Map<String, Object> status =
@@ -212,19 +194,14 @@ public final class HttpClientTransportHarnessTests {
                   hashHex,
                   PipelineStatusOptions.builder().intervalMillis(0L).maxAttempts(5).build())
               .join();
-      assert "Committed".equals(PipelineStatusExtractor.extractStatusKind(status).orElse(null))
+      assert "Applied".equals(PipelineStatusExtractor.extractStatusKind(status).orElse(null))
           : "Client should continue polling after 404 responses";
       assert server.statusRequests().size() >= 2 : "Multiple polls should hit the harness";
     }
   }
 
   private static void transportExposesNoritoRpcClient() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println("[IrohaAndroid] Norito RPC harness skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       server.enqueueSubmitResponse(MockResponse.empty(204));
       final CountingObserver observer = new CountingObserver();
       final HttpClientTransport transport =
@@ -236,7 +213,7 @@ public final class HttpClientTransportHarnessTests {
                   .putDefaultHeader("X-Test", "harness")
                   .build());
       final NoritoRpcClient rpcClient = transport.newNoritoRpcClient();
-      rpcClient.call("/transaction", new byte[0]);
+      rpcClient.call("/v1/pipeline/transactions", new byte[0]);
       assert observer.requestCount.get() == 1 : "RPC client should trigger observer request";
       assert observer.responseCount.get() == 1 : "RPC client should trigger observer response";
       final var submissions = server.submittedTransactions();
@@ -246,15 +223,24 @@ public final class HttpClientTransportHarnessTests {
     }
   }
 
-  private static String statusPayload(final String kind) {
-    return "{\"kind\":\"Transaction\",\"content\":{\"status\":{\"kind\":\""
-        + kind + "\"}}}";
+  private static String statusPayload(final String hash, final String kind) {
+    final boolean applied = "Applied".equals(kind);
+    return "{\"hash\":\""
+        + hash
+        + "\",\"status\":{\"kind\":\""
+        + kind
+        + "\""
+        + (applied ? ",\"block_height\":7" : "")
+        + "},\"scope\":\"global\",\"resolved_from\":\""
+        + (applied ? "state" : "cache")
+        + "\"}";
   }
 
   private static SignedTransaction sampleTransaction(final byte seed) {
     final TransactionPayload payload =
-        TransactionPayload.builder()
-            .setChainId(String.format("%08x", seed))
+        TransactionPayload.builder().setFeePayment(org.hyperledger.iroha.android.model.FeePaymentIntent.authority(java.util.Collections.emptyList(), 1L))
+            .setNetworkId(
+                org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed))
             .setAuthority(TestAccountIds.ed25519Authority(0x23))
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
@@ -262,7 +248,7 @@ public final class HttpClientTransportHarnessTests {
             .setNonce((seed & 0xFF) + 1)
             .setMetadata(Map.of("note", "tx-" + seed))
             .build();
-    final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter();
+    final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT);
     final byte[] encoded;
     try {
       encoded = codec.encodeTransaction(payload);
@@ -282,7 +268,9 @@ public final class HttpClientTransportHarnessTests {
             .setName("alpha")
             .setProviderIdHex(
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-            .setBaseUrl("https://provider.example")
+            .setGatewayPublicKeyHex(
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .setBaseUrl("https://provider.example/")
             .setStreamTokenBase64("c3RyZWFtLXRva2Vu")
             .build();
     return GatewayFetchRequest.builder()

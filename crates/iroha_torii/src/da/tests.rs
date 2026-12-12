@@ -1,51 +1,55 @@
 //! DA ingest and persistence tests.
-
-use core::convert::TryInto;
-use std::{
-    cell::Cell,
-    fs,
-    io::Write,
-    num::{NonZeroU32, NonZeroUsize},
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::{Arc, LazyLock},
-    time::Duration,
+use super::*;
+use crate::da::taikai;
+use crate::da::taikai::taikai_ingest;
+use crate::da::taikai::taikai_ingest::{
+    AnchorSendError, AnchorSender, collect_pending_uploads, process_batch,
 };
-
+use crate::da::taikai::{
+    TAIKAI_ANCHOR_INVALID_SUFFIX, TAIKAI_ANCHOR_READY_PREFIX, TAIKAI_ANCHOR_READY_SUFFIX,
+    TAIKAI_ANCHOR_REQUEST_PREFIX, TAIKAI_ANCHOR_REQUEST_SUFFIX, TAIKAI_ANCHOR_SENTINEL_PREFIX,
+    TAIKAI_ANCHOR_SENTINEL_SUFFIX, TAIKAI_SPOOL_SUBDIR, TAIKAI_TRM_LINEAGE_PREFIX,
+    TAIKAI_TRM_LINEAGE_SUFFIX, TAIKAI_TRM_LOCK_PREFIX, TAIKAI_TRM_LOCK_SUFFIX,
+    TAIKAI_TRM_PENDING_PREFIX, TAIKAI_TRM_PENDING_SUFFIX,
+};
+use crate::da::{
+    DaReceiptLog, DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch, DaSpooler, ReplayCursorStore,
+};
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use core::convert::TryInto;
 use flate2::{Compression as FlateCompression, write::GzEncoder};
+use http_body_util::BodyExt as _;
 use iroha_config::parameters::actual::{
-    DaTaikaiAnchor, LaneConfig as ConfigLaneConfig, TelemetryProfile,
+    DaTaikaiAnchor, LaneConfig as ConfigLaneConfig, Nexus as ConfigNexus, TelemetryProfile,
 };
-use iroha_core::{da::LaneEpoch, telemetry::Telemetry};
-use iroha_crypto::{Algorithm, KeyPair, PrivateKey, SignatureOf};
+use iroha_core::{da::LaneEpoch, state::StateReadOnly, telemetry::Telemetry};
+use iroha_crypto::{Algorithm, Hash, KeyPair, PrivateKey, Signature, SignatureOf};
 use iroha_data_model::{
-    Encode,
     account::AccountId,
+    block::BlockHeader,
     da::{
-        commitment::{DaCommitmentBundle, KzgCommitment},
-        ingest::DaStripeLayout,
+        ingest::{DaIngestAdmissionLaneV1, DaIngestAdmissionPolicyV1, DaStripeLayout},
         types::{BlobDigest, DaRentQuote, StorageTicketId},
     },
-    name::Name,
-    nexus::{DataSpaceId, LaneCatalog, LaneConfig as ModelLaneConfig, LaneId},
-    sorafs::{
-        capacity::ProviderId,
-        pin_registry::{ManifestAliasBinding, ManifestDigest},
-    },
+    nexus::{DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig as ModelLaneConfig},
+    parameter::{Parameter, custom::CustomParameter},
+    sorafs::pin_registry::{ManifestAliasBinding, ManifestDigest},
     taikai::{
-        GuardDirectoryId, SegmentTimestamp, TaikaiAliasBinding, TaikaiAvailabilityClass,
-        TaikaiCarPointer, TaikaiCidIndexKey, TaikaiEnvelopeIndexes, TaikaiEventId,
-        TaikaiGuardPolicy, TaikaiRenditionId, TaikaiRenditionRouteV1, TaikaiRoutingManifestV1,
+        SegmentTimestamp, TAIKAI_ANCHOR_RECEIPT_SCHEMA_V1, TAIKAI_ANCHOR_RECEIPT_VERSION_V1,
+        TaikaiAliasBinding, TaikaiAnchorReceiptBodyV1, TaikaiAnchorReceiptV1,
+        TaikaiAvailabilityClass, TaikaiCarPointer, TaikaiCidIndexKey, TaikaiEnvelopeIndexes,
+        TaikaiEventId, TaikaiRenditionId, TaikaiRenditionRouteV1, TaikaiRoutingManifestV1,
         TaikaiSegmentEnvelopeV1, TaikaiSegmentSigningBodyV1, TaikaiSegmentSigningManifestV1,
         TaikaiSegmentWindow, TaikaiStreamId, TaikaiTimeIndexKey,
     },
 };
+use iroha_model_base::name::Name;
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+use iroha_primitives::{json::Json, numeric::XorQuantity};
 use iroha_telemetry::metrics::Metrics;
-use iroha_test_samples::ALICE_ID;
+use iroha_test_samples::{ALICE_ID, BOB_ID};
 use norito::{
-    codec::Decode,
     from_bytes,
     json::{self, Value},
     to_bytes,
@@ -53,28 +57,158 @@ use norito::{
 use reqwest::Url;
 use sorafs_car::{CarBuildPlan, PersistedChunkRecord};
 use sorafs_manifest::{
-    BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, CouncilSignature, ProfileId,
-    pdp::{HashAlgorithmV1, PDP_COMMITMENT_VERSION_V1, PdpCommitmentV1},
+    BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, CouncilSignature, ProviderAdmissionCouncilPolicy,
+    canonical_manifest_root_cid,
+    pdp::{PdpCommitmentV1, PdpMerkleTreeV1},
     pin_registry::{
         AliasBindingV1, AliasProofBundleV1, alias_merkle_root, alias_proof_signature_digest,
     },
 };
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{ErrorKind, Write},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{
+        Arc, Barrier, LazyLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 use tempfile::tempdir;
 use tokio::{fs as async_fs, sync::Mutex as AsyncMutex};
-
-use crate::da::taikai;
-use crate::da::taikai::taikai_ingest;
-use crate::da::taikai::taikai_ingest::{AnchorSender, collect_pending_uploads, process_batch};
-use crate::da::taikai::{
-    TAIKAI_ANCHOR_REQUEST_PREFIX, TAIKAI_ANCHOR_REQUEST_SUFFIX, TAIKAI_ANCHOR_SENTINEL_PREFIX,
-    TAIKAI_ANCHOR_SENTINEL_SUFFIX, TAIKAI_SPOOL_SUBDIR,
-};
-use crate::da::{
-    DaReceiptLog, DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch, DaSpooler, ReplayCursorStore,
-};
-
-use super::*;
-
+fn checked_signature(private_key: &PrivateKey, payload: &[u8]) -> Signature {
+    Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
+}
+fn checked_taikai_segment_signature(
+    private_key: &PrivateKey,
+    body: &TaikaiSegmentSigningBodyV1,
+) -> SignatureOf<TaikaiSegmentSigningBodyV1> {
+    SignatureOf::try_new(private_key, body).expect("test Taikai segment signing should succeed")
+}
+fn checked_fixture_keypair(seed: Vec<u8>, algorithm: Algorithm) -> KeyPair {
+    KeyPair::try_from_seed(seed, algorithm).expect("test fixture key derivation should succeed")
+}
+fn checked_fixture_ed25519_keypair(seed: u8) -> KeyPair {
+    checked_fixture_keypair(vec![seed; 32], Algorithm::Ed25519)
+}
+fn checked_random_keypair() -> KeyPair {
+    KeyPair::try_random().expect("test fixture random key generation should succeed")
+}
+fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
+    KeyPair::try_random_with_algorithm(algorithm)
+        .expect("test fixture algorithm-specific random key generation should succeed")
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn da_ingest_compute_jobs_respect_configured_parallelism() {
+    const LIMIT: usize = 2;
+    let limiter = Arc::new(tokio::sync::Semaphore::new(LIMIT));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = mpsc::channel();
+    let mut release_senders = Vec::with_capacity(LIMIT);
+    let mut tasks = Vec::with_capacity(LIMIT);
+    for id in 0..LIMIT {
+        let (release_tx, release_rx) = mpsc::channel();
+        release_senders.push(Some(release_tx));
+        let limiter = Arc::clone(&limiter);
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        let started_tx = started_tx.clone();
+        tasks.push(tokio::spawn(run_da_ingest_compute_job(
+            limiter,
+            move || {
+                let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(active_now, Ordering::SeqCst);
+                started_tx.send(id).expect("report started compute job");
+                release_rx.recv().expect("release compute job");
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, (StatusCode, String)>(id)
+            },
+        )));
+    }
+    drop(started_tx);
+    let first = started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first compute job should start");
+    let second = started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second compute job should start");
+    assert_ne!(first, second);
+    assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
+    let rejected_job_ran = Arc::new(AtomicBool::new(false));
+    let rejected_job_ran_in_worker = Arc::clone(&rejected_job_ran);
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_da_ingest_compute_job(Arc::clone(&limiter), move || {
+            rejected_job_ran_in_worker.store(true, Ordering::SeqCst);
+            Ok::<_, (StatusCode, String)>(())
+        }),
+    )
+    .await
+    .expect("saturated compute admission must return promptly")
+    .expect_err("saturated compute admission must fail fast");
+    assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err.1.contains("capacity is saturated"));
+    assert!(
+        !rejected_job_ran.load(Ordering::SeqCst),
+        "a rejected compute job must never reach a physical worker"
+    );
+    for sender in release_senders.into_iter().flatten() {
+        let _ = sender.send(());
+    }
+    for task in tasks {
+        task.await
+            .expect("compute task should join")
+            .expect("compute job should succeed");
+    }
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() {
+    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let task = tokio::spawn(run_da_ingest_compute_job(Arc::clone(&limiter), move || {
+        started_tx.send(()).expect("report started compute job");
+        release_rx.recv().expect("release physical compute job");
+        Ok::<_, (StatusCode, String)>(())
+    }));
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("physical compute job should start");
+    task.abort();
+    let join_error = task
+        .await
+        .expect_err("aborted request task should not complete normally");
+    assert!(join_error.is_cancelled());
+    assert!(
+        limiter.clone().try_acquire_owned().is_err(),
+        "request cancellation must not release capacity while physical work continues"
+    );
+    release_tx.send(()).expect("release physical compute job");
+    let permit = tokio::time::timeout(Duration::from_secs(2), limiter.clone().acquire_owned())
+        .await
+        .expect("physical worker should release capacity")
+        .expect("compute limiter should remain open");
+    drop(permit);
+}
+#[test]
+fn checked_fixture_ed25519_keypair_uses_fallible_seed_derivation() {
+    assert_eq!(
+        checked_fixture_ed25519_keypair(0x50).algorithm(),
+        Algorithm::Ed25519
+    );
+    assert!(
+        KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
+        "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
+    );
+}
 #[test]
 fn replay_cursor_temp_path_keeps_suffixes() {
     let base = Path::new("/var/lib/iroha/replay_cursors.norito.json");
@@ -84,7 +218,8 @@ fn replay_cursor_temp_path_keeps_suffixes() {
         Path::new("/var/lib/iroha/replay_cursors.norito.json.tmp")
     );
 }
-
+#[path = "tests/error_response_tests.rs"]
+mod error_response_tests;
 #[test]
 fn parse_storage_ticket_hex_validates_variants() {
     let valid = format!("0x{}", "aa".repeat(32));
@@ -94,7 +229,286 @@ fn parse_storage_ticket_hex_validates_variants() {
     assert!(parse_storage_ticket_hex("zz").is_err());
     assert!(parse_storage_ticket_hex("ab").is_err(), "too short");
 }
+fn spool_artifact_path(
+    spool_dir: &Path,
+    prefix: &str,
+    ticket: &StorageTicketId,
+    sequence: u64,
+    fingerprint: [u8; 32],
+) -> PathBuf {
+    spool_artifact_path_for_key(
+        spool_dir,
+        prefix,
+        LaneId::new(1),
+        1,
+        sequence,
+        ticket,
+        fingerprint,
+    )
+}
+fn spool_artifact_path_for_key(
+    spool_dir: &Path,
+    prefix: &str,
+    lane_id: LaneId,
+    epoch: u64,
+    sequence: u64,
+    ticket: &StorageTicketId,
+    fingerprint: [u8; 32],
+) -> PathBuf {
+    match prefix {
+        "manifest-" | "pdp-commitment-" => {
+            let file_name = if prefix == "manifest-" {
+                "manifest.norito"
+            } else {
+                "pdp-commitment.norito"
+            };
+            let artifact_dir = persistence::ticket_artifact_dir(spool_dir, ticket);
+            fs::create_dir_all(&artifact_dir).expect("create ticket artifact fixture directory");
+            artifact_dir.join(file_name)
+        }
+        "da-commitment-" | "da-commitment-schedule-" | "da-pin-intent-" | "da-pin-scope-" => {
+            let lane = lane_id.as_u32();
+            let ticket_hex = hex::encode(ticket.as_bytes());
+            let fingerprint_hex = hex::encode(fingerprint);
+            spool_dir.join(format!(
+                "{prefix}{lane:08x}-{epoch:016x}-{sequence:016x}-{ticket_hex}-{fingerprint_hex}.norito"
+            ))
+        }
+        other => panic!("unknown spool artifact prefix `{other}`"),
+    }
+}
+#[test]
+fn source_budget_survives_restart_keeps_busy_custody_and_reclaims_partial_expiry() {
+    use iroha_data_model::da::manifest::DaManifestV1;
+    let temp = tempdir().unwrap();
+    let spool = temp.path().canonicalize().unwrap();
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let canonical = normalize_payload(&context.request).unwrap();
+    let store = build_chunk_store(&context.request, canonical.as_slice());
+    let mut first = context.artifacts.manifest.clone();
+    first.issued_at_unix = 10;
+    first.retention_policy.hot_retention_secs = 3;
+    first.retention_policy.cold_retention_secs = 10;
+    let mut second = first.clone();
+    second.storage_ticket = StorageTicketId::new([0x65; 32]);
+    second.issued_at_unix = 22;
+    let digest = |m: &DaManifestV1| *blake3::hash(&norito::to_bytes(m).unwrap()).as_bytes();
+    let extents: Vec<_> = first
+        .chunks
+        .iter()
+        .map(|c| (u64::from(c.length).div_ceil(4096) + 1) * 4096)
+        .collect();
+    let one = 8192 + extents.iter().sum::<u64>() + *extents.iter().max().unwrap();
+    let retain = |manifest: &DaManifestV1, assigned, finalized, budget| {
+        crate::da::source::retain(
+            &spool,
+            &context.request,
+            &store,
+            canonical.as_slice(),
+            manifest,
+            &digest(manifest),
+            (assigned, finalized, budget),
+        )
+    };
+    assert_eq!(
+        retain(&first, 12, 10, one - 1).unwrap_err().0,
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert!(
+        !persistence::ticket_artifact_dir(&spool, &first.storage_ticket)
+            .join("source")
+            .exists()
+    );
+    let writer = retain(&first, 12, 10, one).unwrap();
+    let ticket_dir = persistence::ticket_artifact_dir(&spool, &first.storage_ticket);
+    fs::write(ticket_dir.join("unrelated"), b"preserved receipt metadata").unwrap();
+    // The original server assignment extends an older supplied manifest only once.
+    assert!(writer.require_live(21).is_ok());
+    assert!(writer.require_live(22).is_err());
+    assert_eq!(
+        retain(&second, 22, 22, one).unwrap_err().0,
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    drop(writer);
+    let stage = iroha_fs::PrivateDirectory::open(
+        spool
+            .join("source-quota")
+            .join(format!("stripe-{:02x}", first.storage_ticket.as_bytes()[0])),
+    )
+    .unwrap();
+    let interrupted = ".iroha-fs-1234-77.tmp";
+    stage
+        .write_atomic(
+            interrupted,
+            b"interrupted unpublished shard",
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .unwrap();
+    // Every invocation opens the durable journal afresh; an identical retry carries no new charge.
+    drop(retain(&first, 12, 21, one - 1).unwrap());
+    assert!(stage.read_optional(interrupted, 64).unwrap().is_none());
+    assert!(retain(&first, 19, 21, one).is_err());
+    assert_eq!(
+        retain(&second, 22, 21, one).unwrap_err().0,
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert!(crate::da::source::verify_completion(&spool, &first, &digest(&first), 19).is_err());
+    let reader = crate::da::source::verify_completion(&spool, &first, &digest(&first), 12).unwrap();
+    assert_eq!(
+        retain(&second, 22, 22, one).unwrap_err().0,
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    reader.revalidate().unwrap();
+    drop(reader);
+    // An interrupted expiry may leave an original reservation and only some shard files.
+    fs::remove_file(ticket_dir.join("source/manifest.blake3")).unwrap();
+    fs::remove_file(ticket_dir.join("source/chunk_00000.bin")).unwrap();
+    drop(retain(&second, 22, 22, one).unwrap());
+    assert!(!ticket_dir.join("source").exists());
+    assert_eq!(
+        fs::read(ticket_dir.join("unrelated")).unwrap(),
+        b"preserved receipt metadata"
+    );
+    assert!(crate::da::source::verify_completion(&spool, &second, &digest(&second), 22).is_ok());
+    for stale_or_current in [10, 22] {
+        assert_eq!(
+            retain(&first, 12, stale_or_current, one).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+    }
+}
 
+#[test]
+fn missing_source_journal_cannot_reset_an_occupied_spool_budget() {
+    let temp = tempdir().unwrap();
+    let spool = temp.path().canonicalize().unwrap();
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let canonical = normalize_payload(&context.request).unwrap();
+    let store = build_chunk_store(&context.request, canonical.as_slice());
+    let manifest = &context.artifacts.manifest;
+    let retain = || {
+        crate::da::source::retain(
+            &spool,
+            &context.request,
+            &store,
+            canonical.as_slice(),
+            manifest,
+            context.artifacts.manifest_hash.as_bytes(),
+            (0, 0, 1 << 30),
+        )
+    };
+    drop(retain().unwrap());
+    fs::rename(
+        spool.join("source-quota"),
+        spool.join("missing-source-quota"),
+    )
+    .unwrap();
+    assert!(retain().is_err());
+    assert!(!spool.join("source-quota/reservations.norito").exists());
+    assert!(
+        persistence::ticket_artifact_dir(&spool, &manifest.storage_ticket)
+            .join("source/manifest.blake3")
+            .is_file()
+    );
+}
+
+#[test]
+fn retained_da_source_contains_every_committed_shard_and_refuses_replacement() {
+    let temp = tempdir().expect("temporary spool");
+    let spool = temp.path().canonicalize().expect("absolute spool");
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let canonical = normalize_payload(&context.request).expect("canonical payload");
+    let store = build_chunk_store(&context.request, canonical.as_slice());
+    let manifest = &context.artifacts.manifest;
+    let retain = || {
+        crate::da::source::retain(
+            &spool,
+            &context.request,
+            &store,
+            canonical.as_slice(),
+            manifest,
+            context.artifacts.manifest_hash.as_bytes(),
+            (
+                0,
+                0,
+                iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
+            ),
+        )
+    };
+    retain().expect("initial source publication");
+    retain().expect("identical retry");
+    let directory =
+        persistence::ticket_artifact_dir(&spool, &manifest.storage_ticket).join("source");
+    assert_eq!(
+        fs::read(directory.join("manifest.blake3"))
+            .unwrap()
+            .as_slice(),
+        context.artifacts.manifest_hash.as_bytes()
+    );
+    assert!(manifest.chunks.iter().any(|chunk| chunk.parity));
+    for chunk in &manifest.chunks {
+        let bytes = fs::read(directory.join(format!("chunk_{:05}.bin", chunk.index))).unwrap();
+        assert_eq!(bytes.len(), chunk.length as usize);
+        assert_eq!(blake3::hash(&bytes).as_bytes(), chunk.commitment.as_bytes());
+    }
+    let verify = || {
+        crate::da::source::verify_completion(
+            &spool,
+            manifest,
+            context.artifacts.manifest_hash.as_bytes(),
+            0,
+        )
+    };
+    verify().unwrap();
+    assert!(crate::da::source::verify_completion(&spool, manifest, &[0; 32], 0).is_err());
+    let parity = manifest.chunks.iter().find(|chunk| chunk.parity).unwrap();
+    let path = directory.join(format!("chunk_{:05}.bin", parity.index));
+    let original = fs::read(&path).unwrap();
+    let verified = verify().unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(verified.revalidate().is_err());
+    drop(verified);
+    assert!(
+        verify().is_err(),
+        "marker cannot stand in for missing parity"
+    );
+    retain().expect("identical prepare can repair a missing file");
+    fs::write(&path, &original[..original.len() - 1]).unwrap();
+    assert!(verify().is_err(), "truncated parity must reject");
+    fs::write(&path, &original).unwrap();
+    verify().unwrap();
+    let first = directory.join("chunk_00000.bin");
+    let changed = vec![0xDB; manifest.chunks[0].length as usize];
+    fs::write(&first, &changed).unwrap();
+    assert!(verify().is_err(), "equal-length corrupt data must reject");
+    assert!(retain().is_err());
+    assert_eq!(fs::read(first).unwrap(), changed);
+}
+
+fn write_sample_manifest_artifact(
+    dir: &Path,
+) -> (
+    ManifestFixtureContext,
+    persistence::LoadedManifestArtifact,
+    BlobDigest,
+) {
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir,
+        "manifest-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    fs::write(&path, &context.artifacts.encoded).expect("manifest artifact");
+    let artifact =
+        persistence::load_manifest_artifact_from_spool(dir, &ticket).expect("manifest artifact");
+    let manifest_hash = BlobDigest::from_hash(blake3_hash(&artifact.bytes));
+    (context, artifact, manifest_hash)
+}
 #[tokio::test]
 async fn da_spooler_executes_batch_before_ack() {
     let marker = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -109,57 +523,437 @@ async fn da_spooler_executes_batch_before_ack() {
         marker_for_action.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(DaSpoolActionOutput::None)
     }));
-
     let report = spooler.submit(batch).await;
-
     assert_eq!(marker.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(report.actions().len(), 1);
     assert_eq!(report.actions()[0].kind(), "test_artifact");
     assert!(report.actions()[0].error().is_none());
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn da_spooler_cancelled_pending_send_restores_queue_depth() {
+    let spooler = DaSpooler::spawn(
+        NonZeroUsize::new(1).expect("non-zero queue"),
+        NonZeroUsize::new(1).expect("non-zero batch"),
+        crate::routing::MaybeTelemetry::disabled(),
+    );
+    // Dropping the runtime waits for every blocking-pool thread. The blocked action therefore
+    // also returns when `release_tx` is dropped, so a failed assertion below is reported
+    // instead of parking the test forever.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let bound = Duration::from_secs(30);
+    let mut first_batch = DaSpoolBatch::new();
+    first_batch.push(DaSpoolAction::new("blocked", move || {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        Ok(DaSpoolActionOutput::None)
+    }));
+    let first_spooler = Arc::clone(&spooler);
+    let first = tokio::spawn(async move { first_spooler.submit(first_batch).await });
+    tokio::time::timeout(bound, started_rx)
+        .await
+        .expect("first worker action must start")
+        .expect("first worker action started");
 
+    let mut second_batch = DaSpoolBatch::new();
+    second_batch.push(DaSpoolAction::new("queued", || {
+        Ok(DaSpoolActionOutput::None)
+    }));
+    let second_spooler = Arc::clone(&spooler);
+    let second = tokio::spawn(async move { second_spooler.submit(second_batch).await });
+    tokio::time::timeout(bound, async {
+        while spooler.queued_depth() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second batch must fill the bounded queue");
+
+    let mut third_batch = DaSpoolBatch::new();
+    third_batch.push(DaSpoolAction::new("cancelled", || {
+        Ok(DaSpoolActionOutput::None)
+    }));
+    let third_spooler = Arc::clone(&spooler);
+    let third = tokio::spawn(async move { third_spooler.submit(third_batch).await });
+    tokio::time::timeout(bound, async {
+        while spooler.queued_depth() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("third submit must wait behind the full queue");
+    third.abort();
+    assert!(
+        third
+            .await
+            .expect_err("third submit must cancel")
+            .is_cancelled()
+    );
+    assert_eq!(
+        spooler.queued_depth(),
+        1,
+        "cancelling a pending send must release its reserved depth"
+    );
+
+    release_tx.send(()).expect("release the blocked action");
+    tokio::time::timeout(bound, first)
+        .await
+        .expect("first submit must finish")
+        .expect("first submit task");
+    tokio::time::timeout(bound, second)
+        .await
+        .expect("second submit must finish")
+        .expect("second submit task");
+    assert_eq!(spooler.queued_depth(), 0);
+}
+#[test]
+fn da_spool_batch_reports_action_panic_as_error() {
+    let marker = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut batch = DaSpoolBatch::new();
+    batch.push(DaSpoolAction::new(
+        "manifest",
+        || -> Result<DaSpoolActionOutput, String> {
+            panic!("panic during DA spool action");
+        },
+    ));
+    let marker_for_action = Arc::clone(&marker);
+    batch.push(DaSpoolAction::new("receipt_log", move || {
+        marker_for_action.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(DaSpoolActionOutput::None)
+    }));
+    let report = batch.execute_sync();
+    assert_eq!(marker.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(report.actions().len(), 2);
+    assert_eq!(report.actions()[0].kind(), "manifest");
+    let error = report.actions()[0]
+        .error()
+        .expect("panic must be reported as an action error");
+    assert!(
+        error.contains("panicked") && error.contains("panic during DA spool action"),
+        "unexpected panic report: {error}"
+    );
+    assert_eq!(report.actions()[1].kind(), "receipt_log");
+    assert!(report.actions()[1].error().is_none());
+    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
+        .expect("panic report must fail closed");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+#[test]
+fn da_spool_batch_skips_commit_after_artifact_error() {
+    let independent_marker = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let commit_marker = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut batch = DaSpoolBatch::new();
+    batch.push(DaSpoolAction::new("manifest", || {
+        Err("disk full".to_owned())
+    }));
+    let independent_marker_for_action = Arc::clone(&independent_marker);
+    batch.push(DaSpoolAction::new("taikai_envelope", move || {
+        independent_marker_for_action.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(DaSpoolActionOutput::None)
+    }));
+    let commit_marker_for_action = Arc::clone(&commit_marker);
+    batch.push_commit(DaSpoolAction::new("receipt_log", move || {
+        commit_marker_for_action.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(DaSpoolActionOutput::None)
+    }));
+
+    let report = batch.execute_sync();
+
+    assert_eq!(
+        independent_marker.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "independent artifact actions should still complete"
+    );
+    assert_eq!(
+        commit_marker.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a failed artifact must prevent durable receipt publication"
+    );
+    assert_eq!(report.actions().len(), 2);
+    assert_eq!(report.actions()[0].kind(), "manifest");
+    assert_eq!(report.actions()[1].kind(), "taikai_envelope");
+}
+#[test]
+fn da_spool_batch_runs_commit_after_artifacts_succeed() {
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut batch = DaSpoolBatch::new();
+    let order_for_artifact = Arc::clone(&order);
+    batch.push(DaSpoolAction::new("taikai_envelope", move || {
+        order_for_artifact
+            .lock()
+            .expect("order lock")
+            .push("artifact");
+        Ok(DaSpoolActionOutput::None)
+    }));
+    let order_for_commit = Arc::clone(&order);
+    batch.push_commit(DaSpoolAction::new("receipt_log", move || {
+        order_for_commit.lock().expect("order lock").push("commit");
+        Ok(DaSpoolActionOutput::None)
+    }));
+
+    let report = batch.execute_sync();
+
+    assert_eq!(
+        *order.lock().expect("order lock"),
+        vec!["artifact", "commit"]
+    );
+    assert_eq!(report.actions().len(), 2);
+    assert!(
+        report
+            .actions()
+            .iter()
+            .all(|action| action.error().is_none())
+    );
+}
+#[tokio::test]
+async fn da_spooler_reports_action_panic_before_ack() {
+    let spooler = DaSpooler::spawn(
+        NonZeroUsize::new(4).expect("non-zero queue"),
+        NonZeroUsize::new(2).expect("non-zero batch"),
+        crate::routing::MaybeTelemetry::disabled(),
+    );
+    let mut batch = DaSpoolBatch::new();
+    batch.push(DaSpoolAction::new(
+        "pdp_commitment",
+        || -> Result<DaSpoolActionOutput, String> {
+            std::panic::panic_any(1234_u64);
+        },
+    ));
+    let report = spooler.submit(batch).await;
+    assert_eq!(report.actions().len(), 1);
+    assert_eq!(report.actions()[0].kind(), "pdp_commitment");
+    let error = report.actions()[0]
+        .error()
+        .expect("panic must be reported before acknowledgement");
+    assert!(
+        error.contains("panicked") && error.contains("non-string panic payload"),
+        "unexpected panic report: {error}"
+    );
+    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
+        .expect("panic report must fail closed");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
 #[test]
 fn load_manifest_from_spool_locates_ticket() {
     let dir = tempdir().expect("dir");
-    let ticket = StorageTicketId::new([0x77; 32]);
-    let ticket_hex = hex::encode(ticket.as_bytes());
-    let file =
-        format!("manifest-00000001-0000000000000001-0000000000000002-{ticket_hex}-deadbeef.norito");
-    let path = dir.path().join(file);
-    fs::write(&path, b"manifest-bytes").expect("manifest file");
-
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "manifest-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    fs::write(&path, &context.artifacts.encoded).expect("manifest file");
     let bytes = persistence::load_manifest_from_spool(dir.path(), &ticket).expect("manifest bytes");
-    assert_eq!(bytes, b"manifest-bytes");
-
+    assert_eq!(bytes, context.artifacts.encoded);
     let missing = StorageTicketId::new([0x55; 32]);
     let err =
         persistence::load_manifest_from_spool(dir.path(), &missing).expect_err("missing ticket");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
-
 #[test]
 fn load_pdp_commitment_from_spool_locates_ticket() {
     let dir = tempdir().expect("dir");
     let ticket = StorageTicketId::new([0x99; 32]);
-    let ticket_hex = hex::encode(ticket.as_bytes());
-    let file = format!(
-        "pdp-commitment-00000001-0000000000000001-0000000000000002-{ticket_hex}-feedface.norito"
-    );
-    let path = dir.path().join(file);
+    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
     let commitment = sample_pdp_commitment_for_tests();
     let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
     fs::write(&path, &bytes).expect("commitment file");
-
     let loaded =
         persistence::load_pdp_commitment_from_spool(dir.path(), &ticket).expect("commitment");
     assert_eq!(loaded, bytes);
-
     let missing = StorageTicketId::new([0x55; 32]);
     let err = persistence::load_pdp_commitment_from_spool(dir.path(), &missing)
         .expect_err("missing commitment");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
-
+#[test]
+fn load_manifest_from_spool_ignores_unrelated_flat_artifacts() {
+    let dir = tempdir().expect("dir");
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "manifest-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    fs::write(&path, &context.artifacts.encoded).expect("manifest file");
+    fs::create_dir(dir.path().join("manifest-malformed.norito"))
+        .expect("create unrelated malformed flat artifact");
+    let loaded = persistence::load_manifest_from_spool(dir.path(), &ticket)
+        .expect("ticket-indexed manifest");
+    assert_eq!(loaded, context.artifacts.encoded);
+}
+#[test]
+fn load_manifest_from_spool_rejects_manifest_shaped_directory() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x77; 32]);
+    let path = spool_artifact_path(dir.path(), "manifest-", &ticket, 2, [0x44; 32]);
+    fs::create_dir(path).expect("create manifest-shaped directory");
+    let err = persistence::load_manifest_from_spool(dir.path(), &ticket)
+        .expect_err("manifest-shaped directory must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("is not a direct regular file"),
+        "unexpected error: {err}"
+    );
+}
+#[test]
+fn load_manifest_from_spool_rejects_body_ticket_mismatch() {
+    let dir = tempdir().expect("dir");
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "manifest-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    let mut manifest = context.artifacts.manifest.clone();
+    manifest.storage_ticket = StorageTicketId::new([0x99; 32]);
+    let bytes = to_bytes(&manifest).expect("encode mismatched manifest");
+    fs::write(&path, bytes).expect("manifest file");
+    let err = persistence::load_manifest_from_spool(dir.path(), &ticket)
+        .expect_err("body ticket mismatch must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+#[test]
+fn load_manifest_from_spool_rejects_fingerprint_mismatch() {
+    let dir = tempdir().expect("dir");
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "manifest-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    let mut manifest = context.artifacts.manifest.clone();
+    manifest.blob_hash = BlobDigest::new([0xA5; 32]);
+    fs::write(
+        &path,
+        to_bytes(&manifest).expect("encode tampered manifest"),
+    )
+    .expect("manifest file");
+    let err = persistence::load_manifest_from_spool(dir.path(), &ticket)
+        .expect_err("canonical manifest fingerprint mismatch must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+#[cfg(unix)]
+#[test]
+fn load_manifest_from_spool_rejects_ticket_shard_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().expect("dir");
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let ticket_hex = hex::encode(ticket.as_bytes());
+    let artifacts_dir = dir.path().join("artifacts");
+    fs::create_dir(&artifacts_dir).expect("create artifact index");
+    let external_shard = dir.path().join("external-shard");
+    let external_ticket = external_shard.join(&ticket_hex);
+    fs::create_dir_all(&external_ticket).expect("create external ticket directory");
+    fs::write(
+        external_ticket.join("manifest.norito"),
+        &context.artifacts.encoded,
+    )
+    .expect("write external manifest");
+    symlink(&external_shard, artifacts_dir.join(&ticket_hex[..2]))
+        .expect("create ticket shard symlink");
+    let err = persistence::load_manifest_from_spool(dir.path(), &ticket)
+        .expect_err("ticket shard symlink must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("DA spool path"),
+        "unexpected ticket shard error: {err}"
+    );
+}
+#[test]
+fn load_pdp_commitment_from_spool_ignores_unrelated_flat_artifacts() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x99; 32]);
+    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    let commitment = sample_pdp_commitment_for_tests();
+    let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
+    fs::write(path, &bytes).expect("commitment");
+    fs::create_dir(dir.path().join("pdp-commitment-malformed.norito"))
+        .expect("create unrelated malformed flat artifact");
+    let loaded =
+        persistence::load_pdp_commitment_from_spool(dir.path(), &ticket).expect("commitment");
+    assert_eq!(loaded, bytes);
+}
+#[test]
+fn load_pdp_commitment_from_spool_rejects_commitment_shaped_directory() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x99; 32]);
+    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    fs::create_dir(path).expect("create PDP-shaped directory");
+    let err = persistence::load_pdp_commitment_from_spool(dir.path(), &ticket)
+        .expect_err("PDP-shaped directory must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("is not a direct regular file"),
+        "unexpected error: {err}"
+    );
+}
+#[cfg(unix)]
+#[test]
+fn load_pdp_commitment_from_spool_rejects_spool_dir_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().expect("dir");
+    let target = dir.path().join("pdp-spool-target");
+    fs::create_dir(&target).expect("create target directory");
+    let spool = dir.path().join("pdp-spool-link");
+    symlink(&target, &spool).expect("create PDP spool symlink");
+    let ticket = StorageTicketId::new([0x99; 32]);
+    let err = persistence::load_pdp_commitment_from_spool(&spool, &ticket)
+        .expect_err("symlinked PDP spool root must reject");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("DA spool path"),
+        "unexpected PDP load error: {err}"
+    );
+    assert!(
+        fs::symlink_metadata(&spool)
+            .expect("inspect spool symlink")
+            .file_type()
+            .is_symlink(),
+        "failed load should leave spool symlink visible"
+    );
+    assert!(
+        target.exists(),
+        "spool symlink target should not be removed"
+    );
+}
+#[test]
+fn load_pdp_commitment_from_spool_rejects_invalid_body() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x99; 32]);
+    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    let mut commitment = sample_pdp_commitment_for_tests();
+    commitment.manifest_digest = [0; 32];
+    fs::write(
+        &path,
+        encode_pdp_commitment_bytes(&commitment).expect("encode commitment"),
+    )
+    .expect("commitment file");
+    let err = persistence::load_pdp_commitment_from_spool(dir.path(), &ticket)
+        .expect_err("invalid PDP body must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
 #[test]
 fn pdp_commitment_header_value_matches_base64_payload() {
     let commitment = sample_pdp_commitment_for_tests();
@@ -168,7 +962,129 @@ fn pdp_commitment_header_value_matches_base64_payload() {
     let expected = BASE64.encode(bytes);
     assert_eq!(header_value.to_str().expect("utf8 header"), expected);
 }
-
+#[test]
+fn manifest_response_pdp_header_is_optional_when_missing() {
+    let dir = tempdir().expect("dir");
+    let (_context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
+    let response = utils::respond_value_with_format(
+        &(Value::Object(BTreeMap::default())),
+        ResponseFormat::Json,
+    );
+    let response = attach_pdp_commitment_header_from_spool(
+        dir.path(),
+        &manifest_artifact,
+        &manifest_hash,
+        response,
+        ResponseFormat::Json,
+    )
+    .expect("missing PDP commitment should remain optional");
+    assert!(
+        !response
+            .headers()
+            .contains_key(HeaderName::from_static(HEADER_SORA_PDP_COMMITMENT)),
+        "missing PDP commitment must not attach a header"
+    );
+}
+#[test]
+fn manifest_response_attaches_pdp_commitment_header() {
+    let dir = tempdir().expect("dir");
+    let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
+    let ticket = context.artifacts.storage_ticket;
+    let mut commitment = sample_pdp_commitment_for_tests();
+    commitment.manifest_digest = *manifest_hash.as_bytes();
+    let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "pdp-commitment-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    fs::write(&path, &bytes).expect("commitment file");
+    let response = utils::respond_value_with_format(
+        &(Value::Object(BTreeMap::default())),
+        ResponseFormat::Json,
+    );
+    let response = attach_pdp_commitment_header_from_spool(
+        dir.path(),
+        &manifest_artifact,
+        &manifest_hash,
+        response,
+        ResponseFormat::Json,
+    )
+    .expect("valid PDP commitment should attach");
+    let header = response
+        .headers()
+        .get(HeaderName::from_static(HEADER_SORA_PDP_COMMITMENT))
+        .expect("PDP commitment header");
+    assert_eq!(header.to_str().expect("header utf8"), BASE64.encode(bytes));
+}
+#[test]
+fn manifest_response_rejects_corrupt_pdp_commitment_sidecar() {
+    let dir = tempdir().expect("dir");
+    let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "pdp-commitment-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    fs::write(&path, b"not a PDP commitment").expect("commitment file");
+    let response = utils::respond_value_with_format(
+        &(Value::Object(BTreeMap::default())),
+        ResponseFormat::Json,
+    );
+    let err = attach_pdp_commitment_header_from_spool(
+        dir.path(),
+        &manifest_artifact,
+        &manifest_hash,
+        response,
+        ResponseFormat::Json,
+    )
+    .expect_err("corrupt PDP commitment should fail manifest response");
+    let response = axum::response::IntoResponse::into_response(err);
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+#[test]
+fn manifest_response_rejects_pdp_commitment_manifest_digest_mismatch() {
+    let dir = tempdir().expect("dir");
+    let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
+    let ticket = context.artifacts.storage_ticket;
+    let mut commitment = sample_pdp_commitment_for_tests();
+    commitment.manifest_digest = *manifest_hash.as_bytes();
+    commitment.manifest_digest[0] ^= 0xFF;
+    let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "pdp-commitment-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    fs::write(&path, &bytes).expect("digest-mismatched PDP commitment");
+    let response = utils::respond_value_with_format(
+        &(Value::Object(BTreeMap::default())),
+        ResponseFormat::Json,
+    );
+    let err = attach_pdp_commitment_header_from_spool(
+        dir.path(),
+        &manifest_artifact,
+        &manifest_hash,
+        response,
+        ResponseFormat::Json,
+    )
+    .expect_err("wrong-digest PDP commitment should fail manifest response");
+    let response = axum::response::IntoResponse::into_response(err);
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
 fn taikai_metadata() -> ExtraMetadata {
     ExtraMetadata {
         items: vec![
@@ -240,14 +1156,12 @@ fn taikai_metadata() -> ExtraMetadata {
         ],
     }
 }
-
 #[test]
 fn taikai_availability_defaults_without_trm() {
     let metadata = taikai_metadata();
     let availability = taikai::taikai_availability_from_metadata(&metadata, None).expect("derive");
     assert!(availability.is_none());
 }
-
 #[test]
 fn taikai_availability_uses_trm_payload() {
     let metadata = taikai_metadata();
@@ -261,25 +1175,41 @@ fn taikai_availability_uses_trm_payload() {
 }
 
 #[test]
-fn taikai_ingest_tags_include_availability_and_cache_hint() {
+fn taikai_availability_rejects_duplicate_consumed_metadata() {
     let mut metadata = taikai_metadata();
-    let retention = RetentionPolicy {
-        hot_retention_secs: 3_600,
-        cold_retention_secs: 12 * 60 * 60,
-        required_replicas: 4,
-        storage_class: StorageClass::Warm,
-        governance_tag: GovernanceTag::new("da.taikai.test"),
-    };
-    let payload_digest = BlobDigest::from_hash(blake3_hash(b"taikai payload bytes"));
-    taikai::apply_taikai_ingest_tags(
-        &mut metadata,
-        Some(TaikaiAvailabilityClass::Cold),
-        &retention,
-        payload_digest,
-        1024,
-    )
-    .expect("tagging succeeds");
+    metadata.items.push(MetadataEntry::new(
+        taikai::META_TAIKAI_EVENT_ID,
+        b"shadow-event".to_vec(),
+        MetadataVisibility::Public,
+    ));
+    let bytes = to_bytes(&sample_trm_manifest()).expect("encode trm");
+    let err = taikai::taikai_availability_from_metadata(&metadata, Some(&bytes))
+        .expect_err("duplicate Taikai metadata must reject before routing selection");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("metadata entry must appear at most once"),
+        "unexpected duplicate-metadata error: {}",
+        err.1
+    );
+}
 
+#[test]
+fn taikai_availability_rejects_rendition_window_that_misses_segment() {
+    let metadata = taikai_metadata();
+    let mut manifest = sample_trm_manifest();
+    manifest.renditions[0].ssm_range = TaikaiSegmentWindow::new(50, 64);
+    let bytes = to_bytes(&manifest).expect("encode trm");
+    let err = taikai::taikai_availability_from_metadata(&metadata, Some(&bytes))
+        .expect_err("out-of-window rendition must not select a retention policy");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("rendition `1080p` signing window"),
+        "unexpected error: {}",
+        err.1
+    );
+}
+#[test]
+fn taikai_ingest_tags_include_availability_and_proof_policy() {
     fn value_for(metadata: &ExtraMetadata, key: &str) -> String {
         let entry = metadata
             .items
@@ -289,9 +1219,44 @@ fn taikai_ingest_tags_include_availability_and_cache_hint() {
         String::from_utf8(entry.value.clone()).expect("utf8 value")
     }
 
+    let mut metadata = taikai_metadata();
+    metadata.items.extend([
+        MetadataEntry::new(
+            taikai::META_TAIKAI_AVAILABILITY_CLASS,
+            b"hot".to_vec(),
+            MetadataVisibility::Public,
+        ),
+        MetadataEntry::new(
+            taikai::META_TAIKAI_AVAILABILITY_CLASS,
+            b"warm".to_vec(),
+            MetadataVisibility::Public,
+        ),
+    ]);
+    let retention = RetentionPolicy {
+        hot_retention_secs: 3_600,
+        cold_retention_secs: 12 * 60 * 60,
+        required_replicas: 4,
+        storage_class: StorageClass::Warm,
+        governance_tag: GovernanceTag::new("da.taikai.test"),
+    };
+    taikai::apply_taikai_ingest_tags(
+        &mut metadata,
+        Some(TaikaiAvailabilityClass::Cold),
+        &retention,
+        1024,
+    );
     assert_eq!(
         value_for(&metadata, taikai::META_TAIKAI_AVAILABILITY_CLASS),
         "cold"
+    );
+    assert_eq!(
+        metadata
+            .items
+            .iter()
+            .filter(|entry| entry.key == taikai::META_TAIKAI_AVAILABILITY_CLASS)
+            .count(),
+        1,
+        "server-derived tags must replace every submitted copy"
     );
     assert_eq!(value_for(&metadata, taikai::META_DA_PROOF_TIER), "warm");
     assert_eq!(
@@ -318,68 +1283,19 @@ fn taikai_ingest_tags_include_availability_and_cache_hint() {
         value_for(&metadata, taikai::META_DA_POTR_SAMPLE_WINDOW),
         "32"
     );
-
-    let cache_hint_entry = metadata
-        .items
-        .iter()
-        .find(|entry| entry.key == taikai::META_TAIKAI_CACHE_HINT)
-        .expect("cache hint entry");
-    let cache_hint: Value = json::from_slice(&cache_hint_entry.value).expect("cache hint json");
-    let hint = cache_hint.as_object().expect("cache hint object");
-    assert_eq!(
-        hint.get("event").and_then(Value::as_str).expect("event id"),
-        "global-keynote"
-    );
-    assert_eq!(
-        hint.get("stream")
-            .and_then(Value::as_str)
-            .expect("stream id"),
-        "stage-a"
-    );
-    assert_eq!(
-        hint.get("rendition")
-            .and_then(Value::as_str)
-            .expect("rendition id"),
-        "1080p"
-    );
-    assert_eq!(
-        hint.get("sequence")
-            .and_then(Value::as_u64)
-            .expect("sequence"),
-        42
-    );
-    assert_eq!(
-        hint.get("payload_len")
-            .and_then(Value::as_u64)
-            .expect("payload_len"),
-        1024
-    );
-    assert_eq!(
-        hint.get("payload_blake3_hex")
-            .and_then(Value::as_str)
-            .expect("digest"),
-        hex::encode(payload_digest.as_ref())
-    );
 }
-
 fn taikai_manifest_fixture() -> (DaIngestRequest, ManifestArtifacts) {
     let mut request = sample_request();
     request.metadata = taikai_metadata();
-
     let canonical = normalize_payload(&request).expect("normalize payload");
     let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let payload_digest = BlobDigest::from_hash(blake3_hash(canonical.as_slice()));
-
     let mut metadata = request.metadata.clone();
     taikai::apply_taikai_ingest_tags(
         &mut metadata,
         Some(TaikaiAvailabilityClass::Hot),
         &request.retention_policy,
-        payload_digest,
         request.total_size,
-    )
-    .expect("tagging succeeds");
-
+    );
     let rent_policy = DaRentPolicyV1::default();
     let manifest = resolve_manifest(
         &request,
@@ -393,44 +1309,6 @@ fn taikai_manifest_fixture() -> (DaIngestRequest, ManifestArtifacts) {
     .expect("manifest");
     (request, manifest)
 }
-
-#[test]
-fn verify_manifest_rejects_cache_hint_mismatch() {
-    let (request, manifest) = taikai_manifest_fixture();
-    let mut tampered = manifest.manifest.clone();
-
-    // Replace the cache hint digest with a mismatched value.
-    let hint_entry = tampered
-        .metadata
-        .items
-        .iter_mut()
-        .find(|entry| entry.key == taikai::META_TAIKAI_CACHE_HINT)
-        .expect("cache hint entry");
-    let mut hint: Value = json::from_slice(&hint_entry.value).expect("decode cache hint");
-    if let Value::Object(map) = &mut hint {
-        map.insert(
-            "payload_blake3_hex".into(),
-            Value::from(hex::encode([0xCD; 32])),
-        );
-    } else {
-        panic!("cache hint must be a JSON object");
-    }
-    hint_entry.value = json::to_vec(&hint).expect("encode cache hint");
-
-    let err = verify_manifest_against_request(
-        &request,
-        &tampered,
-        &request.retention_policy,
-        &tampered.metadata,
-        &tampered.chunks,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        &manifest.manifest.rent_quote,
-    )
-    .expect_err("cache hint digest mismatch must be rejected");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
 #[test]
 fn verify_manifest_rejects_missing_proof_tier() {
     let (request, manifest) = taikai_manifest_fixture();
@@ -439,7 +1317,6 @@ fn verify_manifest_rejects_missing_proof_tier() {
         .metadata
         .items
         .retain(|entry| entry.key != taikai::META_DA_PROOF_TIER);
-
     let err = verify_manifest_against_request(
         &request,
         &tampered,
@@ -453,41 +1330,28 @@ fn verify_manifest_rejects_missing_proof_tier() {
     .expect_err("missing proof tier must be rejected");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
 }
-
 fn sample_pdp_commitment_for_tests() -> PdpCommitmentV1 {
-    PdpCommitmentV1 {
-        version: PDP_COMMITMENT_VERSION_V1,
-        manifest_digest: [0x11; 32],
-        chunk_profile: ChunkingProfileV1 {
-            profile_id: ProfileId(0xAB),
-            namespace: "inline".to_owned(),
-            name: "inline".to_owned(),
-            semver: "1.0.0".to_owned(),
-            min_size: 64 * 1024,
-            target_size: 64 * 1024,
-            max_size: 64 * 1024,
-            break_mask: 1,
-            multihash_code: BLAKE3_256_MULTIHASH_CODE,
-            aliases: vec!["inline.inline@1.0.0".to_owned()],
-        },
-        commitment_root_hot: [0x22; 32],
-        commitment_root_segment: [0x33; 32],
-        hash_algorithm: HashAlgorithmV1::Blake3_256,
-        hot_tree_height: 6,
-        segment_tree_height: 4,
-        sample_window: 32,
-        sealed_at: 1_707_300_000,
-    }
+    let tree = PdpMerkleTreeV1::from_bytes(&[0x44; 8_193]).expect("fixture PDP tree");
+    PdpCommitmentV1::from_tree(
+        &tree,
+        [0x11; 32],
+        ChunkingProfileV1::from_profile(
+            chunk_profile_for_request(64 * 1024),
+            BLAKE3_256_MULTIHASH_CODE,
+        ),
+        32,
+        1_707_300_000,
+    )
+    .expect("fixture PDP commitment")
 }
-
 fn encode_alias_proof_bytes(
-    alias_namespace: &str,
-    alias_name: &str,
+    (alias_namespace, alias_name): (&str, &str),
     manifest_cid: &[u8],
     bound_epoch: u64,
     expiry_epoch: u64,
     generated_at_unix: u64,
     expires_at_hint: u64,
+    council_seeds: &[[u8; 32]],
 ) -> Vec<u8> {
     let binding = AliasBindingV1 {
         alias: format!("{alias_namespace}/{alias_name}"),
@@ -507,19 +1371,45 @@ fn encode_alias_proof_bytes(
     bundle.registry_root =
         alias_merkle_root(&bundle.binding, &bundle.merkle_path).expect("compute alias proof root");
     let digest = alias_proof_signature_digest(&bundle);
-    let council_key =
-        PrivateKey::from_bytes(Algorithm::Ed25519, &[0x33; 32]).expect("seeded council key");
-    let keypair = KeyPair::from_private_key(council_key).expect("derive council keypair");
-    let signature = iroha_crypto::Signature::new(keypair.private_key(), digest.as_ref());
-    let (_, signer_bytes) = keypair.public_key().to_bytes();
-    let signer: [u8; 32] = signer_bytes.try_into().expect("ed25519 pk length");
-    bundle.council_signatures.push(CouncilSignature {
-        signer,
-        signature: signature.payload().to_vec(),
-    });
+    bundle.council_signatures = council_seeds
+        .iter()
+        .map(|seed| {
+            let keypair = alias_council_keypair(seed);
+            let signature = checked_signature(keypair.private_key(), digest.as_ref());
+            let (_, signer_bytes) = keypair
+                .public_key()
+                .try_to_bytes()
+                .expect("fixture public key must be valid");
+            CouncilSignature {
+                signer: signer_bytes.try_into().expect("ed25519 pk length"),
+                signature: signature.payload().to_vec(),
+            }
+        })
+        .collect();
+    bundle
+        .council_signatures
+        .sort_by_key(|signature| signature.signer);
     to_bytes(&bundle).expect("encode alias proof")
 }
-
+fn alias_council_keypair(seed: &[u8; 32]) -> KeyPair {
+    let private = PrivateKey::from_bytes(Algorithm::Ed25519, seed).expect("seeded council key");
+    KeyPair::from_private_key(private).expect("derive council keypair")
+}
+fn alias_council_policy(
+    council_seeds: &[[u8; 32]],
+    threshold: usize,
+) -> ProviderAdmissionCouncilPolicy {
+    let trusted_signers = council_seeds.iter().map(|seed| {
+        let keypair = alias_council_keypair(seed);
+        let (_, signer_bytes) = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("fixture public key must be valid");
+        signer_bytes.try_into().expect("ed25519 pk length")
+    });
+    ProviderAdmissionCouncilPolicy::new(trusted_signers, threshold)
+        .expect("valid fixture council policy")
+}
 fn build_ssm_bytes(
     manifest_hash: BlobDigest,
     car_digest: BlobDigest,
@@ -528,24 +1418,99 @@ fn build_ssm_bytes(
     generated_at_unix: u64,
     expires_at_hint: u64,
 ) -> Vec<u8> {
+    build_ssm_bytes_with_alias_council(
+        manifest_hash,
+        manifest_hash,
+        car_digest,
+        envelope_hash,
+        segment_sequence,
+        generated_at_unix,
+        expires_at_hint,
+        Algorithm::Ed25519,
+        &[[0x33; 32]],
+    )
+}
+fn build_ssm_bytes_with_publisher_algorithm(
+    manifest_hash: BlobDigest,
+    car_digest: BlobDigest,
+    envelope_hash: BlobDigest,
+    segment_sequence: u64,
+    generated_at_unix: u64,
+    expires_at_hint: u64,
+    publisher_algorithm: Algorithm,
+) -> Vec<u8> {
+    build_ssm_bytes_with_alias_council(
+        manifest_hash,
+        manifest_hash,
+        car_digest,
+        envelope_hash,
+        segment_sequence,
+        generated_at_unix,
+        expires_at_hint,
+        publisher_algorithm,
+        &[[0x33; 32]],
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn build_ssm_bytes_with_alias_council(
+    manifest_hash: BlobDigest,
+    alias_manifest_hash: BlobDigest,
+    car_digest: BlobDigest,
+    envelope_hash: BlobDigest,
+    segment_sequence: u64,
+    generated_at_unix: u64,
+    expires_at_hint: u64,
+    publisher_algorithm: Algorithm,
+    council_seeds: &[[u8; 32]],
+) -> Vec<u8> {
+    build_ssm_bytes_with_alias_council_and_body_mutation(
+        manifest_hash,
+        alias_manifest_hash,
+        car_digest,
+        envelope_hash,
+        segment_sequence,
+        generated_at_unix,
+        expires_at_hint,
+        publisher_algorithm,
+        council_seeds,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ssm_bytes_with_alias_council_and_body_mutation<F>(
+    manifest_hash: BlobDigest,
+    alias_manifest_hash: BlobDigest,
+    car_digest: BlobDigest,
+    envelope_hash: BlobDigest,
+    segment_sequence: u64,
+    generated_at_unix: u64,
+    expires_at_hint: u64,
+    publisher_algorithm: Algorithm,
+    council_seeds: &[[u8; 32]],
+    mutate_body: F,
+) -> Vec<u8>
+where
+    F: FnOnce(&mut TaikaiSegmentSigningBodyV1),
+{
+    let manifest_cid = canonical_manifest_root_cid(*alias_manifest_hash.as_bytes());
     let alias_proof = encode_alias_proof_bytes(
-        "sora",
-        "docs",
-        b"cid-placeholder",
+        ("sora", "docs"),
+        &manifest_cid,
         1,
         32,
         generated_at_unix,
         expires_at_hint,
+        council_seeds,
     );
     let alias_binding = ManifestAliasBinding {
         name: "docs".into(),
         namespace: "sora".into(),
         proof: alias_proof,
     };
-    let publisher = KeyPair::random();
-    let publisher_account = ALICE_ID.clone();
-    let body = TaikaiSegmentSigningBodyV1::new(
-        1,
+    let publisher = checked_random_keypair_with_algorithm(publisher_algorithm);
+    let publisher_account = AccountId::new(publisher.public_key().clone());
+    let mut body = TaikaiSegmentSigningBodyV1::new(
         envelope_hash,
         manifest_hash,
         car_digest,
@@ -554,13 +1519,12 @@ fn build_ssm_bytes(
         publisher.public_key().clone(),
         generated_at_unix * 1_000,
         alias_binding,
-        ExtraMetadata::default(),
     );
-    let signature = SignatureOf::new(publisher.private_key(), &body);
+    mutate_body(&mut body);
+    let signature = checked_taikai_segment_signature(publisher.private_key(), &body);
     let manifest = TaikaiSegmentSigningManifestV1::new(body, signature);
     to_bytes(&manifest).expect("encode signing manifest")
 }
-
 fn sample_trm_manifest() -> TaikaiRoutingManifestV1 {
     let event_id = TaikaiEventId::new(Name::from_str("global-keynote").unwrap());
     let stream_id = TaikaiStreamId::new(Name::from_str("stage-a").unwrap());
@@ -574,102 +1538,43 @@ fn sample_trm_manifest() -> TaikaiRoutingManifestV1 {
             131_072,
         ),
         availability_class: TaikaiAvailabilityClass::Hot,
-        replication_targets: vec![ProviderId::new([0x22; 32])],
-        soranet_circuit: GuardDirectoryId::new("soranet/demo"),
         ssm_range: TaikaiSegmentWindow::new(40, 64),
     };
     TaikaiRoutingManifestV1 {
         version: TaikaiRoutingManifestV1::VERSION,
         event_id,
         stream_id,
-        segment_window: TaikaiSegmentWindow::new(40, 64),
+        segment_window: TaikaiSegmentWindow::new(0, 64),
         renditions: vec![route],
         alias_binding: TaikaiAliasBinding {
             name: "docs".to_owned(),
             namespace: "sora".to_owned(),
             proof: vec![0xAB, 0xCD],
         },
-        guard_policy: TaikaiGuardPolicy::new(
-            GuardDirectoryId::new("soranet/demo"),
-            1,
-            3,
-            vec!["lane-a".to_owned()],
-        ),
-        metadata: ExtraMetadata::default(),
     }
 }
-
 fn sample_trm_bytes() -> Vec<u8> {
     to_bytes(&sample_trm_manifest()).expect("encode trm")
 }
-
+fn sample_trm_manifest_for_envelope(
+    envelope: &taikai_ingest::EnvelopeArtifacts,
+) -> TaikaiRoutingManifestV1 {
+    let mut manifest = sample_trm_manifest();
+    manifest.renditions[0].latest_manifest_hash = envelope.ingest.manifest_hash;
+    manifest.renditions[0].latest_car = envelope.ingest.car.clone();
+    manifest
+}
 fn taikai_envelope_fixture() -> taikai_ingest::EnvelopeArtifacts {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope")
+    let (_, envelope) = taikai_ssm_validation_fixture();
+    envelope
 }
-
-fn sampling_manifest(stripes: u32) -> DaManifestV1 {
-    let mut request = sample_request();
-    request.chunk_size = 512;
-    request.erasure_profile = ErasureProfile {
-        data_shards: 4,
-        parity_shards: 2,
-        row_parity_stripes: 0,
-        chunk_alignment: 2,
-        fec_scheme: FecScheme::Rs12_10,
-    };
-    request.total_size = u64::from(request.chunk_size)
-        .saturating_mul(u64::from(request.erasure_profile.data_shards))
-        .saturating_mul(u64::from(stripes));
-    request.payload = vec![0xA5; request.total_size as usize];
-
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_800_000,
-        &rent_policy,
-    )
-    .expect("resolve manifest for sampling")
-    .manifest
-}
-
-fn sample_request() -> DaIngestRequest {
+pub(super) fn sample_request() -> DaIngestRequest {
     // Golden fixture tests must not depend on OS randomness.
-    let keypair = KeyPair::from_seed(vec![0x42; 32], Algorithm::Ed25519);
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     let payload = b"example".to_vec();
-
-    DaIngestRequest {
+    DaIngestRequestIntentV1 {
+        network_id: crate::signed_query_test_network_id(),
+        owner: ALICE_ID.clone(),
         client_blob_id: BlobDigest::from_hash(blake3::hash(b"blob-id")),
         lane_id: LaneId::new(1),
         epoch: 5,
@@ -692,6 +1597,7 @@ fn sample_request() -> DaIngestRequest {
         },
         chunk_size: 1 << 10,
         total_size: payload.len() as u64,
+        payload_hash: BlobDigest::from_hash(blake3::hash(&payload)),
         compression: Compression::Identity,
         norito_manifest: None,
         payload,
@@ -702,47 +1608,775 @@ fn sample_request() -> DaIngestRequest {
                 MetadataVisibility::Public,
             )],
         },
-        submitter: keypair.public_key().clone(),
-        signature: Signature::from_bytes(&[0u8; 64]),
+    }
+    .try_sign(&keypair)
+    .expect("sign canonical DA request fixture")
+}
+
+fn resign_sample_request(request: &mut DaIngestRequest) {
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    request.signatures.clear();
+    request.pin_scope_signatures.clear();
+    let signature = Signature::try_new(keypair.private_key(), &request.signing_digest())
+        .expect("re-sign canonical DA request fixture");
+    request.signatures.push(DaIngestSignatureV1 {
+        signer: keypair.public_key().clone(),
+        signature,
+    });
+}
+
+fn signed_pin_intent(
+    request: &DaIngestRequest,
+    storage_ticket: StorageTicketId,
+    manifest_hash: ManifestDigest,
+    alias: Option<String>,
+) -> DaPinIntent {
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let authorization = request.authorization();
+    let scope = DaPinScopeV1::new(&authorization, storage_ticket, manifest_hash, alias);
+    let scope_authorization =
+        DaPinScopeAuthorizationV1::try_sign(scope, &FIXTURE_COMMITMENT_DIGEST, &keypair)
+            .expect("sign canonical DA pin-scope fixture");
+    DaPinIntent::new(authorization, scope_authorization)
+}
+
+/// Paired commitment digest that `signed_pin_intent` fixtures sign.
+const FIXTURE_COMMITMENT_DIGEST: BlobDigest = BlobDigest::new([0; 32]);
+
+fn signed_pin_intent_for_manifest(
+    request: &DaIngestRequest,
+    manifest: &ManifestArtifacts,
+    digest: BlobDigest,
+) -> DaPinIntent {
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let scope = build_da_pin_scope(request, manifest.storage_ticket, manifest.manifest_hash)
+        .expect("build canonical DA pin scope");
+    let scope_authorization = DaPinScopeAuthorizationV1::try_sign(scope, &digest, &keypair)
+        .expect("sign canonical DA pin scope");
+    build_da_pin_intent(request, scope_authorization)
+}
+
+fn seed_da_admission_parameter(app: &crate::SharedAppState, parameter: CustomParameter) {
+    let next_height = u64::try_from(app.state.view().height())
+        .expect("test state height fits u64")
+        .checked_add(1)
+        .expect("test block height advances");
+    let header = BlockHeader::new(
+        NonZeroU64::new(next_height).expect("test block height is non-zero"),
+        None,
+        None,
+        0,
+        0,
+    );
+    let mut block = app.state.block(header);
+    let mut transaction = block.transaction();
+    transaction
+        .world_mut_for_testing()
+        .set_parameter_for_testing(Parameter::Custom(parameter))
+        .expect("valid fixture parameters");
+    transaction.apply();
+    block
+        .commit_world_overlay_for_testing()
+        .expect("commit governed DA admission test parameter");
+}
+
+fn da_admission_policy(
+    lane_id: LaneId,
+    lane_incarnation: Hash,
+    producers: Vec<AccountId>,
+    current_epoch: u64,
+    grace_epoch: Option<u64>,
+) -> DaIngestAdmissionPolicyV1 {
+    let policy = DaIngestAdmissionPolicyV1 {
+        version: DaIngestAdmissionPolicyV1::VERSION,
+        revision: 1,
+        expected_previous_policy_hash: None,
+        lanes: vec![DaIngestAdmissionLaneV1 {
+            lane_id,
+            lane_incarnation,
+            producers,
+            current_epoch,
+            grace_epoch,
+        }],
+    };
+    policy
+        .validate()
+        .expect("DA admission test policy must be canonical");
+    policy
+}
+
+#[tokio::test]
+async fn da_ingest_admission_fails_closed_without_governed_policy() {
+    let app = crate::mk_app_state_for_tests();
+    let error = admission_snapshot_for_request(&app, &ALICE_ID, LaneId::SINGLE, 5)
+        .expect_err("DA ingest without a committed policy must fail closed");
+
+    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(error.1.contains("governance installs an admission policy"));
+}
+
+#[tokio::test]
+async fn da_ingest_admission_fails_closed_for_malformed_governed_policy() {
+    let app = crate::mk_app_state_for_tests();
+    seed_da_admission_parameter(
+        &app,
+        CustomParameter::new(
+            DaIngestAdmissionPolicyV1::parameter_id(),
+            Json::new("not-a-da-admission-policy"),
+        ),
+    );
+
+    let error = admission_snapshot_for_request(&app, &ALICE_ID, LaneId::SINGLE, 5)
+        .expect_err("malformed committed DA admission policy must fail closed");
+    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        error
+            .1
+            .contains("committed DA ingest admission policy is invalid")
+    );
+}
+
+#[tokio::test]
+async fn da_ingest_admission_rejects_wrong_producer_and_epoch() {
+    let app = crate::mk_app_state_for_tests();
+    let lane_id = LaneId::SINGLE;
+    let incarnation = app
+        .state
+        .view()
+        .lane_incarnation_at_height(
+            lane_id,
+            u64::try_from(app.state.committed_height()).unwrap() + 1,
+        )
+        .expect("active canonical DA incarnation");
+    let policy = da_admission_policy(lane_id, incarnation, vec![ALICE_ID.clone()], 5, Some(4));
+    seed_da_admission_parameter(&app, policy.into_custom_parameter());
+
+    for (owner, epoch, label) in [
+        (&*BOB_ID, 5, "unlisted producer"),
+        (&*ALICE_ID, 3, "retired epoch"),
+        (&*ALICE_ID, 6, "future epoch"),
+    ] {
+        let error = admission_snapshot_for_request(&app, owner, lane_id, epoch).expect_err(label);
+        assert_eq!(error.0, StatusCode::FORBIDDEN, "{label}");
     }
 }
 
-fn lane_config_with_scheme(lane_id: LaneId, scheme: DaProofScheme) -> ConfigLaneConfig {
-    let metadata = ModelLaneConfig {
+#[tokio::test]
+async fn da_ingest_admission_accepts_current_and_grace_epochs_for_exact_scope() {
+    let app = crate::mk_app_state_for_tests();
+    let lane_id = LaneId::SINGLE;
+    let incarnation = app
+        .state
+        .view()
+        .lane_incarnation_at_height(
+            lane_id,
+            u64::try_from(app.state.committed_height()).unwrap() + 1,
+        )
+        .expect("active canonical DA incarnation");
+    let policy = da_admission_policy(lane_id, incarnation, vec![ALICE_ID.clone()], 5, Some(4));
+    seed_da_admission_parameter(&app, policy.into_custom_parameter());
+
+    for epoch in [4, 5] {
+        admission_snapshot_for_request(&app, &ALICE_ID, lane_id, epoch)
+            .unwrap_or_else(|error| panic!("exact admitted epoch {epoch} rejected: {error:?}"));
+    }
+}
+
+#[path = "tests/principal_binding_tests.rs"]
+mod principal_binding_tests;
+#[test]
+fn compute_da_manifest_artifacts_builds_canonical_pipeline_outputs() {
+    let spool = tempdir().expect("assignment spool");
+    let mut request = sample_request();
+    request.blob_class = BlobClass::NexusLaneSidecar;
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let digest = request.signing_digest();
+    request.signatures[0].signature = checked_signature(keypair.private_key(), &digest);
+    let replication_policy = DaReplicationPolicy::default();
+    let rent_policy = DaRentPolicyV1::default();
+    let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
+    let computed = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        None,
+        None,
+        &replication_policy,
+        &rent_policy,
+        spool.path(),
+        &keypair,
+        None,
+    )
+    .expect("canonical DA compute pipeline");
+    crate::frame_test_support::assert_current_frame(
+        &computed.manifest.manifest,
+        "iroha_data_model::da::manifest::DaManifestV1",
+    );
+    crate::frame_test_support::assert_current_frame(
+        &computed.server_assignment,
+        "iroha_torii::da::persistence::DaIngestServerAssignmentV1",
+    );
+    assert_eq!(computed.proof_scheme, DaProofScheme::SorafsPorBlake3);
+    // The canonical PoR tree for b"example" has one chunk, one segment and one leaf.
+    // Freeze the algorithm output alongside its policy label, including the final raw digest bit.
+    assert_eq!(
+        hex::encode(computed.manifest.manifest.chunk_root.as_bytes()),
+        "e67e020491c078334a680d449818e63fb958a09a294170f5a9ea9a6e89462010"
+    );
+    assert_eq!(
+        computed.manifest.manifest.chunk_root.as_bytes(),
+        computed.chunk_store.por_tree().root()
+    );
+    assert_eq!(computed.canonical_payload, request.payload);
+    assert_eq!(
+        computed.manifest.manifest.retention_policy,
+        computed.enforced_retention
+    );
+    assert_eq!(
+        computed.manifest.manifest.total_size,
+        computed.canonical_payload.len() as u64
+    );
+    assert_eq!(
+        computed.chunk_store.payload_len(),
+        computed.canonical_payload.len() as u64
+    );
+    assert!(computed.taikai_ssm_payload.is_none());
+    assert!(computed.taikai_trm_payload.is_none());
+    assert!(computed.queued_at_secs > 0);
+}
+
+fn governance_assignment_request() -> DaIngestRequest {
+    let mut request = sample_request();
+    request.blob_class = BlobClass::NexusLaneSidecar;
+    request.metadata.items.push(MetadataEntry::new(
+        "governance.retry-secret",
+        b"freeze-this-plaintext".to_vec(),
+        MetadataVisibility::GovernanceOnly,
+    ));
+    resign_sample_request(&mut request);
+    request
+}
+
+#[test]
+fn durable_server_assignment_survives_metadata_key_and_rent_policy_rotation() {
+    let spool = tempdir().expect("assignment spool");
+    let request = governance_assignment_request();
+    let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
+    let replication_policy = DaReplicationPolicy::default();
+    let operator = checked_fixture_ed25519_keypair(0x52);
+    let key = [0xA5; 32];
+    let first = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        Some(&key),
+        Some("before-rotation"),
+        &replication_policy,
+        &DaRentPolicyV1::default(),
+        spool.path(),
+        &operator,
+        None,
+    )
+    .expect("compute initial server assignment");
+    let frozen = persistence::load_or_create_da_ingest_server_assignment(
+        spool.path(),
+        &request,
+        operator.public_key(),
+        &first.server_assignment,
+    )
+    .expect("publish initial server assignment");
+    let rotated_rent = DaRentPolicyV1 {
+        base_rate_per_gib_month: "0.75".parse().expect("rotated rent rate"),
+        ..Default::default()
+    };
+    let recovered = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        None,
+        Some("after-rotation"),
+        &replication_policy,
+        &rotated_rent,
+        spool.path(),
+        &operator,
+        None,
+    )
+    .expect("recover frozen server assignment without the retired metadata key");
+    assert_eq!(recovered.server_assignment, frozen);
+    assert_eq!(recovered.manifest.encoded, first.manifest.encoded);
+    assert_eq!(recovered.queued_at_secs, first.queued_at_secs);
+    assert_eq!(recovered.proof_scheme, first.proof_scheme);
+    assert_eq!(
+        recovered.manifest.manifest.rent_quote,
+        first.manifest.manifest.rent_quote
+    );
+}
+
+#[test]
+fn concurrent_server_assignment_publishers_converge_on_one_replay_slot() {
+    let spool = tempdir().expect("assignment spool");
+    let request = governance_assignment_request();
+    let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
+    let replication_policy = DaReplicationPolicy::default();
+    let rent_policy = DaRentPolicyV1::default();
+    let operator = checked_fixture_ed25519_keypair(0x53);
+    let key = [0xB6; 32];
+    let first = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        Some(&key),
+        Some("primary"),
+        &replication_policy,
+        &rent_policy,
+        spool.path(),
+        &operator,
+        None,
+    )
+    .expect("compute first candidate")
+    .server_assignment;
+    let second = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        Some(&key),
+        Some("primary"),
+        &replication_policy,
+        &rent_policy,
+        spool.path(),
+        &operator,
+        None,
+    )
+    .expect("compute second candidate")
+    .server_assignment;
+    assert_ne!(
+        first.transformed_metadata, second.transformed_metadata,
+        "fresh candidates should exercise independent encryption nonces"
+    );
+    let (first_result, second_result) = std::thread::scope(|scope| {
+        let first_thread = scope.spawn(|| {
+            persistence::load_or_create_da_ingest_server_assignment(
+                spool.path(),
+                &request,
+                operator.public_key(),
+                &first,
+            )
+        });
+        let second_thread = scope.spawn(|| {
+            persistence::load_or_create_da_ingest_server_assignment(
+                spool.path(),
+                &request,
+                operator.public_key(),
+                &second,
+            )
+        });
+        (
+            first_thread.join().expect("first publisher joins"),
+            second_thread.join().expect("second publisher joins"),
+        )
+    });
+    let first_result = first_result.expect("first publisher converges");
+    let second_result = second_result.expect("second publisher converges");
+    assert_eq!(first_result, second_result);
+    assert!(first_result == first || first_result == second);
+
+    let mut conflicting_request = request.clone();
+    conflicting_request.client_blob_id = BlobDigest::new([0xE4; 32]);
+    resign_sample_request(&mut conflicting_request);
+    let conflict = persistence::load_da_ingest_server_assignment(
+        spool.path(),
+        &conflicting_request,
+        operator.public_key(),
+    )
+    .expect_err("one replay slot must reject a different signed request digest");
+    assert_eq!(conflict.kind(), ErrorKind::AlreadyExists);
+
+    let untrusted_operator = checked_fixture_ed25519_keypair(0x54);
+    let untrusted = persistence::load_da_ingest_server_assignment(
+        spool.path(),
+        &request,
+        untrusted_operator.public_key(),
+    )
+    .expect_err("assignment attestation must be verified against the trusted receipt signer");
+    assert_eq!(untrusted.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
+    let spool = tempdir().expect("assignment spool");
+    let mut request = sample_request();
+    request.blob_class = BlobClass::NexusLaneSidecar;
+    resign_sample_request(&mut request);
+    let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
+    let operator = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+    let computed = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        None,
+        None,
+        &DaReplicationPolicy::default(),
+        &DaRentPolicyV1::default(),
+        spool.path(),
+        &operator,
+        None,
+    )
+    .expect("compute ML-DSA assignment fixture");
+    persistence::load_or_create_da_ingest_server_assignment(
+        spool.path(),
+        &request,
+        operator.public_key(),
+        &computed.server_assignment,
+    )
+    .expect("persist ML-DSA server assignment");
+    let pdp = compute_pdp_commitment(
+        &computed.manifest.manifest_hash,
+        &computed.manifest.manifest,
+        &computed.chunk_store,
+        computed.queued_at_secs,
+    )
+    .expect("compute PDP commitment");
+    let pdp_bytes = encode_pdp_commitment_bytes(&pdp).expect("encode PDP commitment");
+    let build_candidate = || {
+        build_receipt(
+            &operator,
+            &request,
+            computed.queued_at_secs,
+            computed.manifest.blob_hash,
+            computed.manifest.chunk_root,
+            computed.manifest.manifest_hash,
+            computed.manifest.storage_ticket,
+            pdp_bytes.clone(),
+            computed.manifest.manifest.rent_quote.clone(),
+            stripe_layout_from_manifest(&computed.manifest.manifest),
+            computed.manifest.manifest.retention_policy.clone(),
+        )
+        .expect("sign ML-DSA receipt candidate")
+    };
+    let first = build_candidate();
+    let second = build_candidate();
+    assert_ne!(first.operator_signature, second.operator_signature);
+    let frozen = persistence::load_or_create_da_ingest_signed_receipt(
+        spool.path(),
+        &request,
+        operator.public_key(),
+        &first,
+    )
+    .expect("persist first signed receipt");
+    let retried = persistence::load_or_create_da_ingest_signed_receipt(
+        spool.path(),
+        &request,
+        operator.public_key(),
+        &second,
+    )
+    .expect("recover first signed receipt");
+    assert_eq!(frozen, first);
+    assert_eq!(retried, first);
+}
+
+#[test]
+fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
+    let spool = tempdir().expect("pin-intent spool");
+    let mut request = sample_request();
+    let primary = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+    let pin_signer = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+    request.signatures.clear();
+    let request_digest = request.signing_digest();
+    request.signatures.push(DaIngestSignatureV1 {
+        signer: primary.public_key().clone(),
+        signature: checked_signature(primary.private_key(), &request_digest),
+    });
+    let storage_ticket = StorageTicketId::new([0xD1; 32]);
+    let manifest_hash = ManifestDigest::new([0xD2; 32]);
+    let scope = DaPinScopeV1::new(
+        &request.authorization(),
+        storage_ticket,
+        manifest_hash,
+        None,
+    );
+    let proposal = DaPinScopeProposalV1::new(scope.clone(), FIXTURE_COMMITMENT_DIGEST);
+    request
+        .try_add_pin_scope_signature(&proposal, &pin_signer)
+        .expect("sign initial pin scope");
+    let first = build_da_pin_intent(&request, request.pin_scope_authorization(scope.clone()));
+    let mut retry = request.clone();
+    let retry_digest = retry.signing_digest();
+    retry.signatures[0].signature = checked_signature(primary.private_key(), &retry_digest);
+    retry.pin_scope_signatures.clear();
+    retry
+        .try_add_pin_scope_signature(&proposal, &pin_signer)
+        .expect("re-sign retry pin scope");
+    let second = build_da_pin_intent(&retry, retry.pin_scope_authorization(scope.clone()));
+    assert_ne!(to_bytes(&first).unwrap(), to_bytes(&second).unwrap());
+    let fingerprint = ReplayFingerprint::from(*storage_ticket.as_bytes());
+    persistence::persist_da_pin_intent(
+        spool.path(),
+        &first,
+        &FIXTURE_COMMITMENT_DIGEST,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &storage_ticket,
+        &fingerprint,
+    )
+    .expect("persist first pin intent");
+    persistence::persist_da_pin_intent(
+        spool.path(),
+        &second,
+        &FIXTURE_COMMITMENT_DIGEST,
+        retry.lane_id,
+        retry.epoch,
+        retry.sequence,
+        &storage_ticket,
+        &fingerprint,
+    )
+    .expect("semantic retry adopts frozen pin intent");
+    let frozen = persistence::load_da_pin_intent(
+        spool.path(),
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &storage_ticket,
+        &fingerprint,
+        &FIXTURE_COMMITMENT_DIGEST,
+    )
+    .expect("reload frozen pin intent");
+    assert_eq!(frozen, first);
+    // The stored witnesses cover the paired commitment digest the receipt derives.
+    assert!(
+        persistence::load_da_pin_intent(
+            spool.path(),
+            request.lane_id,
+            request.epoch,
+            request.sequence,
+            &storage_ticket,
+            &fingerprint,
+            &BlobDigest::new([0x01; 32]),
+        )
+        .is_err()
+    );
+
+    let different_pin_signer = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+    let mut conflicting_retry = request.clone();
+    conflicting_retry.pin_scope_signatures.clear();
+    conflicting_retry
+        .try_add_pin_scope_signature(&proposal, &different_pin_signer)
+        .expect("sign conflicting retry pin scope");
+    let conflicting = build_da_pin_intent(
+        &conflicting_retry,
+        conflicting_retry.pin_scope_authorization(scope),
+    );
+    let error = persistence::select_da_pin_intent_for_persistence(
+        spool.path(),
+        &conflicting,
+        &FIXTURE_COMMITMENT_DIGEST,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &storage_ticket,
+        &fingerprint,
+    )
+    .expect_err("a different pin-scope signer set must conflict with the frozen intent");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+}
+#[test]
+fn compute_da_manifest_artifacts_authenticates_before_lane_lookup() {
+    let spool = tempdir().expect("DA assignment spool");
+    let nexus = nexus_with_scheme(LaneId::new(1), DaProofScheme::SorafsPorBlake3);
+    let replication_policy = DaReplicationPolicy::default();
+    let rent_policy = DaRentPolicyV1::default();
+    let operator = checked_fixture_ed25519_keypair(0x51);
+    let mut invalid_signature_valid_lane = sample_request();
+    invalid_signature_valid_lane.sequence += 1;
+    let mut invalid_signature_unknown_lane = invalid_signature_valid_lane.clone();
+    invalid_signature_unknown_lane.lane_id = LaneId::new(99);
+    let compute_error = |request: &DaIngestRequest| {
+        compute_da_manifest_artifacts(
+            request,
+            &nexus,
+            1,
+            None,
+            None,
+            &replication_policy,
+            &rent_policy,
+            spool.path(),
+            &operator,
+            None,
+        )
+        .err()
+        .expect("request must be rejected")
+    };
+    let valid_lane_error = compute_error(&invalid_signature_valid_lane);
+    let unknown_lane_error = compute_error(&invalid_signature_unknown_lane);
+    assert_eq!(
+        unknown_lane_error, valid_lane_error,
+        "an invalid signature must not reveal whether its lane is active"
+    );
+    assert_eq!(unknown_lane_error.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unknown_lane_error.1,
+        "DA ingest request signature is invalid"
+    );
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    invalid_signature_unknown_lane.signatures[0].signature = checked_signature(
+        keypair.private_key(),
+        &invalid_signature_unknown_lane.signing_digest(),
+    );
+    let authenticated_error = compute_error(&invalid_signature_unknown_lane);
+    assert_eq!(authenticated_error.0, StatusCode::BAD_REQUEST);
+    assert!(authenticated_error.1.contains("active lane catalog"));
+}
+fn lane_catalog_with_lanes(lanes: Vec<ModelLaneConfig>) -> LaneCatalog {
+    let max_lane = lanes
+        .iter()
+        .map(|lane| lane.id.as_u32())
+        .max()
+        .unwrap_or_default();
+    LaneCatalog::new(
+        NonZeroU32::new(max_lane.saturating_add(1)).expect("lane count"),
+        lanes,
+    )
+    .expect("lane catalog")
+}
+fn nexus_with_catalog(lane_catalog: LaneCatalog) -> ConfigNexus {
+    let dataspace_catalog = DataSpaceCatalog::new(
+        lane_catalog
+            .lanes()
+            .iter()
+            .map(|lane| lane.dataspace_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| DataSpaceMetadata {
+                id,
+                alias: format!("ds-{}", id.as_u64()),
+                description: None,
+                fault_tolerance: 1,
+            })
+            .collect(),
+    )
+    .expect("dataspace catalog");
+    ConfigNexus {
+        lane_config: ConfigLaneConfig::from_catalog(&lane_catalog),
+        lane_catalog,
+        dataspace_catalog,
+        ..Default::default()
+    }
+}
+fn nexus_with_scheme(lane_id: LaneId, scheme: DaProofScheme) -> ConfigNexus {
+    let lane = ModelLaneConfig {
         id: lane_id,
         dataspace_id: DataSpaceId::new(u64::from(lane_id.as_u32())),
         alias: format!("lane-{}", lane_id.as_u32()),
         proof_scheme: scheme,
         ..ModelLaneConfig::default()
     };
-
-    let catalog = LaneCatalog::new(
-        NonZeroU32::new(lane_id.as_u32().saturating_add(1)).expect("lane count"),
-        vec![metadata],
-    )
-    .expect("lane catalog");
-    ConfigLaneConfig::from_catalog(&catalog)
+    nexus_with_catalog(lane_catalog_with_lanes(vec![lane]))
 }
-
 #[test]
 fn validate_request_accepts_well_formed_payload() {
     let request = sample_request();
     let canonical = normalize_payload(&request).expect("normalize payload");
-    assert!(validate_request(&request, canonical.len()).is_ok());
+    assert!(validate_request(&request, canonical.as_slice()).is_ok());
 }
-
 #[test]
 fn validate_request_rejects_non_power_two_chunks() {
     let mut request = sample_request();
     request.chunk_size = 1_500;
     let canonical = normalize_payload(&request).expect("normalize payload");
-    let err = match validate_request(&request, canonical.len()) {
-        Ok(_) => panic!("expected validation to reject non power-of-two chunk size"),
+    let err = match validate_request(&request, canonical.as_slice()) {
+        Ok(()) => panic!("expected validation to reject non power-of-two chunk size"),
         Err(err) => err,
     };
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
 }
-
+#[test]
+fn validate_request_rejects_unbounded_erasure_work_before_allocation() {
+    let canonical = sample_request().payload;
+    let mut request = sample_request();
+    request.erasure_profile.data_shards = MAX_DATA_SHARDS + 1;
+    assert_eq!(
+        validate_request(&request, &canonical)
+            .expect_err("excess data shards must reject")
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut request = sample_request();
+    request.erasure_profile.parity_shards = MAX_PARITY_SHARDS + 1;
+    assert_eq!(
+        validate_request(&request, &canonical)
+            .expect_err("excess parity shards must reject")
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut request = sample_request();
+    request.erasure_profile.row_parity_stripes = MAX_ROW_PARITY_STRIPES + 1;
+    assert_eq!(
+        validate_request(&request, &canonical)
+            .expect_err("excess row parity must reject")
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut request = sample_request();
+    request.total_size = MAX_CANONICAL_PAYLOAD_BYTES;
+    request.chunk_size = MAX_CHUNK_SIZE_BYTES;
+    request.erasure_profile.data_shards = 1;
+    request.erasure_profile.parity_shards = MAX_PARITY_SHARDS;
+    request.erasure_profile.row_parity_stripes = 0;
+    let err = validate_request_shape(&request)
+        .expect_err("multiplicative parity output must be rejected before allocation");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("generated-parity budget"));
+    let mut request = sample_request();
+    request.total_size = MAX_CANONICAL_PAYLOAD_BYTES;
+    request.chunk_size = MAX_CHUNK_SIZE_BYTES;
+    request.erasure_profile.data_shards = 2;
+    // Keep generated parity below its cap so this fixture reaches the distinct
+    // retained workspace bound: 72 MiB generated, 164 MiB workspace.
+    request.erasure_profile.parity_shards = 2;
+    request.erasure_profile.row_parity_stripes = 1;
+    let err = validate_request_shape(&request)
+        .expect_err("retained row-parity matrix must fit the workspace budget");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("RS16 workspace budget"));
+}
+#[test]
+fn validate_request_rejects_excess_source_chunks_and_row_work() {
+    let mut request = sample_request();
+    request.total_size =
+        u64::try_from(MAX_DATA_CHUNKS + 1).unwrap() * u64::from(request.chunk_size);
+    let err = validate_request_shape(&request).expect_err("excess source chunks must be rejected");
+    assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(err.1.contains("source-chunk limit"));
+    let mut request = sample_request();
+    request.erasure_profile.data_shards = 1;
+    request.erasure_profile.row_parity_stripes = 1;
+    request.total_size =
+        u64::try_from(MAX_ROW_PARITY_SOURCE_STRIPES + 1).unwrap() * u64::from(request.chunk_size);
+    let err = validate_request_shape(&request)
+        .expect_err("cross-stripe parity source count must be bounded");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("source-stripe computation limit"));
+}
+#[test]
+fn validate_request_rejects_terminal_sequence() {
+    let mut request = sample_request();
+    request.sequence = u64::MAX;
+    let err = validate_request_shape(&request)
+        .expect_err("a terminal sequence must not poison the replay window");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("monotonic successor"));
+}
+#[test]
+fn normalize_payload_rejects_claimed_decompression_bomb_before_decoding() {
+    let mut request = sample_request();
+    request.compression = Compression::Gzip;
+    request.payload = vec![0x00];
+    request.total_size = MAX_CANONICAL_PAYLOAD_BYTES + 1;
+    let err = normalize_payload(&request)
+        .expect_err("oversized decompressed length must reject before decoding");
+    assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(err.1.contains("64 MiB"));
+}
 fn fingerprint_for_request(request: &DaIngestRequest) -> ReplayFingerprint {
     let canonical = normalize_payload(request).expect("normalize payload");
     let chunk_store = build_chunk_store(request, canonical.as_slice());
@@ -759,7 +2393,6 @@ fn fingerprint_for_request(request: &DaIngestRequest) -> ReplayFingerprint {
     .expect("manifest")
     .fingerprint
 }
-
 #[test]
 fn fingerprint_changes_with_client_blob_id() {
     let request = sample_request();
@@ -770,7 +2403,6 @@ fn fingerprint_changes_with_client_blob_id() {
         fingerprint_for_request(&other)
     );
 }
-
 #[test]
 fn fingerprint_ignores_manifest_storage_ticket_and_timestamp() {
     let mut request = sample_request();
@@ -792,7 +2424,6 @@ fn fingerprint_ignores_manifest_storage_ticket_and_timestamp() {
     .expect("manifest");
     request.norito_manifest =
         Some(to_bytes(&baseline_manifest.manifest).expect("encode baseline manifest"));
-
     let baseline = resolve_manifest(
         &request,
         &chunk_store,
@@ -803,12 +2434,10 @@ fn fingerprint_ignores_manifest_storage_ticket_and_timestamp() {
         &rent_policy,
     )
     .expect("manifest with provided bytes");
-
     let mut tampered = baseline.manifest.clone();
     tampered.storage_ticket = StorageTicketId::new([0xAB; 32]);
     tampered.issued_at_unix = 123_456;
     request.norito_manifest = Some(to_bytes(&tampered).expect("encode manifest"));
-
     let manifest = resolve_manifest(
         &request,
         &chunk_store,
@@ -819,20 +2448,224 @@ fn fingerprint_ignores_manifest_storage_ticket_and_timestamp() {
         &rent_policy,
     )
     .expect("manifest with provided bytes");
-
     assert_eq!(baseline.fingerprint, manifest.fingerprint);
     assert_eq!(manifest.manifest.issued_at_unix, 7);
 }
 
 #[test]
-fn lane_proof_scheme_accepts_kzg_policy() {
-    let lane_id = LaneId::new(3);
-    let config = lane_config_with_scheme(lane_id, DaProofScheme::KzgBls12_381);
+fn supplied_taikai_manifest_is_stable_across_server_queue_times() {
+    let (mut request, mut supplied) = taikai_manifest_fixture();
+    let canonical = normalize_payload(&request)
+        .expect("normalize payload")
+        .into_vec();
+    let chunk_store = build_chunk_store(&request, canonical.as_slice());
+    let rent_policy = DaRentPolicyV1::default();
+    let manifest_metadata = supplied.manifest.metadata.clone();
+    supplied.manifest.issued_at_unix = 1_701_000_123;
+    let supplied_bytes = to_bytes(&supplied.manifest).expect("encode caller-supplied manifest");
+    let supplied_hash = BlobDigest::from_hash(blake3_hash(&supplied_bytes));
+    request.norito_manifest = Some(supplied_bytes.clone());
 
-    let scheme = lane_proof_scheme(&config, lane_id).expect("kzg lane should resolve");
-    assert_eq!(scheme, DaProofScheme::KzgBls12_381);
+    let first = resolve_manifest(
+        &request,
+        &chunk_store,
+        canonical.as_slice(),
+        &manifest_metadata,
+        &request.retention_policy,
+        1_701_000_200,
+        &rent_policy,
+    )
+    .expect("resolve supplied manifest at first queue time");
+    let second = resolve_manifest(
+        &request,
+        &chunk_store,
+        canonical.as_slice(),
+        &manifest_metadata,
+        &request.retention_policy,
+        1_701_000_900,
+        &rent_policy,
+    )
+    .expect("resolve supplied manifest at later queue time");
+
+    assert_eq!(first.manifest.issued_at_unix, 1_701_000_123);
+    assert_eq!(first.manifest, supplied.manifest);
+    assert_eq!(first.encoded, supplied_bytes);
+    assert_eq!(first.manifest_hash, supplied_hash);
+    assert_eq!(first.manifest, second.manifest);
+    assert_eq!(first.encoded, second.encoded);
+    assert_eq!(first.manifest_hash, second.manifest_hash);
+    assert_eq!(first.fingerprint, second.fingerprint);
+    assert_eq!(first.storage_ticket, second.storage_ticket);
 }
 
+#[test]
+fn supplied_taikai_manifest_rejects_zero_issued_at() {
+    let (mut request, mut supplied) = taikai_manifest_fixture();
+    let canonical = normalize_payload(&request)
+        .expect("normalize payload")
+        .into_vec();
+    let chunk_store = build_chunk_store(&request, canonical.as_slice());
+    let rent_policy = DaRentPolicyV1::default();
+    let manifest_metadata = supplied.manifest.metadata.clone();
+    supplied.manifest.issued_at_unix = 0;
+    request.norito_manifest =
+        Some(to_bytes(&supplied.manifest).expect("encode zero-time manifest"));
+
+    let err = resolve_manifest(
+        &request,
+        &chunk_store,
+        canonical.as_slice(),
+        &manifest_metadata,
+        &request.retention_policy,
+        1_701_000_200,
+        &rent_policy,
+    )
+    .expect_err("zero caller-supplied Taikai issued_at_unix must reject");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("issued_at_unix must be greater than zero"),
+        "unexpected zero issued_at_unix error: {}",
+        err.1
+    );
+}
+
+#[test]
+fn taikai_ssm_requires_caller_supplied_manifest_in_compute_path() {
+    let spool = tempdir().expect("assignment spool");
+    let mut request = sample_request();
+    request.metadata = taikai_metadata();
+    request.metadata.items.push(MetadataEntry::new(
+        taikai::META_TAIKAI_SSM,
+        b"signed-manifest-placeholder".to_vec(),
+        MetadataVisibility::Public,
+    ));
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let digest = request.signing_digest();
+    request.signatures[0].signature = checked_signature(keypair.private_key(), &digest);
+    let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
+
+    let err = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        None,
+        None,
+        &DaReplicationPolicy::default(),
+        &DaRentPolicyV1::default(),
+        spool.path(),
+        &keypair,
+        None,
+    )
+    .err()
+    .expect("Taikai SSM without caller-supplied manifest must reject");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1
+            .contains("require a caller-supplied `norito_manifest`"),
+        "unexpected missing manifest error: {}",
+        err.1
+    );
+}
+
+#[test]
+fn taikai_cache_hint_is_rejected_in_compute_path() {
+    let mut request = sample_request();
+    request.metadata = taikai_metadata();
+    request.metadata.items.push(MetadataEntry::new(
+        RETIRED_TAIKAI_CACHE_HINT_KEY,
+        b"stale-cache-hint".to_vec(),
+        MetadataVisibility::Public,
+    ));
+    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let digest = request.signing_digest();
+    request.signatures[0].signature = checked_signature(keypair.private_key(), &digest);
+    let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
+
+    let err = compute_da_manifest_artifacts(
+        &request,
+        &nexus,
+        1,
+        None,
+        None,
+        &DaReplicationPolicy::default(),
+        &DaRentPolicyV1::default(),
+        Path::new(""),
+        &keypair,
+        None,
+    )
+    .err()
+    .expect("retired Taikai cache hint must reject");
+
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("`taikai.cache_hint` is not accepted in V1"),
+        "unexpected retired cache-hint error: {}",
+        err.1
+    );
+}
+
+#[test]
+fn lane_proof_scheme_rejects_stale_geometry_only_lane() {
+    let stale_lane = LaneId::new(3);
+    let authoritative_catalog = lane_catalog_with_lanes(vec![ModelLaneConfig::default()]);
+    let stale_geometry_catalog = lane_catalog_with_lanes(vec![
+        ModelLaneConfig::default(),
+        ModelLaneConfig {
+            id: stale_lane,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+            alias: "stale-ingest".to_owned(),
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
+            ..ModelLaneConfig::default()
+        },
+    ]);
+    let mut nexus = nexus_with_catalog(authoritative_catalog);
+    nexus.lane_config = ConfigLaneConfig::from_catalog(&stale_geometry_catalog);
+    assert!(
+        nexus.lane_config.entry(stale_lane).is_some(),
+        "test must seed derived geometry for the removed lane"
+    );
+    let err = lane_proof_scheme(&nexus, stale_lane, 1)
+        .expect_err("stale geometry-only lane must not resolve a proof scheme");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("active lane catalog"));
+}
+#[test]
+fn lane_proof_scheme_rejects_future_created_autoscale_lane_before_committed_height() {
+    let lane_id = LaneId::new(1);
+    let mut elastic_lane = ModelLaneConfig {
+        id: lane_id,
+        dataspace_id: DataSpaceId::UNIVERSAL,
+        alias: "elastic-lane-1".to_owned(),
+        proof_scheme: DaProofScheme::SorafsPorBlake3,
+        ..ModelLaneConfig::default()
+    };
+    elastic_lane.metadata.insert(
+        iroha_data_model::nexus::AUTOSCALE_META_MANAGED.to_owned(),
+        "true".to_owned(),
+    );
+    elastic_lane.metadata.insert(
+        iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT.to_owned(),
+        "7".to_owned(),
+    );
+    let keys = (0xa1_u8..=0xa4)
+        .map(|seed| checked_fixture_keypair(vec![seed; 32], Algorithm::BlsNormal))
+        .collect::<Vec<_>>();
+    crate::test_utils::pin_autoscale_lane_committee_for_test(&mut elastic_lane, &keys);
+    let mut nexus = nexus_with_catalog(lane_catalog_with_lanes(vec![
+        ModelLaneConfig::default(),
+        elastic_lane,
+    ]));
+    nexus.autoscale.enabled = true;
+    nexus.autoscale.min_lane_id = NonZeroU32::new(1).expect("non-zero min lanes");
+    nexus.autoscale.max_lane_id_exclusive = NonZeroU32::new(3).expect("non-zero max lanes");
+    let err = lane_proof_scheme(&nexus, lane_id, 6)
+        .expect_err("future-created autoscale lane must not resolve before creation height");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("active lane catalog"));
+    let scheme = lane_proof_scheme(&nexus, lane_id, 7)
+        .expect("autoscale lane should resolve at creation height");
+    assert_eq!(scheme, DaProofScheme::SorafsPorBlake3);
+}
 #[test]
 fn taikai_envelope_generation_requires_metadata() {
     let request = sample_request();
@@ -850,18 +2683,55 @@ fn taikai_envelope_generation_requires_metadata() {
         &rent_policy,
     )
     .expect("manifest");
+    let err =
+        match taikai_ingest::build_envelope(&manifest, &chunk_store, canonical.as_slice(), None) {
+            Ok(_) => panic!("missing metadata must error"),
+            Err(err) => err,
+        };
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+}
 
-    let err = match taikai_ingest::build_envelope(
+fn taikai_envelope_error_with_metadata_value(key: &str, value: &[u8]) -> (StatusCode, String) {
+    let mut request = sample_request();
+    request.metadata = taikai_metadata();
+    request
+        .metadata
+        .items
+        .iter_mut()
+        .find(|entry| entry.key == key)
+        .expect("Taikai fixture metadata entry")
+        .value = value.to_vec();
+    let canonical = normalize_payload(&request).expect("normalize payload");
+    let chunk_store = build_chunk_store(&request, canonical.as_slice());
+    let metadata = request.metadata.clone();
+    let manifest = resolve_manifest(
         &request,
-        &manifest,
         &chunk_store,
         canonical.as_slice(),
-        None,
-    ) {
-        Ok(_) => panic!("missing metadata must error"),
+        &metadata,
+        &request.retention_policy,
+        1,
+        &DaRentPolicyV1::default(),
+    )
+    .expect("manifest");
+    match taikai_ingest::build_envelope(&manifest, &chunk_store, canonical.as_slice(), None) {
+        Ok(_) => panic!("zero-valued `{key}` metadata must fail"),
         Err(err) => err,
-    };
+    }
+}
+
+#[test]
+fn taikai_envelope_generation_rejects_zero_bitrate() {
+    let err = taikai_envelope_error_with_metadata_value(taikai::META_TAIKAI_TRACK_BITRATE, b"0");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("must be greater than zero"));
+}
+
+#[test]
+fn taikai_envelope_generation_rejects_zero_duration() {
+    let err = taikai_envelope_error_with_metadata_value(taikai::META_TAIKAI_SEGMENT_DURATION, b"0");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("must be greater than zero"));
 }
 
 #[test]
@@ -882,18 +2752,15 @@ fn taikai_envelope_generation_computes_pointers() {
         &rent_policy,
     )
     .expect("manifest");
-
-    let artifacts = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("taikai envelope");
-
-    let mut cursor = std::io::Cursor::new(&artifacts.envelope_bytes);
-    let envelope: TaikaiSegmentEnvelopeV1 = Decode::decode(&mut cursor).expect("decode envelope");
+    let artifacts =
+        taikai_ingest::build_envelope(&manifest, &chunk_store, canonical.as_slice(), None)
+            .expect("taikai envelope");
+    let envelope: TaikaiSegmentEnvelopeV1 =
+        norito::decode_from_bytes(&artifacts.envelope_bytes).expect("decode framed envelope");
+    assert_eq!(
+        artifacts.envelope_bytes,
+        to_bytes(&envelope).expect("re-encode framed envelope")
+    );
     assert_eq!(
         envelope.event_id.as_name(),
         &Name::from_str("global-keynote").unwrap()
@@ -901,10 +2768,9 @@ fn taikai_envelope_generation_computes_pointers() {
     assert_eq!(envelope.segment_sequence, 42);
     assert_eq!(
         envelope.ingest.chunk_count,
-        chunk_store.chunks().len() as u32
+        u32::try_from(chunk_store.chunks().len()).expect("fixture chunk count fits u32")
     );
     assert!(envelope.ingest.car.cid_multibase.starts_with('b'));
-
     let indexes: TaikaiEnvelopeIndexes =
         norito::json::from_slice(&artifacts.indexes_json).expect("decode indexes");
     assert_eq!(indexes.time_key.event_id, envelope.event_id);
@@ -913,7 +2779,6 @@ fn taikai_envelope_generation_computes_pointers() {
         envelope.ingest.car.cid_multibase
     );
 }
-
 #[test]
 fn taikai_envelope_calls_chunking_observer() {
     let mut request = sample_request();
@@ -932,24 +2797,19 @@ fn taikai_envelope_calls_chunking_observer() {
         &rent_policy,
     )
     .expect("manifest");
-
     let called = Cell::new(0u32);
     let observer = |_: Duration| {
         called.set(called.get() + 1);
     };
-
     taikai_ingest::build_envelope(
-        &request,
         &manifest,
         &chunk_store,
         canonical.as_slice(),
         Some(&observer),
     )
     .expect("envelope");
-
     assert_eq!(called.get(), 1);
 }
-
 #[test]
 fn taikai_artifacts_persist_idempotent() {
     let dir = tempdir().expect("tempdir");
@@ -958,7 +2818,6 @@ fn taikai_artifacts_persist_idempotent() {
     let sequence = 11;
     let storage_ticket = StorageTicketId::new([0x11; 32]);
     let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
-
     let envelope_path = taikai_ingest::persist_envelope(
         dir.path(),
         lane_id,
@@ -971,7 +2830,6 @@ fn taikai_artifacts_persist_idempotent() {
     .expect("persist envelope")
     .expect("path");
     assert!(envelope_path.exists());
-
     let index_path = taikai_ingest::persist_indexes(
         dir.path(),
         lane_id,
@@ -984,7 +2842,6 @@ fn taikai_artifacts_persist_idempotent() {
     .expect("persist indexes")
     .expect("path");
     assert!(index_path.exists());
-
     let trm_path = taikai_ingest::persist_trm(
         dir.path(),
         lane_id,
@@ -997,8 +2854,81 @@ fn taikai_artifacts_persist_idempotent() {
     .expect("persist trm")
     .expect("path");
     assert!(trm_path.exists());
-
+    let ssm_path = taikai_ingest::persist_ssm(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+        b"ssm",
+    )
+    .expect("persist ssm")
+    .expect("path");
+    assert!(ssm_path.exists());
     let envelope_second = taikai_ingest::persist_envelope(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+        b"envelope",
+    )
+    .expect("persist envelope second")
+    .expect("path");
+    assert_eq!(envelope_path, envelope_second);
+    let index_second = taikai_ingest::persist_indexes(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+        b"indexes",
+    )
+    .expect("persist indexes second")
+    .expect("path");
+    assert_eq!(index_path, index_second);
+    let ssm_second = taikai_ingest::persist_ssm(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+        b"ssm",
+    )
+    .expect("persist ssm second")
+    .expect("path");
+    assert_eq!(ssm_path, ssm_second);
+    let trm_second = taikai_ingest::persist_trm(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+        b"trm",
+    )
+    .expect("persist trm second")
+    .expect("path");
+    assert_eq!(trm_path, trm_second);
+    let ready_path = taikai_ingest::persist_anchor_ready(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+    )
+    .expect("persist readiness marker")
+    .expect("readiness path");
+    assert_eq!(
+        fs::read(&ready_path).expect("read readiness"),
+        b"ready-v1\n"
+    );
+    let err = taikai_ingest::persist_envelope(
         dir.path(),
         lane_id,
         epoch,
@@ -1007,2552 +2937,319 @@ fn taikai_artifacts_persist_idempotent() {
         &fingerprint,
         b"other",
     )
-    .expect("persist envelope second")
-    .expect("path");
-    assert_eq!(envelope_path, envelope_second);
-
-    let trm_second = taikai_ingest::persist_trm(
+    .expect_err("mismatched envelope bytes must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+#[test]
+fn taikai_anchor_readiness_does_not_recreate_retired_sources() {
+    let dir = tempdir().expect("tempdir");
+    let path = taikai_ingest::persist_anchor_ready(
+        dir.path(),
+        LaneId::new(3),
+        7,
+        11,
+        &StorageTicketId::new([0x11; 32]),
+        &ReplayFingerprint::from_hash(blake3::hash(b"fingerprint")),
+    )
+    .expect("missing source is an idempotent no-op");
+    assert!(path.is_none());
+}
+#[cfg(unix)]
+#[test]
+fn taikai_artifact_persistence_rejects_spool_dir_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().expect("tempdir");
+    let target = dir.path().join("taikai-write-target");
+    fs::create_dir(&target).expect("create Taikai target directory");
+    let spool_link = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    symlink(&target, &spool_link).expect("create Taikai spool symlink");
+    let lane_id = LaneId::new(3);
+    let storage_ticket = StorageTicketId::new([0x11; 32]);
+    let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
+    let err = taikai_ingest::persist_envelope(
         dir.path(),
         lane_id,
-        epoch,
-        sequence,
+        7,
+        11,
         &storage_ticket,
         &fingerprint,
-        b"other-trm",
+        b"envelope",
     )
-    .expect("persist trm second")
-    .expect("path");
-    assert_eq!(trm_path, trm_second);
+    .expect_err("symlinked Taikai spool root must reject artifact persistence");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("Taikai spool directory"),
+        "unexpected Taikai spool error: {err}"
+    );
+    assert!(
+        fs::symlink_metadata(&spool_link)
+            .expect("inspect Taikai spool symlink")
+            .file_type()
+            .is_symlink(),
+        "failed persistence should leave Taikai spool symlink visible"
+    );
+    assert_eq!(
+        fs::read_dir(&target)
+            .expect("read Taikai target directory")
+            .count(),
+        0,
+        "symlink target must not receive Taikai artifacts"
+    );
 }
-
-#[derive(Default)]
-struct MockAnchorSender {
-    calls: AsyncMutex<Vec<(Url, String, Option<String>)>>,
-}
-
-#[async_trait]
-impl AnchorSender for MockAnchorSender {
-    async fn send(
-        &self,
-        endpoint: &Url,
-        body: String,
-        api_token: Option<&str>,
-    ) -> Result<(), reqwest::Error> {
-        self.calls
-            .lock()
-            .await
-            .push((endpoint.clone(), body, api_token.map(str::to_owned)));
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn taikai_anchor_processing_generates_payload_and_sentinel() {
+#[test]
+fn taikai_artifact_persistence_converges_under_same_process_writers() {
     let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    async_fs::create_dir_all(&spool_dir)
-        .await
-        .expect("create spool");
-
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let envelope_path = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
-    async_fs::write(&envelope_path, b"envelope-bytes")
-        .await
-        .expect("write envelope");
-
-    let indexes = TaikaiEnvelopeIndexes {
-        time_key: TaikaiTimeIndexKey {
-            event_id: TaikaiEventId::new(Name::from_str("global-keynote").unwrap()),
-            stream_id: TaikaiStreamId::new(Name::from_str("stage-a").unwrap()),
-            rendition_id: TaikaiRenditionId::new(Name::from_str("1080p").unwrap()),
-            segment_start_pts: SegmentTimestamp::new(3_600_000),
-        },
-        cid_key: TaikaiCidIndexKey {
-            event_id: TaikaiEventId::new(Name::from_str("global-keynote").unwrap()),
-            stream_id: TaikaiStreamId::new(Name::from_str("stage-a").unwrap()),
-            rendition_id: TaikaiRenditionId::new(Name::from_str("1080p").unwrap()),
-            cid_multibase: "zbafyqra".to_string(),
-        },
-    };
-    let indexes_json = norito::json::to_json_pretty(&indexes).expect("indexes json");
-    let indexes_path = spool_dir.join(format!("taikai-indexes-{base_id}.json"));
-    async_fs::write(&indexes_path, indexes_json.as_bytes())
-        .await
-        .expect("write indexes");
-
-    let ssm_path = spool_dir.join(format!("taikai-ssm-{base_id}.norito"));
-    async_fs::write(&ssm_path, b"ssm-bytes")
-        .await
-        .expect("write ssm");
-    let trm_bytes = sample_trm_bytes();
-    let trm_path = spool_dir.join(format!("taikai-trm-{base_id}.norito"));
-    async_fs::write(&trm_path, &trm_bytes)
-        .await
-        .expect("write trm");
-    let mut lineage_hint = Map::new();
-    lineage_hint.insert("version".into(), Value::from(1));
-    lineage_hint.insert("alias_namespace".into(), Value::from("sora"));
-    lineage_hint.insert("alias_name".into(), Value::from("docs"));
-    lineage_hint.insert(
-        "previous_manifest_digest_hex".into(),
-        Value::from("cafebabe"),
-    );
-    lineage_hint.insert("previous_window_start_sequence".into(), Value::from(1));
-    lineage_hint.insert("previous_window_end_sequence".into(), Value::from(120));
-    lineage_hint.insert("previous_updated_unix".into(), Value::from(1_234_567));
-    let lineage_value = Value::Object(lineage_hint.clone());
-    let lineage_path = spool_dir.join(format!("taikai-lineage-{base_id}.json"));
-    async_fs::write(
-        &lineage_path,
-        json::to_string(&lineage_value)
-            .expect("lineage json")
-            .as_bytes(),
-    )
-    .await
-    .expect("write lineage hint");
-
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: Some("secret-token".to_string()),
-        poll_interval: Duration::from_secs(5),
-    };
-
-    let pending = collect_pending_uploads(&spool_dir)
-        .await
-        .expect("collect pending");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].base_id(), base_id);
-    let payload: Value = norito::json::from_str(pending[0].body()).expect("payload json");
-    assert_eq!(
-        payload.get("envelope_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"envelope-bytes")).as_deref()
-    );
-    assert_eq!(
-        payload.get("ssm_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"ssm-bytes")).as_deref()
-    );
-    assert_eq!(
-        payload.get("trm_base64").and_then(Value::as_str),
-        Some(BASE64.encode(&trm_bytes)).as_deref()
-    );
-    assert_eq!(payload.get("lineage_hint"), Some(&lineage_value));
-
-    let sender = MockAnchorSender::default();
-    process_batch(&spool_dir, &anchor_cfg, &sender)
-        .await
-        .expect("process batch");
-
-    let calls = sender.calls.lock().await.clone();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, anchor_cfg.endpoint);
-    assert_eq!(calls[0].2.as_deref(), anchor_cfg.api_token.as_deref());
-    assert_eq!(calls[0].1, pending[0].body());
-
-    let sentinel = spool_dir.join(format!(
-        "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-    ));
-    assert!(async_fs::metadata(&sentinel).await.is_ok());
-    let request_capture = spool_dir.join(format!(
-        "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
-    ));
-    let capture_contents = async_fs::read_to_string(&request_capture)
-        .await
-        .expect("request capture");
-    assert_eq!(capture_contents, pending[0].body());
-
-    let pending_after = collect_pending_uploads(&spool_dir)
-        .await
-        .expect("collect after upload");
-    assert!(pending_after.is_empty());
-}
-
-#[test]
-fn taikai_trm_lineage_guard_rejects_overlapping_windows() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path();
-    let mut manifest = sample_trm_manifest();
-    manifest.segment_window = TaikaiSegmentWindow::new(0, 15);
-    let alias = manifest.alias_binding.clone();
-    {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&manifest, "deadbeef").expect("valid");
-        guard
-            .commit(manifest.segment_window, "deadbeef")
-            .expect("commit");
-    }
-
-    let mut overlap = manifest.clone();
-    overlap.segment_window = TaikaiSegmentWindow::new(10, 20);
-    let guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-        .expect("guard")
-        .expect("enabled");
-    guard
-        .validate(&overlap, "feedbead")
-        .expect_err("must reject overlapping manifest windows");
-}
-
-#[test]
-fn taikai_trm_lineage_hint_contains_previous_digest() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path();
-    let mut manifest = sample_trm_manifest();
-    manifest.segment_window = TaikaiSegmentWindow::new(0, 8);
-    let alias = manifest.alias_binding.clone();
-    let lane_id = LaneId::new(7);
-    let epoch = 42;
-    let storage_ticket = StorageTicketId::new([0xAA; 32]);
-    let fingerprint = ReplayFingerprint::from_hash(blake3_hash(b"lineage-hint"));
-    {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&manifest, "aaaa1111").expect("valid");
-        guard
-            .persist_lineage_hint(lane_id, epoch, 1, &storage_ticket, &fingerprint)
-            .expect("persist hint");
-        let base_id = format_base_id(lane_id, epoch, 1, &storage_ticket, &fingerprint);
-        let hint_path = spool_dir
-            .join(TAIKAI_SPOOL_SUBDIR)
-            .join(format!("taikai-lineage-{base_id}.json"));
-        let contents = fs::read_to_string(&hint_path).expect("lineage hint contents");
-        let value: Value = json::from_str(&contents).expect("lineage value");
-        assert!(
-            value
-                .get("previous_manifest_digest_hex")
-                .is_some_and(Value::is_null)
-        );
-        guard
-            .commit(manifest.segment_window, "aaaa1111")
-            .expect("commit");
-    }
-
-    let mut next_manifest = manifest.clone();
-    next_manifest.segment_window = TaikaiSegmentWindow::new(9, 16);
-    {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&next_manifest, "bbbb2222").expect("valid");
-        guard
-            .persist_lineage_hint(lane_id, epoch, 2, &storage_ticket, &fingerprint)
-            .expect("persist hint");
-        let base_id = format_base_id(lane_id, epoch, 2, &storage_ticket, &fingerprint);
-        let hint_path = spool_dir
-            .join(TAIKAI_SPOOL_SUBDIR)
-            .join(format!("taikai-lineage-{base_id}.json"));
-        let contents = fs::read_to_string(&hint_path).expect("lineage hint contents");
-        let value: Value = json::from_str(&contents).expect("lineage value");
-        assert_eq!(
-            value
-                .get("previous_manifest_digest_hex")
-                .and_then(Value::as_str),
-            Some("aaaa1111")
-        );
-        guard
-            .commit(next_manifest.segment_window, "bbbb2222")
-            .expect("commit");
-    }
-}
-
-#[test]
-fn take_ssm_entry_returns_payload_and_strips_metadata() {
-    let mut metadata = taikai_metadata();
-    metadata.items.push(MetadataEntry::new(
-        taikai::META_TAIKAI_SSM,
-        vec![1, 2, 3],
-        MetadataVisibility::Public,
-    ));
-    let payload = taikai_ingest::take_ssm_entry(&mut metadata)
-        .expect("extract ssm")
-        .expect("payload present");
-    assert_eq!(payload, vec![1, 2, 3]);
-    assert!(
-        metadata
-            .items
-            .iter()
-            .all(|entry| entry.key != taikai::META_TAIKAI_SSM)
-    );
-}
-
-#[test]
-fn take_trm_entry_returns_payload_and_strips_metadata() {
-    let mut metadata = taikai_metadata();
-    metadata.items.push(MetadataEntry::new(
-        taikai::META_TAIKAI_TRM,
-        vec![9, 8, 7],
-        MetadataVisibility::Public,
-    ));
-    let payload = taikai_ingest::take_trm_entry(&mut metadata)
-        .expect("extract trm")
-        .expect("payload present");
-    assert_eq!(payload, vec![9, 8, 7]);
-    assert!(
-        metadata
-            .items
-            .iter()
-            .all(|entry| entry.key != taikai::META_TAIKAI_TRM)
-    );
-}
-
-#[test]
-fn validate_taikai_ssm_accepts_matching_payload() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let outcome = taikai::validate_taikai_ssm(
-        &ssm_bytes,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect("ssm valid");
-    assert_eq!(outcome.alias_label, "sora/docs");
-}
-
-#[test]
-fn validate_taikai_ssm_rejects_manifest_mismatch() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let bad_ssm = build_ssm_bytes(
-        BlobDigest::from_hash(blake3_hash(b"other-manifest")),
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &bad_ssm,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect_err("manifest mismatch must fail");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn validate_taikai_ssm_rejects_tampered_signature() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let mut ssm_bytes = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
-    // Flip a byte in the signature payload to break verification.
-    if let Some(last) = ssm_bytes.last_mut() {
-        *last ^= 0xFF;
-    }
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &ssm_bytes,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect_err("tampered signature must fail");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn validate_taikai_trm_accepts_matching_manifest() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let routing_manifest =
-        taikai::validate_taikai_trm(&sample_trm_bytes(), &taikai).expect("trm valid");
-    assert_eq!(
-        routing_manifest.alias_binding.name.as_str(),
-        "docs",
-        "alias binding should match the stream metadata"
-    );
-    assert_eq!(
-        routing_manifest.segment_window.start_sequence, 40,
-        "validated manifest should expose the expected window"
-    );
-}
-
-#[test]
-fn validate_taikai_trm_rejects_mismatched_event() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let mut trm = sample_trm_manifest();
-    trm.event_id = TaikaiEventId::new(Name::from_str("other-event").unwrap());
-    let trm_bytes = to_bytes(&trm).expect("encode trm");
-    let err = taikai::validate_taikai_trm(&trm_bytes, &taikai).expect_err("validation must fail");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn validate_taikai_trm_rejects_invalid_version() {
-    let taikai = taikai_envelope_fixture();
-    let mut trm = sample_trm_manifest();
-    trm.version = TaikaiRoutingManifestV1::VERSION + 1;
-    let trm_bytes = to_bytes(&trm).expect("encode trm");
-    let err = taikai::validate_taikai_trm(&trm_bytes, &taikai).expect_err("validation must fail");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("unsupported manifest version"),
-        "unexpected error message: {}",
-        err.1
-    );
-}
-
-#[test]
-fn validate_taikai_trm_rejects_invalid_window() {
-    let taikai = taikai_envelope_fixture();
-    let mut trm = sample_trm_manifest();
-    trm.segment_window = TaikaiSegmentWindow::new(50, 40);
-    let trm_bytes = to_bytes(&trm).expect("encode trm");
-    let err = taikai::validate_taikai_trm(&trm_bytes, &taikai).expect_err("validation must fail");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("invalid routing manifest"),
-        "unexpected error message: {}",
-        err.1
-    );
-}
-
-#[test]
-fn normalize_payload_handles_gzip() {
-    let mut request = sample_request();
-    let canonical = request.payload.clone();
-    let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
-    encoder.write_all(&canonical).expect("write gzip payload");
-    let compressed = encoder.finish().expect("finish gzip payload");
-    request.payload = compressed;
-    request.compression = Compression::Gzip;
-    request.total_size = canonical.len() as u64;
-
-    let normalized = normalize_payload(&request).expect("normalize gzip payload");
-    assert_eq!(normalized.as_slice(), canonical.as_slice());
-}
-
-#[test]
-fn normalize_payload_rejects_size_mismatch() {
-    let mut request = sample_request();
-    let canonical = request.payload.clone();
-    let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
-    encoder.write_all(&canonical).expect("write gzip payload");
-    let compressed = encoder.finish().expect("finish gzip payload");
-    request.payload = compressed;
-    request.compression = Compression::Gzip;
-    request.total_size = (canonical.len() as u64) + 1;
-
-    let err = match normalize_payload(&request) {
-        Ok(_) => panic!("expected normalization to reject mismatched size"),
-        Err(err) => err,
-    };
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn build_receipt_includes_pdp_commitment() {
-    let request = sample_request();
-    let signer = KeyPair::random();
-    let pdp_commitment = sample_pdp_commitment_for_tests();
-    let encoded = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let rent_quote = DaRentQuote {
-        base_rent: XorAmount::from_micro(111),
-        protocol_reserve: XorAmount::from_micro(222),
-        provider_reward: XorAmount::from_micro(333),
-        pdp_bonus: XorAmount::from_micro(444),
-        potr_bonus: XorAmount::from_micro(555),
-        egress_credit_per_gib: XorAmount::from_micro(666),
-    };
-    let receipt = build_receipt(
-        &signer,
-        &request,
-        123,
-        BlobDigest::from_hash(blake3_hash(b"blob-hash")),
-        BlobDigest::from_hash(blake3_hash(b"chunk-root")),
-        BlobDigest::from_hash(blake3_hash(b"manifest-hash")),
-        StorageTicketId::new([0x44; 32]),
-        encoded.clone(),
-        rent_quote,
-        DaStripeLayout::default(),
-    );
-    assert_eq!(receipt.pdp_commitment, Some(encoded));
-    assert_eq!(receipt.rent_quote, rent_quote);
-}
-
-#[test]
-fn build_receipt_signs_with_operator_key() {
-    let request = sample_request();
-    let signer = KeyPair::random();
-    let receipt = build_receipt(
-        &signer,
-        &request,
-        999,
-        BlobDigest::from_hash(blake3_hash(b"blob-hash")),
-        BlobDigest::from_hash(blake3_hash(b"chunk-root")),
-        BlobDigest::from_hash(blake3_hash(b"manifest-hash")),
-        StorageTicketId::new([0xAA; 32]),
-        Vec::new(),
-        DaRentQuote::default(),
-        DaStripeLayout::default(),
-    );
-    let mut unsigned = receipt.clone();
-    unsigned.operator_signature = Signature::from_bytes(&RECEIPT_SIGNATURE_PLACEHOLDER);
-    let unsigned_bytes = to_bytes(&unsigned).expect("encode unsigned receipt");
-    receipt
-        .operator_signature
-        .verify(signer.public_key(), &unsigned_bytes)
-        .expect("signature verifies");
-}
-
-#[test]
-fn build_receipt_computes_chunk_root_from_payload() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_000,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
-    let pdp_commitment = compute_pdp_commitment(
-        &manifest.manifest_hash,
-        &manifest.manifest,
-        &chunk_store,
-        1_701_000_000,
-    )
-    .expect("pdp commitment");
-    let encoded_commitment =
-        encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let signer = KeyPair::random();
-    let receipt = build_receipt(
-        &signer,
-        &request,
-        1_701_000_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        encoded_commitment,
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    );
-    assert_eq!(receipt.chunk_root, manifest.chunk_root);
-    assert_eq!(
-        manifest.chunk_root,
-        BlobDigest::new(*chunk_store.por_tree().root())
-    );
-}
-
-#[test]
-fn build_receipt_prefers_chunk_root_from_manifest() {
-    let mut request = sample_request();
-    // Seed Taikai metadata so manifest validation passes gateway checks.
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let canonical_bytes = canonical.as_slice().to_vec();
-    drop(canonical);
-    let payload_hash = BlobDigest::from_hash(blake3_hash(&canonical_bytes));
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    taikai::apply_taikai_ingest_tags(
-        &mut request.metadata,
-        None,
-        &request.retention_policy,
-        payload_hash.clone(),
-        request.total_size,
-    )
-    .expect("apply taikai tags to metadata");
-    let manifest_chunk_root = BlobDigest::new(*chunk_store.por_tree().root());
-    let chunk_commitments =
-        build_chunk_commitments(&request, &chunk_store, canonical_bytes.as_slice())
-            .expect("expected chunk commitments");
-    let ipa_commitment =
-        ipa_commitment_from_chunks(&chunk_commitments).expect("ipa commitment from chunks");
-    let total_stripes = (chunk_store.chunks().len() as u32)
-        .div_ceil(u32::from(request.erasure_profile.data_shards));
-    let shards_per_stripe = u32::from(request.erasure_profile.data_shards)
-        .saturating_add(u32::from(request.erasure_profile.parity_shards));
-    let total_stripes_full =
-        total_stripes.saturating_add(u32::from(request.erasure_profile.row_parity_stripes));
-    let rent_policy = DaRentPolicyV1::default();
-    let (rent_gib, rent_months) =
-        rent_usage_from_request(request.total_size, &request.retention_policy);
-    let rent_quote = rent_policy
-        .quote(rent_gib, rent_months)
-        .expect("compute rent quote for manifest");
-    let manifest = DaManifestV1 {
-        version: DaManifestV1::VERSION,
-        client_blob_id: request.client_blob_id.clone(),
-        lane_id: request.lane_id,
-        epoch: request.epoch,
-        blob_class: request.blob_class,
-        codec: request.codec.clone(),
-        blob_hash: payload_hash,
-        chunk_root: manifest_chunk_root.clone(),
-        storage_ticket: StorageTicketId::new([0x55; 32]),
-        total_size: request.total_size,
-        chunk_size: request.chunk_size,
-        total_stripes: total_stripes_full,
-        shards_per_stripe,
-        erasure_profile: request.erasure_profile,
-        retention_policy: request.retention_policy.clone(),
-        rent_quote,
-        chunks: chunk_commitments,
-        ipa_commitment,
-        metadata: request.metadata.clone(),
-        issued_at_unix: 42,
-    };
-    request.norito_manifest = Some(to_bytes(&manifest).expect("encode manifest"));
-
-    let canonical = normalize_payload(&request).expect("normalize payload with manifest");
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_123,
-        &rent_policy,
-    )
-    .expect("resolve provided manifest");
-    let pdp_commitment = compute_pdp_commitment(
-        &manifest.manifest_hash,
-        &manifest.manifest,
-        &chunk_store,
-        1_701_000_123,
-    )
-    .expect("pdp commitment");
-    let encoded_commitment =
-        encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let signer = KeyPair::random();
-    let receipt = build_receipt(
-        &signer,
-        &request,
-        1_701_000_123,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        encoded_commitment,
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    );
-    assert_eq!(receipt.chunk_root, manifest_chunk_root);
-}
-
-#[test]
-fn build_chunk_commitments_rejects_oversized_chunk_length() {
-    let mut request = sample_request();
-    request.chunk_size = 256;
-    request.payload = vec![0xA5; 1024];
-    request.total_size = request.payload.len() as u64;
-
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let oversized_profile = chunk_profile_for_request(1024);
-    let mut chunk_store = ChunkStore::with_profile(oversized_profile);
-    chunk_store.ingest_bytes(canonical.as_slice());
-
-    let err = build_chunk_commitments(&request, &chunk_store, canonical.as_slice())
-        .expect_err("oversized chunk length should be rejected");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("exceeds configured chunk_size"),
-        "unexpected error message: {}",
-        err.1
-    );
-}
-
-#[test]
-fn persist_manifest_for_sorafs_writes_and_is_idempotent() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_555,
-        &rent_policy,
-    )
-    .expect("manifest");
-
-    let first_path = persistence::persist_manifest_for_sorafs(
-        manifest_dir,
-        &manifest.encoded,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist manifest")
-    .expect("spool path");
-    let bytes = fs::read(&first_path).expect("read manifest file");
-    assert_eq!(bytes, manifest.encoded);
-
-    let second_path = persistence::persist_manifest_for_sorafs(
-        manifest_dir,
-        &manifest.encoded,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist manifest idempotent")
-    .expect("spool path");
-    assert_eq!(first_path, second_path);
-}
-
-#[test]
-fn persist_pdp_commitment_writes_and_is_idempotent() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_777,
-        &rent_policy,
-    )
-    .expect("manifest");
-
-    let commitment = compute_pdp_commitment(
-        &manifest.manifest_hash,
-        &manifest.manifest,
-        &chunk_store,
-        1_701_000_777,
-    )
-    .expect("commitment");
-
-    let first_path = persistence::persist_pdp_commitment(
-        manifest_dir,
-        &commitment,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist commitment")
-    .expect("spool path");
-    let bytes = fs::read(&first_path).expect("read commitment file");
-    let archived = from_bytes::<PdpCommitmentV1>(&bytes).expect("decode commitment");
-    let decoded = PdpCommitmentV1::deserialize(archived);
-    assert_eq!(decoded, commitment);
-
-    let second_path = persistence::persist_pdp_commitment(
-        manifest_dir,
-        &commitment,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist commitment idempotent")
-    .expect("spool path");
-    assert_eq!(first_path, second_path);
-}
-
-#[test]
-fn build_da_commitment_record_reflects_artifacts() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_500_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let pdp_commitment = sample_pdp_commitment_for_tests();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &KeyPair::random(),
-        &request,
-        1_701_500_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    );
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::MerkleSha256,
-    );
-    assert_eq!(record.lane_id, request.lane_id);
-    assert_eq!(record.epoch, request.epoch);
-    assert_eq!(record.sequence, request.sequence);
-    assert_eq!(record.client_blob_id, request.client_blob_id);
-    assert_eq!(
-        record.manifest_hash.as_bytes(),
-        manifest.manifest_hash.as_bytes()
-    );
-    assert_eq!(record.retention_class, request.retention_policy);
-    assert_eq!(record.storage_ticket, manifest.storage_ticket);
-    assert!(record.proof_digest.is_some(), "expected proof digest");
-    assert_eq!(record.proof_scheme, DaProofScheme::MerkleSha256);
-    assert!(
-        record.kzg_commitment.is_none(),
-        "merkle lanes must not include KZG commitments"
-    );
-}
-
-#[test]
-fn build_da_commitment_record_sets_kzg_commitment_for_kzg_lane() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_500_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let pdp_commitment = sample_pdp_commitment_for_tests();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &KeyPair::random(),
-        &request,
-        1_701_500_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    );
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::KzgBls12_381,
-    );
-    let expected_kzg = derive_kzg_commitment(&manifest.chunk_root, &manifest.storage_ticket);
-    assert_eq!(record.proof_scheme, DaProofScheme::KzgBls12_381);
-    assert_eq!(record.kzg_commitment, Some(expected_kzg));
-    assert!(record.proof_digest.is_some(), "expected proof digest");
-}
-
-#[test]
-fn persist_da_commitment_record_writes_and_is_idempotent() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_600_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let pdp_commitment = sample_pdp_commitment_for_tests();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &KeyPair::random(),
-        &request,
-        1_701_600_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    );
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::MerkleSha256,
-    );
-    let first_path = persistence::persist_da_commitment_record(
-        manifest_dir,
-        &record,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist record")
-    .expect("spool path");
-    let bytes = fs::read(&first_path).expect("read record file");
-    let archived = from_bytes::<DaCommitmentRecord>(&bytes).expect("decode record");
-    let decoded = DaCommitmentRecord::deserialize(archived);
-    assert_eq!(decoded, record);
-
-    let second_path = persistence::persist_da_commitment_record(
-        manifest_dir,
-        &record,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist record idempotent")
-    .expect("spool path");
-    assert_eq!(first_path, second_path);
-}
-
-#[test]
-fn persist_da_commitment_schedule_entry_writes_bundle() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_600_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let pdp_commitment = sample_pdp_commitment_for_tests();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &KeyPair::random(),
-        &request,
-        1_701_600_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    );
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::MerkleSha256,
-    );
-    let schedule_path = persistence::persist_da_commitment_schedule_entry(
-        manifest_dir,
-        &record,
-        &pdp_bytes,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist schedule entry")
-    .expect("schedule path");
-    let bytes = fs::read(&schedule_path).expect("read schedule entry");
-    let archived = from_bytes::<persistence::DaCommitmentScheduleEntry>(&bytes)
-        .expect("decode schedule entry");
-    let decoded = persistence::DaCommitmentScheduleEntry::deserialize(archived);
-    assert_eq!(decoded.record, record);
-    assert_eq!(decoded.pdp_commitment, pdp_bytes);
-}
-
-#[test]
-fn persist_da_pin_intent_writes_file() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let mut request = sample_request();
-    request.sequence = 42;
-    request.metadata.items.push(MetadataEntry::new(
-        META_DA_REGISTRY_ALIAS,
-        b"sora/docs".to_vec(),
-        MetadataVisibility::Public,
-    ));
-    request.metadata.items.push(MetadataEntry::new(
-        META_DA_REGISTRY_OWNER,
-        ALICE_ID.to_string().into_bytes(),
-        MetadataVisibility::Public,
-    ));
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_700_123,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let alias =
-        registry_alias_from_metadata(&request.metadata).expect("alias metadata should parse");
-    let owner =
-        registry_owner_from_metadata(&request.metadata).expect("owner metadata should parse");
-    let mut intent = DaPinIntent::new(
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        manifest.storage_ticket,
-        ManifestDigest::new(*manifest.manifest_hash.as_bytes()),
-    );
-    intent.alias = alias;
-    intent.owner = owner;
-    let path = persistence::persist_da_pin_intent(
-        manifest_dir,
-        &intent,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-    )
-    .expect("persist pin")
-    .expect("path");
-    let bytes = fs::read(&path).expect("read pin intent");
-    let archived = from_bytes::<DaPinIntent>(&bytes).expect("decode pin intent");
-    let decoded: DaPinIntent =
-        NoritoDeserialize::try_deserialize(archived).expect("deserialize pin intent");
-    assert_eq!(decoded, intent);
-    assert_eq!(decoded.alias, Some("sora/docs".to_owned()));
-    assert_eq!(decoded.owner, Some(ALICE_ID.clone()));
-}
-
-fn test_receipt(signer: &KeyPair, lane_id: LaneId, epoch: u64, seed: u8) -> DaIngestReceipt {
-    let mut receipt = DaIngestReceipt {
-        client_blob_id: BlobDigest::new([seed; 32]),
-        lane_id,
-        epoch,
-        blob_hash: BlobDigest::new([seed.wrapping_add(1); 32]),
-        chunk_root: BlobDigest::new([seed.wrapping_add(2); 32]),
-        manifest_hash: BlobDigest::new([seed.wrapping_add(3); 32]),
-        storage_ticket: StorageTicketId::new([seed.wrapping_add(4); 32]),
-        pdp_commitment: Some(vec![seed]),
-        stripe_layout: DaStripeLayout::default(),
-        queued_at_unix: 1234,
-        rent_quote: DaRentQuote::default(),
-        operator_signature: Signature::from_bytes(&RECEIPT_SIGNATURE_PLACEHOLDER),
-    };
-    let unsigned = persistence::unsigned_receipt_bytes(&receipt).expect("test receipt encodes");
-    receipt.operator_signature = Signature::new(signer.private_key(), &unsigned);
-    receipt
-}
-
-fn test_fingerprint(seed: u8) -> ReplayFingerprint {
-    ReplayFingerprint::from_hash_bytes(&[seed; blake3::OUT_LEN])
-}
-
-#[test]
-fn persist_da_receipt_writes_and_is_idempotent() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = KeyPair::random();
+    let spool_dir = dir.path().to_path_buf();
     let lane_id = LaneId::new(3);
-    let receipt = test_receipt(&signer, lane_id, 5, 0xAA);
-    let fingerprint = test_fingerprint(0xCC);
-
-    let first_path = persistence::persist_da_receipt(manifest_dir, &receipt, 7, &fingerprint)
-        .expect("persist receipt");
-    let first_path = first_path.expect("receipt path");
-    let bytes = fs::read(&first_path).expect("read receipt file");
-    let decoded =
-        decode_from_bytes::<persistence::StoredDaReceipt>(&bytes).expect("decode stored receipt");
-    assert_eq!(decoded.version, persistence::STORED_RECEIPT_VERSION);
-    assert_eq!(decoded.sequence, 7);
-    assert_eq!(decoded.receipt.manifest_hash, receipt.manifest_hash);
-    let loaded = persistence::load_da_receipts(manifest_dir).expect("load receipts");
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].sequence, 7);
-    assert_eq!(loaded[0].receipt.manifest_hash, receipt.manifest_hash);
-
-    let second_path = persistence::persist_da_receipt(manifest_dir, &receipt, 7, &fingerprint)
-        .expect("persist again");
-    let second_path = second_path.expect("receipt path");
-    assert_eq!(first_path, second_path);
-}
-
-#[test]
-fn load_da_receipts_skips_unsupported_versions() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = KeyPair::random();
-    let lane_id = LaneId::new(3);
-    let receipt = test_receipt(&signer, lane_id, 5, 0xAB);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION + 1,
-        sequence: 7,
-        receipt,
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let path =
-        manifest_dir.join("da-receipt-00000003-0000000000000005-0000000000000007-bad.norito");
-    fs::write(&path, bytes).expect("write receipt");
-
-    let loaded = persistence::load_da_receipts(manifest_dir).expect("load receipts");
-    assert!(loaded.is_empty());
-}
-
-#[test]
-fn da_receipt_log_enforces_ordering_and_dedupe() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(4), 9);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = KeyPair::random();
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
-
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1);
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt.clone(), test_fingerprint(1))
-            .unwrap(),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
-
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt.clone(), test_fingerprint(1))
-            .unwrap(),
-        ReceiptInsertOutcome::Duplicate { .. }
-    ));
-
-    let conflict = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 2);
-    assert!(matches!(
-        log.append(lane_epoch, 1, conflict, test_fingerprint(2))
-            .unwrap(),
-        ReceiptInsertOutcome::ManifestConflict { .. }
-    ));
-
-    let stale = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 3);
-    assert!(matches!(
-        log.append(lane_epoch, 0, stale, test_fingerprint(3))
-            .unwrap(),
-        ReceiptInsertOutcome::StaleSequence { highest: 1 }
-    ));
-}
-
-#[test]
-fn da_receipt_log_rejects_invalid_signature() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(5), 7);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = KeyPair::random();
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .expect("open log");
-
-    let mut receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 4);
-    let unsigned = persistence::unsigned_receipt_bytes(&receipt).expect("unsigned bytes");
-    let wrong_signer = KeyPair::random();
-    receipt.operator_signature = Signature::new(wrong_signer.private_key(), &unsigned);
-
-    let outcome = log.append(lane_epoch, 1, receipt, test_fingerprint(4));
-    assert!(
-        outcome.is_err(),
-        "receipt with mismatched signature must be rejected"
-    );
-}
-
-#[test]
-fn da_receipt_log_reloads_from_disk() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(5), 11);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = KeyPair::random();
-    {
-        let log = DaReceiptLog::open(
-            temp_dir.path().to_path_buf(),
-            Arc::clone(&cursor_store),
-            signer.public_key().clone(),
-        )
-        .unwrap();
-        let first = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 9);
-        let second = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 10);
-        log.append(lane_epoch, 1, first.clone(), test_fingerprint(9))
-            .unwrap();
-        log.append(lane_epoch, 2, second.clone(), test_fingerprint(10))
-            .unwrap();
-    }
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let reopened = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
-    let entries = reopened.receipts_for(lane_epoch);
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].sequence, 1);
-    assert_eq!(entries[1].sequence, 2);
-    assert_eq!(
-        entries[1].manifest_hash,
-        BlobDigest::new([10u8.wrapping_add(3); 32])
-    );
-    assert!(
-        cursor_store
-            .highest_sequences()
-            .iter()
-            .any(|(key, seq)| *key == lane_epoch && *seq == 2),
-        "cursor store should be seeded from disk"
-    );
-}
-
-#[test]
-fn da_receipt_log_skips_invalid_entries_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let bad_path = temp_dir
-        .path()
-        .join("da-receipt-00000001-0000000000000001-0000000000000001-bad.norito");
-    fs::write(&bad_path, b"corrupt").expect("write corrupt receipt");
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = KeyPair::random();
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .expect("open log");
-
-    let lane_epoch = LaneEpoch::new(LaneId::new(1), 1);
-    assert!(log.receipts_for(lane_epoch).is_empty());
-}
-
-#[test]
-fn replay_cursor_store_persists_sequences() {
-    let temp = tempdir().expect("tempdir");
-    let path = temp.path().to_path_buf();
-    let store = ReplayCursorStore::open(path.clone()).expect("open store");
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    store.record(lane_epoch, 42).expect("record");
-    drop(store);
-
-    let reopened = ReplayCursorStore::open(path).expect("reopen store");
-    let mut entries = reopened.highest_sequences();
-    assert_eq!(entries.len(), 1);
-    entries.sort_by_key(|(lane_epoch, _)| lane_epoch.lane_id.as_u32());
-    assert_eq!(entries[0], (lane_epoch, 42));
-}
-
-#[test]
-fn resolve_manifest_emits_parity_chunks() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_111,
-        &rent_policy,
-    )
-    .expect("resolve manifest with parity");
-
-    let expected = build_chunk_commitments(&request, &chunk_store, canonical.as_slice())
-        .expect("expected chunk commitments");
-    assert_eq!(artifacts.manifest.chunks, expected);
-
-    let parity_chunks: Vec<_> = artifacts
-        .manifest
-        .chunks
-        .iter()
-        .filter(|chunk| chunk.parity)
-        .collect();
-    assert_eq!(
-        parity_chunks.len(),
-        usize::from(request.erasure_profile.parity_shards)
-    );
-
-    for (idx, chunk) in parity_chunks.into_iter().enumerate() {
-        let expected_offset = request
-            .total_size
-            .checked_add(
-                u64::try_from(idx)
-                    .expect("parity index fits into u64")
-                    .checked_mul(u64::from(request.chunk_size))
-                    .expect("offset within test bounds"),
+    let epoch = 7;
+    let sequence = 11;
+    let storage_ticket = StorageTicketId::new([0x11; 32]);
+    let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    // Start every barrier participant before waiting for any worker.
+    for _ in 0..4 {
+        let spool_dir = spool_dir.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            taikai_ingest::persist_envelope(
+                &spool_dir,
+                lane_id,
+                epoch,
+                sequence,
+                &storage_ticket,
+                &fingerprint,
+                b"envelope",
             )
-            .expect("parity offset within test bounds");
-        assert_eq!(chunk.offset, expected_offset);
-        assert_eq!(chunk.length, request.chunk_size);
-        assert!(chunk.parity);
+            .expect("concurrent Taikai artifact persist")
+            .expect("artifact path")
+        }));
     }
-}
-
-#[test]
-fn resolve_manifest_uses_provided_rent_policy() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::from_components(750_000, 1_500, 250, 125, 2_000);
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_001_000,
-        &rent_policy,
-    )
-    .expect("resolve manifest with custom rent policy");
-
-    let (gib, months) = rent_usage_from_request(request.total_size, &request.retention_policy);
-    let expected_quote = rent_policy
-        .quote(gib, months)
-        .expect("rent quote should compute for test inputs");
-    assert_eq!(artifacts.manifest.rent_quote, expected_quote);
-}
-
-#[test]
-fn resolve_manifest_applies_enforced_retention_policy() {
-    let request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let enforced = RetentionPolicy {
-        hot_retention_secs: 99,
-        cold_retention_secs: 199,
-        required_replicas: 9,
-        storage_class: StorageClass::Cold,
-        governance_tag: GovernanceTag::new("da.test"),
-    };
-
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &enforced,
-        1_701_000_555,
-        &rent_policy,
-    )
-    .expect("resolve manifest with enforced retention");
-
-    assert_eq!(artifacts.manifest.retention_policy, enforced);
-}
-
-#[test]
-fn sampling_plan_clamps_to_sample_window_and_chunk_count() {
-    use std::collections::HashSet;
-
-    let manifest = sampling_manifest(20);
-    let block_hash = Hash::new(b"block-assign-clamp");
-    let plan = build_sampling_plan(&manifest, &block_hash);
-    let expected_window = compute_sample_window(manifest.total_size);
-    let expected_len = usize::min(manifest.chunks.len(), expected_window as usize);
-
-    assert_eq!(plan.sample_window, expected_window);
-    assert_eq!(plan.samples.len(), expected_len);
-    let mut seen = HashSet::new();
-    for sample in &plan.samples {
-        assert!(
-            seen.insert(sample.chunk_index),
-            "duplicate sample {} detected",
-            sample.chunk_index
-        );
-    }
-}
-
-#[test]
-fn sampling_plan_is_deterministic_for_seed() {
-    let manifest = sampling_manifest(6);
-    let block_hash = Hash::new(b"block-deterministic");
-    let first = build_sampling_plan(&manifest, &block_hash);
-    let second = build_sampling_plan(&manifest, &block_hash);
-
-    assert_eq!(first.assignment_hash, second.assignment_hash);
-    assert_eq!(first.samples, second.samples);
-}
-
-#[test]
-fn sampling_plan_changes_with_block_hash() {
-    let manifest = sampling_manifest(6);
-    let first = build_sampling_plan(&manifest, &Hash::new(b"block-a"));
-    let second = build_sampling_plan(&manifest, &Hash::new(b"block-b"));
-
-    assert_ne!(first.assignment_hash, second.assignment_hash);
-    assert_ne!(first.samples, second.samples);
-}
-
-#[test]
-fn provided_manifest_must_match_enforced_retention_policy() {
-    let mut request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_600,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
-    request.norito_manifest = Some(to_bytes(&artifacts.manifest).expect("encode manifest"));
-
-    let strict_policy = RetentionPolicy {
-        hot_retention_secs: request.retention_policy.hot_retention_secs + 1,
-        cold_retention_secs: request.retention_policy.cold_retention_secs,
-        required_replicas: request.retention_policy.required_replicas,
-        storage_class: request.retention_policy.storage_class,
-        governance_tag: GovernanceTag::new("da.strict"),
-    };
-    let err = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &strict_policy,
-        1_701_000_601,
-        &rent_policy,
-    )
-    .expect_err("mismatched retention policy must be rejected");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn provided_manifest_with_wrong_parity_is_rejected() {
-    let mut request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_222,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
-
-    let mut tampered = artifacts.manifest.clone();
-    let first_parity = tampered
-        .chunks
-        .iter_mut()
-        .find(|chunk| chunk.parity)
-        .expect("expected parity chunk to mutate");
-    first_parity.parity = false;
-
-    request.norito_manifest = Some(to_bytes(&tampered).expect("encode tampered manifest"));
-    let err = match resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_333,
-        &rent_policy,
-    ) {
-        Ok(_) => panic!("manifest with mismatched parity flag must be rejected"),
-        Err(err) => err,
-    };
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn provided_manifest_with_wrong_ipa_commitment_is_rejected() {
-    let mut request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_920,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
-
-    let mut tampered = artifacts.manifest.clone();
-    tampered.ipa_commitment = BlobDigest::new([0xAB; 32]);
-    request.norito_manifest = Some(to_bytes(&tampered).expect("encode tampered manifest"));
-    let err = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_921,
-        &rent_policy,
-    )
-    .expect_err("manifest with mismatched ipa commitment must be rejected");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn governance_metadata_is_encrypted_with_configured_key() {
-    let mut request = sample_request();
-    let secret = b"confidential-notes".to_vec();
-    request.metadata.items.push(MetadataEntry::new(
-        "gov-notes",
-        secret.clone(),
-        MetadataVisibility::GovernanceOnly,
-    ));
-    let key = [0x11u8; 32];
-
-    let encrypted = encrypt_governance_metadata(&request.metadata, Some(&key), Some("primary"))
-        .expect("encryption");
-    let entry = encrypted
-        .items
-        .iter()
-        .find(|item| item.key == "gov-notes")
-        .expect("entry present");
-    assert_eq!(
-        entry.encryption,
-        MetadataEncryption::chacha20poly1305_with_label(Some("primary"))
-    );
-    assert_ne!(entry.value, secret);
-
-    let decryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("decryptor");
-    let plaintext = decryptor
-        .decrypt_easy(entry.key.as_bytes(), &entry.value)
-        .expect("decrypt");
-    assert_eq!(plaintext, secret);
-}
-
-#[test]
-fn governance_metadata_without_key_is_rejected() {
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::new(
-            "gov-only",
-            b"secret".to_vec(),
-            MetadataVisibility::GovernanceOnly,
-        )],
-    };
-    let err = match encrypt_governance_metadata(&metadata, None, None) {
-        Ok(_) => panic!("expected governance-only metadata to require encryption key"),
-        Err(err) => err,
-    };
-    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[test]
-fn public_metadata_cannot_declare_encryption() {
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::with_encryption(
-            "public",
-            b"plain".to_vec(),
-            MetadataVisibility::Public,
-            MetadataEncryption::chacha20poly1305_with_label(Some("public")),
-        )],
-    };
-    let err = match encrypt_governance_metadata(&metadata, Some(&[0u8; 32]), Some("primary")) {
-        Ok(_) => panic!("expected public metadata to reject encryption hints"),
-        Err(err) => err,
-    };
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn governance_metadata_rejects_label_mismatch() {
-    let key = [0x22u8; 32];
-    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("encryptor");
-    let ciphertext = encryptor
-        .encrypt_easy(b"gov-notes".as_ref(), b"payload".as_ref())
-        .expect("encrypt payload");
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::with_encryption(
-            "gov-notes",
-            ciphertext,
-            MetadataVisibility::GovernanceOnly,
-            MetadataEncryption::chacha20poly1305_with_label(Some("secondary")),
-        )],
-    };
-    let err = match encrypt_governance_metadata(&metadata, Some(&key), Some("primary")) {
-        Ok(_) => panic!("expected label mismatch to be rejected"),
-        Err(err) => err,
-    };
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn governance_metadata_requires_label_when_expected() {
-    let key = [0x33u8; 32];
-    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("encryptor");
-    let ciphertext = encryptor
-        .encrypt_easy(b"gov-notes".as_ref(), b"payload".as_ref())
-        .expect("encrypt payload");
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::with_encryption(
-            "gov-notes",
-            ciphertext,
-            MetadataVisibility::GovernanceOnly,
-            MetadataEncryption::chacha20poly1305_with_label(None::<String>),
-        )],
-    };
-    let err = match encrypt_governance_metadata(&metadata, Some(&key), Some("primary")) {
-        Ok(_) => panic!("expected missing label to be rejected"),
-        Err(err) => err,
-    };
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn governance_metadata_accepts_matching_label_ciphertext() {
-    let key = [0x44u8; 32];
-    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("encryptor");
-    let ciphertext = encryptor
-        .encrypt_easy(b"gov-notes".as_ref(), b"payload".as_ref())
-        .expect("encrypt payload");
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::with_encryption(
-            "gov-notes",
-            ciphertext.clone(),
-            MetadataVisibility::GovernanceOnly,
-            MetadataEncryption::chacha20poly1305_with_label(Some("primary")),
-        )],
-    };
-    let processed =
-        encrypt_governance_metadata(&metadata, Some(&key), Some("primary")).expect("process");
-    let entry = processed
-        .items
-        .iter()
-        .find(|item| item.key == "gov-notes")
-        .expect("entry");
-    assert_eq!(entry.value, ciphertext);
-    assert_eq!(
-        entry.encryption,
-        MetadataEncryption::chacha20poly1305_with_label(Some("primary"))
-    );
-}
-
-#[test]
-fn streaming_chunk_ingest_matches_fixture() {
-    let (request, canonical_payload) = sample_request_with_payload();
-    let chunk_profile = chunk_profile_for_request(request.chunk_size);
-    let plan = CarBuildPlan::single_file_with_profile(&canonical_payload, chunk_profile)
-        .expect("plan derivation succeeds");
-    let mut streaming_store = ChunkStore::with_profile(chunk_profile);
-    let chunk_dir = tempdir().expect("chunk dir");
-    let mut payload_cursor: &[u8] = canonical_payload.as_slice();
-    let stream_output = streaming_store
-        .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, chunk_dir.path())
-        .expect("streaming ingest succeeds");
-    assert_eq!(
-        stream_output.total_bytes, request.total_size,
-        "persisted byte count should match total_size"
-    );
-
-    let direct_store = build_chunk_store(&request, canonical_payload.as_slice());
-    assert_eq!(
-        streaming_store.profile(),
-        direct_store.profile(),
-        "chunk profiles must match"
-    );
-    assert_eq!(
-        streaming_store.payload_digest(),
-        direct_store.payload_digest(),
-        "payload digests must match"
-    );
-    assert_eq!(
-        streaming_store.payload_len(),
-        direct_store.payload_len(),
-        "payload lengths must match"
-    );
-    assert_eq!(
-        streaming_store.chunks(),
-        direct_store.chunks(),
-        "chunk metadata mismatch between streaming/non-streaming ingestion"
-    );
-
-    let expected_records = load_chunk_record_fixture("sample_chunk_records.txt");
-    assert_eq!(
-        stream_output.records.len(),
-        expected_records.len(),
-        "chunk record count drifted; regenerate fixtures"
-    );
-    for (actual, expected) in stream_output.records.iter().zip(expected_records.iter()) {
-        assert_eq!(actual.file_name, expected.file_name);
-        assert_eq!(actual.offset, expected.offset);
-        assert_eq!(actual.length, expected.length);
-        assert_eq!(hex::encode(actual.digest), expected.digest_hex);
-    }
-}
-
-#[test]
-fn manifest_persistence_matches_fixture() {
-    let context = sample_manifest_context_for(BlobClass::TaikaiSegment);
-    let spool_dir = tempdir().expect("spool dir");
-    let manifest_path = persistence::persist_manifest_for_sorafs(
-        spool_dir.path(),
-        &context.artifacts.encoded,
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &context.artifacts.storage_ticket,
-        &context.artifacts.fingerprint,
-    )
-    .expect("persist manifest")
-    .expect("spool path");
-    let actual_bytes = fs::read(manifest_path).expect("read manifest");
-    let expected_bytes = load_manifest_fixture("manifests/taikai_segment/manifest.norito.hex");
-    assert_eq!(
-        actual_bytes, expected_bytes,
-        "DA manifest drifted; rerun regenerate_da_ingest_fixtures"
-    );
-}
-
-#[test]
-fn manifest_fixtures_cover_all_blob_classes() {
-    for case in &MANIFEST_FIXTURE_CASES {
-        let context = sample_manifest_context_for(case.blob_class);
-        let expected_bytes =
-            load_manifest_fixture(&format!("manifests/{}/manifest.norito.hex", case.slug));
-        assert_eq!(
-            context.artifacts.encoded, expected_bytes,
-            "manifest fixture hex drifted for {}; rerun regenerate_da_ingest_fixtures",
-            case.slug
-        );
-
-        let expected_json =
-            load_manifest_json_fixture(&format!("manifests/{}/manifest.json", case.slug));
-        let actual_json =
-            json::to_value(&context.artifacts.manifest).expect("serialize manifest to JSON");
-        assert_eq!(
-            actual_json, expected_json,
-            "manifest JSON fixture drifted for {}; rerun regenerate_da_ingest_fixtures",
-            case.slug
-        );
-    }
-}
-
-#[test]
-#[ignore = "regenerates DA ingest fixtures on disk"]
-fn regenerate_da_ingest_fixtures() {
-    for case in &MANIFEST_FIXTURE_CASES {
-        let context = sample_manifest_context_for(case.blob_class);
-        write_manifest_fixture_bundle(case, &context).expect("write manifest fixture bundle");
-    }
-    println!(
-        "Regenerated manifest fixtures for {} blob classes under {}/manifests",
-        MANIFEST_FIXTURE_CASES.len(),
-        fixtures_dir().display()
-    );
-
-    let (request, canonical_payload) = sample_request_with_payload();
-    let chunk_profile = chunk_profile_for_request(request.chunk_size);
-    let plan = CarBuildPlan::single_file_with_profile(&canonical_payload, chunk_profile)
-        .expect("plan derivation succeeds");
-    let mut streaming_store = ChunkStore::with_profile(chunk_profile);
-    let chunk_dir = tempdir().expect("chunk dir");
-    let mut payload_cursor: &[u8] = canonical_payload.as_slice();
-    let stream_output = streaming_store
-        .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, chunk_dir.path())
-        .expect("streaming ingest succeeds");
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("encrypt metadata");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &streaming_store,
-        canonical_payload.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_999,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
-    let chunk_fixture_path = fixtures_dir().join("sample_chunk_records.txt");
-    write_chunk_record_fixture(
-        &chunk_fixture_path,
-        &stream_output.records,
-        stream_output.total_bytes,
-    )
-    .expect("write chunk fixture");
-    println!(
-        "Regenerated chunk fixtures at {} (total bytes = {})",
-        chunk_fixture_path.display(),
-        stream_output.total_bytes
-    );
-    println!(
-        "Manifest hex for reference (taikai segment): {}",
-        hex::encode(&manifest.encoded)
-    );
-}
-
-fn sample_request_with_payload() -> (DaIngestRequest, Vec<u8>) {
-    let request = sample_request();
-    let canonical_vec = {
-        let canonical = normalize_payload(&request).expect("normalize payload");
-        canonical.into_vec()
-    };
-    (request, canonical_vec)
-}
-
-#[derive(Clone, Copy)]
-struct ManifestFixtureCase {
-    slug: &'static str,
-    blob_class: BlobClass,
-}
-
-const MANIFEST_FIXTURE_CASES: [ManifestFixtureCase; 4] = [
-    ManifestFixtureCase {
-        slug: "taikai_segment",
-        blob_class: BlobClass::TaikaiSegment,
-    },
-    ManifestFixtureCase {
-        slug: "nexus_lane_sidecar",
-        blob_class: BlobClass::NexusLaneSidecar,
-    },
-    ManifestFixtureCase {
-        slug: "governance_artifact",
-        blob_class: BlobClass::GovernanceArtifact,
-    },
-    ManifestFixtureCase {
-        slug: "custom_0042",
-        blob_class: BlobClass::Custom(0x0042),
-    },
-];
-
-const fn manifest_fixture_variant_guard(class: BlobClass) {
-    match class {
-        BlobClass::TaikaiSegment
-        | BlobClass::NexusLaneSidecar
-        | BlobClass::GovernanceArtifact
-        | BlobClass::Custom(_) => {}
-    }
-}
-
-const _: fn(BlobClass) = manifest_fixture_variant_guard;
-
-struct ManifestFixtureContext {
-    request: DaIngestRequest,
-    artifacts: ManifestArtifacts,
-}
-
-fn sample_manifest_context_for(blob_class: BlobClass) -> ManifestFixtureContext {
-    let (mut request, canonical_payload) = sample_request_with_payload();
-    request.blob_class = blob_class;
-    let chunk_store = build_chunk_store(&request, canonical_payload.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_payload.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_999,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
-
-    ManifestFixtureContext { request, artifacts }
-}
-const METRIC_ASSERT_EPSILON: f64 = 1e-6;
-
-#[test]
-fn record_taikai_ingest_metrics_updates_histograms() {
-    let (metrics, telemetry) = telemetry_handle_for_tests();
-    let sample = taikai_ingest::TaikaiTelemetrySample {
-        event_id: "event".into(),
-        stream_id: "stream-main".into(),
-        rendition_id: "1080p".into(),
-        segment_sequence: 5,
-        wallclock_unix_ms: 1_702_560_000_000,
-        ingest_latency_ms: Some(150),
-        live_edge_drift_ms: Some(-37),
-    };
-    taikai::record_taikai_ingest_metrics(&telemetry, "cluster-a", &sample);
-
-    let dump = metrics.try_to_string().expect("metrics text");
-    let latency_line = find_metric_line(
-        &dump,
-        "taikai_ingest_segment_latency_ms_sum{cluster=\"cluster-a\"",
-    );
-    assert!(latency_line.contains(r#"stream="stream-main""#));
-    let latency = parse_metric_value(latency_line);
-    assert!(
-        (latency - 150.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected ingest latency sum to equal 150.0, got {latency}"
-    );
-
-    let drift_line = find_metric_line(
-        &dump,
-        "taikai_ingest_live_edge_drift_ms_sum{cluster=\"cluster-a\"",
-    );
-    assert!(drift_line.contains(r#"stream="stream-main""#));
-    let drift = parse_metric_value(drift_line);
-    assert!(
-        (drift - 37.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected live-edge drift sum to equal 37.0, got {drift}"
-    );
-
-    let signed_drift_line = find_metric_line(
-        &dump,
-        "taikai_ingest_live_edge_drift_signed_ms{cluster=\"cluster-a\"",
-    );
-    assert!(signed_drift_line.contains(r#"stream="stream-main""#));
-    let signed_drift = parse_metric_value(signed_drift_line);
-    assert!(
-        (signed_drift + 37.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected signed live-edge drift gauge to equal -37.0, got {signed_drift}"
-    );
-}
-
-#[test]
-fn record_taikai_ingest_error_counts_by_status() {
-    let (metrics, telemetry) = telemetry_handle_for_tests();
-    taikai::record_taikai_ingest_error(
-        &telemetry,
-        "cluster-a",
-        "stream-main",
-        StatusCode::BAD_REQUEST,
-    );
-
-    let dump = metrics.try_to_string().expect("metrics text");
-    let error_line = find_metric_line(&dump, "taikai_ingest_errors_total{cluster=\"cluster-a\"");
-    assert!(error_line.contains(r#"stream="stream-main""#));
-    assert!(error_line.contains(r#"reason="Bad Request""#));
-    let errors = parse_metric_value(error_line);
-    assert!(
-        (errors - 1.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected error counter to equal 1.0, got {errors}"
-    );
-}
-
-#[test]
-fn record_taikai_alias_rotation_event_updates_metrics() {
-    let (metrics, telemetry) = telemetry_handle_for_tests();
-    let manifest = sample_trm_manifest();
-    taikai::record_taikai_alias_rotation_event(&telemetry, "cluster-a", &manifest, "deadbeef");
-
-    let dump = metrics.try_to_string().expect("metrics text");
-    let metric_line = find_metric_line(
-        &dump,
-        "taikai_trm_alias_rotations_total{alias_name=\"docs\",alias_namespace=\"sora\"",
-    );
-    assert!(
-        metric_line.contains("cluster=\"cluster-a\"")
-            && metric_line.contains("event=\"global-keynote\"")
-            && metric_line.contains("stream=\"stage-a\""),
-        "metric labels should reflect cluster/event/stream"
-    );
-    let value = parse_metric_value(metric_line);
-    assert!(
-        (value - 1.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected alias rotation counter to increment"
-    );
-
-    let snapshots = metrics.taikai_alias_rotation_status();
-    assert_eq!(snapshots.len(), 1);
-    let snapshot = &snapshots[0];
-    assert_eq!(snapshot.cluster, "cluster-a");
-    assert_eq!(snapshot.event, "global-keynote");
-    assert_eq!(snapshot.stream, "stage-a");
-    assert_eq!(snapshot.alias_namespace, "sora");
-    assert_eq!(snapshot.alias_name, "docs");
-    assert_eq!(snapshot.window_start_sequence, 40);
-    assert_eq!(snapshot.window_end_sequence, 64);
-    assert_eq!(snapshot.manifest_digest_hex, "deadbeef");
-    assert_eq!(snapshot.rotations_total, 1);
-    assert!(snapshot.last_updated_unix > 0);
-}
-
-#[test]
-fn record_da_rent_quote_metrics_accumulates_values() {
-    let (metrics, telemetry) = telemetry_handle_for_tests();
-    let quote = DaRentQuote {
-        base_rent: XorAmount::from_micro(1_000_000),
-        protocol_reserve: XorAmount::from_micro(250_000),
-        provider_reward: XorAmount::from_micro(750_000),
-        pdp_bonus: XorAmount::from_micro(50_000),
-        potr_bonus: XorAmount::from_micro(25_000),
-        egress_credit_per_gib: XorAmount::from_micro(1_500),
-    };
-
-    record_da_rent_quote_metrics(&telemetry, "cluster-a", StorageClass::Warm, 4, 3, &quote);
-
-    let dump = metrics.try_to_string().expect("metrics text");
-    let gib_line = find_metric_line(
-        &dump,
-        "torii_da_rent_gib_months_total{cluster=\"cluster-a\"",
-    );
-    assert!(gib_line.contains(r#"storage_class="warm""#));
-    let gib_months = parse_metric_value(gib_line);
-    assert!(
-        (gib_months - 12.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected 12 GiB-months recorded"
-    );
-
-    for (metric, expected) in [
-        ("torii_da_rent_base_micro_total", 1_000_000.0),
-        ("torii_da_protocol_reserve_micro_total", 250_000.0),
-        ("torii_da_provider_reward_micro_total", 750_000.0),
-        ("torii_da_pdp_bonus_micro_total", 50_000.0),
-        ("torii_da_potr_bonus_micro_total", 25_000.0),
-    ] {
-        let line = find_metric_line(
-            &dump,
-            &format!("{metric}{{cluster=\"cluster-a\",storage_class=\"warm\""),
-        );
-        let value = parse_metric_value(line);
-        assert!(
-            (value - expected).abs() < METRIC_ASSERT_EPSILON,
-            "metric {metric} expected {expected}, got {value}"
-        );
-    }
-}
-
-#[test]
-fn record_da_chunking_metrics_observes_histogram() {
-    let (metrics, telemetry) = telemetry_handle_for_tests();
-    record_da_chunking_metrics(&telemetry, Duration::from_millis(150));
-    let samples = metrics.torii_da_chunking_seconds.get_sample_count();
-    assert_eq!(samples, 1);
-}
-
-#[cfg(feature = "telemetry")]
-#[tokio::test]
-async fn da_rent_metrics_exposed_via_metrics_handler_snapshot() {
-    let (metrics, telemetry) = telemetry_handle_for_tests_with_profile(TelemetryProfile::Extended);
-    let quote = DaRentQuote {
-        base_rent: XorAmount::from_micro(1_000_000),
-        protocol_reserve: XorAmount::from_micro(250_000),
-        provider_reward: XorAmount::from_micro(750_000),
-        pdp_bonus: XorAmount::from_micro(50_000),
-        potr_bonus: XorAmount::from_micro(25_000),
-        egress_credit_per_gib: XorAmount::from_micro(1_500),
-    };
-
-    record_da_rent_quote_metrics(&telemetry, "cluster-a", StorageClass::Warm, 4, 3, &quote);
-
-    let prometheus = crate::handle_metrics(&telemetry, true)
-        .await
-        .expect("prometheus snapshot");
-    let snapshot = da_rent_metric_lines(&prometheus);
-    assert_eq!(
-        snapshot,
-        vec![
-            "# HELP torii_da_pdp_bonus_micro_total Aggregate PDP bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_potr_bonus_micro_total Aggregate PoTR bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_protocol_reserve_micro_total Aggregate protocol reserve (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_provider_reward_micro_total Aggregate provider rewards (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_rent_base_micro_total Aggregate base rent (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_rent_gib_months_total Aggregate GiB-month usage quoted by DA ingest grouped by cluster and storage class",
-            "# TYPE torii_da_pdp_bonus_micro_total counter",
-            "# TYPE torii_da_potr_bonus_micro_total counter",
-            "# TYPE torii_da_protocol_reserve_micro_total counter",
-            "# TYPE torii_da_provider_reward_micro_total counter",
-            "# TYPE torii_da_rent_base_micro_total counter",
-            "# TYPE torii_da_rent_gib_months_total counter",
-            "torii_da_pdp_bonus_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 50000",
-            "torii_da_potr_bonus_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 25000",
-            "torii_da_protocol_reserve_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 250000",
-            "torii_da_provider_reward_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 750000",
-            "torii_da_rent_base_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 1000000",
-            "torii_da_rent_gib_months_total{cluster=\"cluster-a\",storage_class=\"warm\"} 12"
-        ],
-        "DA rent Prometheus payload drifted"
-    );
-
-    let dump = metrics.try_to_string().expect("metrics text");
-    for line in snapshot {
-        assert!(
-            dump.contains(&line),
-            "metrics text missing `{line}`\n{dump}"
-        );
-    }
-}
-
-#[test]
-fn record_da_receipt_metrics_tracks_outcomes_and_cursor() {
-    let (metrics, telemetry) = telemetry_handle_for_tests();
-    let lane_epoch = LaneEpoch::new(LaneId::new(7), 3);
-
-    record_da_receipt_metrics(
-        &telemetry,
-        lane_epoch,
-        5,
-        &ReceiptInsertOutcome::Stored {
-            cursor_advanced: true,
-        },
-    );
-    record_da_receipt_metrics(
-        &telemetry,
-        lane_epoch,
-        5,
-        &ReceiptInsertOutcome::Duplicate {
-            path: std::path::PathBuf::new(),
-        },
-    );
-
-    let stored = metrics
-        .torii_da_receipts_total
-        .with_label_values(&["stored", "7", "3"])
-        .get();
-    assert_eq!(stored, 1, "stored counter should increment");
-
-    let duplicate = metrics
-        .torii_da_receipts_total
-        .with_label_values(&["duplicate", "7", "3"])
-        .get();
-    assert_eq!(duplicate, 1, "duplicate counter should increment");
-
-    let cursor = metrics
-        .torii_da_receipt_highest_sequence
-        .with_label_values(&["7", "3"])
-        .get();
-    assert_eq!(cursor, 5, "cursor gauge should reflect stored sequence");
-}
-
-fn telemetry_handle_for_tests_with_profile(
-    profile: TelemetryProfile,
-) -> (Arc<Metrics>, MaybeTelemetry) {
-    let metrics = test_metrics();
-    let telemetry = Telemetry::new(metrics.clone(), true);
-    let handle = MaybeTelemetry::from_profile(Some(telemetry), profile);
-    (metrics, handle)
-}
-
-fn telemetry_handle_for_tests() -> (Arc<Metrics>, MaybeTelemetry) {
-    telemetry_handle_for_tests_with_profile(TelemetryProfile::Operator)
-}
-
-fn test_metrics() -> Arc<Metrics> {
-    enable_duplicate_metric_panic();
-    Arc::new(Metrics::default())
-}
-
-fn enable_duplicate_metric_panic() {
-    static INIT: LazyLock<()> = LazyLock::new(|| {
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("IROHA_METRICS_PANIC_ON_DUPLICATE", "1");
-        }
-    });
-    LazyLock::force(&INIT);
-}
-
-fn find_metric_line<'a>(dump: &'a str, prefix: &str) -> &'a str {
-    dump.lines()
-        .find(|line| line.starts_with(prefix))
-        .unwrap_or_else(|| panic!("metric `{prefix}` not found\n{dump}"))
-}
-
-fn da_rent_metric_lines(dump: &str) -> Vec<String> {
-    let mut lines: Vec<String> = dump
-        .lines()
-        .filter(|line| {
-            line.starts_with("# HELP torii_da_")
-                || line.starts_with("# TYPE torii_da_")
-                || line.starts_with("torii_da_")
-        })
-        .filter(|line| {
-            line.contains("_rent_")
-                || line.contains("protocol_reserve_micro_total")
-                || line.contains("provider_reward_micro_total")
-                || line.contains("_pdp_bonus_micro_total")
-                || line.contains("_potr_bonus_micro_total")
-        })
-        .map(str::to_owned)
+    let paths: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("writer thread"))
         .collect();
-    lines.sort();
-    lines
+    let first = paths.first().expect("at least one writer");
+    assert!(paths.iter().all(|path| path == first));
+    assert_eq!(fs::read(first).expect("read Taikai envelope"), b"envelope");
+    assert!(
+        temp_artifact_names(&dir.path().join(TAIKAI_SPOOL_SUBDIR)).is_empty(),
+        "concurrent Taikai install should not leave temp artifacts"
+    );
+}
+#[path = "tests/artifact_persistence.rs"]
+mod artifact_persistence;
+#[path = "tests/taikai_anchor_and_lineage.rs"]
+mod taikai_anchor_and_lineage;
+#[path = "tests/taikai_validation.rs"]
+mod taikai_validation;
+use artifact_persistence::{ManifestResolutionFixture, resolved_manifest_fixture};
+#[path = "tests/receipt_journal_and_duplicates.rs"]
+mod receipt_journal_and_duplicates;
+use receipt_journal_and_duplicates::{
+    open_receipt_log, receipt_fingerprint, receipt_spool_path, temp_artifact_names,
+    test_fingerprint, test_receipt,
+};
+#[path = "tests/replay_manifest_and_metrics.rs"]
+mod replay_manifest_and_metrics;
+use replay_manifest_and_metrics::{
+    ManifestFixtureContext, assert_replay_cursor_sequences, format_base_id,
+    sample_manifest_context_for, telemetry_handle_for_tests, zero_sequence_manifest_context_for,
+};
+use taikai_validation::taikai_ssm_validation_fixture;
+
+#[tokio::test]
+async fn ingest_response_binary_body_advertises_exact_current_owner() {
+    assert_eq!(
+        <DaIngestResponse as norito::NoritoSchema>::nominal_name(),
+        "iroha_torii::da::ingest::DaIngestResponse"
+    );
+    let value = DaIngestResponse {
+        status: "pending_pin_authorization",
+        duplicate: false,
+        receipt: None,
+        pin_scope: None,
+    };
+    let expected = norito::to_bytes(&value).expect("encode response frame");
+    assert_eq!(
+        &expected[6..22],
+        &norito::schema::identity::frame_hash::<DaIngestResponse>()
+    );
+    let response = utils::respond_with_format(&(value), ResponseFormat::Norito);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("read response body");
+    assert_eq!(body.as_ref(), expected.as_slice());
 }
 
-fn parse_metric_value(line: &str) -> f64 {
-    line.split_whitespace()
-        .last()
-        .unwrap_or_default()
-        .parse::<f64>()
-        .expect("metric value")
-}
-
-struct ChunkRecordFixture {
-    file_name: String,
-    offset: u64,
-    length: u32,
-    digest_hex: String,
-}
-
-fn load_chunk_record_fixture(name: &str) -> Vec<ChunkRecordFixture> {
-    let path = fixtures_dir().join(name);
-    let contents = fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!("failed to read chunk fixture {}: {err}", path.display());
-    });
-    contents
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let mut parts = line.split_whitespace();
-            let file_name = parts.next()?.to_string();
-            let offset = parts
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or_else(|| panic!("missing offset in fixture line `{line}`"));
-            let length = parts
-                .next()
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or_else(|| panic!("missing length in fixture line `{line}`"));
-            let digest_hex = parts
-                .next()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| panic!("missing digest in fixture line `{line}`"));
-            Some(ChunkRecordFixture {
-                file_name,
-                offset,
-                length,
-                digest_hex,
-            })
-        })
-        .collect()
-}
-
-fn load_manifest_fixture(name: &str) -> Vec<u8> {
-    let path = fixtures_dir().join(name);
-    let contents = fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!("failed to read manifest fixture {}: {err}", path.display());
-    });
-    hex::decode(contents.trim()).expect("fixture must be valid hex")
-}
-
-fn load_manifest_json_fixture(name: &str) -> Value {
-    let path = fixtures_dir().join(name);
-    let contents = fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!(
-            "failed to read manifest JSON fixture {}: {err}",
-            path.display()
+#[test]
+fn da_ingest_openapi_matches_signed_request_and_receipt_json() {
+    fn assert_fields(schema: &Value, wire: &Value) {
+        let keys = wire
+            .as_object()
+            .expect("Norito object")
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let properties = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let required = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .map(|v| v.as_str().expect("field"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(properties, keys);
+        assert_eq!(required, keys);
+        assert_eq!(schema["additionalProperties"].as_bool(), Some(false));
+    }
+    let schemas = &crate::openapi::compiled_spec()["components"]["schemas"];
+    let request = sample_request();
+    let wire = json::to_value(&request).expect("encode signed request");
+    let request_schema = &schemas["DaIngestRequest"];
+    assert_fields(request_schema, &wire);
+    assert_fields(&schemas["DaErasureProfile"], &wire["erasure_profile"]);
+    assert_fields(&schemas["DaMetadataEntry"], &wire["metadata"]["items"][0]);
+    assert_fields(&schemas["DaControllerWitnessV1"], &wire["signatures"][0]);
+    let properties = &request_schema["properties"];
+    for field in ["signatures", "pin_scope_signatures"] {
+        assert_eq!(
+            properties[field]["items"]["$ref"].as_str(),
+            Some("#/components/schemas/DaControllerWitnessV1")
         );
-    });
-    json::from_str(&contents).expect("fixture must be valid Norito JSON")
-}
-
-fn write_manifest_fixture_bundle(
-    case: &ManifestFixtureCase,
-    context: &ManifestFixtureContext,
-) -> std::io::Result<()> {
-    let manifest_dir = fixtures_dir().join("manifests").join(case.slug);
-    fs::create_dir_all(&manifest_dir)?;
-    let hex_path = manifest_dir.join("manifest.norito.hex");
-    let hex_text = format!("{}\n", hex::encode(&context.artifacts.encoded));
-    fs::write(hex_path, hex_text)?;
-    let manifest_value =
-        json::to_value(&context.artifacts.manifest).expect("serialize manifest as JSON value");
-    let json_text = json::to_string_pretty(&manifest_value).expect("render manifest JSON fixture");
-    fs::write(manifest_dir.join("manifest.json"), format!("{json_text}\n"))?;
-    Ok(())
-}
-
-fn write_chunk_record_fixture(
-    path: &Path,
-    records: &[PersistedChunkRecord],
-    total_bytes: u64,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
     }
-    let mut file = fs::File::create(path)?;
-    writeln!(file, "# file_name offset length digest_hex")?;
-    for record in records {
-        writeln!(
-            file,
-            "{} {} {} {}",
-            record.file_name,
-            record.offset,
-            record.length,
-            hex::encode(record.digest)
-        )?;
+    assert_eq!(properties["signatures"]["minItems"].as_u64(), Some(1));
+    assert!(properties["pin_scope_signatures"].get("minItems").is_none());
+    assert!(wire["pin_scope_signatures"].as_array().unwrap().is_empty());
+    assert_eq!(
+        wire["payload"].as_str(),
+        Some(BASE64.encode(&request.payload).as_str())
+    );
+    assert!(wire["norito_manifest"].is_null());
+    assert_eq!(
+        properties["norito_manifest"]["type"],
+        norito::json!(["string", "null"])
+    );
+    let signer = checked_fixture_ed25519_keypair(0x42);
+    let receipt = test_receipt(&signer, request.lane_id, request.epoch, request.sequence, 7);
+    let commitment_digest = receipt
+        .commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3)
+        .pin_scope_digest();
+    let scope =
+        build_da_pin_scope(&request, receipt.storage_ticket, receipt.manifest_hash).expect("scope");
+    let response = DaIngestResponse {
+        status: "pending_pin_authorization",
+        duplicate: false,
+        receipt: Some(receipt),
+        pin_scope: Some(DaPinScopeProposalV1::new(scope, commitment_digest)),
+    };
+    let wire = json::to_value(&response).expect("encode prepared response");
+    let response_schema = &schemas["DaIngestResponse"];
+    assert_fields(response_schema, &wire);
+    assert_fields(&schemas["DaIngestReceipt"], &wire["receipt"]);
+    assert_fields(
+        &schemas["DaStripeLayout"],
+        &wire["receipt"]["stripe_layout"],
+    );
+    assert_fields(&schemas["DaRentQuote"], &wire["receipt"]["rent_quote"]);
+    assert_fields(&schemas["DaPinScopeProposalV1"], &wire["pin_scope"]);
+    let result = &response_schema["properties"];
+    assert_eq!(
+        result["status"]["enum"],
+        norito::json!(["pending_pin_authorization", "accepted"])
+    );
+    assert_eq!(
+        result["receipt"]["$ref"].as_str(),
+        Some("#/components/schemas/DaIngestReceipt")
+    );
+    assert_eq!(
+        result["pin_scope"]["$ref"].as_str(),
+        Some("#/components/schemas/DaPinScopeProposalV1")
+    );
+    assert!(wire["pin_scope"]["alias"].is_null());
+    assert!(wire["pin_scope"]["commitment_digest"].is_array());
+    let receipt = &schemas["DaIngestReceipt"]["properties"];
+    let pdp = wire["receipt"]["pdp_commitment"]
+        .as_str()
+        .expect("present commitment");
+    assert_eq!(BASE64.decode(pdp).unwrap(), [7]);
+    assert_eq!(
+        receipt["pdp_commitment"]["contentEncoding"].as_str(),
+        Some("base64")
+    );
+    assert_eq!(
+        receipt["operator_signature"]["allOf"][0]["$ref"].as_str(),
+        Some("#/components/schemas/CanonicalSignature")
+    );
+    for field in [
+        "client_blob_id",
+        "blob_hash",
+        "chunk_root",
+        "manifest_hash",
+        "storage_ticket",
+    ] {
+        assert_eq!(
+            receipt[field]["$ref"].as_str(),
+            Some("#/components/schemas/DaDigest32")
+        );
+        assert_eq!(wire["receipt"][field][0].as_array().unwrap().len(), 32);
     }
-    writeln!(file, "# total_bytes {total_bytes}")?;
-    Ok(())
 }
 
-fn format_base_id(
-    lane_id: LaneId,
-    epoch: u64,
-    sequence: u64,
-    ticket: &StorageTicketId,
-    fingerprint: &ReplayFingerprint,
-) -> String {
-    let lane_hex = format!("{:08x}", lane_id.as_u32());
-    let epoch_hex = format!("{:016x}", epoch);
-    let sequence_hex = format!("{:016x}", sequence);
-    let ticket_hex = hex::encode(ticket.as_ref());
-    let fingerprint_hex = hex::encode(fingerprint.as_bytes());
-    format!("{lane_hex}-{epoch_hex}-{sequence_hex}-{ticket_hex}-{fingerprint_hex}")
-}
-
-fn fixtures_dir() -> PathBuf {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/da/ingest");
-    base.canonicalize()
-        .expect("fixtures/da/ingest directory must exist")
+#[test]
+fn da_ingest_openapi_binds_direct_and_multipart_finish_representations() {
+    let paths = &crate::openapi::compiled_spec()["paths"];
+    let direct = &paths["/v1/da/ingest"]["post"];
+    let parts = &paths["/v1/da/ingest/parts"]["post"];
+    for operation in [direct, parts] {
+        let content = operation["requestBody"]["content"].as_object().unwrap();
+        assert_eq!(content.len(), 1);
+        assert!(content.contains_key("application/json"));
+    }
+    let request = &direct["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        request["$ref"].as_str(),
+        Some("#/components/schemas/DaIngestRequest")
+    );
+    assert_eq!(
+        request["properties"]["payload"]["minLength"].as_u64(),
+        Some(4)
+    );
+    let actions = &parts["requestBody"]["content"]["application/json"]["schema"]["properties"]["action"]
+        ["oneOf"];
+    let finish = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["properties"]["kind"]["const"].as_str() == Some("Finish"))
+        .expect("Finish");
+    let metadata = &finish["properties"]["value"];
+    assert_eq!(metadata["$ref"], request["$ref"]);
+    assert_eq!(
+        metadata["properties"]["payload"]["const"].as_str(),
+        Some("")
+    );
+    let response = &direct["responses"]["202"];
+    assert_eq!(response, &parts["responses"]["202"]);
+    let content = &response["content"];
+    assert_eq!(content.as_object().unwrap().len(), 2);
+    assert_eq!(
+        content["application/json"]["schema"]["$ref"].as_str(),
+        Some("#/components/schemas/DaIngestResponse")
+    );
+    let binary = &content[utils::NORITO_MIME_TYPE]["schema"];
+    assert_eq!(binary["format"].as_str(), Some("binary"));
+    assert_eq!(
+        binary["x-iroha-norito-schema"].as_str(),
+        Some(<DaIngestResponse as norito::NoritoSchema>::nominal_name().as_str())
+    );
+    let header = &response["headers"]["Sora-PDP-Commitment"];
+    assert_eq!(header["required"].as_bool(), Some(true));
+    assert_eq!(header["schema"]["contentEncoding"].as_str(), Some("base64"));
 }

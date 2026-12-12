@@ -1,0 +1,8 @@
+
+seiyaku CompilerFixture {
+
+fn main() {
+  let _summary = crypto::execution_summary(1);
+}
+
+}

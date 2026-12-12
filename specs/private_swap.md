@@ -1,0 +1,408 @@
+# Private priced settlement (swap relation) — design record
+
+`crates/iroha_private_swap_math` implements `LadderV1`. The standalone APX1 prover and
+verifier live in `iroha_core_privacy::privacy_engines::private_swap`. Priced settlement ships as
+governed successor types with new wire identifiers, the `iroha.private_swap.v1` addition
+(`specs/live_runtime_upgrades.md`, `crates/iroha_core/src/runtime/catalog/additions.rs`), inactive
+until a governed change set activates it; `AtomicPrivateSettlementV1` is unchanged.
+
+## 1. Purpose
+
+Payment versus payment between two currencies at a price, where neither currency leaves its
+issuer's private data space. The payer pays `x` of currency X inside data space A; the payee
+receives `y` of currency Y inside data space B; a liquidity provider (LP) holds notes in both and
+quotes from a discretized liquidity book. Observers and both committees learn that a swap against
+a named pool happened and which bins it crossed. The public statement omits `x`, `y` and the reserves.
+
+The two currencies keep their own governed note pools. Global World state records the
+opaque note transitions and the book head in one overlay. This protocol does not commit
+changes to two independently signed data space roots. The book's scales are quote
+parameters selected by its owner. The public asset bindings alone do not authenticate
+them against a restricted currency definition.
+
+Both legs use the private-note relation. One additional proof, the **swap relation**, ties the
+two hidden amounts to the pool's committed state. Priced registration carries no public payout
+plan and pins no account funding locks. Each committee therefore rejects `account_funding` on
+either shared statement, and the public barrier rejects any delta with `account_batch_digest`.
+
+## 2. Roles and flow
+
+| Role | Does | Learns |
+| --- | --- | --- |
+| Payer (data space A) | Builds leg A: slot 0 pays `x` to the LP's X authority; commits the order | its own amounts, the order |
+| LP | Builds leg B: slot 0 pays `y` to the payee; builds the swap proof | `x`, `y`, both slot-0 openings, its reserves |
+| Payee (data space B) | Receives the slot-0 note of leg B | `y` |
+| Committees A and B | Verify both proofs for their leg, retain the objects and check approvals before Prepare | Both statements, the price proof and local payment proof, encrypted capsule, policy and approvals |
+| Local auditor | Opens one capsule, checks the payment and applies local policy | Local payment in clear and the public price terms |
+| Sponsor | Registers the bundle | public statement only |
+
+1. The payer fixes the order `(pool, direction, amount_in = x, min_out, payee authority, expiry)`
+   and publishes only its commitment `order_cm` in the settlement intent.
+2. The payer builds leg A and gives the LP the opening of leg A's slot-0 note and of the order.
+3. The LP evaluates `LadderV1` on its current pool state, builds leg B paying `y`, and proves the
+   swap relation.
+4. Each committee certifies availability of its payment and the shared evidence (§5). The
+   manifest commits to the two certificates. Each auditor opens its local capsule.
+5. After checking local approvals and custody, both committees certify Prepare over the same
+   swap statement digest. Registration locks both note pools' heads and the swap pool's head.
+6. Completion applies both legs and the pool transition in one overlay, or nothing (§8).
+
+## 3. Pool
+
+A pool is single-LP in this version: the reserves are the LP's own quoted inventory. The relation
+proves pricing against the committed book. It does not prove solvency or depth for later takers;
+delivery of each finalized trade is guaranteed by leg B, not by the book.
+
+**Configuration** (public, immutable per configuration revision; `config_digest` binds all of it):
+
+- `pool_id`; base and quote asset bindings (route, note pool id and governed asset commitment of
+  each side); `base_scale`, `quote_scale` in `0..=28`;
+- `fee_pips` in `0..1_000_000`; `bin_step` in `1..=100_000`; `first_bin_id`;
+- `depth` d with `bin_count = 2^d <= 64`; `max_visits` K in `1..=4` for the first profile;
+- rule identifier `LadderV1`.
+
+Bin of rank `r` has id `first_bin_id + r`, `|id| <= 200_000`. Its price in quote per base, as an
+integer at 28 decimals, is computed with the same geometric rule as the transparent pool.
+Let `D = 10^28`, `n = |id|`, `acc = (10^6 + step) * 10^22` and `power = D`. While `n > 0`,
+multiply `power = floor(power * acc / D)` when `n` is odd, then halve `n` rounding down.
+When the halved `n > 0`, square `acc = floor(acc * acc / D)`. Reject the bin if either
+multiplication produces a result above `20000 * D`. Use `P = power` for nonnegative ids
+and `P = floor(D² / power)` for negative ids. Both endpoints of a configured array must be valid.
+Every subsequent division uses this public integer price.
+
+**State** (the pool head): `(epoch, active_rank, root)`.
+
+- Leaf of rank r: `SHA-256("iroha:private-swap:bin-leaf:v1" ‖ reserve_base ‖ reserve_quote ‖ blind)`
+  with both reserves as `u128` big-endian atoms and a fresh secret 32-byte `blind` (94 bytes, two
+  compression blocks). A rewritten leaf takes a new blind.
+- Node: `SHA-256("iroha:private-swap:bin-node:v1" ‖ level ‖ left ‖ right)` (95 bytes, two blocks).
+- `root` is the top node. `active_rank` and `epoch` are public ledger fields.
+
+The LP may replace `(active_rank, root)` by a signed pool update with `epoch + 1` (deposits,
+withdrawals, re-centring). It needs no proof because the book is the LP's own; it takes the same
+head lock as a swap, so it cannot race a registered bundle.
+
+## 4. Rule `LadderV1`
+
+Both books move a base seller to lower prices and a quote seller to higher prices.
+LadderV1 compounds all input fees into the single LP’s inventory.
+
+Let `D = 10^28`, `M = 10^6`, `h = M - fee_pips`, `t_in = 10^(28 - s_in)`, `t_out = 10^(28 - s_out)`
+for the input and output asset scales. Amounts and reserves are atoms (`u128`).
+
+- Start at `active_rank`, always. Base input consumes the quote reserve and steps to `rank - 1`;
+  quote input consumes the base reserve and steps to `rank + 1`. Every rank exists, so there is no
+  search for an eligible bin; a bin with nothing to give is a visit that changes nothing.
+- Visit with remaining input `r` and reserves `R_in`, `R_out`:
+  - `N(g) = floor(g * t_in * h / M)`;
+  - `F(g) = floor(N(g) * P / (D * t_out))` for base input, `floor(N(g) * D / (P * t_out))` for
+    quote input;
+  - if `R_out > 0` and `F(r) > R_out`: `V = ceil(R_out * t_out * D / P)` for base input
+    (`ceil(R_out * t_out * P / D)` for quote input), `W = ceil(V * M / h)`,
+    `U = min(r, ceil(W / t_in))`; otherwise `U = r`;
+  - `Y = min(F(U), R_out)`;
+  - if `U > 0` and `Y > 0`: `R_in += U`, `R_out -= Y`, `r -= U`, output `+= Y`; otherwise nothing
+    changes. When `F(r) = R_out` exactly the inverse path is skipped, preserving the LadderV1 visit schedule. The transparent pool also uses the inverse on equality to find the least payable gross input.
+- Success: `r = 0` within K visits and inside the array, output `= y > 0`, `y >= min_out`,
+  `x > 0`. The new active rank is the rank of the last visit.
+
+Because `active_rank`, the direction and the configuration are public, the price of every visited
+bin and every divisor above is a public constant. The relation therefore multiplies and divides
+private values only by public constants: there is no product of two private values.
+
+### Public constants and witness widths
+
+For both signs, `price_numerator = P` and `price_scale = 28`. Price construction is public.
+The negative-id visit retains one `BinPrice` step. Its dividend is the publicly recomputed
+`floor(10^57 / power)` and its divisor is 10. This witnesses the final rounding to 28 places.
+Public constant generation checks the geometric power and the full reciprocal calculation.
+The final-digit witness alone does not prove either calculation.
+
+Writing `A` for available output atoms, the `OutputFromNet` pair is
+`(N * P, D * t_out)` for base input and `(N * 10^s_out, P)` for quote input.
+The inverse `NetForAvailable` pair is `(A * D * t_out, P)` for base input and
+`(A * P, 10^s_out)` for quote input. These cancel public powers of ten before emitting
+the witness. The numerator and divisor encodings therefore change along with the bin
+constants. Division kinds, rounding modes, step order, multiplicity, and published bit
+bounds remain the same. A verifier must derive these public operands from the configuration.
+
+## 5. Swap statement and relation
+
+**Public statement** (its digest is the proof's public input and is certified by both committees):
+protocol and profile identifiers, chain id, `pool_id`, `config_digest`, direction, the old head
+`(epoch, active_rank, root)`, the new `(active_rank', root')`, the slot-0 `(commitment, memo)`
+pair of the paying leg and of the delivering leg, `order_cm`, the settlement intent digest, and
+the expiry height. The number of visits `v = |active_rank' - active_rank| + 1 <= K` is public.
+
+The standalone APX1 profile represents the chain by its 32-byte genesis network identity.
+The public config supplied to verification must validate and reproduce `config_digest`.
+To compute it, hash the raw concatenation of ASCII `iroha:private-swap:config:v1`, the 32-byte
+pool id, the base binding, the quote binding, the two u8 scales, u32 fee, u32 step, i32 first bin
+id, u32 depth, u32 visit bound and ASCII `LadderV1`. Each binding consists of the u64 data
+space id, u32 lane id, 32-byte lane incarnation, 32-byte note pool id and 32-byte asset binding.
+All multi-byte integers in these frames are big-endian. The order hashes ASCII
+`iroha:private-swap:order:v1` followed by the seven fields in constraint 2, with a 32-byte pool
+id, one direction byte (1 for base input, 0 for quote input), two u128 amounts, a 32-byte
+authority, a u64 expiry height and a 32-byte blind. Interior node levels use one byte, zero at the
+parent of a leaf. Digests retain all 256 SHA-256 bits.
+
+**Witness** (LP): both slot-0 note openings `(value, authority, rho, blinding)`; the order
+opening; for each of the `v` visits the old and new leaf openings and the authentication path;
+the quotients and remainders of every division.
+
+**Constraints:**
+
+1. The paying leg's slot-0 commitment opens to value `x` with the public memo; the delivering
+   leg's opens to `y` with its public memo. The frame is the note commitment's
+   (`ivm-private-note:commitment:v1`, 276 bytes).
+2. `order_cm` opens to `(pool_id, direction, amount_in, min_out, payee authority, expiry, blind)`
+   with `amount_in = x`, `y >= min_out`, the delivering note's authority equal to the payee
+   authority, and the eight big-endian expiry bytes of the opening equal to the public
+   `expiry_height`. These are the bytes the order commitment hashes.
+3. For visit `k < v` at rank `active_rank -/+ k`: the old leaf is in the current root; the visit
+   arithmetic of §4 holds, each division as `a = q*c + rem`, `0 <= rem < c`, with every digit
+   range-checked and tied to the note and leaf bytes; the new leaf, with the same path, gives the
+   next root. The first root is `root`, the last is `root'`.
+4. The remaining input is positive after every visit but the last and zero after the last; the
+   outputs sum to `y`; `x > 0`, `y > 0`.
+
+Binding argument: the swap proof and a leg proof open the same certified commitment, so different
+values would be two openings of one SHA-256 commitment. This needs knowledge soundness of the
+proofs (or the honest party's known opening), not bare existence.
+
+**What the proof does not establish:** that the LP funds leg B from a particular vault, the LP's
+solvency, or anything about the legs' other outputs. The payer's total debit (change and
+reimbursement) is governed by leg A, which the payer builds.
+
+**Expiry.** The order's expiry is public: the statement carries `expiry_height` and the proof
+constrains the committed expiry bytes to equal it, in the native relation and in the AIR. An order
+committed with expiry `e` proves only under public expiry `e`, and a proof verifies under no other
+value. The ledger derives `expiry_height` from the bundle (it equals the intent's expiry) and
+refuses settlement after it; the relation itself compares no heights.
+
+**Public-input digest.** APX1's public input is the 48-byte digest
+`S = privacy_outer_digest_frame_v1(context, "private-swap-stark-public-input-v1",
+"statement-binding", 0, 0, 0, [descriptor, transcript])`, a SHA3-384 frame. The transcript is the
+fixed-width concatenation `u8 protocol ‖ profile[4] ‖ network_id[32] ‖ pool_id[32] ‖
+config_digest[32] ‖ u8 direction ‖ u64 old_epoch ‖ u32 active_rank ‖ old_root[32] ‖
+u32 new_active_rank ‖ new_root[32] ‖ paying (commitment[32] ‖ memo[32]) ‖ delivering
+(commitment[32] ‖ memo[32]) ‖ order_cm[32] ‖ intent_digest[32] ‖ u64 expiry_height`, integers
+big-endian (382 bytes). The direction byte is 1 for base input and 0 for quote input; the
+intent digest is the stored 32 bytes of the leg proof-binding digest `I`. The descriptor names
+the profile (§9); a changed descriptor changes every `S`.
+
+**Ledger-facing API** (`iroha_core_privacy::privacy_engines::private_swap`, primitive inputs only):
+
+- `resolve_private_swap_statement_v1(&PrivateSwapLedgerStatementInputV1,
+  &PrivateSwapPoolConfigInputV1) -> ResolvedPrivateSwapStatementV1`: the inputs mirror
+  `LedgerSwapStatementV1` and `SwapPoolConfigV1` field for field (network id as its 32 bytes,
+  direction as the byte above, every digest as raw bytes). Resolution checks protocol 1 and
+  profile `APX1`, equal pool ids, depth 6, `max_visits <= 4`, the ladder configuration with both
+  endpoint prices, the recomputed configuration digest, both ranks, and
+  `visits = |active_rank' - active_rank| + 1 <= max_visits` in the direction's sense.
+- `private_swap_statement_digest_v1(&Resolved) -> [u8; 48]`: `S`, computed by the same function
+  the prover's and verifier's transcripts absorb.
+- `private_swap_proof_wire_bound_v1(&Resolved) -> usize`: the exact accepted proof length. Every
+  APX1 proof is zero-padded to the profile's fixed maximum and the decoder refuses any other
+  length, so the bound is one constant for all statements (2,529,520 bytes).
+- `verify_private_swap_stark_v1(&Resolved, &[u8])` and
+  `prove_private_swap_stark_v1_with_rng(&Resolved, &witness, rng)`; the prover verifies its own
+  proof before releasing it.
+
+The node links these functions behind `PrivateSwapProofSystemV1` as
+`Apx1PrivateSwapProofSystemV1` (`crates/iroha_core/src/private_swap/protocol.rs`), which converts
+the ledger statement and the pool configuration field for field (`apx1_statement_input_v1`,
+`apx1_config_input_v1`). A priced registration recomputes `S` of its statement under the pool's
+authenticated configuration and refuses a barrier whose certified digest differs; the ledger never
+sees the proof. `verify_private_swap_proof_v1` is the committee check (exact wire length, at most
+8 MiB, then verification). A member of each leg's committee runs it before its priced Prepare
+vote (`verify_priced_prepare_leg_v1`, `crates/iroha_core/src/private_swap/committee.rs`) on the
+object both committees receive (both leg statements, the swap statement and the APX1 wire, whose
+address is the manifest's `shared_evidence_digest`), after the registration gates, both leg
+statements, the slot-zero pair of each economic role (output commitment 0 and the bytes of
+`audit_plaintext_commitment`) and `P` matched, and before the APZ1 proof of its own leg. The
+phase signer (`PrivateSettlementPhaseSignerV1::priced_prepare_vote`) checks the restricted
+evidence below and stages the verified result before signing. A verifier resource stop or
+local fault retains its class and produces no stage or vote. Other refusals are uniform.
+The native `Apz1PricedLegProofSystemV1` receives the canonical genesis hash from the ledger.
+It invokes `verify_priced_private_settlement_intent_v1` on the typed priced intent. Both the
+internal action and the APZ1 transcript bind the priced intent digest. The ordinary verifier
+continues to derive its own identifier and digest from the ordinary intent.
+On a committed view at height `h`, Prepare checks both routes at anchor `h`, the anchor
+that registration in block `h + 1` will consume. Registration repeats its own checks.
+
+To produce the proofs, fix the payee authority and order commitment before deriving the
+priced bundle identifier. For each leg, derive the input nullifiers, authorize the payer
+and output view keys, then commit to the audit plaintext. This commitment omits the derived
+output memos and commitments. It supplies memo zero, so both APZ1 outputs are available
+before the LP produces the APX1 proof. The committee compares each slot to its signed role.
+
+### Availability, local audit and custody
+
+Before the final manifest exists, `priced_availability_share` takes the priced intent,
+the committee catalog, the shared evidence and one payment with its capsule and policy.
+It checks that the sponsor can meet its threshold within the carrier signature limit.
+It checks both routes, slot-zero roles, the local pool and unspent inputs, the book head
+and the governed proof, capsule, padding and auditor limits. It reserves storage before
+checking APX1 and the local APZ1. It reads committed State again at the same height,
+rechecks admission and persists both objects before signing.
+
+The signed `PricedAvailabilityBodyV1` contains the network, bundle, leg, route, authority
+digest and context height, the payment material digest and length, and the shared evidence
+digest and length. Payment material consists of the statement, proof, delta and encrypted
+capsule. Each length counts canonical material bytes without its storage wrapper.
+One inclusive deadline covers both objects. It equals the expiry height plus the governed
+`sidecar_retention_blocks`, with overflow rejected. Neither address depends on a certificate.
+
+The signature preimage is the ASCII domain
+`iroha:nexus:priced-private-settlement:availability-signature:v1` followed by a zero byte,
+the canonical body length as a little-endian u64 and the canonical Norito body. Exactly
+three distinct members of the four-validator roster sign that body. Verification checks
+the roster, proofs of possession, bitmap and aggregate BLS-normal signature. The
+manifest leg commits to the aggregate certificate using the same framing with domain
+`iroha:nexus:priced-private-settlement:availability-certificate:v1` and the certificate
+as the encoded value.
+
+The local auditor calls `approve_priced_leg_v1` with the committed governance projection
+and committee. It authenticates the routed capsule, opens it, validates the payment
+openings against the priced intent, reconstructs the governed asset binding and applies
+the local evaluator. Approval binds the auditor, policy, committee, statement, proof,
+delta, roots, capsule, context and expiry. Prepare requires a strictly ordered list of
+authorized approvals meeting the governed threshold. It recomputes both addresses,
+lengths and the deadline, checks the certificate and rereads the retained payment and
+shared object before verifying the proofs and staging the leg.
+
+The restricted store holds one `.apl1` per local payment, one `.apw1` per shared address
+and one `.apq1` per staged result. Admission charges the sponsor for both full records on
+each leg. Global capacity counts each stored file once and reserves a slot and 64 KiB
+for each outstanding stage. A failed verification releases the pending reservation.
+An exact retry checks the original files without another charge. Recovery checks each
+stage against its local and shared records, including the original custody commitment.
+When the Commit signer verifies the matching registered barrier it records the certified
+Prepare body digest and releases the sponsor charge. Physical storage stays charged.
+Pruning at an authoritative height strictly beyond the signed deadline removes the stage
+before the payment and releases any remaining sponsor charge. The store reclaims a shared object
+only after the last reference and any pending admissions are gone.
+
+The in-memory test uses the same four validator keys on both routes. To exercise the
+signer and the ledger together, run
+
+```sh
+RAYON_NUM_THREADS=4 cargo test --profile local-release --locked -p iroha_core --lib state::private_swap_execution::tests::priced_relayer_atomic_end_to_end -- --exact
+```
+
+TODO: connect authorized priced requests to Torii, add inventory and peer repair for
+missing records, and qualify retention and recovery on a deployed network.
+
+## 6. Binding to the settlement
+
+- The settlement intent (the part of the manifest fixed before proving, which every leg proof
+  binds) gains a swap term: pool id, configuration digest, direction, the paying and delivering
+  leg ordinals, `order_cm`, and the pool's predecessor head. A leg proof made for a priced
+  settlement therefore cannot be reused in a bundle with the pricing requirement removed, and the
+  payer's leg is the payer's authorization of the order.
+- Post-proof artifacts (swap statement digest, swap proof digest) enter the certified manifest and
+  the receipt, not the bundle id.
+- Each committee verifies its own leg and the swap proof, and derives the slot-0 pairs in the swap
+  statement from the two leg statements. Both Prepare certificates bind the same swap statement.
+- Registration checks that the predecessor is the pool's current head and locks
+  `(pool_id, epoch, root)` together with the legs' note-pool heads. At most one successor per head.
+- Completion publishes both legs' deltas, the pool head `(epoch + 1, active_rank', root')` and one
+  receipt in one overlay. Abort or expiry releases exactly the registered locks.
+
+## 7. Leakage
+
+| Observer | Learns beyond the existing settlement |
+| --- | --- |
+| Public | pool, configuration, direction, that the two slot-0 outputs are the two sides of one swap, old and new active rank (so the price interval and the number of bins crossed), that the head changed |
+| Committees A, B | the same, plus the swap proof and the other leg's full statement, including its encrypted outputs, audit commitments, policy digest and audit key epoch |
+| Auditor of one leg | its leg in clear as today; with the public price interval it can bound the other amount |
+| LP | `x`, `y`, the order |
+
+The payer and payee know their own transfers. Each local auditor can read its leg. The LP
+knows both openings and the book. Observers can combine the public path with prior information
+about liquidity. Each nonterminal bin was exhausted or empty. Hiding the remaining private
+values is conditional on the proof system's zero-knowledge argument (§9).
+
+## 8. Completion without a sponsor option
+
+For `PrivateSettlementPhaseSignerV1::priced_commit_vote`, the caller names a bundle and
+leg. The signer reads the complete barrier from the committed registration, verifies both
+Prepare certificates, checks membership in the pinned committee and checks the exact
+resource and book locks. It rereads the staged result, local payment and shared evidence
+from disk and checks the original retention commitment.
+The staged body, note keys and shared address must agree with the certified leg. A wrong
+view height, missing local custody, recorded leg, terminal bundle or expired window
+prevents signing. Missing priced records still require a peer repair protocol.
+
+After registration no single party may hold a free option on a locked quote:
+
+- A Commit certificate for a registered bundle may be recorded on the global ledger by any
+  account, which pays its own carrier fee and can change nothing else.
+- When the last required Commit certificate is recorded at or before the expiry height, the same
+  transaction applies the settlement. There is no separate discretionary finalization.
+- No abort is accepted against a registered bundle before expiry. After expiry any account may
+  trigger the release of the exact locks.
+
+## 9. Proof profile
+
+- Substrate: `ProofManagedNoteStarkAdapterV1` (2^14 rows, blowup 8, 136 queries), a new adapter
+  with its own magic (`APX1`), transcript domains and relation descriptor. Quotient masking is
+  selected by the profile, not by the `APZ1` magic test in `aggregate_stark.rs`.
+- The standalone verifier derives the copy schedule and coefficients from the public configuration
+  and ranks. The whole price construction of §4 (geometric power, reciprocal, final-digit
+  `BinPrice` witness and the reduced operand pairs) is computed natively by the verifier and
+  occupies no trace rows; the trace holds only divisions whose dividend depends on a private
+  amount, each with the oracle's own reduced multiplier and divisor. Sibling order is public at each level. Both forward evaluations and all inverse
+  divisions have fixed rows per visited rank, including visits that never enter the inverse path.
+  A nontrading visit preserves both reserves and the blind. A trading visit requires a different
+  blind. Uniform fresh blinding is a property of the prover's sampling.
+- APX1 uses the shared SHA-256 frame gadget (68 rows per block) and its range-checked byte copy
+  cells. Its integer equations implement public-constant multiplication with carries, Euclidean
+  division, comparison, and minimum of two private amounts. Public rank bits fix the ordering of
+  node inputs at each level.
+- Relation descriptor: `iroha:private-swap:APX1:v1:LadderV1:depth6:K4:public-visit-schedule`,
+  then the note and order frames (`order-expiry=public-u64be`), the pool and node frames, the
+  price rule (`geometric-floor28-public-P-over-10^28:reciprocal-for-negative-id`), the integer
+  gadgets, the trace widths and quotient layout, and the public input
+  (`sha3-384-fixed-width-statement-v1:expiry-height-u64be-after-intent`). The descriptor is the
+  first input of `S` (§5).
+- Built trace rows, for the test fixture (scales 2 and 2, fee 1,234 pips, step 319, active rank
+  32 = id 0, so base input walks ids 0 to −3 and quote input ids 0 to 3; the second visit of a
+  three- or four-visit swap is an empty bin): base input **4,015 / 6,977 / 9,939 / 12,901** rows
+  and quote input **3,861 / 6,663 / 9,465 / 12,273** rows for one to four visits, of 16,384. The
+  four-visit base-input trace has 680 rows for the notes, 204 for the order, 1,088 for the old
+  and new leaves, 6,528 for the two Merkle paths per visit, 3,990 for pricing and reserve updates,
+  and 411 for the remaining bindings (the public expiry among them), comparisons and conservation
+  equations. The independent row-budget test bounds every admitted four-visit configuration by
+  13,123 rows. The APX1 trace has 557 base, 119 auxiliary and 177 fixed columns, with 1,528
+  constraints of maximum degree four.
+- Proof wire: **2,529,520 bytes** for every statement. The encoder zero-pads to the profile's
+  fixed maximum and the decoder refuses any other length; across 24 measured proofs the padding
+  was 147,456 to 178,272 bytes.
+- Measured cost (release `cargo test --release` library test binary, 4-thread rayon pool, three
+  proofs per direction and visit count, 2026-12-10 01:40–01:43 UTC, 16-core host under a
+  one-minute load average of 185 to 219): prove, including the prover's mandatory verification
+  of its own proof, 4.60 to 10.90 s wall and 6.96 to 8.00 s process CPU (median 7.25 s); verify
+  0.28 to 0.71 s wall and 0.26 to 0.32 s CPU. The trace domain stays fixed as the visit count
+  varies. These timings characterize the measured binary and load only.
+- A separate local-release run on the account bridge (four Rayon threads, same 24 cases,
+  2026-12-11 23:39–23:49 UTC, one-minute load samples 562 to 934) measured median process
+  CPU of 7.208 s including self-verification and 0.248 s for independent verification.
+  Proving took 16.418 to 46.957 s wall time. This interval excludes the two APZ1 legs, audit,
+  availability and certification.
+- Repeating the same 24 trials with the linked payment prover in the library (2026-12-12
+  00:26–00:29 UTC, load 415 to 474) gave the same row counts, sizes and trailing zero counts.
+  Median process CPU was 7.659 s to prove and 0.295 s to verify. Median proving wall time
+  was 7.326 s against 20.747 s for the bridge run. Both load and binary changed, so the
+  comparison does not establish a speedup.
+- Zero knowledge: the masking argument of `specs/private_settlement.md` covers ideal evaluation
+  answers. The shared driver commits unsalted Merkle leaves. The leg profile has a proposed
+  single-proof programmable-oracle argument. Its independent validation, extension to APX1
+  and composition across the exchange remain open.
+
+## 10. Not in this version
+
+Third-party liquidity (shares, fee growth, enforced custody); a hidden active bin or direction;
+minimum reserves, per-bin caps and impact caps; partial fills; more than one swap per bundle;
+swaps of more than K bins (rejected; the order is split by the payer).

@@ -1,168 +1,101 @@
 //! Tests for invalid Kotodama pointer literals.
-
-use ivm::kotodama::{compiler::Compiler, i18n::Language};
-
+use kotodama_lang::{compiler::Compiler, i18n::Language};
 fn english_compiler() -> Compiler {
     Compiler::new_with_language(Language::English)
 }
-
 #[test]
 fn invalid_account_id_literal_reports_error() {
     let src = r#"
-        fn main() {
-            register_account(account_id("invalid-account"));
+        seiyaku InvalidAccount { permission RegisterAccount;
+          kotoage fn main() authorize(RegisterAccount) {
+            ledger::account::register(account: AccountId::parse("invalid-account"));
+          }
         }
     "#;
-
     let err = english_compiler().compile_source(src).unwrap_err();
     assert!(
         err.contains("invalid AccountId literal"),
         "expected invalid AccountId error, got: {err}"
     );
 }
-
 #[test]
 fn invalid_asset_definition_literal_reports_error() {
     let src = r#"
-        fn main() {
-            unregister_asset(asset_definition("invalid"));
+        seiyaku InvalidAssetDefinition { permission UnregisterAsset;
+          kotoage fn main() authorize(UnregisterAsset) {
+            ledger::asset::unregister(asset_definition: AssetDefinitionId::parse("invalid"));
+          }
         }
     "#;
-
     let err = english_compiler().compile_source(src).unwrap_err();
     assert!(
         err.contains("invalid AssetDefinitionId literal"),
         "expected invalid AssetDefinitionId error, got: {err}"
     );
 }
-
 #[test]
 fn invalid_json_literal_reports_error() {
     let src = r#"
-        fn main() {
-            set_account_detail(
-                account_id("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"),
-                name("cursor"),
-                json("{\"unterminated\":}")
-            );
+        seiyaku InvalidJson { permission SetAccountDetail;
+          kotoage fn main() authorize(SetAccountDetail) {
+            ledger::account::set_metadata(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), key: Name::parse("cursor"), value: Json::parse("{\"unterminated\":}"));
+          }
         }
     "#;
-
     let err = english_compiler().compile_source(src).unwrap_err();
     assert!(
-        err.contains("invalid JSON literal"),
-        "expected invalid JSON error, got: {err}"
+        err.contains("error[E_JSON_LITERAL_INVALID]"),
+        "expected stable invalid JSON diagnostic code, got: {err}"
     );
 }
-
 #[test]
 fn build_submit_ballot_inline_rejects_runtime_bytes() {
     let src = r#"
-        fn main() {
-            let cipher = encode_int(1);
-            let nullifier = encode_int(2);
-            let proof = encode_int(3);
-            let vk = encode_int(4);
-            build_submit_ballot_inline("election", cipher, nullifier, "ipa", proof, vk);
+        seiyaku RuntimeBallotBytes { permission SubmitBallot;
+          kotoage fn main(bytes cipher, bytes nullifier, bytes proof, bytes vk) authorize(SubmitBallot) {
+            ledger::governance::build_submit_ballot(election_id: "election", ciphertext: cipher, nullifier: nullifier, backend: "ipa", proof: proof, verification_key: vk);
+          }
         }
     "#;
-
     let err = english_compiler().compile_source(src).unwrap_err();
+    // Diagnostics name the source builtin and the runtime parameter, never the
+    // compiler-internal builtin spelling.
     assert!(
-        err.contains("build_submit_ballot_inline requires literal ciphertext"),
+        err.contains("error[E_BALLOT_LITERAL_REQUIRED]")
+            && err.contains(
+                "ledger::governance::build_submit_ballot requires compile-time literal `ciphertext`; entrypoint parameter `cipher` is only available at runtime"
+            ),
         "expected literal ciphertext error, got: {err}"
     );
 }
-
 #[test]
-fn build_unshield_inline_rejects_non_literal_amount() {
+fn retired_unshield_builder_is_not_a_source_api() {
     let src = r#"
-        fn main() {
-            let amt = 1 + 1;
-            let inputs = blob("0x01020304");
-            build_unshield_inline(
-                asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-                account_id("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"),
-                amt,
-                inputs,
-                "ipa",
-                blob("0x0a0b0c"),
-                blob("0x0d0e0f")
-            );
+        seiyaku RetiredUnshieldBuilder { permission Unshield;
+          kotoage fn main() authorize(Unshield) {
+            crypto::zk::build_unshield();
+          }
         }
     "#;
-
     let err = english_compiler().compile_source(src).unwrap_err();
     assert!(
-        err.contains("build_unshield_inline requires literal amount"),
-        "expected literal amount error, got: {err}"
+        err.contains("build_unshield"),
+        "the retired builder diagnostic should name the rejected call: {err}"
     );
 }
-
 #[test]
 fn build_submit_ballot_inline_rejects_wrong_nullifier_length() {
     let src = r#"
-        fn main() {
-            build_submit_ballot_inline(
-                "election",
-                blob("ciphertext"),
-                blob("short"),
-                "ipa",
-                blob("proof"),
-                blob("vk")
-            );
+        seiyaku ShortNullifier { permission SubmitBallot;
+          kotoage fn main() authorize(SubmitBallot) {
+            ledger::governance::build_submit_ballot(election_id: "election", ciphertext: b"ciphertext", nullifier: b"short", backend: "ipa", proof: b"proof", verification_key: b"vk");
+          }
         }
     "#;
-
     let err = english_compiler().compile_source(src).unwrap_err();
     assert!(
-        err.contains("build_submit_ballot_inline nullifier must be 32 bytes"),
+        err.contains("error[E_BALLOT_NULLIFIER]")
+            && err.contains("ledger::governance::build_submit_ballot nullifier must be 32 bytes"),
         "expected nullifier length error, got: {err}"
-    );
-}
-
-#[test]
-fn build_unshield_inline_rejects_wrong_inputs_length() {
-    let src = r#"
-        fn main() {
-            build_unshield_inline(
-                asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-                account_id("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"),
-                1,
-                blob("short"),
-                "ipa",
-                blob("proof"),
-                blob("vk")
-            );
-        }
-    "#;
-
-    let err = english_compiler().compile_source(src).unwrap_err();
-    assert!(
-        err.contains("build_unshield_inline inputs must be 32 bytes"),
-        "expected inputs length error, got: {err}"
-    );
-}
-
-#[test]
-fn build_unshield_inline_rejects_negative_amount() {
-    let src = r#"
-        fn main() {
-            build_unshield_inline(
-                asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-                account_id("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"),
-                -1,
-                blob("0123456789abcdef0123456789abcdef"),
-                "ipa",
-                blob("proof"),
-                blob("vk")
-            );
-        }
-    "#;
-
-    let err = english_compiler().compile_source(src).unwrap_err();
-    assert!(
-        err.contains("build_unshield_inline requires non-negative amount"),
-        "expected non-negative amount error, got: {err}"
     );
 }

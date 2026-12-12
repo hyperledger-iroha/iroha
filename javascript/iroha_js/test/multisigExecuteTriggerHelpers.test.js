@@ -2,6 +2,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ed25519 } from "@noble/curves/ed25519.js";
 
 import {
   buildExecuteTriggerInstruction,
@@ -19,27 +20,39 @@ import { MultisigSpecBuilder } from "../src/multisig.js";
 import { AccountAddress } from "../src/address.js";
 import { noritoDecodeInstruction } from "../src/norito.js";
 
-const ALICE_KEY = Buffer.from(
-  "B935AAF1F4E44B3DB79E5E5A9BA4569E6F3E2310C219F3DDD56D3277828D5480",
-  "hex",
-);
-const BOB_KEY = Buffer.from(
-  "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201",
-  "hex",
-);
-const CAROL_KEY = Buffer.from(
-  "D7C74E6FC2B79C3C7CDA4B6B5BFCB0DDE0F2B6B5FB3E27391C40CC8E7A1A1C11",
-  "hex",
-);
-const CONTROLLER_KEY = Buffer.from(
-  "B7D3A8A20C1EF77F6C2B7B4AA3AA7B4D52A7B2FAF77F0F45B1A16E7A8E0B3C01",
-  "hex",
-);
+const deterministicPublicKey = (seedByte) =>
+  Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, seedByte)));
+const ALICE_KEY = deterministicPublicKey(0x11);
+const BOB_KEY = deterministicPublicKey(0x22);
+const CAROL_KEY = deterministicPublicKey(0x33);
+const CONTROLLER_KEY = deterministicPublicKey(0x44);
 
-const ALICE_ID = AccountAddress.fromAccount({ publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ publicKey: BOB_KEY }).toI105();
-const CAROL_ID = AccountAddress.fromAccount({ publicKey: CAROL_KEY }).toI105();
-const CONTROLLER_ID = AccountAddress.fromAccount({ publicKey: CONTROLLER_KEY }).toI105();
+const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
+const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
+const CAROL_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CAROL_KEY }).toI105();
+const CONTROLLER_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CONTROLLER_KEY }).toI105();
+
+function canonicalSignatureBase64Fixture() {
+  return Buffer.alloc(64, 0x01).toString("base64");
+}
+
+function authorityFeePayment(gasLimit = null) {
+  return {
+    payer: "authority",
+    value: { charge_limits: [], gas_limit: gasLimit },
+  };
+}
+
+function noncanonicalStandardBase64PadBitAlias(encoded) {
+  assert.equal(encoded.endsWith("=="), true);
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const chars = [...encoded];
+  const index = chars.length - 3;
+  const value = alphabet.indexOf(chars[index]);
+  assert.notEqual(value, -1);
+  chars[index] = alphabet[value ^ 0x01];
+  return chars.join("");
+}
 
 function sampleSpec() {
   return new MultisigSpecBuilder()
@@ -65,11 +78,11 @@ test("buildExecuteTriggerInstruction and buildExecuteTriggerNorito round-trip ca
     },
   });
 
-  const encoded = buildExecuteTriggerNorito("staged_mint_request_hbl", {
+  const encoded = buildExecuteTriggerNorito("staged_mint_request_hbl", 753, {
     action: "create",
     request_id: "mr1",
   });
-  assert.deepEqual(noritoDecodeInstruction(encoded), instruction);
+  assert.deepEqual(noritoDecodeInstruction(encoded, 753), instruction);
 });
 
 test("buildMultisigTriggerArgs normalizes lifecycle and lookup presets", () => {
@@ -155,6 +168,7 @@ test("buildMultisigExecuteTriggerInstruction enforces strict signer checks when 
 test("buildProposeMultisigExecuteTriggerInstruction wraps a single ExecuteTrigger proposal", () => {
   const spec = sampleSpec();
   const payload = buildProposeMultisigExecuteTriggerInstruction({
+    proposalNonce: "12".repeat(32),
     accountId: CONTROLLER_ID,
     trigger: "staged_mint_request_hbl",
     argPreset: "lookup",
@@ -170,6 +184,7 @@ test("buildProposeMultisigExecuteTriggerInstruction wraps a single ExecuteTrigge
       payload: {
         Propose: {
           account: CONTROLLER_ID,
+          proposal_nonce: "12".repeat(32),
           instructions: [
             {
               ExecuteTrigger: {
@@ -190,9 +205,10 @@ test("buildProposeMultisigExecuteTriggerInstruction wraps a single ExecuteTrigge
 test("buildMultisigContractCallProposeRequest builds normalized Torii payloads", () => {
   const spec = sampleSpec();
   const payload = buildMultisigContractCallProposeRequest({
+    proposalNonce: "12".repeat(32),
     multisigAccountAlias: "mintops@banka",
     signerAccountId: ALICE_ID,
-    contractAddress: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
+    contractAlias: "apps_review::universal",
     entrypoint: "execute",
     trigger: "staged_mint_request_hbl",
     argPreset: "lifecycle",
@@ -204,14 +220,14 @@ test("buildMultisigContractCallProposeRequest builds normalized Torii payloads",
     },
     multisigSpec: spec,
     strictSignerCheck: true,
-    gasAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-    gasLimit: 5,
+    feePayment: authorityFeePayment(5),
   });
 
   assert.deepEqual(payload, {
     multisig_account_alias: "mintops@banka",
+    proposal_nonce: "12".repeat(32),
     signer_account_id: ALICE_ID,
-    contract_address: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
+    contract_alias: "apps_review::universal",
     entrypoint: "execute",
     payload: {
       trigger: "staged_mint_request_hbl",
@@ -222,76 +238,128 @@ test("buildMultisigContractCallProposeRequest builds normalized Torii payloads",
         amount_i64: 10,
       },
     },
-    gas_asset_id: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-    gas_limit: 5,
+    fee_payment: authorityFeePayment(5),
   });
+});
+
+test("contract-call propose builder rejects address-only targets and scalar payloads", () => {
+  const request = {
+    proposalNonce: "12".repeat(32),
+    multisigAccountAlias: "mintops@banka",
+    signerAccountId: ALICE_ID,
+    contractAlias: "apps_review::universal",
+    entrypoint: "execute",
+    trigger: "review",
+    args: { probe: true },
+    feePayment: authorityFeePayment(5),
+  };
+  assert.throws(
+    () => buildMultisigContractCallProposeRequest({ ...request, contractAlias: null }),
+    /exact contractAlias/,
+  );
+  assert.throws(
+    () => buildMultisigContractCallProposeRequest({ ...request, payload: "scalar" }),
+    /payload/,
+  );
 });
 
 test("buildMultisigContractCallApproveRequest normalizes selector and lookup keys", () => {
   const payload = buildMultisigContractCallApproveRequest({
     multisigAccountId: CONTROLLER_ID,
     signerAccountId: BOB_ID,
-    instructionsHash: "AA".repeat(32),
+    proposalId: "12".repeat(32),
+    instructionsHash: "aa".repeat(32),
     signatureB64: "AQ==",
+    contract_alias: "apps_mint_request::sbp",
+    entrypoint: "create_mint_request",
+    payload: { amount: 111 },
+    feePayment: authorityFeePayment(),
   });
 
   assert.deepEqual(payload, {
     multisig_account_id: CONTROLLER_ID,
     signer_account_id: BOB_ID,
+    proposal_id: "12".repeat(32),
     instructions_hash: "aa".repeat(32),
     signature_b64: "AQ==",
+    contract_alias: "apps_mint_request::sbp",
+    entrypoint: "create_mint_request",
+    payload: { amount: 111 },
+    fee_payment: authorityFeePayment(),
   });
 });
 
-test("buildMultisigContractCallProposeRequest accepts detached private key variants", () => {
-  const fromHex = buildMultisigContractCallProposeRequest({
-    multisigAccountId: CONTROLLER_ID,
-    signerAccountId: ALICE_ID,
-    contractAddress: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
-    entrypoint: "execute",
-    trigger: "staged_mint_request_hbl",
-    args: { request_id: "req-7" },
-    privateKeyHex: "AA".repeat(32),
-    privateKeyAlgorithm: "ml-dsa",
-  });
-  assert.equal(fromHex.private_key, `ml-dsa:${"aa".repeat(32)}`);
-
-  const fromBytes = buildMultisigContractCallProposeRequest({
-    multisigAccountAlias: "mintops@banka",
-    signerAccountId: ALICE_ID,
-    contractAddress: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
-    entrypoint: "execute",
-    trigger: "staged_mint_request_hbl",
-    args: { request_id: "req-8" },
-    privateKeyBytes: Buffer.alloc(32, 0x11),
-  });
-  assert.equal(fromBytes.private_key, `ed25519:${"11".repeat(32)}`);
-
-  const multihash = buildMultisigContractCallProposeRequest({
-    multisigAccountAlias: "mintops@banka",
-    signerAccountId: ALICE_ID,
-    contractAddress: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
-    entrypoint: "execute",
-    trigger: "staged_mint_request_hbl",
-    args: { request_id: "req-9" },
-    privateKeyMultihash: "ed25519:prebuilt",
-  });
-  assert.equal(multihash.private_key, "ed25519:prebuilt");
+test("multisig contract-call request builders reject noncanonical signatureB64", () => {
+  const canonicalSignature = canonicalSignatureBase64Fixture();
+  for (const signatureB64 of [
+    ` ${canonicalSignature} `,
+    canonicalSignature.replace(/=+$/u, ""),
+    noncanonicalStandardBase64PadBitAlias(canonicalSignature),
+  ]) {
+    assert.throws(
+      () =>
+        buildMultisigContractCallProposeRequest({
+    proposalNonce: "12".repeat(32),
+          multisigAccountAlias: "mintops@banka",
+          signerAccountId: ALICE_ID,
+          contractAlias: "apps_mint_request::sbp",
+          entrypoint: "execute",
+          trigger: "staged_mint_request_hbl",
+          args: { request_id: "req-signature" },
+          signatureB64,
+          feePayment: authorityFeePayment(5),
+        }),
+      /exact standard-base64/,
+    );
+    assert.throws(
+      () =>
+        buildMultisigContractCallApproveRequest({
+          multisigAccountId: CONTROLLER_ID,
+          signerAccountId: BOB_ID,
+          proposalId: "12".repeat(32),
+    instructionsHash: "aa".repeat(32),
+          signatureB64,
+          feePayment: authorityFeePayment(),
+        }),
+      /exact standard-base64/,
+    );
+  }
 });
 
-test("buildMultisigContractCallApproveRequest accepts snake_case detached key fields", () => {
-  const payload = buildMultisigContractCallApproveRequest({
-    multisig_account_id: CONTROLLER_ID,
-    signer_account_id: BOB_ID,
-    instructions_hash: "AA".repeat(32),
-    private_key_hex: "22".repeat(32),
-    private_key_algorithm: "sm2",
-  });
-
-  assert.deepEqual(payload, {
-    multisig_account_id: CONTROLLER_ID,
-    signer_account_id: BOB_ID,
-    instructions_hash: "aa".repeat(32),
-    private_key: `sm2:${"22".repeat(32)}`,
-  });
+test("multisig request builders reject inline private-key fields", () => {
+  for (const field of [
+    "privateKey",
+    "private_key",
+    "privateKeyHex",
+    "private_key_bytes",
+    "privateKeyMultihash",
+    "private_key_algorithm",
+  ]) {
+    assert.throws(
+      () =>
+        buildMultisigContractCallProposeRequest({
+    proposalNonce: "12".repeat(32),
+          multisigAccountId: CONTROLLER_ID,
+          signerAccountId: ALICE_ID,
+          contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
+          entrypoint: "execute",
+          trigger: "staged_mint_request_hbl",
+          args: { request_id: "req-7" },
+          feePayment: authorityFeePayment(5),
+          [field]: "secret",
+        }),
+      /does not accept private-key fields/,
+    );
+    assert.throws(
+      () =>
+        buildMultisigContractCallApproveRequest({
+          multisig_account_id: CONTROLLER_ID,
+          signer_account_id: BOB_ID,
+          instructions_hash: "AA".repeat(32),
+          fee_payment: authorityFeePayment(),
+          [field]: "secret",
+        }),
+      /does not accept private-key fields/,
+    );
+  }
 });

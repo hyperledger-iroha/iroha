@@ -1,0 +1,18 @@
+{
+  "block_cid_hex": "7528e4118078481d88cc62902c8a39b8548a77b9d161b27e2d96bf57a8a88ec7",
+  "node_cid_hex": "2cb9b674ac755874f0af84ae2d585e8cf64c794837694e1f2659c59cad4b3c29",
+  "node_prev_cid_hex": "7fa1239867988227b07db8ee228a1e5596378f15896989d65ee2bd8da83cd93d",
+  "node_publisher_peer_id": "12D3KooWGovernanceDagPublisher",
+  "node_signature_algorithm": "ed25519",
+  "node_signature_hex": "291af79af28ab02c0da6273fc5afa911ad58823954f202db5ec0d9f2e80d6ad32f922f9c2e8afa0d65f6249fb15c746f39276ad7da12544f8c070eb833f89301",
+  "node_signature_public_key_hex": "d5af25e204ad03d0a26e236996404f1be51a60948bcc026cd084a83690b756d3",
+  "node_timestamp": 1700000850,
+  "prev_block_cid_hex": "0a53d1afa7fd851f9e27dab4155b15bb72ac4ea75a6932763316d2e9c28bcfdb",
+  "publisher_peer_id": "12D3KooWGovernanceDagPublisher",
+  "sequence": 1,
+  "signature_algorithm": "ed25519",
+  "signature_hex": "8a3a844ccd1f5117c552083c75851652ae857db37eec89dab60c877e39601307c392b13562294d59e579840bbe1104008a024da12afbca0b51a1bc6b70acbd04",
+  "signature_public_key_hex": "d5af25e204ad03d0a26e236996404f1be51a60948bcc026cd084a83690b756d3",
+  "timestamp": 1700000860,
+  "version": 1
+}

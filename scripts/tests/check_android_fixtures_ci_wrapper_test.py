@@ -8,6 +8,7 @@ import json
 import sys
 import os
 import shutil
+import struct
 import subprocess
 import uuid
 from pathlib import Path
@@ -20,19 +21,64 @@ assert SPEC and SPEC.loader  # pragma: no cover - defensive
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
+TEST_NETWORK_ID = (
+    "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+)
+
+
+def _field(value: bytes) -> bytes:
+    return MODULE.compact_length(len(value)) + value
+
+
+def _signed_transaction(payload: bytes, signature: bytes) -> bytes:
+    return _field(signature) + _field(payload) + _field(b"\x00")
+
+
+def _transaction_payload(suffix: bytes = b"") -> bytes:
+    identity = bytes.fromhex(TEST_NETWORK_ID[5:69])
+    domain = (0).to_bytes(4, "little") + _field(identity)
+    return _field(domain) + suffix
+
+
+def _crc64_xz(data: bytes) -> int:
+    crc = 0xFFFF_FFFF_FFFF_FFFF
+    for value in data:
+        crc ^= value
+        for _ in range(8):
+            crc = (
+                (crc >> 1) ^ 0xC96C_5795_D787_0F42 if crc & 1 else crc >> 1
+            )
+    return crc ^ 0xFFFF_FFFF_FFFF_FFFF
+
+
+def _canonical_frame(payload: bytes, schema: bytes) -> bytes:
+    return b"".join(
+        (
+            b"NRT0\x00\x00",
+            schema,
+            b"\x00",
+            struct.pack("<Q", len(payload)),
+            struct.pack("<Q", _crc64_xz(payload)),
+            b"\x02",
+            payload,
+        )
+    )
+
 
 def _write_fixture_set(base: Path) -> tuple[Path, Path, Path]:
     resources = base / "resources"
     resources.mkdir(parents=True, exist_ok=True)
 
-    payload_bytes = b"alpha-fixture"
-    signed_bytes = b"alpha-signed"
+    payload_bare = _transaction_payload(b"alpha-fixture")
+    signed_bare = _signed_transaction(payload_bare, b"alpha-signed")
+    payload_bytes = _canonical_frame(payload_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
+    signed_bytes = _canonical_frame(signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
     (resources / "alpha.norito").write_bytes(payload_bytes)
 
     payloads_path = base / "transaction_payloads.json"
     creation_time_ms = 1_735_000_000_111
-    chain = "00000002"
-    authority = "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"
+    network_id = TEST_NETWORK_ID
+    authority = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
     time_to_live_ms = 5000
     nonce = 42
     payloads_path.write_text(
@@ -40,12 +86,30 @@ def _write_fixture_set(base: Path) -> tuple[Path, Path, Path]:
             [
                 {
                     "name": "alpha",
-                    "encoded": base64.b64encode(payload_bytes).decode(),
+                    "payload_base64": base64.b64encode(payload_bytes).decode(),
+                    "payload_hash": MODULE.iroha_hash(payload_bytes),
+                    "signed_base64": base64.b64encode(signed_bytes).decode(),
+                    "signed_hash": MODULE.signed_transaction_entrypoint_hash(
+                        signed_bare
+                    ),
                     "creation_time_ms": creation_time_ms,
-                    "chain": chain,
+                    "network_id": network_id,
                     "authority": authority,
                     "time_to_live_ms": time_to_live_ms,
                     "nonce": nonce,
+                    "payload": {
+                        "authority": authority,
+                        "network_id": network_id,
+                        "creation_time_ms": creation_time_ms,
+                        "executable": {"Instructions": []},
+                        "fee_payment": {
+                            "payer": "authority",
+                            "value": {"charge_limits": [], "gas_limit": None},
+                        },
+                        "metadata": {},
+                        "nonce": nonce,
+                        "time_to_live_ms": time_to_live_ms,
+                    },
                 }
             ],
             indent=2,
@@ -65,10 +129,10 @@ def _write_fixture_set(base: Path) -> tuple[Path, Path, Path]:
                         "payload_hash": MODULE.iroha_hash(payload_bytes),  # type: ignore[attr-defined]
                         "encoded_len": len(payload_bytes),
                         "signed_base64": base64.b64encode(signed_bytes).decode(),
-                        "signed_hash": MODULE.iroha_hash(signed_bytes),  # type: ignore[attr-defined]
+                        "signed_hash": MODULE.signed_transaction_entrypoint_hash(signed_bare),  # type: ignore[attr-defined]
                         "signed_len": len(signed_bytes),
                         "creation_time_ms": creation_time_ms,
-                        "chain": chain,
+                        "network_id": network_id,
                         "authority": authority,
                         "time_to_live_ms": time_to_live_ms,
                         "nonce": nonce,

@@ -1,57 +1,66 @@
 //! Sample configuration builders
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
-
+use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+#[path = "genesis_policy.rs"]
+mod genesis_policy;
+use crate::init_instruction_registry;
 use color_eyre::{Report, eyre::eyre};
+pub(crate) use genesis_policy::{discover_generated_policy_hashes, execute_generated_genesis};
 use iroha_config::base::toml::WriteExt;
-use iroha_config::parameters::actual::{Crypto as ActualCrypto, Nexus as ActualNexus};
+use iroha_config::parameters::actual::{
+    Nexus as ActualNexus, Pipeline as ActualPipeline, Root as ActualRoot, Zk as ActualZk,
+};
 use iroha_core::{
     block::ValidBlock,
-    kura::Kura,
+    compliance::LaneComplianceEngine,
+    governance::manifest::LaneManifestRegistry,
     query::store::LiveQueryStore,
-    state::{State, World},
+    state::{State, World, derive_committee_key_id},
     sumeragi::network_topology::Topology as CoreTopology,
-    telemetry::StateTelemetry,
 };
-use iroha_crypto::{KeyPair, SignatureOf};
+use iroha_crypto::{Algorithm, Hash, KeyPair, SignatureOf};
 use iroha_data_model::{
-    ChainId, Registrable as _,
+    Identifiable as _, Registrable as _,
     account::{Account, AccountId},
     asset::{AssetDefinitionId, definition::AssetDefinition, id::AssetId},
-    consensus::HsmBinding,
+    block::consensus::{ConsensusMode as WireConsensusMode, SumeragiGenesisContextParameters},
+    consensus::{ConsensusKeyRecord, ConsensusKeyStatus},
     da::commitment::DaProofPolicyBundle,
-    domain::{Domain, DomainId},
+    domain::Domain,
+    hijiri::HijiriParametersV1,
     isi::{
-        Grant, InstructionBox, Mint, SetParameter,
-        register::{Register, RegisterPeerWithPop},
+        Grant, InstructionBox, Mint, Revoke, SetParameter, consensus_keys::RegisterConsensusKey,
+        register::Register,
     },
-    metadata::Metadata,
-    name::Name,
     parameter::{
         Parameter,
         custom::CustomParameter,
-        system::{confidential_metadata, consensus_metadata},
+        system::{
+            ConsensusHandshakeMetadata, SumeragiConsensusMode, confidential_metadata,
+            consensus_metadata,
+        },
     },
-    peer::PeerId,
     permission::Permission,
-    prelude::{HashOf, Transfer},
-    transaction::signed::TransactionResultInner,
-    trigger::{DataTriggerSequence, TimeTriggerEntrypoint},
+    prelude::Transfer,
+    transaction::Executable,
 };
 use iroha_executor_data_model::permission::{
     account::CanRegisterAccount,
     asset::{CanMintAssetWithDefinition, CanTransferAssetWithDefinition},
-    domain::{CanRegisterDomain, CanUnregisterDomain},
+    domain::CanUnregisterDomain,
     executor::CanUpgradeExecutor,
-    parameter::CanSetParameters,
+    governance::{CanManageConsensusKeys, CanManageParliament},
+    parameter::{CanSetHijiriParameters, CanSetParameters},
     peer::CanManagePeers,
+    query::CanReadAllLedgerData,
     role::CanManageRoles,
     trigger::CanRegisterTrigger,
 };
-use iroha_genesis::{GenesisBlock, GenesisBuilder, GenesisTopologyEntry, ManifestCrypto};
+use iroha_genesis::{GenesisBlock, GenesisBuilder, GenesisTopologyEntry, RawGenesisTransaction};
+use iroha_model_base::chain::ChainId;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+use iroha_model_base::peer::PeerId;
 use iroha_primitives::{json::Json, numeric::NumericSpec, time::TimeSource, unique_vec::UniqueVec};
 use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR,
@@ -59,15 +68,126 @@ use iroha_test_samples::{
 };
 #[cfg(test)]
 use norito::json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 use toml::Table;
-use tracing::warn;
+#[cfg(test)]
+thread_local! {
+    static GENESIS_PREEXECUTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GENESIS_SIGNING_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-use crate::init_instruction_registry;
+#[cfg(test)]
+pub(crate) fn genesis_preexecution_count() -> usize {
+    GENESIS_PREEXECUTION_COUNT.with(std::cell::Cell::get)
+}
 
+#[cfg(test)]
+pub(crate) fn genesis_signing_count() -> usize {
+    GENESIS_SIGNING_COUNT.with(std::cell::Cell::get)
+}
+
+/// Authored signed policies and optional runtime settings for test-network genesis.
+pub(crate) struct GenesisPolicyConfig {
+    pub(crate) genesis_crypto: CryptoAdmissionPolicyV1,
+    pub(crate) staking_policy: iroha_data_model::block::consensus::PublicLaneStakingPolicy,
+    pub(crate) da_proof_policies: Option<DaProofPolicyBundle>,
+    pub(crate) pipeline_config: Option<ActualPipeline>,
+    pub(crate) nexus_config: Option<ActualNexus>,
+    pub(crate) zk_config: Option<ActualZk>,
+    pub(crate) runtime_config: Option<ActualRoot>,
+    pub(crate) consensus_handshake_meta: Option<Parameter>,
+    pub(crate) consensus_mode_override: Option<SumeragiConsensusMode>,
+    pub(crate) confidential_policy_hash: Option<[u8; 32]>,
+    pub(crate) preview_cadence_ms: Option<std::num::NonZeroU64>,
+}
+
+impl Default for GenesisPolicyConfig {
+    fn default() -> Self {
+        Self {
+            genesis_crypto: test_network_crypto_admission_policy(),
+            staking_policy: default_test_network_staking_policy(),
+            da_proof_policies: None,
+            pipeline_config: None,
+            nexus_config: None,
+            zk_config: None,
+            runtime_config: None,
+            consensus_handshake_meta: None,
+            consensus_mode_override: None,
+            confidential_policy_hash: None,
+            preview_cadence_ms: None,
+        }
+    }
+}
+
+/// Borrowed runtime policies used during isolated genesis validation.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GenesisRuntimeConfig<'a> {
+    pub(crate) pipeline_config: Option<&'a ActualPipeline>,
+    pub(crate) nexus_config: Option<&'a ActualNexus>,
+    pub(crate) zk_config: Option<&'a ActualZk>,
+    pub(crate) runtime_config: Option<&'a ActualRoot>,
+}
+
+/// Exact policy commitments derived by isolated genesis pre-execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StagedGenesisPolicyHashes {
+    /// Nexus/AMX execution context committed by the signed genesis carrier.
+    pub nexus_amx: Hash,
+    /// Complete process-local execution policy committed by the signed genesis carrier.
+    pub execution_policy: Hash,
+}
 pub fn chain_id() -> ChainId {
     ChainId::from("00000000-0000-0000-0000-000000000000")
 }
-
+/// Build post-topology genesis instructions that install Committee keys for participant peers.
+///
+/// The fixture genesis authority receives key-management permission only while
+/// these records are registered. Each peer must have an authenticated BLS PoP
+/// in the genesis topology entries.
+pub fn genesis_participant_committee_key_instructions(
+    topology_entries: &[GenesisTopologyEntry],
+    participant_peers: &[PeerId],
+) -> Vec<InstructionBox> {
+    if participant_peers.is_empty() {
+        return Vec::new();
+    }
+    let genesis_authority = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
+    let mut instructions = Vec::with_capacity(participant_peers.len() + 2);
+    instructions
+        .push(Grant::account_permission(CanManageConsensusKeys, genesis_authority.clone()).into());
+    for peer in participant_peers {
+        let entry = topology_entries
+            .iter()
+            .find(|entry| entry.peer == *peer)
+            .expect("participant peer has a genesis topology entry");
+        let pop = entry
+            .pop_bytes()
+            .expect("valid participant peer proof-of-possession")
+            .expect("participant peer proof-of-possession is present");
+        let id = derive_committee_key_id(peer.public_key());
+        instructions.push(
+            RegisterConsensusKey {
+                id: id.clone(),
+                record: ConsensusKeyRecord {
+                    id,
+                    public_key: peer.public_key().clone(),
+                    pop: Some(pop),
+                    activation_height: 1,
+                    expiry_height: None,
+                    replaces: None,
+                    status: ConsensusKeyStatus::Active,
+                },
+            }
+            .into(),
+        );
+    }
+    instructions.push(Revoke::account_permission(CanManageConsensusKeys, genesis_authority).into());
+    instructions
+}
 #[cfg(test)]
 fn sanitize_strings(value: &mut Value) {
     match value {
@@ -81,7 +201,6 @@ fn sanitize_strings(value: &mut Value) {
         _ => {}
     }
 }
-
 fn sanitize_account_id(id: &AccountId) -> AccountId {
     let raw = id.to_string();
     if !raw.chars().any(char::is_whitespace) {
@@ -89,11 +208,8 @@ fn sanitize_account_id(id: &AccountId) -> AccountId {
         return id.clone();
     }
     let sanitized = sanitize_account_id_str(&raw);
-    AccountId::parse_encoded(&sanitized)
-        .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-        .expect("sanitized AccountId should parse")
+    AccountId::parse_encoded(&sanitized).expect("sanitized AccountId should parse")
 }
-
 fn sanitize_account_id_str(s: &str) -> String {
     if s.chars().any(char::is_whitespace) {
         s.split_whitespace().collect::<Vec<_>>().join("_")
@@ -101,7 +217,6 @@ fn sanitize_account_id_str(s: &str) -> String {
         s.to_string()
     }
 }
-
 pub fn base_iroha_config() -> Table {
     Table::new()
         .write("chain", chain_id().to_string())
@@ -110,48 +225,36 @@ pub fn base_iroha_config() -> Table {
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().to_string(),
         )
         // Enable extended telemetry in test networks so `/metrics` snapshots are available.
-        .write("telemetry_enabled", true)
         .write("telemetry_profile", "extended")
         // There is no need in persistence in tests.
         .write(["snapshot", "mode"], "disabled")
         .write(["kura", "store_dir"], "./storage")
+        // Each temporary peer owns a bounded budget on the shared development
+        // filesystem. Production auto-sizing reserves 20% of the whole device,
+        // which is inappropriate for several small test peers sharing a host.
+        .write(
+            ["nexus", "storage", "local_budget_bytes"],
+            1_073_741_824_i64,
+        )
         // Default to broadcasting blocks to the entire test topology so small networks
         // do not stall waiting for block sync retries when some peers miss a gossip hop.
         .write(["network", "block_gossip_size"], 256)
         .write(["confidential", "enabled"], true)
         .write(["logger", "level"], "INFO")
         .write(["logger", "format"], "pretty")
-        // Keep debug RBC toggles explicitly present so config deserialization never fails when
-        // layers only override a subset (e.g., adversarial shuffle/duplicate/drop settings).
-        .write(["sumeragi", "debug", "rbc", "shuffle_chunks"], false)
-        .write(["sumeragi", "debug", "rbc", "duplicate_inits"], false)
-        .write(["sumeragi", "debug", "rbc", "corrupt_witness_ack"], false)
-        .write(
-            ["sumeragi", "debug", "rbc", "corrupt_ready_signature"],
-            false,
-        )
-        .write(["sumeragi", "debug", "rbc", "drop_validator_mask"], 0i64)
-        .write(["sumeragi", "debug", "rbc", "equivocate_chunk_mask"], 0i64)
-        .write(
-            ["sumeragi", "debug", "rbc", "equivocate_validator_mask"],
-            0i64,
-        )
-        .write(["sumeragi", "debug", "rbc", "conflicting_ready_mask"], 0i64)
-        .write(["sumeragi", "debug", "rbc", "partial_chunk_mask"], 0i64)
 }
-
+/// Algorithms explicitly selected by the built-in test-network genesis profile.
+/// This authors signed genesis; node configuration never supplies policy authority.
 #[must_use]
-pub(crate) fn manifest_crypto_from_actual(crypto: &ActualCrypto) -> ManifestCrypto {
-    ManifestCrypto {
-        sm_openssl_preview: crypto.enable_sm_openssl_preview,
-        sm_intrinsics: crypto.sm_intrinsics.as_str().to_owned(),
-        default_hash: crypto.default_hash.clone(),
-        allowed_signing: crypto.allowed_signing.clone(),
-        sm2_distid_default: crypto.sm2_distid_default.clone(),
-        allowed_curve_ids: crypto.allowed_curve_ids.clone(),
-    }
+pub(crate) fn test_network_crypto_admission_policy() -> CryptoAdmissionPolicyV1 {
+    CryptoAdmissionPolicyV1::new(vec![
+        Algorithm::Ed25519,
+        Algorithm::Secp256k1,
+        Algorithm::BlsNormal,
+        Algorithm::MlDsa,
+    ])
+    .expect("the test-network profile authors a canonical algorithm list")
 }
-
 pub fn genesis(
     extra_transactions: Vec<Vec<InstructionBox>>,
     topology: UniqueVec<PeerId>,
@@ -164,7 +267,6 @@ pub fn genesis(
         SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
     )
 }
-
 /// Build the default genesis using a custom signing key pair.
 pub fn genesis_with_keypair(
     extra_transactions: Vec<Vec<InstructionBox>>,
@@ -173,7 +275,7 @@ pub fn genesis_with_keypair(
     genesis_key_pair: KeyPair,
 ) -> GenesisBlock {
     // Always construct a deterministic, minimal built-in genesis tailored for tests.
-    // This avoids surprises from `defaults/genesis.json` contents and keeps the
+    // This avoids treating `defaults/genesis.template.json` as a runtime manifest and keeps the
     // first transaction shape predictable (e.g., single Upgrade when a sample
     // executor is available).
     init_instruction_registry();
@@ -185,29 +287,48 @@ pub fn genesis_with_keypair(
     )
 }
 
-/// Build the default genesis using a custom signing key pair and post-topology instructions.
-#[allow(dead_code)]
-pub fn genesis_with_keypair_and_post_topology(
+/// Build and sign the default genesis with post-topology instructions without
+/// pre-executing its transactions.
+///
+/// This is the internal half of the custom-`NetworkBuilder` path. The builder
+/// must pre-execute the returned block under its fully merged runtime
+/// configuration before any peer starts; direct node startup must never use
+/// this block as prepared genesis.
+pub(crate) fn genesis_unexecuted_with_keypair_and_post_topology(
     extra_transactions: Vec<Vec<InstructionBox>>,
     post_topology_transactions: Vec<Vec<InstructionBox>>,
     topology: UniqueVec<PeerId>,
     topology_entries: Vec<GenesisTopologyEntry>,
     genesis_key_pair: KeyPair,
+    staking_policy: iroha_data_model::block::consensus::PublicLaneStakingPolicy,
 ) -> GenesisBlock {
-    genesis_with_keypair_and_post_topology_with_policies(
+    init_instruction_registry();
+    build_minimal_genesis_unexecuted_with_post_topology(
         extra_transactions,
         post_topology_transactions,
         topology,
         topology_entries,
         genesis_key_pair,
         chain_id(),
-        None,
-        None,
-        None,
-        None,
+        crate::config::GenesisPolicyConfig {
+            genesis_crypto: test_network_crypto_admission_policy(),
+            staking_policy,
+            da_proof_policies: None,
+            nexus_config: None,
+            zk_config: None,
+            consensus_handshake_meta: None,
+            consensus_mode_override: None,
+            confidential_policy_hash: Some(
+                iroha_core::state::default_genesis_confidential_policy_hash(),
+            ),
+            preview_cadence_ms: None,
+            ..Default::default()
+        },
     )
+    .0
 }
 
+#[cfg(test)]
 pub(crate) fn genesis_with_keypair_and_post_topology_with_policies(
     extra_transactions: Vec<Vec<InstructionBox>>,
     post_topology_transactions: Vec<Vec<InstructionBox>>,
@@ -215,26 +336,89 @@ pub(crate) fn genesis_with_keypair_and_post_topology_with_policies(
     topology_entries: Vec<GenesisTopologyEntry>,
     genesis_key_pair: KeyPair,
     chain_id: ChainId,
-    genesis_crypto: Option<ManifestCrypto>,
-    da_proof_policies: Option<DaProofPolicyBundle>,
-    _nexus_config: Option<ActualNexus>,
-    consensus_handshake_meta: Option<Parameter>,
+    crate::config::GenesisPolicyConfig {
+        genesis_crypto,
+        staking_policy,
+        da_proof_policies,
+        nexus_config: _nexus_config,
+        zk_config,
+        consensus_handshake_meta,
+        consensus_mode_override,
+        confidential_policy_hash,
+        ..
+    }: crate::config::GenesisPolicyConfig,
 ) -> GenesisBlock {
-    init_instruction_registry();
-    build_minimal_genesis_with_post_topology(
+    genesis_with_keypair_and_post_topology_with_policies_and_staged_hash(
         extra_transactions,
         post_topology_transactions,
         topology,
         topology_entries,
         genesis_key_pair,
         chain_id,
+        crate::config::GenesisPolicyConfig {
+            genesis_crypto,
+            staking_policy,
+            da_proof_policies,
+            pipeline_config: None,
+            nexus_config: _nexus_config,
+            zk_config,
+            runtime_config: None,
+            consensus_handshake_meta,
+            consensus_mode_override,
+            confidential_policy_hash,
+            preview_cadence_ms: None,
+        },
+    )
+    .0
+}
+pub(crate) fn genesis_with_keypair_and_post_topology_with_policies_and_staged_hash(
+    extra_transactions: Vec<Vec<InstructionBox>>,
+    post_topology_transactions: Vec<Vec<InstructionBox>>,
+    topology: UniqueVec<PeerId>,
+    topology_entries: Vec<GenesisTopologyEntry>,
+    genesis_key_pair: KeyPair,
+    chain_id: ChainId,
+    crate::config::GenesisPolicyConfig {
         genesis_crypto,
+        staking_policy,
         da_proof_policies,
-        _nexus_config,
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
         consensus_handshake_meta,
+        consensus_mode_override,
+        confidential_policy_hash,
+        preview_cadence_ms,
+    }: crate::config::GenesisPolicyConfig,
+) -> (
+    GenesisBlock,
+    StagedGenesisPolicyHashes,
+    RawGenesisTransaction,
+) {
+    init_instruction_registry();
+    build_minimal_genesis_with_post_topology_and_staged_hash(
+        extra_transactions,
+        post_topology_transactions,
+        topology,
+        topology_entries,
+        genesis_key_pair,
+        chain_id,
+        crate::config::GenesisPolicyConfig {
+            genesis_crypto,
+            staking_policy,
+            da_proof_policies,
+            pipeline_config,
+            nexus_config,
+            zk_config,
+            runtime_config,
+            consensus_handshake_meta,
+            consensus_mode_override,
+            confidential_policy_hash,
+            preview_cadence_ms,
+        },
     )
 }
-
 fn strip_handshake_metadata_transactions(transactions: &mut [Vec<InstructionBox>]) {
     for instruction_batch in transactions {
         instruction_batch.retain(|instruction| {
@@ -251,7 +435,60 @@ fn strip_handshake_metadata_transactions(transactions: &mut [Vec<InstructionBox>
         });
     }
 }
+fn decode_consensus_handshake_metadata(
+    parameter: &Parameter,
+) -> Result<ConsensusHandshakeMetadata, Report> {
+    let Parameter::Custom(custom) = parameter else {
+        return Err(eyre!(
+            "consensus handshake metadata must be encoded as a custom parameter"
+        ));
+    };
+    if custom.id() != &consensus_metadata::handshake_meta_id() {
+        return Err(eyre!(
+            "consensus handshake metadata has unexpected parameter id `{}`",
+            custom.id()
+        ));
+    }
+    let metadata: ConsensusHandshakeMetadata = norito::json::from_str(custom.payload().get())
+        .map_err(|error| eyre!("failed to decode consensus handshake metadata: {error}"))?;
+    metadata
+        .validate()
+        .map_err(|error| eyre!("invalid consensus handshake metadata: {error}"))?;
+    Ok(metadata)
+}
 
+fn signed_genesis_consensus_mode(block: &GenesisBlock) -> Result<WireConsensusMode, Report> {
+    let mut metadata_entries = Vec::new();
+    for transaction in block.0.external_transactions() {
+        let Executable::Instructions(instructions) = transaction.instructions() else {
+            return Err(eyre!(
+                "signed genesis consensus metadata must be carried by instruction batches"
+            ));
+        };
+        for set_parameter in instructions
+            .iter()
+            .filter_map(|instruction| instruction.as_any().downcast_ref::<SetParameter>())
+        {
+            if matches!(
+                set_parameter.inner(),
+                Parameter::Custom(custom)
+                    if custom.id() == &consensus_metadata::handshake_meta_id()
+            ) {
+                metadata_entries.push(decode_consensus_handshake_metadata(set_parameter.inner())?);
+            }
+        }
+    }
+    let [metadata] = metadata_entries.as_slice() else {
+        return Err(eyre!(
+            "signed genesis requires exactly one consensus handshake metadata entry, found {}",
+            metadata_entries.len()
+        ));
+    };
+    Ok(match metadata.mode {
+        SumeragiConsensusMode::Permissioned => WireConsensusMode::Permissioned,
+        SumeragiConsensusMode::Npos => WireConsensusMode::Npos,
+    })
+}
 fn build_minimal_genesis(
     extra_transactions: Vec<Vec<InstructionBox>>,
     topology: UniqueVec<PeerId>,
@@ -265,13 +502,20 @@ fn build_minimal_genesis(
         topology_entries,
         genesis_key_pair,
         chain_id(),
-        None,
-        None,
-        None,
-        None,
+        crate::config::GenesisPolicyConfig {
+            genesis_crypto: test_network_crypto_admission_policy(),
+            da_proof_policies: None,
+            nexus_config: None,
+            zk_config: None,
+            consensus_handshake_meta: None,
+            consensus_mode_override: None,
+            confidential_policy_hash: Some(
+                iroha_core::state::default_genesis_confidential_policy_hash(),
+            ),
+            ..Default::default()
+        },
     )
 }
-
 fn build_minimal_genesis_with_post_topology(
     extra_transactions: Vec<Vec<InstructionBox>>,
     post_topology_transactions: Vec<Vec<InstructionBox>>,
@@ -279,18 +523,84 @@ fn build_minimal_genesis_with_post_topology(
     topology_entries: Vec<GenesisTopologyEntry>,
     genesis_key_pair: KeyPair,
     chain_id: ChainId,
-    genesis_crypto: Option<ManifestCrypto>,
-    da_proof_policies: Option<DaProofPolicyBundle>,
-    nexus_config: Option<ActualNexus>,
-    consensus_handshake_meta: Option<Parameter>,
+    crate::config::GenesisPolicyConfig {
+        genesis_crypto,
+        staking_policy,
+        da_proof_policies,
+        nexus_config,
+        zk_config,
+        consensus_handshake_meta,
+        consensus_mode_override,
+        confidential_policy_hash,
+        ..
+    }: crate::config::GenesisPolicyConfig,
 ) -> GenesisBlock {
+    build_minimal_genesis_with_post_topology_and_staged_hash(
+        extra_transactions,
+        post_topology_transactions,
+        topology,
+        topology_entries,
+        genesis_key_pair,
+        chain_id,
+        crate::config::GenesisPolicyConfig {
+            genesis_crypto,
+            staking_policy,
+            da_proof_policies,
+            pipeline_config: None,
+            nexus_config,
+            zk_config,
+            runtime_config: None,
+            consensus_handshake_meta,
+            consensus_mode_override,
+            confidential_policy_hash,
+            preview_cadence_ms: None,
+        },
+    )
+    .0
+}
+fn build_minimal_genesis_with_post_topology_and_staged_hash(
+    extra_transactions: Vec<Vec<InstructionBox>>,
+    post_topology_transactions: Vec<Vec<InstructionBox>>,
+    topology: UniqueVec<PeerId>,
+    topology_entries: Vec<GenesisTopologyEntry>,
+    genesis_key_pair: KeyPair,
+    chain_id: ChainId,
+    crate::config::GenesisPolicyConfig {
+        genesis_crypto,
+        staking_policy,
+        da_proof_policies,
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
+        consensus_handshake_meta,
+        consensus_mode_override,
+        confidential_policy_hash,
+        preview_cadence_ms,
+    }: crate::config::GenesisPolicyConfig,
+) -> (
+    GenesisBlock,
+    StagedGenesisPolicyHashes,
+    RawGenesisTransaction,
+) {
+    // Permission JSON is materialized here, before native pre-execution begins.
+    // A supplied runtime configuration owns its address profile on every calling thread.
+    let _profile = runtime_config.as_ref().map(|config| {
+        iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            *config.common.chain_discriminant.value(),
+        )
+    });
     let mut extra_transactions = extra_transactions;
     let mut post_topology_transactions = post_topology_transactions;
-
     strip_handshake_metadata_transactions(&mut extra_transactions);
     strip_handshake_metadata_transactions(&mut post_topology_transactions);
-
-    let (mut block, genesis_account, topology_vec, genesis_key_pair) =
+    let bind_generated_policy = consensus_handshake_meta.is_none();
+    // Genesis-domain transactions do not encode the display chain label. Retain
+    // the authoring context separately, including when no runtime config exists.
+    let display_chain = runtime_config
+        .as_ref()
+        .map_or_else(|| chain_id.clone(), |config| config.common.chain.clone());
+    let (block, genesis_account, topology_vec, genesis_key_pair, raw_genesis) =
         build_minimal_genesis_unexecuted_with_post_topology(
             extra_transactions,
             post_topology_transactions,
@@ -298,39 +608,79 @@ fn build_minimal_genesis_with_post_topology(
             topology_entries,
             genesis_key_pair,
             chain_id,
-            genesis_crypto,
-            da_proof_policies,
-            nexus_config.clone(),
-            consensus_handshake_meta,
+            crate::config::GenesisPolicyConfig {
+                genesis_crypto,
+                staking_policy,
+                da_proof_policies,
+                nexus_config: nexus_config.clone(),
+                zk_config: zk_config.clone(),
+                consensus_handshake_meta,
+                consensus_mode_override,
+                confidential_policy_hash,
+                preview_cadence_ms,
+                ..Default::default()
+            },
         );
-    ensure_genesis_results(
-        &mut block,
-        &genesis_account,
-        &topology_vec,
+    genesis_policy::execute_generated_genesis(
+        block,
+        raw_genesis,
         &genesis_key_pair,
-        nexus_config.as_ref(),
-    );
-    block
+        bind_generated_policy,
+        |proposal| {
+            let (validated, hashes) = validate_genesis_with_display_chain(
+                proposal,
+                &genesis_account,
+                &topology_vec,
+                crate::config::GenesisRuntimeConfig {
+                    pipeline_config: pipeline_config.as_ref(),
+                    nexus_config: nexus_config.as_ref(),
+                    zk_config: zk_config.as_ref(),
+                    runtime_config: runtime_config.as_ref(),
+                },
+                &display_chain,
+            )?;
+            Ok((resign_genesis(&validated, &genesis_key_pair), hashes))
+        },
+    )
+    .expect("minimal genesis must pre-execute without synthetic results")
 }
-
-#[allow(dead_code)]
+#[cfg(test)]
 fn build_minimal_genesis_unexecuted(
     extra_transactions: Vec<Vec<InstructionBox>>,
     topology: UniqueVec<PeerId>,
     topology_entries: Vec<GenesisTopologyEntry>,
     genesis_key_pair: KeyPair,
 ) -> (GenesisBlock, AccountId, Vec<PeerId>, KeyPair) {
-    build_minimal_genesis_unexecuted_with_post_topology(
+    let (block, account, peers, key_pair, _) = build_minimal_genesis_unexecuted_with_post_topology(
         extra_transactions,
         Vec::new(),
         topology,
         topology_entries,
         genesis_key_pair,
         chain_id(),
-        None,
-        None,
-        None,
-        None,
+        crate::config::GenesisPolicyConfig {
+            genesis_crypto: test_network_crypto_admission_policy(),
+            da_proof_policies: None,
+            nexus_config: None,
+            zk_config: None,
+            consensus_handshake_meta: None,
+            consensus_mode_override: None,
+            confidential_policy_hash: Some(
+                iroha_core::state::default_genesis_confidential_policy_hash(),
+            ),
+            preview_cadence_ms: None,
+            ..Default::default()
+        },
+    );
+    (block, account, peers, key_pair)
+}
+pub(crate) fn default_test_network_staking_policy()
+-> iroha_data_model::block::consensus::PublicLaneStakingPolicy {
+    let fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    iroha_genesis::default_staking_policy(
+        fees.fee_asset_id,
+        fees.fee_sink_account_id.clone(),
+        fees.fee_sink_account_id,
     )
 }
 
@@ -341,11 +691,54 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
     topology_entries: Vec<GenesisTopologyEntry>,
     genesis_key_pair: KeyPair,
     chain_id: ChainId,
-    genesis_crypto: Option<ManifestCrypto>,
-    da_proof_policies: Option<DaProofPolicyBundle>,
-    _nexus_config: Option<ActualNexus>,
-    consensus_handshake_meta: Option<Parameter>,
-) -> (GenesisBlock, AccountId, Vec<PeerId>, KeyPair) {
+    crate::config::GenesisPolicyConfig {
+        genesis_crypto,
+        staking_policy,
+        da_proof_policies,
+        nexus_config,
+        zk_config: _zk_config,
+        consensus_handshake_meta,
+        consensus_mode_override,
+        confidential_policy_hash,
+        preview_cadence_ms,
+        ..
+    }: crate::config::GenesisPolicyConfig,
+) -> (
+    GenesisBlock,
+    AccountId,
+    Vec<PeerId>,
+    KeyPair,
+    RawGenesisTransaction,
+) {
+    fn append_external_genesis_transaction(
+        mut builder: GenesisBuilder,
+        instructions: Vec<InstructionBox>,
+        vk_registry_instructions: &mut Vec<InstructionBox>,
+    ) -> GenesisBuilder {
+        if instructions.is_empty() {
+            return builder;
+        }
+
+        vk_registry_instructions.extend(instructions.iter().cloned());
+        let mut transaction_instructions = Vec::with_capacity(instructions.len());
+        for instruction in instructions {
+            if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>() {
+                builder = builder.append_parameter(set_parameter.inner().clone());
+            } else {
+                transaction_instructions.push(instruction);
+            }
+        }
+        if transaction_instructions.is_empty() {
+            return builder;
+        }
+
+        builder = builder.next_transaction();
+        for instruction in transaction_instructions {
+            builder = builder.append_instruction(instruction);
+        }
+        builder
+    }
+
     fn try_default_executor_path() -> Option<PathBuf> {
         if std::env::var("IROHA_TEST_PREBUILD_DEFAULT_EXECUTOR")
             .ok()
@@ -360,13 +753,17 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
             _ => None,
         }
     }
-
     fn default_ivm_dir() -> PathBuf {
         iroha_test_samples::sample_ivm_path("default_executor")
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
     }
+    let da_proof_policies = da_proof_policies.or_else(|| {
+        nexus_config
+            .as_ref()
+            .map(|nexus| iroha_core::da::active_proof_policy_bundle_at_height(nexus, 1))
+    });
     let chain = chain_id.clone();
     let genesis_account = AccountId::new(genesis_key_pair.public_key().clone());
     let genesis_id = sanitize_account_id(&genesis_account);
@@ -374,19 +771,57 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
     let bob_id = sanitize_account_id(&BOB_ID);
     let carpenter_id = sanitize_account_id(&CARPENTER_ID);
     let ivm_dir = default_ivm_dir();
-
     let mut builder = if let Some(executor_path) = try_default_executor_path() {
-        GenesisBuilder::new(chain.clone(), executor_path, ivm_dir.clone())
+        GenesisBuilder::new(
+            chain.clone(),
+            executor_path,
+            ivm_dir.clone(),
+            genesis_crypto,
+        )
     } else {
-        GenesisBuilder::new_without_executor(chain.clone(), ivm_dir.clone())
+        GenesisBuilder::new_without_executor(chain.clone(), ivm_dir.clone(), genesis_crypto)
     };
-    if let Some(crypto) = genesis_crypto {
-        builder = builder.with_crypto(crypto);
+    let staking_accounts = [
+        staking_policy.stake_escrow_account_id.clone(),
+        staking_policy.slash_sink_account_id.clone(),
+    ];
+    builder = builder
+        .with_staking_policy(staking_policy)
+        .expect("explicit test-network staking author");
+    let consensus_handshake_metadata = consensus_handshake_meta
+        .as_ref()
+        .map(decode_consensus_handshake_metadata)
+        .transpose()
+        .expect("test-network consensus handshake metadata must be canonical");
+    if let (Some(metadata), Some(mode_override)) = (
+        consensus_handshake_metadata.as_ref(),
+        consensus_mode_override,
+    ) {
+        assert_eq!(
+            metadata.mode, mode_override,
+            "consensus mode override must agree with signed handshake metadata"
+        );
     }
-    if let Some(policies) = da_proof_policies {
-        builder = builder.with_da_proof_policies(policies);
+    let consensus_mode = consensus_handshake_metadata.as_ref().map_or_else(
+        || consensus_mode_override.unwrap_or(SumeragiConsensusMode::Permissioned),
+        |metadata| metadata.mode,
+    );
+    let (block_cadence_ms, sumeragi_context) = consensus_handshake_metadata.map_or_else(
+        || {
+            (
+                preview_cadence_ms,
+                SumeragiGenesisContextParameters::recommended(),
+            )
+        },
+        |metadata| (Some(metadata.block_cadence_ms), metadata.sumeragi_context),
+    );
+    builder = builder.with_sumeragi_context_parameters(sumeragi_context);
+    if let Some(block_cadence_ms) = block_cadence_ms {
+        builder = builder.with_block_cadence_ms(block_cadence_ms);
     }
-
+    if let Some(policies) = &da_proof_policies {
+        builder = builder.with_da_proof_policies(policies.clone());
+    }
     let wonderland_name: Name = "wonderland".parse().expect("wonderland domain");
     let rose_name: Name = "rose".parse().expect("rose asset name");
     let camomile_name: Name = "camomile".parse().expect("camomile asset name");
@@ -394,13 +829,20 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
         .parse()
         .expect("garden_of_live_flowers domain");
     let cabbage_name: Name = "cabbage".parse().expect("cabbage asset name");
+    let test_domain_name: Name = "domain".parse().expect("test domain");
+    let and_domain_name: Name = "and".parse().expect("and domain");
+    let xor_name: Name = "xor".parse().expect("xor asset name");
+    let may_name: Name = "MAY".parse().expect("MAY asset name");
     let alice_metadata = Metadata::default();
     let universal_dataspace: Name = "universal".parse().expect("universal dataspace");
     let wonderland_domain =
         DomainId::try_new(&wonderland_name, &universal_dataspace).expect("wonderland domain id");
     let garden_domain =
         DomainId::try_new(&garden_name, &universal_dataspace).expect("garden domain id");
-
+    let test_domain_id =
+        DomainId::try_new(&test_domain_name, &universal_dataspace).expect("test domain id");
+    let and_domain_id =
+        DomainId::try_new(&and_domain_name, &universal_dataspace).expect("and domain id");
     builder = builder
         .domain(wonderland_domain.clone())
         .account_with_metadata(ALICE_KEYPAIR.public_key().clone(), alice_metadata)
@@ -411,51 +853,82 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
         .domain(garden_domain.clone())
         .account(CARPENTER_KEYPAIR.public_key().clone())
         .asset(cabbage_name, NumericSpec::default())
+        .finish_domain()
+        .domain(test_domain_id.clone())
+        .asset(xor_name, NumericSpec::default())
+        .finish_domain()
+        .domain(and_domain_id.clone())
+        .asset(may_name, NumericSpec::default())
         .finish_domain();
-
+    let mut registered_accounts = [
+        genesis_id.clone(),
+        alice_id.clone(),
+        bob_id.clone(),
+        carpenter_id.clone(),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>();
+    for instruction in extra_transactions
+        .iter()
+        .chain(&post_topology_transactions)
+        .flatten()
+    {
+        if let Some(iroha_data_model::isi::RegisterBox::Account(register)) =
+            instruction
+                .as_any()
+                .downcast_ref::<iroha_data_model::isi::RegisterBox>()
+        {
+            registered_accounts.insert(register.object().id().clone());
+        }
+    }
+    for account in staking_accounts {
+        if registered_accounts.insert(account.clone()) {
+            builder = builder.append_instruction(Register::account(Account::new(account)));
+        }
+    }
     let wonderland_domain =
         DomainId::parse_fully_qualified("wonderland.universal").expect("wonderland domain id");
     let garden_domain = DomainId::parse_fully_qualified("garden_of_live_flowers.universal")
         .expect("garden_of_live_flowers domain id");
-    let rose_definition_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        wonderland_domain.clone(),
-        "rose".parse().unwrap(),
+    let rose_definition_id: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            wonderland_domain.clone(),
+            "rose".parse().unwrap(),
+        );
+    let camomile_definition_id: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            wonderland_domain.clone(),
+            "camomile".parse().unwrap(),
+        );
+    let cabbage_definition_id: AssetDefinitionId = AssetDefinitionId::derive_from_components(
+        garden_domain.clone(),
+        "cabbage".parse().unwrap(),
     );
-    let camomile_definition_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        wonderland_domain.clone(),
-        "camomile".parse().unwrap(),
-    );
-    let cabbage_definition_id: AssetDefinitionId =
-        AssetDefinitionId::new(garden_domain.clone(), "cabbage".parse().unwrap());
     let rose_asset_id = AssetId::new(rose_definition_id.clone(), alice_id.clone());
     let cabbage_asset_id = AssetId::new(cabbage_definition_id.clone(), alice_id.clone());
-
     builder = builder.append_instruction(Transfer::domain(
         genesis_id.clone(),
         wonderland_domain.clone(),
         alice_id.clone(),
     ));
-    builder = builder.append_instruction(Mint::asset_numeric(13u32, rose_asset_id));
-    builder = builder.append_instruction(Mint::asset_numeric(44u32, cabbage_asset_id));
-
+    builder = builder.append_instruction(Mint::asset_quantity(13u32, rose_asset_id));
+    builder = builder.append_instruction(Mint::asset_quantity(44u32, cabbage_asset_id));
+    // Author one global bootstrap phase for the fixture permission grants and
+    // SoraCloud asset definitions/balances. They share the genesis authority and
+    // universal routing; grants add no balance work to the existing mint phase.
+    // Caller-owned batches and the proof-bearing topology stay separate below.
     builder = builder.next_transaction();
-
-    let test_domain_id = DomainId::parse_fully_qualified("domain.universal").expect("domain id");
-    let and_domain_id = DomainId::parse_fully_qualified("and.universal").expect("and domain id");
-    let xor_asset_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        test_domain_id.clone(),
-        "xor".parse().unwrap(),
-    );
-    let may_and_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        and_domain_id.clone(),
-        "MAY".parse().unwrap(),
-    );
-
+    let xor_asset_def: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            test_domain_id.clone(),
+            "xor".parse().unwrap(),
+        );
+    let may_and_def: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            and_domain_id.clone(),
+            "MAY".parse().unwrap(),
+        );
     let grant_instructions = [
-        InstructionBox::from(Grant::account_permission(
-            CanRegisterDomain,
-            alice_id.clone(),
-        )),
         InstructionBox::from(Grant::account_permission(
             CanRegisterAccount {
                 domain: test_domain_id.clone(),
@@ -533,11 +1006,27 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
             alice_id.clone(),
         )),
         InstructionBox::from(Grant::account_permission(
+            CanSetHijiriParameters,
+            alice_id.clone(),
+        )),
+        InstructionBox::from(Grant::account_permission(
+            CanReadAllLedgerData,
+            alice_id.clone(),
+        )),
+        InstructionBox::from(Grant::account_permission(
             CanSetParameters,
             genesis_id.clone(),
         )),
         InstructionBox::from(Grant::account_permission(
+            CanSetHijiriParameters,
+            genesis_id.clone(),
+        )),
+        InstructionBox::from(Grant::account_permission(
             Permission::new("CanManageSoracloud".into(), Json::new(())),
+            alice_id.clone(),
+        )),
+        InstructionBox::from(Grant::account_permission(
+            CanManageParliament,
             alice_id.clone(),
         )),
         InstructionBox::from(Grant::account_permission(
@@ -547,11 +1036,9 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
             alice_id.clone(),
         )),
     ];
-
     for grant in grant_instructions {
         builder = builder.append_instruction(grant);
     }
-
     let agent_wallet_asset_definition =
         AssetDefinitionId::parse_address_literal("61CtjvNd9T3THAR65GsMVHr82Bjc")
             .expect("soracloud agent wallet asset definition id");
@@ -562,39 +1049,33 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
     // processes are seeded later from the peer streaming identities in `NetworkBuilder`.
     let soracloud_bootstrap_accounts =
         BTreeSet::from([alice_id.clone(), bob_id.clone(), carpenter_id.clone()]);
-
-    builder = builder.next_transaction();
-    builder = builder.append_instruction(Register::asset_definition(
-        AssetDefinition::numeric(agent_wallet_asset_definition.clone())
-            .with_name("soracloud_agent_wallet".to_owned()),
-    ));
-    builder = builder.append_instruction(Register::asset_definition(
-        AssetDefinition::numeric(hf_shared_lease_asset_definition.clone())
-            .with_name("soracloud_hf_lease".to_owned()),
-    ));
+    builder = builder.append_instruction(Register::asset_definition(AssetDefinition::numeric(
+        agent_wallet_asset_definition.clone(),
+        "soracloud_agent_wallet".to_owned(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
+    )));
+    builder = builder.append_instruction(Register::asset_definition(AssetDefinition::numeric(
+        hf_shared_lease_asset_definition.clone(),
+        "soracloud_hf_lease".to_owned(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
+    )));
     for account_id in soracloud_bootstrap_accounts {
-        builder = builder.append_instruction(Mint::asset_numeric(
+        builder = builder.append_instruction(Mint::asset_quantity(
             500_000_u32,
             AssetId::new(agent_wallet_asset_definition.clone(), account_id.clone()),
         ));
-        builder = builder.append_instruction(Mint::asset_numeric(
+        builder = builder.append_instruction(Mint::asset_quantity(
             500_000_u32,
             AssetId::new(hf_shared_lease_asset_definition.clone(), account_id),
         ));
     }
-
     let mut vk_registry_instructions = Vec::new();
-    for tx_instr in extra_transactions.into_iter() {
-        if tx_instr.is_empty() {
-            continue;
-        }
-        builder = builder.next_transaction();
-        vk_registry_instructions.extend(tx_instr.iter().cloned());
-        for instruction in tx_instr {
-            builder = builder.append_instruction(instruction);
-        }
+    for tx_instr in extra_transactions {
+        builder =
+            append_external_genesis_transaction(builder, tx_instr, &mut vk_registry_instructions);
     }
-
     let topology_vec: Vec<PeerId> = topology.iter().cloned().collect();
     if !topology_vec.is_empty() {
         let mut pop_map: BTreeMap<iroha_crypto::PublicKey, Vec<u8>> = topology_entries
@@ -617,46 +1098,25 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
                 (entry.peer.public_key().clone(), pop)
             })
             .collect();
-
-        builder = builder
-            .next_transaction()
-            .set_topology(topology_entries.clone());
-
+        // Keep the proof-bearing topology in the raw manifest until signing. The
+        // signer validates the exact validator set and its proofs of possession
+        // before lowering the entries into `RegisterPeerWithPop` instructions.
+        let mut manifest_topology = Vec::with_capacity(topology_vec.len());
         for peer_id in &topology_vec {
             let pop_bytes = pop_map
                 .remove(peer_id.public_key())
                 .unwrap_or_else(|| panic!("missing BLS PoP for peer {}", peer_id.public_key()));
-            // Bind consensus keys to a softkey provider so genesis passes the HSM policy gate.
-            let hsm_binding = HsmBinding {
-                provider: "softkey".to_owned(),
-                key_label: peer_id.public_key().to_string(),
-                slot: None,
-            };
-            let register =
-                RegisterPeerWithPop::new(peer_id.clone(), pop_bytes).with_hsm(hsm_binding);
-            let instruction =
-                <RegisterPeerWithPop as iroha_data_model::isi::Instruction>::into_instruction_box(
-                    Box::new(register),
-                );
-            builder = builder.append_instruction(instruction);
+            manifest_topology.push(GenesisTopologyEntry::new(peer_id.clone(), pop_bytes));
         }
-
         if let Some((dangling_pk, _)) = pop_map.into_iter().next() {
             panic!("topology entry present for peer {dangling_pk} that is absent from topology");
         }
+        builder = builder.next_transaction().set_topology(manifest_topology);
     }
-
-    for tx_instr in post_topology_transactions.into_iter() {
-        if tx_instr.is_empty() {
-            continue;
-        }
-        builder = builder.next_transaction();
-        vk_registry_instructions.extend(tx_instr.iter().cloned());
-        for instruction in tx_instr {
-            builder = builder.append_instruction(instruction);
-        }
+    for tx_instr in post_topology_transactions {
+        builder =
+            append_external_genesis_transaction(builder, tx_instr, &mut vk_registry_instructions);
     }
-
     let vk_set_hash = iroha_genesis::compute_genesis_vk_set_hash(vk_registry_instructions.iter())
         .expect("compute genesis verifying key set hash");
     let vk_set_hash_field = vk_set_hash.map_or(norito::json::Value::Null, |hash| {
@@ -668,21 +1128,34 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
         confidential_metadata::registry_root_id(),
         Json::new(norito::json::Value::Object(confidential_root)),
     ));
+    builder = builder.append_parameter(Parameter::Custom(
+        HijiriParametersV1::first_release_genesis().into_custom_parameter(),
+    ));
     builder = builder.append_parameter(conf_param);
-    if let Some(handshake_meta) = consensus_handshake_meta {
-        builder =
-            builder.append_instruction(InstructionBox::from(SetParameter::new(handshake_meta)));
-    }
-
-    let block = builder
-        .build_and_sign(&genesis_key_pair)
+    let raw_genesis = builder
+        .build_raw()
+        .expect("build canonical test-network genesis manifest")
+        .with_consensus_mode(consensus_mode)
+        .with_consensus_meta()
+        .expect("valid fixture consensus parameters");
+    let block = raw_genesis
+        .clone()
+        .build_and_sign_with_da_proof_policies_and_confidential_policy_hash(
+            &genesis_key_pair,
+            da_proof_policies,
+            confidential_policy_hash,
+        )
         .expect("build minimal genesis");
-    (block, genesis_account, topology_vec, genesis_key_pair)
+    (
+        block,
+        genesis_account,
+        topology_vec,
+        genesis_key_pair,
+        raw_genesis,
+    )
 }
-
 fn format_hash_hex(hash: [u8; 32]) -> String {
     use std::fmt::Write as _;
-
     let mut encoded = String::with_capacity(66);
     encoded.push_str("0x");
     for byte in hash {
@@ -690,44 +1163,91 @@ fn format_hash_hex(hash: [u8; 32]) -> String {
     }
     encoded
 }
-
+#[cfg(test)]
 pub(crate) fn ensure_genesis_results(
     block: &mut GenesisBlock,
     genesis_account: &AccountId,
     topology: &[PeerId],
     genesis_key_pair: &KeyPair,
     nexus_config: Option<&ActualNexus>,
+    zk_config: Option<&ActualZk>,
 ) {
-    let tx_count = block.0.transactions_vec().len();
-    let result_count = block.0.results().count();
-    let missing_results = tx_count > 0 && tx_count != result_count;
-    let signature_is_canonical = genesis_signature_is_canonical(&block.0, genesis_key_pair);
-    if !missing_results && signature_is_canonical {
-        return;
-    }
-
-    // Preserve already computed execution results while restoring the canonical genesis signature.
-    if !missing_results {
-        block.0 = rebuild_block_with_results(&block.0, genesis_key_pair);
-        return;
-    }
-
-    match populate_genesis_results(
+    ensure_genesis_results_with_runtime_config(
         block,
         genesis_account,
         topology,
         genesis_key_pair,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config: None,
+            nexus_config,
+            zk_config,
+            runtime_config: None,
+        },
+    );
+}
+pub(crate) fn ensure_genesis_results_with_runtime_config(
+    block: &mut GenesisBlock,
+    genesis_account: &AccountId,
+    topology: &[PeerId],
+    genesis_key_pair: &KeyPair,
+    crate::config::GenesisRuntimeConfig {
+        pipeline_config,
         nexus_config,
-    ) {
-        Ok(new_block) => block.0 = new_block,
-        Err(err) => {
-            warn!(
-                ?err,
-                "Failed to pre-execute genesis block; falling back to synthetic success results"
-            );
-            block.0 = build_placeholder_block(&block.0, genesis_key_pair);
-        }
+        zk_config,
+        runtime_config,
+    }: crate::config::GenesisRuntimeConfig<'_>,
+) {
+    let has_results = block.0.has_results();
+    let results_are_canonical = genesis_results_are_canonical(&block.0);
+    assert!(
+        !has_results || results_are_canonical,
+        "provided genesis execution results must be complete and canonical"
+    );
+    let signature_is_canonical = genesis_signature_is_canonical(&block.0, genesis_key_pair);
+    if results_are_canonical && signature_is_canonical {
+        return;
     }
+    // Preserve already computed execution results while restoring the canonical genesis signature.
+    if has_results {
+        block.0 = resign_genesis(&block.0, genesis_key_pair);
+        return;
+    }
+    // A builder-owned proposal mutation invalidates both its execution outputs
+    // and signature. Sign those exact new proposal bytes before strict Core
+    // validation; publish the replacement only after execution succeeds.
+    let signed_proposal = GenesisBlock(resign_genesis(&block.0, genesis_key_pair));
+    let (executed, _) = preexecute_genesis_with_runtime_config(
+        &signed_proposal,
+        genesis_account,
+        topology,
+        genesis_key_pair,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config,
+            nexus_config,
+            zk_config,
+            runtime_config,
+        },
+    )
+    .unwrap_or_else(|error| panic!("genesis pre-execution must succeed: {error:#}"));
+    block.0 = executed;
+}
+fn genesis_results_are_canonical(block: &iroha_data_model::block::SignedBlock) -> bool {
+    if !block.has_results()
+        || block.validate_output_merkle_cache().is_err()
+        || block
+            .output_results()
+            .any(|result| result.as_ref().is_err())
+    {
+        return false;
+    }
+    // Complete typed validation checks every exact Network source plus internal
+    // Pipeline/Time ownership. Internal invocations have no separate input leaf.
+    let Ok(minimum_committed_fragments) = u64::try_from(block.execution_outputs().len()) else {
+        return false;
+    };
+    block
+        .committed_fragment_count()
+        .is_some_and(|actual| actual >= minimum_committed_fragments)
 }
 
 fn genesis_signature_is_canonical(
@@ -746,24 +1266,246 @@ fn genesis_signature_is_canonical(
         .verify_hash(genesis_key_pair.public_key(), block.hash())
         .is_ok()
 }
-
+#[cfg(test)]
 fn populate_genesis_results(
     block: &GenesisBlock,
     genesis_account: &AccountId,
     topology: &[PeerId],
     genesis_key_pair: &KeyPair,
     nexus_config: Option<&ActualNexus>,
+    zk_config: Option<&ActualZk>,
 ) -> Result<iroha_data_model::block::SignedBlock, Report> {
+    preexecute_genesis_with_runtime_config(
+        block,
+        genesis_account,
+        topology,
+        genesis_key_pair,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config: None,
+            nexus_config,
+            zk_config,
+            runtime_config: None,
+        },
+    )
+    .map(|(block, _)| block)
+}
+pub(crate) fn staged_genesis_policy_hashes(
+    block: &GenesisBlock,
+    genesis_account: &AccountId,
+    topology: &[PeerId],
+    genesis_key_pair: &KeyPair,
+    crate::config::GenesisRuntimeConfig {
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
+    }: crate::config::GenesisRuntimeConfig<'_>,
+) -> Result<StagedGenesisPolicyHashes, Report> {
+    preexecute_genesis_with_runtime_config(
+        block,
+        genesis_account,
+        topology,
+        genesis_key_pair,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config,
+            nexus_config,
+            zk_config,
+            runtime_config,
+        },
+    )
+    .map(|(_, hashes)| hashes)
+}
+/// Pre-execute with the supplied runtime address profile. Configuration-free test helpers
+/// use the caller's native address scope for both instruction construction and execution.
+///
+/// Execution stays on the caller's thread. The scoped profile is restored on return
+/// or unwinding; the native state owner supports an ordinary thread stack.
+pub(crate) fn preexecute_genesis_with_runtime_config(
+    block: &GenesisBlock,
+    genesis_account: &AccountId,
+    topology: &[PeerId],
+    genesis_key_pair: &KeyPair,
+    crate::config::GenesisRuntimeConfig {
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
+    }: crate::config::GenesisRuntimeConfig<'_>,
+) -> Result<
+    (
+        iroha_data_model::block::SignedBlock,
+        StagedGenesisPolicyHashes,
+    ),
+    Report,
+> {
+    let discriminant = runtime_config.map_or_else(
+        iroha_data_model::account::address::chain_discriminant,
+        |config| *config.common.chain_discriminant.value(),
+    );
+    let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
+    let (validated, hashes) = validate_genesis_with_runtime_config(
+        block,
+        genesis_account,
+        topology,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config,
+            nexus_config,
+            zk_config,
+            runtime_config,
+        },
+    )?;
+    Ok((resign_genesis(&validated, genesis_key_pair), hashes))
+}
+
+/// Execute the ordinary native genesis validator without possessing or using a signer.
+/// The returned validation result is for policy admission; retained owners keep their
+/// authenticated source bytes instead of publishing or signing this temporary value.
+pub(crate) fn validate_genesis_with_runtime_config(
+    block: &GenesisBlock,
+    genesis_account: &AccountId,
+    topology: &[PeerId],
+    crate::config::GenesisRuntimeConfig {
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
+    }: crate::config::GenesisRuntimeConfig<'_>,
+) -> Result<
+    (
+        iroha_data_model::block::SignedBlock,
+        StagedGenesisPolicyHashes,
+    ),
+    Report,
+> {
+    // A retained signed Genesis proposal has no display label. Without an
+    // explicit runtime context this validation API uses the standard test label;
+    // generated manifests retain their authored label through the helper below.
+    let display_chain = runtime_config.map_or_else(chain_id, |config| config.common.chain.clone());
+    validate_genesis_with_display_chain(
+        block,
+        genesis_account,
+        topology,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config,
+            nexus_config,
+            zk_config,
+            runtime_config,
+        },
+        &display_chain,
+    )
+}
+
+/// Keep the first rejected output's original source and full reason for genesis reports.
+fn first_genesis_execution_error(
+    outputs: &[iroha_data_model::block::execution_output::ExecutionOutputV1],
+) -> Option<String> {
+    use iroha_data_model::block::execution_output::{
+        ExecutionOutputV1, ExecutionSourceC10V1, TransactionRejectionRef,
+    };
+
+    outputs.iter().enumerate().find_map(|(index, output)| {
+        let error = output.result().as_ref().err()?;
+        let source = match output {
+            ExecutionOutputV1::Network(row) => format!("tx#{}", row.input_index),
+            ExecutionOutputV1::NetworkWithLifecycle(row) => {
+                format!("tx#{}", row.execution.input_index)
+            }
+            ExecutionOutputV1::Pipeline(_) | ExecutionOutputV1::PipelineWithLifecycle(_) => {
+                format!("pipeline output#{index}")
+            }
+            ExecutionOutputV1::Time(_) | ExecutionOutputV1::TimeWithLifecycle(_) => {
+                format!("time output#{index}")
+            }
+            ExecutionOutputV1::GovernanceBlockStart(_) => {
+                format!("governance block-start output#{index}")
+            }
+            ExecutionOutputV1::C10(row) => match &row.source {
+                ExecutionSourceC10V1::Network(index) => format!("tx#{index}"),
+                ExecutionSourceC10V1::Pipeline { .. } => format!("pipeline output#{index}"),
+                ExecutionSourceC10V1::Time { .. } => format!("time output#{index}"),
+            },
+        };
+        Some(match error {
+            TransactionRejectionRef::Baseline(reason) => {
+                format!("{source}: {reason}; details: {reason:?}")
+            }
+            TransactionRejectionRef::C10(reason) => {
+                format!("{source}: {reason}; details: C10({reason:?})")
+            }
+        })
+    })
+}
+
+fn validate_genesis_with_display_chain(
+    block: &GenesisBlock,
+    genesis_account: &AccountId,
+    topology: &[PeerId],
+    crate::config::GenesisRuntimeConfig {
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
+    }: crate::config::GenesisRuntimeConfig<'_>,
+    display_chain: &ChainId,
+) -> Result<
+    (
+        iroha_data_model::block::SignedBlock,
+        StagedGenesisPolicyHashes,
+    ),
+    Report,
+> {
     if topology.is_empty() {
         return Err(eyre!("genesis topology is empty"));
     }
+    #[cfg(test)]
+    GENESIS_PREEXECUTION_COUNT.with(|count| count.set(count.get() + 1));
+    // Parsing ActualRoot scopes only that parse. Cached blocks and independent staging
+    // can reach this execution boundary later, from a different thread and profile; without
+    // a runtime profile the caller's address scope applies.
+    let discriminant = runtime_config.map_or_else(
+        iroha_data_model::account::address::chain_discriminant,
+        |config| *config.common.chain_discriminant.value(),
+    );
+    let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
+    validate_genesis_on_current_thread(
+        block,
+        genesis_account,
+        topology,
+        crate::config::GenesisRuntimeConfig {
+            pipeline_config,
+            nexus_config,
+            zk_config,
+            runtime_config,
+        },
+        display_chain,
+    )
+}
 
-    let kura = Kura::blank_kura_for_testing();
+fn validate_genesis_on_current_thread(
+    block: &GenesisBlock,
+    genesis_account: &AccountId,
+    topology: &[PeerId],
+    crate::config::GenesisRuntimeConfig {
+        pipeline_config,
+        nexus_config,
+        zk_config,
+        runtime_config,
+    }: crate::config::GenesisRuntimeConfig<'_>,
+    display_chain: &ChainId,
+) -> Result<
+    (
+        iroha_data_model::block::SignedBlock,
+        StagedGenesisPolicyHashes,
+    ),
+    Report,
+> {
+    let effective_nexus = runtime_config.map(|config| &config.nexus).or(nexus_config);
+    let nexus = resolve_preexec_nexus_config(effective_nexus, block.0.da_proof_policies())?;
     let query_handle = LiveQueryStore::start_test();
     let effective_genesis_account = block
         .0
-        .transactions_vec()
-        .first()
+        .external_transactions()
+        .next()
         .map(|tx| tx.authority().clone())
         .unwrap_or_else(|| genesis_account.clone());
     let genesis_domain =
@@ -771,52 +1513,67 @@ fn populate_genesis_results(
     let genesis_account_entry =
         Account::new(effective_genesis_account.clone()).build(&effective_genesis_account);
     let mut world = World::with([genesis_domain], [genesis_account_entry], []);
-    let default_nexus = ActualNexus::default();
-    let dataspace_catalog = nexus_config
-        .map(|nexus| &nexus.dataspace_catalog)
-        .unwrap_or(&default_nexus.dataspace_catalog);
-    iroha_core::sns::seed_genesis_alias_bootstrap(&mut world, &block.0, dataspace_catalog);
-    let mut state = State::with_telemetry(world, kura, query_handle, StateTelemetry::default());
-    apply_preexec_nexus_overrides(
-        &mut state,
-        genesis_key_pair,
-        nexus_config,
-        block.0.da_proof_policies(),
-    )?;
+    iroha_core::sns::seed_genesis_alias_bootstrap(&mut world, &block.0, &nexus.dataspace_catalog)?;
+    // This isolated execution owns this exact signed proposal. A generated-policy
+    // rebind starts another fresh State for the newly signed proposal; neither its
+    // network identity nor its provisional effects cross that boundary.
+    let network_id = iroha_data_model::NetworkId::from_genesis_hash(block.0.hash());
+    let mut state = State::new_with_pre_genesis_nexus_and_identities_for_testing(
+        world,
+        nexus,
+        query_handle,
+        display_chain.clone(),
+        network_id,
+    );
+    if let Some(pipeline_config) = runtime_config
+        .map(|config| &config.pipeline)
+        .or(pipeline_config)
+    {
+        // As on a node: the configuration supplies local pipeline resources and
+        // the fee policy; execution limits are the committed policy of the
+        // genesis under validation.
+        state
+            .install_node_pipeline(pipeline_config.clone())
+            .map_err(Report::from)?;
+    }
+    if let Some(config) = runtime_config {
+        state.set_crypto(config.crypto.clone());
+        state.set_oracle(config.oracle.clone());
+        state.install_node_fraud_monitoring(config.fraud_monitoring.clone());
+        state.set_gov(config.gov.clone());
+        let _ = state.install_node_content(config.content.clone());
+    }
+    if let Some(zk_config) = runtime_config.map(|config| &config.zk).or(zk_config) {
+        // As on a node: the configuration supplies local ZK resources only; validity
+        // values are the committed policy of the genesis under validation.
+        state
+            .install_node_zk(zk_config.clone())
+            .map_err(Report::from)?;
+    }
+    install_preexec_lane_manifests(&state, runtime_config)?;
     let core_topology = CoreTopology::new(topology.to_vec());
-    let chain = block
-        .0
-        .transactions_vec()
-        .first()
-        .map(|tx| tx.chain().clone())
-        .unwrap_or_else(chain_id);
-
-    let mut voting_block = None;
     let time_source = TimeSource::new_system();
-    let validation = ValidBlock::validate_keep_voting_block(
+    let consensus_mode = signed_genesis_consensus_mode(block)?;
+    let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&block.0)?
+        .sumeragi_context
+        .root_scope;
+    let validation = ValidBlock::validate_signed_genesis(
         block.0.clone(),
         &core_topology,
-        &chain,
         &effective_genesis_account,
         &time_source,
         &state,
-        &mut voting_block,
-        false,
+        consensus_mode,
+        root_scope,
     )
     .unpack(|_| {});
     let (valid_block, state_block) = match validation {
         Ok(validated) => validated,
         Err((rejected_block, err)) => {
-            let first_tx_error =
-                rejected_block
-                    .results()
-                    .enumerate()
-                    .find_map(|(index, result)| {
-                        result
-                            .as_ref()
-                            .err()
-                            .map(|tx_err| format!("tx#{index}: {tx_err}; details: {tx_err:?}"))
-                    });
+            let first_tx_error = rejected_block
+                .has_results()
+                .then(|| first_genesis_execution_error(rejected_block.execution_outputs()))
+                .flatten();
             let mut report = Report::new(err);
             if let Some(first_tx_error) = first_tx_error {
                 report = report.wrap_err(format!(
@@ -837,28 +1594,29 @@ fn populate_genesis_results(
             return Err(report);
         }
     };
+    let staged_hashes = StagedGenesisPolicyHashes {
+        nexus_amx: iroha_core::sumeragi::staged_genesis_nexus_amx_context_hash(&state_block),
+        execution_policy: iroha_core::sumeragi::staged_genesis_execution_policy_hash(&state_block)
+            .map_err(Report::from)?,
+    };
     drop(state_block);
     let signed_block: iroha_data_model::block::SignedBlock = valid_block.into();
-    Ok(rebuild_block_with_results(&signed_block, genesis_key_pair))
+    Ok((signed_block, staged_hashes))
 }
-
-fn apply_preexec_nexus_overrides(
-    state: &mut State,
-    _genesis_key_pair: &KeyPair,
+fn resolve_preexec_nexus_config(
     nexus_config: Option<&ActualNexus>,
     block_policies: Option<&DaProofPolicyBundle>,
-) -> Result<(), Report> {
-    // Use a single-domain test account literal to avoid ambiguous subject->domain resolution.
-    let gas_account = ALICE_ID.to_string();
-
+) -> Result<ActualNexus, Report> {
+    let has_authoritative_nexus = nexus_config.is_some();
     let mut nexus = nexus_config.cloned().unwrap_or_default();
     if let Some(policies) = block_policies
-        && !policies.policies.is_empty()
+        && !policies.policies().is_empty()
+        && !has_authoritative_nexus
     {
-        let mut lanes = Vec::with_capacity(policies.policies.len());
+        let mut lanes = Vec::with_capacity(policies.policies().len());
         let mut dataspace_ids = BTreeSet::new();
         let mut max_lane = 0u32;
-        for policy in &policies.policies {
+        for policy in policies.policies() {
             max_lane = max_lane.max(policy.lane_id.as_u32());
             dataspace_ids.insert(policy.dataspace_id);
             lanes.push(iroha_data_model::nexus::LaneConfig {
@@ -873,7 +1631,6 @@ fn apply_preexec_nexus_overrides(
             .ok_or_else(|| eyre!("proof policies must include at least one lane"))?;
         let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(lane_count, lanes)
             .map_err(|err| Report::new(err).wrap_err("build lane catalog from proof policies"))?;
-
         let mut dataspace_entries = nexus.dataspace_catalog.entries().to_vec();
         let mut existing_ids: BTreeSet<_> =
             dataspace_entries.iter().map(|entry| entry.id).collect();
@@ -903,127 +1660,303 @@ fn apply_preexec_nexus_overrides(
             .map_err(|err| {
             Report::new(err).wrap_err("build dataspace catalog from proof policies")
         })?;
-
         nexus.lane_catalog = lane_catalog;
         nexus.lane_config =
             iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
         nexus.dataspace_catalog = dataspace_catalog;
     }
-    nexus.staking.stake_escrow_account_id = gas_account.clone();
-    nexus.staking.slash_sink_account_id = gas_account;
-
+    // Monetary custody belongs to the original signed staking policy. Resolving
+    // the node-local topology must not synthesize or rewrite monetary selectors.
+    Ok(nexus)
+}
+fn install_preexec_lane_manifests(
+    state: &State,
+    runtime_config: Option<&ActualRoot>,
+) -> Result<(), Report> {
+    let nexus = state.nexus_snapshot();
+    let lane_compliance = match runtime_config {
+        Some(config) if config.nexus.compliance.enabled => {
+            let policy_dir = config.nexus.compliance.policy_dir.as_ref().ok_or_else(|| {
+                eyre!("lane compliance is enabled but no policy_dir is configured")
+            })?;
+            let engine = LaneComplianceEngine::from_directory(
+                policy_dir,
+                config.nexus.compliance.audit_only,
+            )
+            .map_err(|error| {
+                eyre!("load lane compliance policies for genesis pre-execution: {error}")
+            })?;
+            engine
+                .validate_active_catalog(&nexus.lane_catalog)
+                .map_err(|error| {
+                    eyre!("validate lane compliance policies for genesis pre-execution: {error}")
+                })?;
+            Some(Arc::new(engine))
+        }
+        _ => None,
+    };
+    let lane_manifests =
+        LaneManifestRegistry::from_config(&nexus.lane_catalog, &nexus.governance, &nexus.registry);
+    lane_manifests
+        .validate_active_coverage_for_catalog(&nexus.lane_catalog)
+        .map_err(|error| {
+            eyre!("validate lane manifest registry for genesis pre-execution: {error}")
+        })?;
     state
-        .set_nexus(nexus)
-        .map_err(|err| Report::new(err).wrap_err("apply nexus config for genesis pre-execution"))?;
+        .install_materialized_lane_manifests_for_catalog(
+            &Arc::new(lane_manifests),
+            &nexus.lane_catalog,
+            &nexus.governance,
+        )
+        .map_err(|error| eyre!("install genesis lane manifest authority: {error}"))?;
+    state.install_lane_compliance_engine(lane_compliance);
     Ok(())
 }
-
-fn build_placeholder_block(
+fn resign_genesis(
     template: &iroha_data_model::block::SignedBlock,
     genesis_key_pair: &KeyPair,
 ) -> iroha_data_model::block::SignedBlock {
-    let transactions = template.transactions_vec().clone();
-    let hashes = transactions
-        .iter()
-        .map(|tx| tx.hash_as_entrypoint())
-        .collect::<Vec<_>>();
-    let results = hashes
-        .iter()
-        .map(|_| Ok(DataTriggerSequence::default()))
-        .collect::<Vec<_>>();
-    rebuild_block_from_parts(
-        template,
-        transactions,
-        Vec::new(),
-        hashes,
-        results,
-        genesis_key_pair,
-    )
-}
-
-fn rebuild_block_with_results(
-    template: &iroha_data_model::block::SignedBlock,
-    genesis_key_pair: &KeyPair,
-) -> iroha_data_model::block::SignedBlock {
-    let transactions = template.transactions_vec().clone();
-    let time_triggers = template.time_triggers().cloned().collect::<Vec<_>>();
-    let hashes = template.entrypoint_hashes().collect::<Vec<_>>();
-    let results = template
-        .results()
-        .map(|result| match result.as_ref() {
-            Ok(seq) => Ok(seq.clone()),
-            Err(err) => Err(err.clone()),
-        })
-        .collect::<Vec<_>>();
-
-    rebuild_block_from_parts(
-        template,
-        transactions,
-        time_triggers,
-        hashes,
-        results,
-        genesis_key_pair,
-    )
-}
-
-fn rebuild_block_from_parts(
-    template: &iroha_data_model::block::SignedBlock,
-    transactions: Vec<iroha_data_model::transaction::SignedTransaction>,
-    time_triggers: Vec<TimeTriggerEntrypoint>,
-    hashes: Vec<HashOf<iroha_data_model::transaction::TransactionEntrypoint>>,
-    results: Vec<TransactionResultInner>,
-    genesis_key_pair: &KeyPair,
-) -> iroha_data_model::block::SignedBlock {
-    let header = template.payload().header;
-    let initial_signature = template.signatures().next().cloned().unwrap_or_else(|| {
-        iroha_data_model::block::BlockSignature::new(
-            0,
-            SignatureOf::from_hash(genesis_key_pair.private_key(), header.hash()),
-        )
-    });
-    let da_commitments = template.da_commitments().cloned();
-    let da_proof_policies = template.da_proof_policies().cloned();
-    let da_pin_intents = template.da_pin_intents().cloned();
-
-    let signer_index = initial_signature.index();
-    let mut working = iroha_data_model::block::SignedBlock::presigned(
-        initial_signature,
-        header,
-        transactions.clone(),
-    );
-    working.set_da_commitments(da_commitments.clone());
-    working.set_da_proof_policies(da_proof_policies.clone());
-    working.set_da_pin_intents(da_pin_intents.clone());
-    working.set_transaction_results(time_triggers.clone(), &hashes, results.clone());
+    #[cfg(test)]
+    GENESIS_SIGNING_COUNT.with(|count| count.set(count.get() + 1));
+    // Preserve the complete proposal or executed object, including internal
+    // outputs, source context, AXT/FASTPQ data and fragment accounting. Signing never rebuilds
+    // results or restores outputs invalidated by a proposal change.
+    let mut signed = template.clone();
     let signature = iroha_data_model::block::BlockSignature::new(
-        signer_index,
-        SignatureOf::from_hash(genesis_key_pair.private_key(), working.hash()),
+        0,
+        SignatureOf::try_from_hash(genesis_key_pair.private_key(), signed.hash())
+            .expect("sign exact genesis proposal header"),
     );
-
-    let mut rebuilt = iroha_data_model::block::SignedBlock::presigned(
-        signature,
-        working.payload().header,
-        transactions,
-    );
-    rebuilt.set_da_commitments(da_commitments);
-    rebuilt.set_da_proof_policies(da_proof_policies);
-    rebuilt.set_da_pin_intents(da_pin_intents);
-    rebuilt.set_transaction_results(time_triggers, &hashes, results);
-    rebuilt
+    signed
+        .replace_signatures(
+            iroha_data_model::block::BlockSignatures::try_from_iter([signature])
+                .expect("at most 31 block signatures"),
+        )
+        .expect("replace genesis with its one canonical signature");
+    signed
 }
 
 #[cfg(test)]
+#[path = "genesis_stack_tests.rs"]
+mod genesis_stack_tests;
+
+#[cfg(test)]
+#[path = "genesis_fixture_policy.rs"]
+mod genesis_fixture_policy;
+
+#[cfg(test)]
 mod tests {
+    use super::*;
     use iroha_core::state::StateReadOnly;
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
-        asset::AssetDefinition, domain::Domain, isi::register::RegisterPeerWithPop,
-        parameter::system::SumeragiParameters,
+        asset::AssetDefinition,
+        domain::Domain,
+        isi::{GrantBox, RevokeBox},
     };
     use norito::codec::Decode;
 
-    use super::*;
+    #[test]
+    fn first_genesis_execution_error_preserves_lifecycle_sources_and_indices() {
+        use iroha_data_model::{
+            block::execution_output::{
+                ExecutionOutputV1, NetworkExecutionOutputV1, NetworkExecutionOutputV2,
+                PipelineEventPositionV1, PipelineInvocationV1, TimeInvocationV1,
+                TriggerLifecycleEffectsV1, TriggerUseV1,
+            },
+            events::time::{TimeEvent, TimeInterval},
+            transaction::signed::TransactionResult,
+        };
 
+        // Only diagnostic projection is exercised; these rows assert no native authority.
+        let trigger = TriggerUseV1 {
+            trigger_id: "genesis-diagnostic".parse().expect("fixture trigger id"),
+            registered_at_height: 1,
+            action_hash: Hash::new(b"genesis diagnostic fixture"),
+        };
+        let pipeline = PipelineInvocationV1 {
+            event: PipelineEventPositionV1::BlockApproved,
+            candidate_index: 91,
+            trigger: trigger.clone(),
+        };
+        let time = TimeInvocationV1 {
+            schedule_index: 81,
+            event: TimeEvent {
+                interval: TimeInterval {
+                    since_ms: 100,
+                    length_ms: 20,
+                },
+            },
+            trigger,
+        };
+        let successful = NetworkExecutionOutputV1 {
+            input_index: 1,
+            result: TransactionResult::new(Ok(Vec::new())),
+            completions: Vec::new(),
+        };
+        let success = ExecutionOutputV1::Network(successful.clone());
+        let lifecycle_success = ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 {
+            execution: NetworkExecutionOutputV1 {
+                input_index: 2,
+                ..successful
+            },
+            trigger_lifecycle: TriggerLifecycleEffectsV1::Complete {
+                effects: Vec::new(),
+            },
+        });
+        assert_eq!(
+            first_genesis_execution_error(&[success.clone(), lifecycle_success.clone()]),
+            None
+        );
+        let cases = [
+            (
+                ExecutionOutputV1::network_output_limit_rejection(17),
+                "tx#17",
+            ),
+            (
+                ExecutionOutputV1::pipeline_output_limit_rejection(pipeline.clone()),
+                "pipeline output#2",
+            ),
+            (
+                ExecutionOutputV1::time_output_limit_rejection(time.clone()),
+                "time output#2",
+            ),
+            (
+                ExecutionOutputV1::network_lifecycle_output_limit_rejection(29),
+                "tx#29",
+            ),
+            (
+                ExecutionOutputV1::pipeline_lifecycle_output_limit_rejection(pipeline),
+                "pipeline output#2",
+            ),
+            (
+                ExecutionOutputV1::time_lifecycle_output_limit_rejection(time),
+                "time output#2",
+            ),
+        ];
+        let detail = "LimitCheck(TransactionLimitError { reason: \"execution output exceeds consensus byte limit\" })";
+        for (rejected, expected_source) in cases {
+            let c10 = rejected
+                .clone()
+                .into_c10_output_limit()
+                .expect("C10 limit row");
+            assert_eq!(
+                first_genesis_execution_error(&[success.clone(), lifecycle_success.clone(), c10]),
+                Some(format!(
+                    "{expected_source}: Failed to validate transaction limits; details: C10({detail})"
+                ))
+            );
+            let outputs = [
+                success.clone(),
+                lifecycle_success.clone(),
+                rejected,
+                ExecutionOutputV1::network_lifecycle_output_limit_rejection(99),
+            ];
+            assert_eq!(
+                first_genesis_execution_error(&outputs),
+                Some(format!(
+                    "{expected_source}: Failed to validate transaction limits; details: {detail}"
+                ))
+            );
+        }
+    }
+
+    // Genesis uses the same exact four-validator committee and authenticated PoPs
+    // as a real minimum-size test network; individual tests may own one key.
+    fn genesis_committee_with_key(
+        first: &KeyPair,
+    ) -> (UniqueVec<PeerId>, Vec<GenesisTopologyEntry>) {
+        let mut keys = vec![first.clone()];
+        keys.extend((0xC1..=0xC3).map(|seed| {
+            KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
+                .expect("deterministic test-network validator")
+        }));
+        let mut entries = keys
+            .into_iter()
+            .map(|key| {
+                GenesisTopologyEntry::new(
+                    PeerId::new(key.public_key().clone()),
+                    iroha_crypto::bls_normal_pop_prove(key.private_key())
+                        .expect("validator BLS PoP"),
+                )
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|left, right| left.peer.cmp(&right.peer));
+        let topology = entries
+            .iter()
+            .map(|entry| entry.peer.clone())
+            .collect::<UniqueVec<_>>();
+        assert_eq!(topology.len(), 4, "fixture validators must be distinct");
+        (topology, entries)
+    }
+    fn genesis_committee() -> (UniqueVec<PeerId>, Vec<GenesisTopologyEntry>) {
+        let first = KeyPair::try_from_seed(vec![0xC0; 32], Algorithm::BlsNormal)
+            .expect("deterministic first test-network validator");
+        genesis_committee_with_key(&first)
+    }
+    #[test]
+    fn participant_committee_key_instructions_bind_pop_and_restore_permission() {
+        init_instruction_registry();
+        let (_, entries) = genesis_committee();
+        assert!(genesis_participant_committee_key_instructions(&entries, &[]).is_empty());
+        let peer = entries[0].peer.clone();
+        let instructions =
+            genesis_participant_committee_key_instructions(&entries, std::slice::from_ref(&peer));
+        assert_eq!(instructions.len(), 3);
+        let authority = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
+        let expected_permission = Permission::from(CanManageConsensusKeys);
+        let Some(GrantBox::Permission(grant)) = instructions[0].as_any().downcast_ref::<GrantBox>()
+        else {
+            panic!("first instruction must grant consensus-key management");
+        };
+        assert_eq!(grant.destination(), &authority);
+        assert_eq!(grant.object(), &expected_permission);
+        let register = instructions[1]
+            .as_any()
+            .downcast_ref::<RegisterConsensusKey>()
+            .expect("second instruction registers the Committee key");
+        let id = derive_committee_key_id(peer.public_key());
+        assert_eq!(register.id, id);
+        assert_eq!(register.record.id, id);
+        assert_eq!(register.record.public_key, peer.public_key().clone());
+        assert_eq!(
+            register.record.pop,
+            entries[0].pop_bytes().expect("fixture PoP")
+        );
+        assert_eq!(register.record.activation_height, 1);
+        assert_eq!(register.record.expiry_height, None);
+        assert_eq!(register.record.replaces, None);
+        assert_eq!(register.record.status, ConsensusKeyStatus::Active);
+        let Some(RevokeBox::Permission(revoke)) =
+            instructions[2].as_any().downcast_ref::<RevokeBox>()
+        else {
+            panic!("last instruction must revoke consensus-key management");
+        };
+        assert_eq!(revoke.destination(), &authority);
+        assert_eq!(revoke.object(), &expected_permission);
+    }
+    // Adversarial wire fixture only: production cannot mutate the fragment count
+    // independently of its one complete execution-output owner.
+    #[derive(norito::NoritoSchema, norito::codec::Decode, norito::codec::Encode)]
+    #[norito_schema(name = "iroha_test_network::config::tests::MutableGenesisWire")]
+    struct MutableGenesisWire {
+        signatures: iroha_data_model::block::BlockSignatures,
+        payload: iroha_data_model::block::BlockPayload,
+        result: Option<iroha_data_model::block::BlockResult>,
+        commit_certificate: Option<iroha_data_model::block::CommitCertificate>,
+    }
+    fn set_fixture_fragment_count(block: &mut iroha_data_model::block::SignedBlock, count: u64) {
+        use norito::codec::{DecodeAll, Encode};
+        let bytes = block.encode();
+        let mut wire = MutableGenesisWire::decode_all(&mut bytes.as_slice())
+            .expect("decode complete genesis mutation fixture");
+        wire.result
+            .as_mut()
+            .expect("fixture is executed")
+            .committed_fragment_count = count;
+        *block = iroha_data_model::block::SignedBlock::decode_all(&mut wire.encode().as_slice())
+            .expect("fragment mutation remains structurally decodable");
+    }
     #[test]
     fn base_config_enables_confidential_verification() {
         let table = super::base_iroha_config();
@@ -1039,17 +1972,9 @@ mod tests {
             "`confidential.enabled` must be true for validator peers"
         );
     }
-
     #[test]
     fn base_config_enables_extended_telemetry() {
         let table = super::base_iroha_config();
-        assert_eq!(
-            table
-                .get("telemetry_enabled")
-                .and_then(|value| value.as_bool()),
-            Some(true),
-            "telemetry must be enabled for test networks"
-        );
         assert_eq!(
             table
                 .get("telemetry_profile")
@@ -1058,155 +1983,461 @@ mod tests {
             "test networks should expose expensive telemetry metrics"
         );
     }
-
     #[test]
-    fn base_config_includes_debug_rbc_defaults() {
-        let table = super::base_iroha_config();
-        let debug_rbc = table
-            .get("sumeragi")
-            .and_then(toml::Value::as_table)
-            .and_then(|value| value.get("debug"))
-            .and_then(toml::Value::as_table)
-            .and_then(|value| value.get("rbc"))
-            .and_then(toml::Value::as_table)
-            .expect("sumeragi.debug.rbc section present");
+    fn base_config_applies_bounded_storage_caps() {
+        for sora_enabled in [false, true] {
+            let mut base = base_iroha_config();
+            if sora_enabled {
+                let lanes = (0_i64..3)
+                    .map(|index| {
+                        toml::Value::Table(
+                            Table::new()
+                                .write("index", index)
+                                .write("alias", format!("storage-budget-{index}"))
+                                .write("dataspace", "universal")
+                                .write("visibility", "public"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                base = base
+                    .write(["nexus", "lane_count"], 3_i64)
+                    .write(["nexus", "lane_catalog"], toml::Value::Array(lanes));
+            }
+            let layers = vec![base];
+            assert_eq!(crate::config_requires_sora_profile(&layers), sora_enabled);
+            let (_peer_directory, _peer, merged) =
+                crate::sora_profile_runtime_config_fixture(&layers);
+            let actual = crate::parse_actual_config_for_genesis_result(merged, &layers)
+                .expect("test network storage config must parse");
+            assert!(!actual.torii.sorafs_storage.enabled);
+            assert_eq!(
+                actual
+                    .nexus
+                    .storage
+                    .local_budget_bytes
+                    .map(|bytes| bytes.get()),
+                Some(1_073_741_824)
+            );
+            assert_eq!(
+                actual
+                    .nexus
+                    .storage
+                    .effective_local_budget_bytes
+                    .map(|bytes| bytes.get()),
+                Some(1_073_741_824)
+            );
+            assert_eq!(actual.kura.max_disk_usage_bytes.get(), 375_809_640);
+            assert_eq!(actual.tiered_state.max_cold_bytes.get(), 214_748_364);
+            assert_eq!(
+                actual.torii.sorafs_storage.max_capacity_bytes.get(),
+                483_183_820
+            );
+            assert_eq!(
+                actual.nexus.storage.budget_enforce_interval_blocks,
+                iroha_config::parameters::defaults::nexus::storage::BUDGET_ENFORCE_INTERVAL_BLOCKS
+            );
+        }
+    }
+    #[test]
+    fn base_config_preserves_caller_storage_budget_and_smaller_component_cap() {
+        let layers = vec![
+            base_iroha_config(),
+            Table::new()
+                .write(
+                    ["nexus", "storage", "local_budget_bytes"],
+                    2_147_483_648_i64,
+                )
+                .write(["kura", "max_disk_usage_bytes"], 4_096_i64),
+        ];
+        let (_peer_directory, _peer, merged) = crate::sora_profile_runtime_config_fixture(&layers);
+        let actual = crate::parse_actual_config_for_genesis_result(merged, &layers)
+            .expect("caller storage overrides must parse");
         assert_eq!(
-            debug_rbc
-                .get("shuffle_chunks")
-                .and_then(toml::Value::as_bool),
-            Some(false)
+            actual
+                .nexus
+                .storage
+                .local_budget_bytes
+                .map(|bytes| bytes.get()),
+            Some(2_147_483_648)
         );
         assert_eq!(
-            debug_rbc
-                .get("duplicate_inits")
-                .and_then(toml::Value::as_bool),
-            Some(false)
+            actual
+                .nexus
+                .storage
+                .effective_local_budget_bytes
+                .map(|bytes| bytes.get()),
+            Some(2_147_483_648)
         );
+        assert_eq!(actual.kura.max_disk_usage_bytes.get(), 4_096);
+        assert_eq!(actual.tiered_state.max_cold_bytes.get(), 429_496_729);
         assert_eq!(
-            debug_rbc
-                .get("corrupt_witness_ack")
-                .and_then(toml::Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            debug_rbc
-                .get("corrupt_ready_signature")
-                .and_then(toml::Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            debug_rbc
-                .get("drop_validator_mask")
-                .and_then(toml::Value::as_integer),
-            Some(0)
-        );
-        assert_eq!(
-            debug_rbc
-                .get("equivocate_chunk_mask")
-                .and_then(toml::Value::as_integer),
-            Some(0)
-        );
-        assert_eq!(
-            debug_rbc
-                .get("equivocate_validator_mask")
-                .and_then(toml::Value::as_integer),
-            Some(0)
-        );
-        assert_eq!(
-            debug_rbc
-                .get("conflicting_ready_mask")
-                .and_then(toml::Value::as_integer),
-            Some(0)
-        );
-        assert_eq!(
-            debug_rbc
-                .get("partial_chunk_mask")
-                .and_then(toml::Value::as_integer),
-            Some(0)
+            actual.torii.sorafs_storage.max_capacity_bytes.get(),
+            966_367_641
         );
     }
-
     #[test]
     fn builds_signed_genesis_block() {
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let block = genesis(Vec::new(), topology, entries);
         assert!(block.0.signatures().next().is_some());
         assert!(
             block.0.has_results(),
             "genesis block must carry execution results"
         );
         assert!(
-            block.0.results().all(|result| result.as_ref().is_ok()),
+            block
+                .0
+                .output_results()
+                .all(|result| result.as_ref().is_ok()),
             "genesis transactions should execute successfully"
         );
     }
+    #[test]
+    fn minimal_genesis_seeds_neutral_first_release_hijiri_parameters() {
+        init_instruction_registry();
+        let (topology, entries) = genesis_committee();
+        let (block, _, _, _) = build_minimal_genesis_unexecuted(
+            Vec::new(),
+            topology,
+            entries,
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+        );
+        let mut hijiri_parameters = Vec::new();
+        for transaction in block.0.external_transactions() {
+            let Executable::Instructions(instructions) = transaction.instructions() else {
+                continue;
+            };
+            for instruction in instructions {
+                let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>()
+                else {
+                    continue;
+                };
+                let Parameter::Custom(custom) = set_parameter.inner() else {
+                    continue;
+                };
+                if custom.id() != &HijiriParametersV1::parameter_id() {
+                    continue;
+                }
+                hijiri_parameters.push(
+                    HijiriParametersV1::from_custom_parameter(custom)
+                        .expect("decode test-network genesis Hijiri parameters")
+                        .expect("test-network genesis must preserve the reserved Hijiri identity"),
+                );
+            }
+        }
+        assert_eq!(
+            hijiri_parameters,
+            vec![HijiriParametersV1::first_release_genesis()],
+            "test-network genesis must seed exactly one neutral first-release Hijiri snapshot"
+        );
+    }
+    #[test]
+    fn parameter_only_addition_does_not_create_empty_genesis_transaction() {
+        init_instruction_registry();
+        let (topology, entries) = genesis_committee();
+        let parameter = Parameter::Block(
+            iroha_data_model::parameter::system::BlockParameter::MaxTransactions(
+                std::num::NonZeroU64::new(17).expect("non-zero test transaction limit"),
+            ),
+        );
+        let (baseline, _, _, _) = build_minimal_genesis_unexecuted(
+            Vec::new(),
+            topology.clone(),
+            entries.clone(),
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+        );
+        let (with_parameter, _, _, _) = build_minimal_genesis_unexecuted(
+            vec![vec![InstructionBox::from(SetParameter::new(
+                parameter.clone(),
+            ))]],
+            topology,
+            entries,
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+        );
 
+        assert_eq!(
+            with_parameter.0.external_transactions().count(),
+            baseline.0.external_transactions().count(),
+            "routing a parameter into the authoritative snapshot must not leave an empty transaction"
+        );
+        assert!(with_parameter.0.external_transactions().any(|transaction| {
+            let Executable::Instructions(instructions) = transaction.instructions() else {
+                return false;
+            };
+            instructions.iter().any(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<SetParameter>()
+                    .is_some_and(|set_parameter| set_parameter.inner() == &parameter)
+            })
+        }));
+    }
+    #[test]
+    fn generated_global_bootstrap_keeps_grants_before_exact_soracloud_balances() {
+        init_instruction_registry();
+        let (topology, entries) = genesis_committee();
+        let (_, _, _, _, raw) = build_minimal_genesis_unexecuted_with_post_topology(
+            Vec::new(),
+            Vec::new(),
+            topology,
+            entries,
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            super::chain_id(),
+            crate::config::GenesisPolicyConfig {
+                genesis_crypto: test_network_crypto_admission_policy(),
+                da_proof_policies: None,
+                nexus_config: None,
+                zk_config: None,
+                consensus_handshake_meta: None,
+                consensus_mode_override: None,
+                confidential_policy_hash: Some(
+                    iroha_core::state::default_genesis_confidential_policy_hash(),
+                ),
+                preview_cadence_ms: None,
+                ..Default::default()
+            },
+        );
+        let grant_phases = raw
+            .transactions()
+            .iter()
+            .enumerate()
+            .filter(|(_, transaction)| {
+                transaction
+                    .instructions()
+                    .iter()
+                    .any(|instruction| instruction.as_any().is::<GrantBox>())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(grant_phases.len(), 1, "built-in grants have one owner");
+        let (phase_index, phase) = grant_phases[0];
+        assert!(phase_index > 0, "initial registration stays separate");
+        assert!(phase.topology().is_empty(), "topology has its own owner");
+        let grant_count = phase
+            .instructions()
+            .iter()
+            .take_while(|instruction| instruction.as_any().is::<GrantBox>())
+            .count();
+        assert_eq!(grant_count, 22, "all built-in grants precede balances");
+        let agent_wallet: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc".parse().unwrap();
+        let shared_lease: AssetDefinitionId = "5PeSrQmLNwwKtruJvDZrbrm9RuMw".parse().unwrap();
+        let mut expected = vec![
+            InstructionBox::from(Register::asset_definition(AssetDefinition::numeric(
+                agent_wallet.clone(),
+                "soracloud_agent_wallet".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            ))),
+            InstructionBox::from(Register::asset_definition(AssetDefinition::numeric(
+                shared_lease.clone(),
+                "soracloud_hf_lease".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            ))),
+        ];
+        for account in BTreeSet::from([
+            sanitize_account_id(&ALICE_ID),
+            sanitize_account_id(&BOB_ID),
+            sanitize_account_id(&CARPENTER_ID),
+        ]) {
+            expected.push(
+                Mint::asset_quantity(
+                    500_000_u32,
+                    AssetId::new(agent_wallet.clone(), account.clone()),
+                )
+                .into(),
+            );
+            expected.push(
+                Mint::asset_quantity(500_000_u32, AssetId::new(shared_lease.clone(), account))
+                    .into(),
+            );
+        }
+        assert_eq!(&phase.instructions()[grant_count..], expected);
+        assert!(
+            raw.transactions()[phase_index - 1]
+                .instructions()
+                .iter()
+                .any(|instruction| instruction
+                    .as_any()
+                    .is::<iroha_data_model::isi::TransferBox>())
+        );
+    }
+    fn unexecuted_bootstrap_with_caller_batches(
+        extra: Vec<Vec<InstructionBox>>,
+        post: Vec<Vec<InstructionBox>>,
+        topology: UniqueVec<PeerId>,
+        entries: Vec<GenesisTopologyEntry>,
+    ) -> (GenesisBlock, RawGenesisTransaction) {
+        let (block, _, _, _, raw) = build_minimal_genesis_unexecuted_with_post_topology(
+            extra,
+            post,
+            topology,
+            entries,
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            super::chain_id(),
+            crate::config::GenesisPolicyConfig {
+                genesis_crypto: test_network_crypto_admission_policy(),
+                da_proof_policies: None,
+                nexus_config: None,
+                zk_config: None,
+                consensus_handshake_meta: None,
+                consensus_mode_override: None,
+                confidential_policy_hash: Some(
+                    iroha_core::state::default_genesis_confidential_policy_hash(),
+                ),
+                preview_cadence_ms: None,
+                ..Default::default()
+            },
+        );
+        (block, raw)
+    }
+    /// Caller room left under the fixed limit. An optional prebuilt executor adds a generated
+    /// input, so derive this from the generator rather than pinning its current count.
+    fn caller_inputs_under_bootstrap_limit() -> usize {
+        let (topology, entries) = genesis_committee();
+        let (generated, _) =
+            unexecuted_bootstrap_with_caller_batches(Vec::new(), Vec::new(), topology, entries);
+        iroha_data_model::parameter::FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize
+            - generated.0.external_transactions().count()
+    }
+    #[test]
+    fn generated_global_bootstrap_preserves_caller_batches_at_exact_input_limit() {
+        use iroha_data_model::{Level, isi::Log};
+
+        init_instruction_registry();
+        let post = (0..2)
+            .map(|index| {
+                vec![
+                    InstructionBox::from(Log::new(Level::INFO, format!("after-{index}-first"))),
+                    InstructionBox::from(Log::new(Level::INFO, format!("after-{index}-second"))),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let extra = (0..caller_inputs_under_bootstrap_limit() - post.len())
+            .map(|index| {
+                vec![InstructionBox::from(Log::new(
+                    Level::INFO,
+                    format!("before-{index}"),
+                ))]
+            })
+            .collect::<Vec<_>>();
+        let (topology, entries) = genesis_committee();
+        let (block, raw) = unexecuted_bootstrap_with_caller_batches(
+            extra.clone(),
+            post.clone(),
+            topology,
+            entries.clone(),
+        );
+        assert_eq!(
+            block.0.external_transactions().count(),
+            iroha_data_model::parameter::FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize,
+            "the authored draft uses exactly the fixed eleven network inputs"
+        );
+        let topology_index = raw
+            .transactions()
+            .iter()
+            .position(|tx| !tx.topology().is_empty())
+            .unwrap();
+        assert_eq!(raw.transactions()[topology_index].topology(), entries);
+        assert!(raw.transactions()[topology_index].instructions().is_empty());
+        for (transaction, original) in raw.transactions()
+            [topology_index - extra.len()..topology_index]
+            .iter()
+            .zip(&extra)
+        {
+            assert_eq!(transaction.instructions(), original);
+            assert!(transaction.topology().is_empty());
+        }
+        for (transaction, original) in raw.transactions()
+            [topology_index + 1..topology_index + 1 + post.len()]
+            .iter()
+            .zip(&post)
+        {
+            assert_eq!(transaction.instructions(), original);
+            assert!(transaction.topology().is_empty());
+        }
+        for original in extra.iter().chain(&post) {
+            assert_eq!(block.0.external_transactions().filter(|transaction| {
+                matches!(transaction.instructions(), Executable::Instructions(batch) if batch.as_ref() == original.as_slice())
+            }).count(), 1, "each caller batch enters the signed block exactly once");
+        }
+    }
+    #[test]
+    fn generated_global_bootstrap_refuses_caller_overflow_without_repacking() {
+        use iroha_data_model::{Level, isi::Log};
+
+        init_instruction_registry();
+        let extra = (0..=caller_inputs_under_bootstrap_limit())
+            .map(|index| {
+                vec![InstructionBox::from(Log::new(
+                    Level::INFO,
+                    format!("caller-{index}"),
+                ))]
+            })
+            .collect::<Vec<_>>();
+        let original = extra.clone();
+        let (topology, entries) = genesis_committee();
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unexecuted_bootstrap_with_caller_batches(extra.clone(), Vec::new(), topology, entries)
+        }))
+        .expect_err("the generator must refuse a twelfth network input");
+        let message = failure
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| failure.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(message.contains("12 network inputs"), "{message}");
+        assert!(message.contains("FASTPQ bootstrap limit 11"), "{message}");
+        assert_eq!(
+            extra, original,
+            "refusal leaves the authored batches intact"
+        );
+    }
     #[test]
     fn genesis_allows_wonderland_assets_from_genesis_authority() {
         use iroha_core::block::check_genesis_block;
         use iroha_data_model::{asset::AssetDefinition, isi::Register};
-
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-
-        let asset_definition_id: AssetDefinitionId = AssetDefinitionId::new(
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let asset_definition_id: AssetDefinitionId = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "genesis_extra".parse().unwrap(),
         );
         let instructions = vec![InstructionBox::from(Register::asset_definition(
-            AssetDefinition::numeric(asset_definition_id).with_name("Genesis Extra".to_owned()),
+            AssetDefinition::numeric(
+                asset_definition_id,
+                "Genesis Extra".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            ),
         ))];
-
-        let block = genesis(vec![instructions], topology, vec![entry]);
+        let block = genesis(vec![instructions], topology, entries);
         let genesis_account = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
-        check_genesis_block(
-            &block.0,
-            &genesis_account,
-            &ChainId::from("00000000-0000-0000-0000-000000000000"),
-        )
-        .expect("genesis authority should be permitted to seed wonderland assets");
+        check_genesis_block(&block.0, &genesis_account)
+            .expect("genesis authority should be permitted to seed wonderland assets");
     }
-
     #[test]
     fn ensure_genesis_results_populates_when_preexecution_succeeds() {
         init_instruction_registry();
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let (mut block, genesis_account, topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (mut block, genesis_account, topology_vec, genesis_key_pair, _) =
+            super::genesis_fixture_policy::policy_bound_proposal(
                 Vec::new(),
                 topology,
-                vec![entry],
+                entries,
                 SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             );
-        assert_eq!(
-            block.0.results().count(),
-            0,
-            "freshly built genesis block should lack transaction results"
+        assert!(
+            block.0.is_resultless_proposal(),
+            "freshly built genesis must be an explicitly resultless proposal"
         );
         super::ensure_genesis_results(
             &mut block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
+            None,
             None,
         );
         assert!(
@@ -1214,28 +2445,23 @@ mod tests {
             "ensure_genesis_results must attach execution results"
         );
         assert!(
-            block.0.results().all(|result| result.as_ref().is_ok()),
+            block
+                .0
+                .output_results()
+                .all(|result| result.as_ref().is_ok()),
             "pre-executed genesis should yield successful outcomes"
         );
     }
-
     #[test]
-    fn ensure_genesis_results_resigns_mutated_genesis_with_existing_results() {
+    fn resign_executed_genesis_preserves_committed_fragment_count() {
         init_instruction_registry();
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let (mut block, genesis_account, topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (mut block, genesis_account, topology_vec, genesis_key_pair, _) =
+            super::genesis_fixture_policy::policy_bound_proposal(
                 Vec::new(),
                 topology,
-                vec![entry],
+                entries,
                 SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             );
         super::ensure_genesis_results(
@@ -1244,15 +2470,142 @@ mod tests {
             &topology_vec,
             &genesis_key_pair,
             None,
+            None,
+        );
+        let minimum_count =
+            u64::try_from(block.0.output_results().count()).expect("genesis result count fits u64");
+        let preserved_count = block
+            .0
+            .committed_fragment_count()
+            .expect("executed genesis carries its committed fragment count");
+        assert!(
+            preserved_count >= minimum_count,
+            "execution-derived committed count must cover every result row"
+        );
+        let executed_before_resigning = block.0.clone();
+        let wrong_key = KeyPair::try_from_seed(vec![0xB5; 32], Algorithm::Ed25519)
+            .expect("deterministic unrelated genesis signer");
+        let wrong_signature = iroha_data_model::block::BlockSignature::new(
+            0,
+            SignatureOf::try_from_hash(wrong_key.private_key(), block.0.hash()).unwrap(),
+        );
+        block
+            .0
+            .replace_signatures(
+                iroha_data_model::block::BlockSignatures::try_from_iter([wrong_signature])
+                    .expect("at most 31 block signatures"),
+            )
+            .unwrap();
+        assert!(!super::genesis_signature_is_canonical(
+            &block.0,
+            &genesis_key_pair
+        ));
+        assert!(super::genesis_results_are_canonical(&block.0));
+        let rebuilt = super::resign_genesis(&block.0, &genesis_key_pair);
+        assert_eq!(
+            rebuilt, executed_before_resigning,
+            "re-signing must preserve every complete output field"
+        );
+        assert_eq!(
+            rebuilt.committed_fragment_count(),
+            Some(preserved_count),
+            "re-signing genesis must preserve the execution-derived committed fragment count"
+        );
+        assert!(
+            super::genesis_signature_is_canonical(&rebuilt, &genesis_key_pair),
+            "the canonical signature is restored without rebuilding complete outputs"
+        );
+        let mut extra_internal_fragments = rebuilt;
+        let augmented_count = preserved_count
+            .checked_add(1)
+            .expect("genesis fixture committed count has room for an internal fragment");
+        set_fixture_fragment_count(&mut extra_internal_fragments, augmented_count);
+        assert!(
+            super::genesis_results_are_canonical(&extra_internal_fragments),
+            "deterministic internal fragments may increase the committed count beyond the result count"
+        );
+    }
+    #[test]
+    #[should_panic(expected = "provided genesis execution results must be complete and canonical")]
+    fn ensure_genesis_results_rejects_noncanonical_fragment_count() {
+        init_instruction_registry();
+        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (mut block, genesis_account, topology_vec, genesis_key_pair, _) =
+            super::genesis_fixture_policy::policy_bound_proposal(
+                Vec::new(),
+                topology,
+                entries,
+                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            );
+        super::ensure_genesis_results(
+            &mut block,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+            None,
+        );
+        let expected_count =
+            u64::try_from(block.0.output_results().len()).expect("genesis result count fits u64");
+        assert_ne!(
+            expected_count, 0,
+            "fixture must execute at least one entrypoint"
+        );
+        set_fixture_fragment_count(&mut block.0, 0);
+        super::ensure_genesis_results(
+            &mut block,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+            None,
+        );
+    }
+    #[test]
+    fn ensure_genesis_results_reexecutes_after_proposal_mutation() {
+        init_instruction_registry();
+        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (mut block, genesis_account, topology_vec, genesis_key_pair, manifest) =
+            super::genesis_fixture_policy::policy_bound_proposal(
+                Vec::new(),
+                topology,
+                entries,
+                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            );
+        super::ensure_genesis_results(
+            &mut block,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+            None,
         );
         assert!(
             block.0.has_results(),
             "precondition: genesis has execution results"
         );
-
-        block.0.set_da_proof_policies(Some(
-            iroha_data_model::da::commitment::DaProofPolicyBundle::new(Vec::new()),
-        ));
+        let mut changed_policies = block
+            .0
+            .da_proof_policies()
+            .expect("genesis carries the active DA policies")
+            .policies()
+            .to_vec();
+        changed_policies[0].alias = "reexecuted-default".to_owned();
+        let changed_policies = DaProofPolicyBundle::new(changed_policies);
+        assert_ne!(
+            block.0.da_proof_policies(),
+            Some(&changed_policies),
+            "fixture must change the proposal while retaining valid DA policy"
+        );
+        block
+            .0
+            .set_da_proof_policies(Some(changed_policies.clone()));
+        assert!(
+            !block.0.has_results(),
+            "proposal mutation must invalidate prior complete execution outputs"
+        );
         let stale_signature = block
             .0
             .signatures()
@@ -1265,15 +2618,104 @@ mod tests {
             stale_signature,
             "mutating header should stale existing signature"
         );
-
+        let authentication_error =
+            iroha_data_model::sumeragi_finality::authenticated_genesis(&block.0)
+                .expect_err("the changed proposal's original signature must not authenticate");
+        assert!(matches!(
+            &authentication_error,
+            iroha_data_model::sumeragi_finality::GenesisReadError::Invalid(_)
+        ));
+        let original_wire = block
+            .0
+            .canonical_wire()
+            .expect("the stale signed proposal remains encodable")
+            .as_framed()
+            .to_vec();
+        let attempts_before = super::genesis_preexecution_count();
+        let signings_before = super::genesis_signing_count();
+        let error = super::populate_genesis_results(
+            &block,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+            None,
+        )
+        .expect_err("strict preexecution must reject the stale proposal signature");
+        // SNS bootstrap authenticates the original before State construction. Match
+        // that typed rejection and its original cause, not a later verifier's prose.
+        assert!(
+            matches!(
+                error.downcast_ref::<iroha_core::sns::SnsError>(),
+                Some(iroha_core::sns::SnsError::BadRequest(message))
+                    if message == &format!("invalid SNS bootstrap genesis: {authentication_error}")
+            ),
+            "strict bootstrap must retain the original authentication rejection: {error:#}"
+        );
+        assert_eq!(
+            super::genesis_preexecution_count(),
+            attempts_before + 1,
+            "the strict validation attempt must not retry or rebind the proposal"
+        );
+        assert_eq!(
+            super::genesis_signing_count(),
+            signings_before,
+            "rejecting an unauthenticated proposal must not sign replacement bytes"
+        );
+        assert_eq!(
+            block.0.canonical_wire().unwrap().as_framed(),
+            original_wire.as_slice(),
+            "rejection must preserve the exact original proposal and stale signature"
+        );
+        assert!(
+            !block.0.has_results(),
+            "rejection must not synthesize execution results"
+        );
+        // A new DA alias changes the actual staged policy. A refreshed signature
+        // alone must still reject the old policy commitment. Only this fixture's
+        // explicit construction stage may bind and sign its new manifest.
+        let signed_mutation = GenesisBlock(super::resign_genesis(&block.0, &genesis_key_pair));
+        let policy_error = super::populate_genesis_results(
+            &signed_mutation,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+            None,
+        )
+        .expect_err("signed DA mutation must not silently rewrite policy authority");
+        assert!(matches!(
+            policy_error
+                .downcast_ref::<Box<iroha_core::block::BlockValidationError>>()
+                .map(Box::as_ref),
+            Some(iroha_core::block::BlockValidationError::GenesisPolicyMismatch { .. })
+        ));
+        (block, _) = super::genesis_fixture_policy::bind_proposal(
+            signed_mutation,
+            manifest,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+        )
+        .expect("explicitly bind the mutated fixture's new DA policy");
         super::ensure_genesis_results(
             &mut block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
             None,
+            None,
         );
-
+        assert!(
+            super::genesis_results_are_canonical(&block.0),
+            "changed proposal must be executed again with complete typed outputs"
+        );
+        assert_eq!(
+            block.0.da_proof_policies(),
+            Some(&changed_policies),
+            "reexecution must retain the exact changed proposal metadata"
+        );
         let signatures: Vec<_> = block.0.signatures().collect();
         assert_eq!(
             signatures.len(),
@@ -1288,28 +2730,16 @@ mod tests {
             "genesis signature must be refreshed after metadata mutation"
         );
     }
-
     #[test]
     fn populate_genesis_results_executes_without_fallback() {
         init_instruction_registry();
-        assert!(
-            !SumeragiParameters::default().key_require_hsm,
-            "defaults no longer require HSM bindings; test peers rely on softkey bindings only when enabled explicitly"
-        );
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let (block, genesis_account, topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (block, genesis_account, topology_vec, genesis_key_pair, _) =
+            super::genesis_fixture_policy::policy_bound_proposal(
                 Vec::new(),
                 topology,
-                vec![entry],
+                entries,
                 SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             );
         let executed = super::populate_genesis_results(
@@ -1318,29 +2748,175 @@ mod tests {
             &topology_vec,
             &genesis_key_pair,
             None,
+            None,
         )
         .expect("genesis pre-execution should succeed");
         assert!(
-            executed.results().all(|result| result.as_ref().is_ok()),
-            "pre-executed genesis should not carry errors when HSM bindings are optional"
+            executed
+                .output_results()
+                .all(|result| result.as_ref().is_ok()),
+            "pre-executed genesis should not carry errors for valid proof-bearing peers"
         );
     }
-
     #[test]
-    fn populate_genesis_results_accepts_block_proof_policies() {
-        use std::num::NonZeroU32;
-
-        use iroha_data_model::nexus::{LaneCatalog, LaneConfig, LaneId};
-
+    fn preexecuted_genesis_binds_nondefault_committed_fraud_policy() {
+        use iroha_data_model::fraud::{FraudAdmissionPolicyV1, FraudRiskBandV1};
+        init_instruction_registry();
+        let (topology, entries) = genesis_committee();
+        let mut hashes = Vec::new();
+        for band in [FraudRiskBandV1::Low, FraudRiskBandV1::High] {
+            let policy = FraudAdmissionPolicyV1 {
+                enabled: true,
+                required_minimum_band: Some(band),
+                missing_assessment_permitted: false,
+                ..FraudAdmissionPolicyV1::protocol_default()
+            };
+            let (block, account, peers, key, manifest) =
+                super::genesis_fixture_policy::policy_bound_proposal(
+                    vec![vec![
+                        SetParameter::new(Parameter::Custom(policy.into_custom_parameter())).into(),
+                    ]],
+                    topology.clone(),
+                    entries.clone(),
+                    SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+                );
+            let (executed, staged) = super::preexecute_genesis_with_runtime_config(
+                &block,
+                &account,
+                &peers,
+                &key,
+                crate::config::GenesisRuntimeConfig {
+                    pipeline_config: None,
+                    nexus_config: None,
+                    zk_config: None,
+                    runtime_config: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                executed
+                    .output_results()
+                    .all(|result| result.as_ref().is_ok())
+            );
+            assert_eq!(
+                staged.execution_policy,
+                Hash::prehashed(manifest.sumeragi_context_parameters().execution_policy_hash)
+            );
+            hashes.push(staged.execution_policy);
+        }
+        assert_ne!(hashes[0], hashes[1]);
+    }
+    #[test]
+    fn preexecuted_genesis_ignores_validity_values_of_the_supplied_configuration() {
+        // The supplied ZK and pipeline settings are a node's own: only their
+        // local resources reach the staged State. A divergent validity value
+        // (proof size limit, verification gas, overlay limit, query fetch size)
+        // changes neither the executed genesis nor the policy hashes it binds.
         init_instruction_registry();
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (block, genesis_account, topology_vec, genesis_key_pair, _) =
+            super::genesis_fixture_policy::policy_bound_proposal(
+                Vec::new(),
+                topology,
+                entries,
+                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            );
+        let default_zk = iroha_core::state::default_zk_config();
+        let default_pipeline = iroha_config::parameters::actual::Pipeline::default();
+        let mut divergent_zk = default_zk.clone();
+        divergent_zk.max_proof_size_bytes = 1;
+        divergent_zk.max_verify_calls_per_block = 1;
+        divergent_zk.gas.proof_base = 1;
+        divergent_zk.gas.per_proof_byte = 1_000;
+        divergent_zk.pipa_r.max_proof_bytes = 1;
+        // A local resource, which a node may set.
+        divergent_zk.trace.worker_threads = 1;
+        let mut divergent_pipeline = default_pipeline.clone();
+        divergent_pipeline.overlay_max_instructions = 1;
+        divergent_pipeline.query_max_fetch_size = 1;
+        divergent_pipeline.ivm_max_cycles_upper_bound =
+            core::num::NonZeroU64::new(7).expect("nonzero cycle bound");
+        // A local resource, which a node may set.
+        divergent_pipeline.stateless_cache_cap = 3;
+        let preexecute = |pipeline: &iroha_config::parameters::actual::Pipeline,
+                          zk: &iroha_config::parameters::actual::Zk| {
+            super::preexecute_genesis_with_runtime_config(
+                &block,
+                &genesis_account,
+                &topology_vec,
+                &genesis_key_pair,
+                crate::config::GenesisRuntimeConfig {
+                    pipeline_config: Some(pipeline),
+                    nexus_config: None,
+                    zk_config: Some(zk),
+                    runtime_config: None,
+                },
+            )
+            .expect("genesis pre-execution should succeed")
+        };
+        let (default_block, default_hashes) = preexecute(&default_pipeline, &default_zk);
+        let (divergent_block, divergent_hashes) = preexecute(&divergent_pipeline, &divergent_zk);
+        assert_eq!(
+            divergent_hashes, default_hashes,
+            "the policy hashes of a staged genesis are not a function of node validity settings"
         );
-        let lane_count = NonZeroU32::new(2).expect("non-zero lane count");
+        assert_eq!(
+            divergent_block
+                .encode_wire()
+                .expect("executed genesis encodes"),
+            default_block
+                .encode_wire()
+                .expect("executed genesis encodes"),
+            "the executed genesis is identical under divergent node validity settings"
+        );
+        assert!(
+            divergent_block
+                .output_results()
+                .all(|result| result.as_ref().is_ok())
+        );
+        // The same settings installed the way the function installs them: the
+        // validity values are the protocol default, the local resources are kept.
+        let mut state = iroha_core::state::State::new_for_testing(
+            iroha_core::state::World::default(),
+            iroha_core::kura::Kura::blank_kura_for_testing(),
+            iroha_core::query::store::LiveQueryStore::start_test(),
+        );
+        state
+            .install_node_pipeline(divergent_pipeline.clone())
+            .expect("node pipeline resources install");
+        state
+            .install_node_zk(divergent_zk.clone())
+            .expect("node ZK resources install");
+        let view = state.view();
+        assert_eq!(
+            view.zk.max_proof_size_bytes,
+            default_zk.max_proof_size_bytes
+        );
+        assert_eq!(view.zk.gas.proof_base, default_zk.gas.proof_base);
+        assert_eq!(
+            view.zk.pipa_r.max_proof_bytes,
+            default_zk.pipa_r.max_proof_bytes
+        );
+        assert_eq!(view.zk.trace.worker_threads, 1);
+        assert_eq!(
+            view.pipeline.overlay_max_instructions,
+            default_pipeline.overlay_max_instructions
+        );
+        assert_eq!(
+            view.pipeline.query_max_fetch_size,
+            default_pipeline.query_max_fetch_size
+        );
+        assert_eq!(view.pipeline.stateless_cache_cap, 3);
+    }
+    #[test]
+    fn populate_genesis_results_accepts_block_proof_policies() {
+        use iroha_data_model::nexus::{LaneCatalog, LaneConfig};
+        use iroha_model_base::topology::LaneId;
+        init_instruction_registry();
+        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let lane_count = std::num::NonZeroU32::new(2).expect("non-zero lane count");
         let lane0 = LaneConfig {
             id: LaneId::from_lane_index(0, lane_count).expect("lane 0 id"),
             alias: "alpha".to_string(),
@@ -1353,230 +2929,494 @@ mod tests {
         };
         let catalog =
             LaneCatalog::new(lane_count, vec![lane0, lane1]).expect("lane catalog should validate");
-
         let nexus = ActualNexus {
-            enabled: true,
             lane_catalog: catalog.clone(),
             lane_config: iroha_config::parameters::actual::LaneConfig::from_catalog(&catalog),
             ..Default::default()
         };
         let policies = iroha_core::da::proof_policy_bundle(&nexus.lane_config);
-
-        let (block, genesis_account, topology_vec, genesis_key_pair) =
+        let (block, genesis_account, topology_vec, genesis_key_pair, manifest) =
             super::build_minimal_genesis_unexecuted_with_post_topology(
                 Vec::new(),
                 Vec::new(),
                 topology,
-                vec![entry],
+                entries,
                 SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
                 super::chain_id(),
-                None,
-                Some(policies),
-                None,
-                None,
+                crate::config::GenesisPolicyConfig {
+                    genesis_crypto: test_network_crypto_admission_policy(),
+                    da_proof_policies: Some(policies),
+                    nexus_config: None,
+                    zk_config: None,
+                    consensus_handshake_meta: None,
+                    consensus_mode_override: None,
+                    confidential_policy_hash: Some(
+                        iroha_core::state::default_genesis_confidential_policy_hash(),
+                    ),
+                    preview_cadence_ms: None,
+                    ..Default::default()
+                },
             );
+        let (block, _) = super::genesis_fixture_policy::bind_proposal(
+            block,
+            manifest,
+            &genesis_account,
+            &topology_vec,
+            &genesis_key_pair,
+            None,
+        )
+        .expect("construct a policy-bound resultless fixture under its intended configuration");
         let executed = super::populate_genesis_results(
             &block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
             None,
+            None,
         )
         .expect("genesis pre-execution should accept proof-policy-derived catalogs");
         assert!(
-            executed.results().all(|result| result.as_ref().is_ok()),
+            executed
+                .output_results()
+                .all(|result| result.as_ref().is_ok()),
             "pre-executed genesis should succeed with custom lane config"
+        );
+    }
+    #[test]
+    fn fresh_factory_rejects_a_second_staking_assignment_from_caller_instructions() {
+        init_instruction_registry();
+        let (topology, entries) = genesis_committee();
+        let duplicate = SetParameter::new(Parameter::Custom(
+            super::default_test_network_staking_policy()
+                .into_custom_parameter()
+                .unwrap(),
+        ));
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::build_minimal_genesis_unexecuted(
+                vec![vec![duplicate.into()]],
+                topology,
+                entries,
+                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            )
+        }))
+        .expect_err("a caller parameter cannot replace the explicit fresh-genesis author");
+        let message = failure
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| failure.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert!(
+            message.contains("genesis contains repeated public_lane_staking_v1 assignments"),
+            "{message}"
         );
     }
 
     #[test]
-    fn populate_genesis_results_uses_supplied_nexus_config_for_custom_staking_genesis() {
-        use std::num::NonZeroU32;
-
-        use iroha_data_model::nexus::{DataSpaceId, LaneCatalog, LaneConfig, LaneId};
+    fn populate_genesis_results_uses_only_the_signed_staking_policy() {
+        use iroha_core::block::{BlockValidationError, InvalidGenesisError};
         use iroha_data_model::{
+            ValidationFail,
             isi::{
-                Register,
+                error::InstructionExecutionError,
                 staking::{ActivatePublicLaneValidator, RegisterPublicLaneValidator},
             },
-            prelude::Numeric,
+            parameter::system::SumeragiNposParameters,
+            transaction::error::TransactionRejectionReason,
         };
+        use iroha_model_base::topology::LaneId;
 
         init_instruction_registry();
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            iroha_config::parameters::defaults::common::chain_discriminant(),
+        );
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-
-        let validator_key = KeyPair::random();
-        let validator_id = AccountId::new(validator_key.public_key().clone());
-        let nexus_domain: DomainId = DomainId::try_new("nexus", "universal").expect("nexus domain");
-        let stake_asset_id = AssetDefinitionId::new(
-            nexus_domain.clone(),
-            "multilane_stake".parse().expect("stake asset name"),
-        );
-        let lane_count = NonZeroU32::new(2).expect("non-zero lane count");
-        let lane_zero = LaneConfig {
-            id: LaneId::from_lane_index(0, lane_count).expect("lane 0 id"),
-            alias: "nexus".to_owned(),
-            ..LaneConfig::default()
-        };
-        let lane_one = LaneConfig {
-            id: LaneId::from_lane_index(1, lane_count).expect("lane 1 id"),
-            alias: "ds1".to_owned(),
-            dataspace_id: DataSpaceId::new(7),
-            ..LaneConfig::default()
-        };
-        let catalog = LaneCatalog::new(lane_count, vec![lane_zero, lane_one.clone()])
-            .expect("lane catalog should validate");
-        let nexus = ActualNexus {
-            enabled: true,
-            staking: iroha_config::parameters::actual::NexusStaking {
-                stake_asset_id: stake_asset_id.to_string(),
-                ..Default::default()
-            },
-            lane_catalog: catalog.clone(),
-            lane_config: iroha_config::parameters::actual::LaneConfig::from_catalog(&catalog),
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let npos = SumeragiNposParameters {
+            max_validators: 4,
             ..Default::default()
         };
-
-        let post_topology_transactions = vec![vec![
-            Register::domain(Domain::new(nexus_domain.clone())).into(),
-            Register::account(Account::new(validator_id.clone())).into(),
-            Register::asset_definition({
-                let __asset_definition_id = stake_asset_id.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_numeric(
-                10_u32,
-                AssetId::new(stake_asset_id.clone(), validator_id.clone()),
+        let stake_asset_id = npos.xor_asset_definition_id.clone();
+        let stake_amount = npos.min_self_bond.clone();
+        let escrow_account = AccountId::new(
+            KeyPair::from_seed(
+                b"custom-genesis-staking-escrow".to_vec(),
+                Algorithm::Ed25519,
             )
+            .public_key()
+            .clone(),
+        );
+        let mut authored_policy = super::default_test_network_staking_policy();
+        authored_policy.stake_asset_id = stake_asset_id.clone();
+        authored_policy.stake_escrow_account_id = escrow_account.clone();
+        authored_policy.slash_sink_account_id = escrow_account.clone();
+        authored_policy.min_validator_stake = stake_amount.clone();
+        // Custody and monetary limits have one author: the signed genesis policy.
+        // Optional pre-execution config supplies the same runtime defaults in either case.
+        let nexus = ActualNexus::default();
+        let mut resources = vec![
+            Register::account(Account::new(escrow_account.clone())).into(),
+            Register::asset_definition(AssetDefinition::new(
+                stake_asset_id.clone(),
+                "XOR".to_owned(),
+                NumericSpec::fractional(9),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            ))
             .into(),
-            RegisterPublicLaneValidator::new(
-                lane_one.id,
-                validator_id.clone(),
-                peer_id.clone(),
-                validator_id.clone(),
-                Numeric::from(10_u32),
-                Metadata::default(),
-            )
-            .into(),
-            ActivatePublicLaneValidator::new(lane_one.id, validator_id.clone()).into(),
-        ]];
-
-        let (block, genesis_account, topology_vec, genesis_key_pair) =
+        ];
+        let mut registrations = Vec::new();
+        for (index, peer) in topology.iter().enumerate() {
+            let validator = AccountId::new(
+                KeyPair::from_seed(
+                    format!("custom-genesis-staking-validator-{index}").into_bytes(),
+                    Algorithm::Ed25519,
+                )
+                .public_key()
+                .clone(),
+            );
+            resources.push(Register::account(Account::new(validator.clone())).into());
+            resources.push(
+                Mint::asset_quantity(
+                    stake_amount.clone(),
+                    AssetId::new(stake_asset_id.clone(), validator.clone()),
+                )
+                .into(),
+            );
+            // Global staking uses the validator-role keys installed by the signed topology.
+            registrations.push(
+                RegisterPublicLaneValidator::new(
+                    LaneId::SINGLE,
+                    validator.clone(),
+                    peer.clone(),
+                    validator.clone(),
+                    stake_amount.clone(),
+                    Metadata::default(),
+                    iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
+                        AssetId::new(stake_asset_id.clone(), validator.clone()),
+                        AssetId::new(stake_asset_id.clone(), escrow_account.clone()),
+                        stake_amount.clone(),
+                    ),
+                )
+                .into(),
+            );
+            registrations.push(ActivatePublicLaneValidator::new(LaneId::SINGLE, validator).into());
+        }
+        let (block, genesis_account, topology_vec, genesis_key_pair, manifest) =
             super::build_minimal_genesis_unexecuted_with_post_topology(
-                Vec::new(),
-                post_topology_transactions,
+                vec![vec![
+                    SetParameter::new(Parameter::Custom(npos.into_custom_parameter())).into(),
+                ]],
+                vec![resources, registrations],
                 topology,
-                vec![entry],
+                entries,
                 SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
                 super::chain_id(),
-                None,
-                None,
-                Some(nexus.clone()),
-                None,
+                crate::config::GenesisPolicyConfig {
+                    genesis_crypto: test_network_crypto_admission_policy(),
+                    staking_policy: authored_policy.clone(),
+                    da_proof_policies: None,
+                    nexus_config: Some(nexus.clone()),
+                    zk_config: None,
+                    consensus_handshake_meta: None,
+                    consensus_mode_override: Some(SumeragiConsensusMode::Npos),
+                    confidential_policy_hash: Some(
+                        iroha_core::state::default_genesis_confidential_policy_hash(),
+                    ),
+                    preview_cadence_ms: None,
+                    ..Default::default()
+                },
             );
-
-        let err = super::populate_genesis_results(
-            &block,
+        let expected_rejection_index = block
+            .0
+            .external_transactions()
+            .position(|transaction| {
+                let Executable::Instructions(instructions) = transaction.instructions() else {
+                    return false;
+                };
+                instructions
+                    .iter()
+                    .any(|instruction| instruction.as_any().is::<RegisterPublicLaneValidator>())
+            })
+            .expect("the signed inputs contain the staking registration source");
+        let (block, manifest) = super::genesis_fixture_policy::bind_proposal(
+            block,
+            manifest,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
-            None,
+            Some(&nexus),
         )
-        .expect_err("custom staking genesis should fail without the supplied nexus config");
-        let rendered = format!("{err:?}");
-        assert!(
-            rendered.contains("stake asset definition missing")
-                || rendered.contains("nexus.staking.stake_asset_id")
-                || rendered.contains("Find(AssetDefinition("),
-            "unexpected pre-exec error without nexus config: {err:?}"
+        .expect("construct a policy-bound resultless fixture under its intended configuration");
+        assert_eq!(topology_vec.len(), 4);
+        assert_eq!(
+            super::signed_genesis_consensus_mode(&block).unwrap(),
+            WireConsensusMode::Npos
         );
-
+        let original_wire = block.0.encode_wire().unwrap();
+        assert_eq!(
+            crate::genesis_staking::original_policy(
+                block
+                    .0
+                    .external_transactions()
+                    .filter_map(|transaction| match transaction.instructions() {
+                        Executable::Instructions(instructions) => Some(instructions.iter()),
+                        _ => None,
+                    })
+                    .flatten(),
+            )
+            .unwrap(),
+            Some(authored_policy.clone()),
+            "the signed original retains every authored staking term"
+        );
+        assert_eq!(
+            iroha_data_model::block::consensus::PublicLaneStakingPolicy::from_parameters(
+                &manifest.effective_parameters().unwrap(),
+            )
+            .unwrap(),
+            authored_policy,
+            "the manifest retains every field of the explicit monetary author",
+        );
+        assert_ne!(
+            authored_policy.stake_escrow_account_id,
+            super::default_test_network_staking_policy().stake_escrow_account_id,
+            "the successful execution must exercise authored nondefault custody",
+        );
+        // Monetary overrides are absent from node-local Nexus configuration. Both
+        // fixture resolution paths must execute the same original signed author.
+        for config in [None, Some(&nexus)] {
+            let executed = super::populate_genesis_results(
+                &block,
+                &genesis_account,
+                &topology_vec,
+                &genesis_key_pair,
+                config,
+                None,
+            )
+            .expect(
+                "staking authority comes from the signed original with or without runtime config",
+            );
+            assert!(
+                executed
+                    .output_results()
+                    .all(|result| result.as_ref().is_ok())
+            );
+            assert!(super::genesis_results_are_canonical(&executed));
+            assert_eq!(executed.hash(), block.0.hash());
+            assert!(
+                !block.0.has_results(),
+                "original signed proposal remains unpublished"
+            );
+            assert_eq!(block.0.encode_wire().unwrap(), original_wire);
+        }
         let executed = super::populate_genesis_results(
             &block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
             Some(&nexus),
+            None,
         )
-        .expect("custom staking genesis should succeed with the resolved nexus config");
+        .expect("the exact signed staking policy should execute with its ordinary runtime config");
         assert!(
-            executed.results().all(|result| result.as_ref().is_ok()),
-            "pre-executed custom staking genesis should succeed when the builder threads the resolved nexus config"
+            executed
+                .output_results()
+                .all(|result| result.as_ref().is_ok()),
+            "the explicit signed staking policy must execute without partial results"
         );
+        assert!(super::genesis_results_are_canonical(&executed));
+        assert!(super::genesis_signature_is_canonical(
+            &executed,
+            &genesis_key_pair
+        ));
+        assert_eq!(executed.hash(), block.0.hash());
+        assert_eq!(block.0.encode_wire().unwrap(), original_wire);
+        let mut changed_custody = authored_policy.clone();
+        changed_custody.stake_escrow_account_id = BOB_ID.clone();
+        let mut changed_minimum = authored_policy.clone();
+        changed_minimum.min_validator_stake = stake_amount.checked_add(&1_u64.into()).unwrap();
+        let mut changed_asset = authored_policy.clone();
+        changed_asset.stake_asset_id = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        for (changed_policy, expected_cause) in [
+            (
+                changed_custody,
+                "staking monetary plan does not match its exact current transfer and custody state",
+            ),
+            (
+                changed_minimum,
+                "initial stake below committed minimum amount",
+            ),
+            (
+                changed_asset,
+                "staking or reward asset differs from the committed network XOR identity",
+            ),
+        ] {
+            let mut parameters = manifest.effective_parameters().unwrap();
+            parameters.set_parameter(Parameter::Custom(
+                changed_policy.into_custom_parameter().unwrap(),
+            ));
+            let mut value = norito::json::to_value(&manifest).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .get_mut("transactions")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()[0]
+                .as_object_mut()
+                .unwrap()
+                .insert(
+                    "parameters".into(),
+                    norito::json::to_value(&parameters).unwrap(),
+                );
+            let changed: RawGenesisTransaction = norito::json::from_value(value).unwrap();
+            let proposal = changed
+                .build_and_sign_with_da_proof_policies_and_confidential_policy_hash(
+                    &genesis_key_pair,
+                    None,
+                    Some(iroha_core::state::default_genesis_confidential_policy_hash()),
+                )
+                .unwrap();
+            let changed_wire = proposal.0.encode_wire().unwrap();
+            assert_ne!(proposal.0.hash(), block.0.hash());
+            assert!(super::genesis_signature_is_canonical(
+                &proposal.0,
+                &genesis_key_pair,
+            ));
+            let report = super::populate_genesis_results(
+                &proposal,
+                &genesis_account,
+                &topology_vec,
+                &genesis_key_pair,
+                Some(&nexus),
+                None,
+            )
+            .expect_err(
+                "changed signed asset, custody or bounds must reject the original monetary plan",
+            );
+            let error = report
+                .downcast_ref::<Box<BlockValidationError>>()
+                .expect("native block validation refusal");
+            let BlockValidationError::InvalidGenesis(InvalidGenesisError::RejectedOutput(
+                rejection,
+            )) = error.as_ref()
+            else {
+                panic!("expected an actual staking instruction rejection: {report:#}");
+            };
+            assert_eq!(rejection.output_index, expected_rejection_index);
+            assert!(
+                matches!(
+                    rejection.reason.as_borrowed().baseline(),
+                    Some(TransactionRejectionReason::Validation(
+                        ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(cause))
+                    )) if cause.as_ref() == expected_cause
+                ),
+                "unexpected staking rejection: {report:#}"
+            );
+            assert!(
+                !proposal.0.has_results(),
+                "failed outputs remain unpublished"
+            );
+            assert_eq!(proposal.0.encode_wire().unwrap(), changed_wire);
+            assert_eq!(block.0.encode_wire().unwrap(), original_wire);
+        }
     }
-
     #[test]
     fn populate_genesis_results_leases_genesis_account_labels() {
         use iroha_data_model::{
             account::rekey::{AccountAlias, AccountAliasDomain},
-            block::SignedBlock,
             isi::{InstructionBox, Register},
-            nexus::DataSpaceId,
-            transaction::TransactionBuilder,
         };
-
+        use iroha_model_base::topology::DataSpaceId;
         init_instruction_registry();
-        let chain_id = super::chain_id();
         let genesis_key_pair = SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone();
-        let genesis_account = AccountId::new(genesis_key_pair.public_key().clone());
         let ivm_domain: DomainId = DomainId::try_new("ivm", "universal").expect("ivm domain");
         let gas_label: Name = "gas".parse().expect("gas label");
-        let gas_account =
-            Account::new(AccountId::new(KeyPair::random().public_key().clone()).clone())
-                .with_label(Some(AccountAlias::new(
-                    gas_label,
-                    Some(AccountAliasDomain::new(ivm_domain.name().clone())),
-                    DataSpaceId::UNIVERSAL,
-                )));
-        let tx = TransactionBuilder::new(chain_id, genesis_account.clone())
-            .with_instructions([
-                InstructionBox::from(Register::domain(Domain::new(ivm_domain))),
-                InstructionBox::from(Register::account(gas_account)),
-            ])
-            .sign(genesis_key_pair.private_key());
-        let block = GenesisBlock(SignedBlock::genesis(
-            vec![tx],
-            genesis_key_pair.private_key(),
-            None,
-            None,
-        ));
-
+        let gas_account = Account::new(AccountId::new(KeyPair::random().public_key().clone()))
+            .with_label(Some(AccountAlias::new(
+                gas_label,
+                Some(AccountAliasDomain::new(ivm_domain.name().clone())),
+                DataSpaceId::UNIVERSAL,
+            )));
+        let extra_transactions = vec![vec![
+            InstructionBox::from(Register::domain(Domain::new(ivm_domain))),
+            InstructionBox::from(Register::account(gas_account)),
+        ]];
         let bls = KeyPair::random_with_algorithm(iroha_crypto::Algorithm::BlsNormal);
-        let topology = vec![PeerId::new(bls.public_key().clone())];
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let (block, genesis_account, topology, genesis_key_pair, _) =
+            super::genesis_fixture_policy::policy_bound_proposal(
+                extra_transactions,
+                topology,
+                entries,
+                genesis_key_pair,
+            );
+        assert_eq!(
+            super::signed_genesis_consensus_mode(&block)
+                .expect("canonical minimal genesis must contain exactly one handshake entry"),
+            WireConsensusMode::Permissioned
+        );
         let executed = super::populate_genesis_results(
             &block,
             &genesis_account,
             &topology,
             &genesis_key_pair,
             None,
+            None,
         )
         .expect("genesis pre-execution should lease aliases used by labeled genesis accounts");
-
         assert!(
-            executed.results().all(|result| result.as_ref().is_ok()),
+            executed
+                .output_results()
+                .all(|result| result.as_ref().is_ok()),
             "labeled genesis accounts should not fail SNS lease checks"
         );
+    }
+    #[test]
+    fn preexec_nexus_resolution_preserves_local_staking_topology() {
+        use iroha_config::parameters::actual::{LaneValidatorMode, NexusStaking};
+        use std::num::NonZeroU32;
+
+        let defaults = NexusStaking::default();
+        let resolved = super::resolve_preexec_nexus_config(None, None).unwrap();
+        assert_eq!(
+            resolved.staking.public_validator_mode,
+            defaults.public_validator_mode
+        );
+        assert_eq!(
+            resolved.staking.restricted_validator_mode,
+            defaults.restricted_validator_mode,
+        );
+        assert_eq!(resolved.staking.max_validators, defaults.max_validators);
+
+        let authored = NexusStaking {
+            public_validator_mode: LaneValidatorMode::AdminManaged,
+            restricted_validator_mode: LaneValidatorMode::StakeElected,
+            max_validators: NonZeroU32::new(4).unwrap(),
+        };
+        let source = ActualNexus {
+            staking: authored,
+            ..Default::default()
+        };
+        let resolved = super::resolve_preexec_nexus_config(Some(&source), None).unwrap();
+        for actual in [&source.staking, &resolved.staking] {
+            assert_eq!(actual.public_validator_mode, authored.public_validator_mode);
+            assert_eq!(
+                actual.restricted_validator_mode,
+                authored.restricted_validator_mode
+            );
+            assert_eq!(actual.max_validators, authored.max_validators);
+        }
     }
 
     #[test]
     fn preexec_overrides_recompute_lane_config_from_policies() {
+        use iroha_data_model::da::commitment::{DaProofPolicy, DaProofPolicyBundle, DaProofScheme};
+        use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
         use std::num::NonZeroU32;
-
-        use iroha_data_model::{
-            da::commitment::{DaProofPolicy, DaProofPolicyBundle, DaProofScheme},
-            nexus::{DataSpaceId, LaneId},
-        };
-
-        let genesis_key_pair = SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone();
-        let genesis_account = AccountId::new(genesis_key_pair.public_key().clone());
+        let genesis_account = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
         let genesis_account_entry = Account {
             id: genesis_account,
             metadata: Metadata::default(),
@@ -1584,33 +3424,31 @@ mod tests {
             uaid: None,
             opaque_ids: Vec::new(),
         };
-        let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let world = World::with(
             Vec::<iroha_data_model::domain::Domain>::new(),
             vec![genesis_account_entry],
             Vec::<iroha_data_model::asset::AssetDefinition>::new(),
         );
-        let mut state = State::with_telemetry(world, kura, query_handle, StateTelemetry::default());
-
         let lane_count = NonZeroU32::new(2).expect("non-zero lane count");
         let policy0 = DaProofPolicy {
             lane_id: LaneId::from_lane_index(0, lane_count).expect("lane 0 id"),
             dataspace_id: DataSpaceId::UNIVERSAL,
             alias: "alpha".to_string(),
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let policy1 = DaProofPolicy {
             lane_id: LaneId::from_lane_index(1, lane_count).expect("lane 1 id"),
             dataspace_id: DataSpaceId::new(7),
             alias: "beta".to_string(),
-            proof_scheme: DaProofScheme::KzgBls12_381,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let bundle = DaProofPolicyBundle::new(vec![policy0, policy1]);
-
-        super::apply_preexec_nexus_overrides(&mut state, &genesis_key_pair, None, Some(&bundle))
-            .expect("preexec should apply proof policy overrides");
-
+        let nexus = super::resolve_preexec_nexus_config(None, Some(&bundle))
+            .expect("preexec should resolve proof policy overrides");
+        let state = State::new_with_pre_genesis_nexus_for_testing(world, nexus, query_handle);
+        super::install_preexec_lane_manifests(&state, None)
+            .expect("preexec should install proof-policy-derived lane manifests");
         let view = state.view();
         let nexus = view.nexus();
         let expected =
@@ -1631,92 +3469,88 @@ mod tests {
             assert_eq!(actual.proof_scheme, expected.proof_scheme);
             assert_eq!(actual.alias, expected.alias);
         }
+        let manifests = state.lane_manifests.read();
+        for lane in nexus.lane_catalog.lanes() {
+            assert!(
+                manifests.status(lane.id).is_some(),
+                "pre-execution manifest registry must be derived from lane {}",
+                lane.id.as_u32()
+            );
+        }
     }
-
     #[test]
-    fn ensure_genesis_results_falls_back_when_preexecution_fails() {
+    #[should_panic(expected = "genesis pre-execution must succeed")]
+    fn ensure_genesis_results_fails_closed_when_preexecution_fails() {
         init_instruction_registry();
-        let empty_topology = iroha_primitives::unique_vec::UniqueVec::new();
+        let (topology, entries) = genesis_committee();
         let (mut block, genesis_account, _, genesis_key_pair) =
             super::build_minimal_genesis_unexecuted(
                 Vec::new(),
-                empty_topology,
-                Vec::new(),
+                topology,
+                entries,
                 SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             );
-        assert_eq!(
-            block.0.results().count(),
-            0,
-            "freshly built genesis block should lack transaction results"
-        );
-        super::ensure_genesis_results(&mut block, &genesis_account, &[], &genesis_key_pair, None);
         assert!(
-            block.0.has_results(),
-            "fallback path must still populate synthetic results"
+            block.0.is_resultless_proposal(),
+            "freshly built genesis must be an explicitly resultless proposal"
         );
-        let tx_count = block.0.transactions_vec().len();
-        assert_eq!(
-            block.0.results().count(),
-            tx_count,
-            "each genesis transaction needs a matching synthetic result"
-        );
-        assert!(
-            block.0.results().all(|result| result.as_ref().is_ok()),
-            "synthetic fallback results should be successes"
+        super::ensure_genesis_results(
+            &mut block,
+            &genesis_account,
+            &[],
+            &genesis_key_pair,
+            None,
+            None,
         );
     }
-
     #[test]
     fn genesis_registers_peers_with_pop() {
-        use iroha_data_model::transaction::Executable;
-
+        use iroha_data_model::{isi::RegisterBox, transaction::Executable};
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
-        let mut register_pop = 0;
-        let mut hsm_bound = 0;
-        for tx in block.0.transactions_vec() {
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let expected = topology.iter().cloned().collect::<BTreeSet<_>>();
+        let block = genesis(Vec::new(), topology, entries);
+        let mut registered = BTreeSet::new();
+        for tx in block.0.external_transactions() {
             match tx.instructions() {
                 Executable::Instructions(isi) => {
                     for instr in isi {
-                        if let Some(isi) = instr.as_any().downcast_ref::<RegisterPeerWithPop>() {
-                            register_pop += 1;
-                            if isi.hsm.is_some() {
-                                hsm_bound += 1;
-                            }
+                        if let Some(RegisterBox::Peer(register)) =
+                            instr.as_any().downcast_ref::<RegisterBox>()
+                        {
+                            iroha_crypto::bls_normal_pop_verify(
+                                register.peer.public_key(),
+                                &register.pop,
+                            )
+                            .expect("registered committee member has its own valid PoP");
+                            assert!(
+                                registered.insert(register.peer.clone()),
+                                "no duplicate registration"
+                            );
                         }
                     }
                 }
                 Executable::ContractCall(_) => {}
                 Executable::Ivm(_) => {}
                 Executable::IvmProved(_) => {}
+                Executable::Batch(_) => {}
             }
         }
         assert_eq!(
-            register_pop, 1,
-            "exactly one RegisterPeerWithPop instruction expected"
-        );
-        assert_eq!(
-            hsm_bound, register_pop,
-            "consensus peers in genesis must carry softkey HSM bindings"
+            registered, expected,
+            "every committee member must be registered exactly once with its authenticated PoP"
         );
     }
-
     #[test]
-    fn genesis_with_crypto_override_embeds_manifest_metadata() {
-        use iroha_data_model::{
-            isi::SetParameter,
-            parameter::{Parameter, system::crypto_metadata},
-            transaction::Executable,
-        };
-
-        fn embedded_manifest_crypto(block: &GenesisBlock) -> ManifestCrypto {
-            for tx in block.0.transactions_vec() {
+    fn built_in_genesis_admits_the_default_signing_algorithm() {
+        assert!(test_network_crypto_admission_policy().allows(Algorithm::default()));
+    }
+    #[test]
+    fn genesis_with_explicit_policy_embeds_exactly_one_authenticated_parameter() {
+        use iroha_data_model::{isi::SetParameter, parameter::Parameter, transaction::Executable};
+        fn embedded_crypto_policy(block: &GenesisBlock) -> CryptoAdmissionPolicyV1 {
+            let mut policies = Vec::new();
+            for tx in block.0.external_transactions() {
                 let Executable::Instructions(instrs) = tx.instructions() else {
                     continue;
                 };
@@ -1727,62 +3561,56 @@ mod tests {
                     let Parameter::Custom(custom) = set_param.inner() else {
                         continue;
                     };
-                    if custom.id() == &crypto_metadata::manifest_meta_id() {
-                        return custom
-                            .payload()
-                            .try_into_any()
-                            .expect("decode embedded crypto manifest");
+                    if custom.id() == &CryptoAdmissionPolicyV1::parameter_id() {
+                        policies.push(
+                            CryptoAdmissionPolicyV1::from_payload(custom.payload())
+                                .expect("decode the canonical signed policy"),
+                        );
                     }
                 }
             }
-            panic!("crypto manifest metadata parameter not found in genesis");
+            assert_eq!(
+                policies.len(),
+                1,
+                "exactly one policy across every signed batch"
+            );
+            policies.pop().unwrap()
         }
-
         let allowed_signing = vec![
             Algorithm::Ed25519,
             Algorithm::Secp256k1,
             Algorithm::BlsNormal,
         ];
         let expected =
-            super::manifest_crypto_from_actual(&iroha_config::parameters::actual::Crypto {
-                allowed_curve_ids:
-                    iroha_config::parameters::defaults::crypto::derive_curve_ids_from_algorithms(
-                        &allowed_signing,
-                    ),
-                allowed_signing,
-                ..Default::default()
-            });
-
+            CryptoAdmissionPolicyV1::new(allowed_signing).expect("explicit test override");
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let topology = [PeerId::new(bls.public_key().clone())]
-            .into_iter()
-            .collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
+        let (topology, entries) = genesis_committee_with_key(&bls);
         let block = super::genesis_with_keypair_and_post_topology_with_policies(
             Vec::new(),
             Vec::new(),
             topology,
-            vec![entry],
+            entries,
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             super::chain_id(),
-            Some(expected.clone()),
-            None,
-            None,
-            None,
+            crate::config::GenesisPolicyConfig {
+                genesis_crypto: expected.clone(),
+                da_proof_policies: None,
+                nexus_config: None,
+                zk_config: None,
+                consensus_handshake_meta: None,
+                consensus_mode_override: None,
+                confidential_policy_hash: Some(
+                    iroha_core::state::default_genesis_confidential_policy_hash(),
+                ),
+                ..Default::default()
+            },
         );
-
-        assert_eq!(embedded_manifest_crypto(&block), expected);
+        assert_eq!(embedded_crypto_policy(&block), expected);
     }
-
     #[test]
     fn minimal_genesis_contains_fixture_accounts() {
         use iroha_data_model::{Identifiable, isi::RegisterBox, transaction::Executable};
-
         init_instruction_registry();
-
         fn assert_registers_fixture_accounts(
             topology: iroha_primitives::unique_vec::UniqueVec<PeerId>,
             pops: Vec<GenesisTopologyEntry>,
@@ -1795,7 +3623,7 @@ mod tests {
             );
             let mut saw_alice = false;
             let mut saw_carpenter = false;
-            for tx in block.0.transactions_vec() {
+            for tx in block.0.external_transactions() {
                 if let Executable::Instructions(instrs) = tx.instructions() {
                     for instr in instrs {
                         if let Some(RegisterBox::Account(isi)) =
@@ -1807,7 +3635,8 @@ mod tests {
                         }
                         if let Some(RegisterBox::Account(isi)) =
                             instr.as_any().downcast_ref::<RegisterBox>()
-                            && isi.object().id().signatory() == CARPENTER_KEYPAIR.public_key()
+                            && *isi.object().id()
+                                == AccountId::new(CARPENTER_KEYPAIR.public_key().clone())
                         {
                             saw_carpenter = true;
                             continue;
@@ -1821,34 +3650,28 @@ mod tests {
                 "minimal genesis should register a fixture account in garden_of_live_flowers"
             );
         }
-
-        let empty_topology = iroha_primitives::unique_vec::UniqueVec::new();
-        assert_registers_fixture_accounts(empty_topology, Vec::new());
-
+        let (topology, entries) = genesis_committee();
+        assert_registers_fixture_accounts(topology, entries);
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        assert_registers_fixture_accounts(topology, vec![entry]);
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        assert_registers_fixture_accounts(topology, entries);
     }
-
     #[test]
-    fn genesis_grants_alice_soracloud_management_permission() {
+    fn genesis_grants_alice_bootstrap_management_permissions() {
         use iroha_data_model::{isi::GrantBox, transaction::Executable};
-
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
-        let mut saw_permission = false;
-        for tx in block.0.transactions_vec() {
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let block = genesis(Vec::new(), topology, entries);
+        let alice_id = sanitize_account_id(&ALICE_ID);
+        let genesis_id = sanitize_account_id(&AccountId::new(
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(),
+        ));
+        let mut saw_soracloud_permission = false;
+        let mut saw_parliament_permission = false;
+        let mut saw_read_all_permission = false;
+        let mut saw_alice_hijiri_permission = false;
+        let mut saw_genesis_hijiri_permission = false;
+        for tx in block.0.external_transactions() {
             let Executable::Instructions(instrs) = tx.instructions() else {
                 continue;
             };
@@ -1857,48 +3680,69 @@ mod tests {
                 else {
                     continue;
                 };
-                if grant.destination == *ALICE_ID && grant.object.name() == "CanManageSoracloud" {
-                    saw_permission = true;
-                    break;
+                if grant.destination == alice_id && grant.object.name() == "CanManageSoracloud" {
+                    saw_soracloud_permission = true;
+                }
+                if grant.destination == alice_id && grant.object.name() == "CanManageParliament" {
+                    saw_parliament_permission = true;
+                }
+                if grant.destination == alice_id && grant.object.name() == "CanReadAllLedgerData" {
+                    saw_read_all_permission = true;
+                }
+                if grant.object.name() == "CanSetHijiriParameters" {
+                    saw_alice_hijiri_permission |= grant.destination == alice_id;
+                    saw_genesis_hijiri_permission |= grant.destination == genesis_id;
                 }
             }
-            if saw_permission {
+            if saw_soracloud_permission
+                && saw_parliament_permission
+                && saw_read_all_permission
+                && saw_alice_hijiri_permission
+                && saw_genesis_hijiri_permission
+            {
                 break;
             }
         }
         assert!(
-            saw_permission,
+            saw_soracloud_permission,
             "default test-network genesis should grant ALICE_ID CanManageSoracloud"
         );
+        assert!(
+            saw_parliament_permission,
+            "default test-network genesis should grant ALICE_ID CanManageParliament"
+        );
+        assert!(
+            saw_read_all_permission,
+            "default test-network genesis should grant ALICE_ID CanReadAllLedgerData"
+        );
+        assert!(
+            saw_alice_hijiri_permission,
+            "default test-network genesis should grant ALICE_ID CanSetHijiriParameters"
+        );
+        assert!(
+            saw_genesis_hijiri_permission,
+            "default test-network genesis should grant the genesis authority CanSetHijiriParameters"
+        );
     }
-
     #[test]
     fn sanitize_strings_removes_whitespace() {
         let mut v = norito::json!({"name": "foo bar"});
         super::sanitize_strings(&mut v);
         assert_eq!(v["name"], norito::json!("foo_bar"));
     }
-
     #[test]
     fn sanitize_account_id_strips_whitespace() {
         let raw = "foo bar@baz qux";
         let sanitized = super::sanitize_account_id_str(raw);
         assert_eq!(sanitized, "foo_bar@baz_qux");
     }
-
     #[test]
     fn genesis_contains_upgrade_instruction() {
         use iroha_data_model::{isi::Upgrade, transaction::Executable};
-
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
-        let first_tx = block.0.transactions_vec().first().unwrap();
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let block = genesis(Vec::new(), topology, entries);
+        let first_tx = block.0.external_transactions().next().unwrap();
         let Executable::Instructions(isi) = first_tx.instructions() else {
             panic!("expected instructions in first transaction");
         };
@@ -1915,71 +3759,63 @@ mod tests {
             assert!(!isi.is_empty());
         }
     }
-
     #[test]
     fn genesis_includes_confidential_digest() {
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let block = genesis(Vec::new(), topology, entries);
         assert!(
             block.0.header().confidential_features().is_some(),
             "genesis block must advertise confidential feature digest"
         );
     }
-
     #[test]
     fn genesis_confidential_digest_tracks_registered_verifying_keys() {
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-
-        let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "offline-v2-test");
+        let (topology, entries) = genesis_committee_with_key(&bls);
+        let vk_id = iroha_data_model::proof::VerifyingKeyId::new("pipa-r/pasta", "offline-test");
         let mut record = iroha_data_model::proof::VerifyingKeyRecord::new(
             1,
-            "offline-v2-test",
-            iroha_data_model::zk::BackendTag::Halo2IpaPasta,
+            "offline-test",
+            iroha_data_model::zk::BackendTag::NativePipaRPasta,
             "pallas",
             [0xAA; 32],
             [0xBB; 32],
         );
         record.status = iroha_data_model::confidential::ConfidentialStatus::Active;
-        record.gas_schedule_id = Some("halo2_default".into());
+        record.gas_schedule_id = Some("native_pipa_r_default".into());
         let register = InstructionBox::from(
             iroha_data_model::isi::verifying_keys::RegisterVerifyingKey { id: vk_id, record },
         );
         let expected = iroha_genesis::compute_genesis_vk_set_hash([&register])
             .expect("compute verifier set hash")
             .expect("active verifier registry hash");
-
-        let (block, _, _, _) = super::build_minimal_genesis_unexecuted_with_post_topology(
+        let (block, _, _, _, _) = super::build_minimal_genesis_unexecuted_with_post_topology(
             Vec::new(),
             vec![vec![register]],
             topology,
-            vec![entry],
+            entries,
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             super::chain_id(),
-            None,
-            None,
-            None,
-            None,
+            crate::config::GenesisPolicyConfig {
+                genesis_crypto: test_network_crypto_admission_policy(),
+                da_proof_policies: None,
+                nexus_config: None,
+                zk_config: None,
+                consensus_handshake_meta: None,
+                consensus_mode_override: None,
+                confidential_policy_hash: Some(
+                    iroha_core::state::default_genesis_confidential_policy_hash(),
+                ),
+                preview_cadence_ms: None,
+                ..Default::default()
+            },
         );
-
         let declared_hash = block
             .0
-            .transactions_vec()
-            .iter()
+            .external_transactions()
             .find_map(|tx| {
                 use iroha_data_model::{isi::SetParameter, transaction::Executable};
-
                 let Executable::Instructions(instrs) = tx.instructions() else {
                     return None;
                 };
@@ -2004,7 +3840,6 @@ mod tests {
             .expect("confidential registry root parameter");
         assert_eq!(declared_hash, format_hash_hex(expected));
     }
-
     #[test]
     fn genesis_topology_entry_norito_roundtrip() {
         let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);

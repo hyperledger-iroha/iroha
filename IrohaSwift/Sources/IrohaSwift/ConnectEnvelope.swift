@@ -7,6 +7,7 @@ public enum ConnectEnvelopeError: Error, LocalizedError, Sendable {
     case invalidPayload
     case invalidBase64(String)
     case unknownPayloadKind(String)
+    case unsupportedSignatureAlgorithm(String)
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ public enum ConnectEnvelopeError: Error, LocalizedError, Sendable {
             return "Invalid base64 value for connect envelope field '\(field)'."
         case let .unknownPayloadKind(kind):
             return "Unknown connect envelope payload kind '\(kind)'."
+        case let .unsupportedSignatureAlgorithm(algorithm):
+            return "Unsupported connect wallet signature algorithm '\(algorithm)'."
         }
     }
 }
@@ -42,7 +45,10 @@ public struct ConnectEnvelope: Equatable, Sendable {
         guard case .ciphertext = frame.kind else {
             throw ConnectEnvelopeError.unsupportedFrameKind
         }
-        guard let encodedFrame = NoritoNativeBridge.shared.encodeConnectFrame(frame) else {
+        guard let encodedFrame = NoritoNativeBridge.shared.encodeConnectFrame(
+            frame,
+            launchNonce: nil
+        ) else {
             throw ConnectEnvelopeError.bridgeUnavailable
         }
         guard let envelopeBytes = NoritoNativeBridge.shared.connectDecryptCiphertext(key: symmetricKey, frame: encodedFrame) else {
@@ -105,8 +111,11 @@ public enum ConnectEnvelopePayload: Equatable, Sendable {
             else {
                 throw ConnectEnvelopeError.invalidPayload
             }
+            guard let normalizedAlgorithm = ConnectWalletSignatureAlgorithm.normalize(algorithm) else {
+                throw ConnectEnvelopeError.unsupportedSignatureAlgorithm(algorithm)
+            }
             let signatureData = try Self.decodeBase64(dict["signature_b64"], field: "signature_b64")
-            self = .signResultOk(signature: ConnectWalletSignature(algorithm: algorithm, signature: signatureData))
+            self = .signResultOk(signature: ConnectWalletSignature(algorithm: normalizedAlgorithm, signature: signatureData))
         case "SignResultErr":
             guard let dict = payload as? [String: Any],
                   let code = dict["code"] as? String,
@@ -148,7 +157,15 @@ public enum ConnectEnvelopePayload: Equatable, Sendable {
                 default:
                     throw ConnectEnvelopeError.invalidPayload
                 }
-                let reason = (controlDict["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let reason: String?
+                if let rawReason = controlDict["reason"], !(rawReason is NSNull) {
+                    guard let parsed = rawReason as? String else {
+                        throw ConnectEnvelopeError.invalidPayload
+                    }
+                    reason = parsed.isEmpty ? nil : parsed
+                } else {
+                    reason = nil
+                }
                 let close = ConnectClose(role: role, code: code, reason: reason, retryable: retryable)
                 self = .controlClose(close)
             case "Reject":

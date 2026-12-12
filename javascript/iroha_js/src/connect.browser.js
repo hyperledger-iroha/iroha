@@ -1,27 +1,65 @@
-import { ed25519, x25519 } from "@noble/curves/ed25519";
-import { chacha20poly1305 } from "@noble/ciphers/chacha";
-import { blake2b } from "@noble/hashes/blake2b";
-import { hkdf } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha2";
+import { connectKeyPair, decapsulateConnectSecret, WALLET_CIPHERTEXT_BYTES } from "./connectKem.js";
+import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
+import { blake2b } from "@noble/hashes/blake2.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { AccountAddress } from "./address.js";
+import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
+import { crc64Xz } from "./crc64Xz.js";
+import { connectSignatureSuite, verifyConnectSignature } from "./connectApproval.js";
+import { getCurveEntryById } from "./curveRegistry.js";
+import { NetworkId, networkIdBytes } from "./networkId.js";
+import {
+  OffchainSignaturePurposeV1,
+  buildOffchainSigningMessageV1,
+  normalizeAccountSigningKey,
+  offchainPurposeForConnectRawTag,
+  verifyOffchainSignatureV1,
+} from "./offchainSigning.js";
+
+export { NetworkId };
+export {
+  OffchainSignaturePurposeV1,
+  buildOffchainSigningMessageV1,
+  normalizeAccountSigningKey,
+  offchainPurposeForConnectRawTag,
+  verifyOffchainSignatureV1,
+};
+
+/** Canonical Torii FrameV1, EnvelopeV1 and AEAD overhead for SignRequestTx on both hops. */
+export const CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1 = 472;
+
+/** Validate endpoint-reported WebSocket/buffer capacity; this is not wallet or finality authentication. */
+export function validateConnectTransactionTransportStatus(status, payloadLength) {
+  if (!Number.isSafeInteger(payloadLength) || payloadLength <= 0 || payloadLength > Number.MAX_SAFE_INTEGER - CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1) throw new RangeError("invalid Connect transaction payload length");
+  const frameBytes = payloadLength + CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1;
+  const frameMaxBytes = status?.policy?.frame_max_bytes;
+  const sessionBufferMaxBytes = status?.policy?.session_buffer_max_bytes;
+  if (status?.enabled !== true || !Number.isSafeInteger(frameMaxBytes) || !Number.isSafeInteger(sessionBufferMaxBytes) || frameMaxBytes < frameBytes || sessionBufferMaxBytes < frameBytes) throw new Error("Connect endpoint cannot carry this complete transaction; use an execution-qualified transport configuration.");
+  return Object.freeze({ frameBytes, frameMaxBytes, sessionBufferMaxBytes });
+}
 
 const encoder = new TextEncoder();
-const SID_PREFIX = encoder.encode("iroha-connect|sid|");
-const CONNECT_SALT_PREFIX = encoder.encode("iroha-connect|salt|");
+const SID_PREFIX = encoder.encode("iroha-connect|sid|ml-kem-768|");
+const CONNECT_SALT_PREFIX = encoder.encode("iroha-connect|salt|ml-kem-768|");
 const CONNECT_AAD_PREFIX = encoder.encode("connect:v1");
 const CONNECT_K_APP = encoder.encode("iroha-connect|k_app");
 const CONNECT_K_WALLET = encoder.encode("iroha-connect|k_wallet");
-const X25519_HKDF_SALT = encoder.encode("iroha:x25519:hkdf:v1");
-const X25519_HKDF_INFO = encoder.encode("iroha:x25519:session-key");
 const APPROVE_DOMAIN = encoder.encode("iroha-connect|approve|v1");
 const RELAY_AUTH_DOMAIN = encoder.encode("iroha-connect|relay-auth|v1");
 const CONNECT_ENVELOPE_TYPE_NAME = "iroha_torii_shared::connect::EnvelopeV1";
 const CONNECT_URI_VERSION = "1";
 const CONNECT_URI_SCHEME = "iroha://connect";
+const CONNECT_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const CONNECT_RESPONSE_FIELDS = new Set([
+  "sid", "network_id", "app_pk", "nonce", "wallet_uri", "app_uri",
+  "token_app", "token_wallet", "token_management", "token_relay",
+]);
+const CONNECT_URI_FIELDS = new Set([
+  "sid", "network_id", "app_pk", "nonce", "node", "v", "role", "token", "relay",
+]);
 const DEFAULT_CONNECT_LAUNCH_PROTOCOL = "irohaconnect";
 const DEFAULT_TORII_BASE_URL = "https://taira.sora.org";
-const UINT64_MASK = (1n << 64n) - 1n;
-const CRC64_REFLECTED_POLY = 0xc96c5795d7870f42n;
 
 const FRAME_KIND_CONTROL = 0;
 const FRAME_KIND_CIPHERTEXT = 1;
@@ -37,28 +75,21 @@ const CONTROL_PING = 4;
 const CONTROL_PONG = 5;
 const CONTROL_SERVER_EVENT = 6;
 const PAYLOAD_CONTROL = 0;
+const PAYLOAD_SIGN_REQUEST_RAW = 1;
 const PAYLOAD_SIGN_REQUEST_TX = 2;
 const PAYLOAD_SIGN_RESULT_OK = 3;
 const PAYLOAD_SIGN_RESULT_ERR = 4;
 const CONTROL_AFTER_KEY_CLOSE = 0;
 const CONTROL_AFTER_KEY_REJECT = 1;
+// Plain Connect frames use the native Norito layout the Torii relay decodes and
+// re-encodes: `[u8; 32]` fields carry one u64-length-prefixed byte per element,
+// and `sig_wallet` is a u32 algorithm plus an element-framed signature sequence.
+const CONNECT_FIXED_ARRAY_BYTES = 32;
+const CONNECT_ELEMENT_FRAME_BYTES = 9;
 const ALGORITHM_ED25519 = 0;
 
-const CRC64_TABLE = (() => {
-  const table = new Array(256);
-  for (let byte = 0; byte < 256; byte += 1) {
-    let crc = BigInt(byte);
-    for (let bit = 0; bit < 8; bit += 1) {
-      if ((crc & 1n) === 1n) {
-        crc = (crc >> 1n) ^ CRC64_REFLECTED_POLY;
-      } else {
-        crc >>= 1n;
-      }
-    }
-    table[byte] = BigInt.asUintN(64, crc);
-  }
-  return table;
-})();
+export const TORII_CANONICAL_REQUEST_DOMAIN_TAG =
+  "iroha:torii:canonical-request:v1";
 
 export class ConnectApprovalRejectedError extends Error {
   constructor(codeId, reason, code = null) {
@@ -100,6 +131,14 @@ function requireNonEmptyString(value, name) {
   return trimmed;
 }
 
+function requireExactNonEmptyString(value, name) {
+  const normalized = requireNonEmptyString(value, name);
+  if (normalized !== value) {
+    throw new TypeError(`${name} must not contain surrounding whitespace`);
+  }
+  return normalized;
+}
+
 function toUint8Array(value, name) {
   if (value instanceof Uint8Array) {
     return new Uint8Array(value);
@@ -111,7 +150,15 @@ function toUint8Array(value, name) {
     return new Uint8Array(value);
   }
   if (Array.isArray(value)) {
-    return Uint8Array.from(value);
+    const bytes = new Uint8Array(value.length);
+    for (let index = 0; index < value.length; index += 1) {
+      const entry = value[index];
+      if (!Number.isInteger(entry) || entry < 0 || entry > 0xff) {
+        throw new TypeError(`${name}[${index}] must be a byte`);
+      }
+      bytes[index] = entry;
+    }
+    return bytes;
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -159,19 +206,6 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-function base64ToBytes(value, name) {
-  const normalized = requireNonEmptyString(value, name);
-  if (typeof Buffer !== "undefined") {
-    return new Uint8Array(Buffer.from(normalized, "base64"));
-  }
-  const binary = atob(normalized);
-  const out = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    out[index] = binary.charCodeAt(index);
-  }
-  return out;
-}
-
 export function toHex(bytes) {
   return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
 }
@@ -204,10 +238,12 @@ function normalizeConnectProtocol(value, name = "protocol") {
   return normalized.endsWith(":") ? normalized.slice(0, -1) : normalized;
 }
 
-function buildConnectUri(sidBase64Url, chainId, node, role, token = null) {
+function buildConnectUri(sidBase64Url, networkId, appPublicKey, nonce, node, role, token = null) {
   const params = new URLSearchParams({
     sid: sidBase64Url,
-    chain_id: chainId,
+    network_id: networkId.toString(),
+    app_pk: toBase64Url(appPublicKey),
+    nonce: toBase64Url(nonce),
     v: CONNECT_URI_VERSION,
     role: normalizeConnectRole(role),
   });
@@ -231,41 +267,36 @@ export function buildConnectWebSocketUrl(baseUrl, sid, role = "app") {
   return url.toString();
 }
 
+function deriveConnectSid(network, publicKey, nonce) {
+  if (nonce.length !== 16 || !nonce.some(Boolean)) {
+    throw new RangeError("Connect nonce must be 16 bytes and nonzero");
+  }
+  return blake2b(concatBytes(SID_PREFIX, network, publicKey, nonce), { dkLen: 32 });
+}
+
 export function createConnectSessionPreview(options = {}) {
   if (!options || typeof options !== "object") {
     throw new TypeError("options must be an object");
   }
-  const chainId = requireNonEmptyString(options.chainId, "chainId");
+  const networkId = options.networkId;
+  const exactNetworkId = networkIdBytes(networkId, "networkId");
   const node =
     options.node === undefined || options.node === null
       ? null
       : requireNonEmptyString(options.node, "node");
-  const privateKey = options.appKeyPair?.privateKey
-    ? toUint8Array(options.appKeyPair.privateKey, "appKeyPair.privateKey")
-    : x25519.utils.randomPrivateKey();
-  if (privateKey.length !== 32) {
-    throw new RangeError(`appKeyPair.privateKey must be 32 bytes (received ${privateKey.length})`);
-  }
-  const publicKey = options.appKeyPair?.publicKey
-    ? toUint8Array(options.appKeyPair.publicKey, "appKeyPair.publicKey")
-    : x25519.getPublicKey(privateKey);
-  if (publicKey.length !== 32) {
-    throw new RangeError(`appKeyPair.publicKey must be 32 bytes (received ${publicKey.length})`);
-  }
+  const { privateKey, publicKey } = connectKeyPair(options.appKeyPair == null ? null : {
+    privateKey: toUint8Array(options.appKeyPair.privateKey, "appKeyPair.privateKey"),
+    publicKey: toUint8Array(options.appKeyPair.publicKey, "appKeyPair.publicKey"),
+  });
   const nonce =
     options.nonce === undefined || options.nonce === null
       ? randomBytes(16)
       : toUint8Array(options.nonce, "nonce");
-  if (nonce.length !== 16) {
-    throw new RangeError(`nonce must be 16 bytes (received ${nonce.length})`);
-  }
-  const sidBytes = blake2b(concatBytes(SID_PREFIX, encoder.encode(chainId), publicKey, nonce), {
-    dkLen: 32,
-  });
+  const sidBytes = deriveConnectSid(exactNetworkId, publicKey, nonce);
   const sidBase64Url = toBase64Url(sidBytes);
   const toriiBaseUrl = node || baseUrlFromLocation();
   return {
-    chainId,
+    networkId,
     node,
     sidBytes,
     sidBase64Url,
@@ -274,8 +305,8 @@ export function createConnectSessionPreview(options = {}) {
       publicKey,
       privateKey,
     },
-    walletUri: buildConnectUri(sidBase64Url, chainId, node, "wallet"),
-    appUri: buildConnectUri(sidBase64Url, chainId, node, "app"),
+    walletUri: buildConnectUri(sidBase64Url, networkId, publicKey, nonce, node, "wallet"),
+    appUri: buildConnectUri(sidBase64Url, networkId, publicKey, nonce, node, "app"),
     wsUrl: buildConnectWebSocketUrl(toriiBaseUrl, sidBase64Url, "app"),
     createdAt: Date.now(),
   };
@@ -289,7 +320,17 @@ function getFetch(fetchImpl) {
   return resolved;
 }
 
-export async function registerConnectSession(baseUrl, sid, options = {}) {
+export async function registerConnectSession(baseUrl, preview, options = {}) {
+  const normalized = normalizePreviewInput(preview);
+  const payload = {
+    sid: toBase64Url(normalized.sidBytes),
+    network_id: normalized.networkId.toString(),
+    app_pk: toBase64Url(normalized.appKeyPair.publicKey),
+    nonce: toBase64Url(normalized.nonce),
+  };
+  if (options.node !== undefined && options.node !== null) {
+    payload.node = requireNonEmptyString(options.node, "node");
+  }
   const response = await getFetch(options.fetchImpl)(
     new URL("/v1/connect/session", `${requireNonEmptyString(baseUrl, "baseUrl")}/`),
     {
@@ -298,18 +339,104 @@ export async function registerConnectSession(baseUrl, sid, options = {}) {
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify(
-        options.node === undefined || options.node === null
-          ? { sid: requireNonEmptyString(sid, "sid") }
-          : { sid: requireNonEmptyString(sid, "sid"), node: requireNonEmptyString(options.node, "node") },
-      ),
+      body: JSON.stringify(payload),
     },
   );
   if (!response.ok) {
     const message = await response.text().catch(() => response.statusText);
     throw new Error(`${response.status} ${response.statusText}: ${message || "unable to create connect session"}`);
   }
-  return response.json();
+  const session = await response.json();
+  validateRegisteredConnectSession(session, payload);
+  return session;
+}
+
+function validateRegisteredConnectSession(session, expected) {
+  if (!session || typeof session !== "object" || Array.isArray(session)) {
+    throw new TypeError("Connect session response must be an object");
+  }
+  for (const field of Object.keys(session)) {
+    if (!CONNECT_RESPONSE_FIELDS.has(field)) {
+      throw new Error(`Connect session response contains unsupported field ${field}`);
+    }
+  }
+  const identity = {
+    sid: requireExactNonEmptyString(session.sid, "session.sid"),
+    network_id: requireExactNonEmptyString(session.network_id, "session.network_id"),
+    app_pk: requireExactNonEmptyString(session.app_pk, "session.app_pk"),
+    nonce: requireExactNonEmptyString(session.nonce, "session.nonce"),
+  };
+  for (const field of ["sid", "network_id", "app_pk", "nonce"]) {
+    if (identity[field] !== expected[field]) {
+      throw new Error(`Torii substituted the canonical Connect session ${field}`);
+    }
+  }
+  const tokens = {
+    app: requireConnectToken(session.token_app, "session.token_app"),
+    wallet: requireConnectToken(session.token_wallet, "session.token_wallet"),
+    management: requireConnectToken(session.token_management, "session.token_management"),
+    relay: requireConnectToken(session.token_relay, "session.token_relay"),
+  };
+  validateRegisteredConnectUri(session.wallet_uri, "wallet", identity, expected.node, tokens.wallet, tokens.relay);
+  validateRegisteredConnectUri(session.app_uri, "app", identity, expected.node, tokens.app, tokens.relay);
+}
+
+function validateRegisteredConnectUri(value, role, identity, node, token, relay) {
+  const literal = requireExactNonEmptyString(value, `session.${role}_uri`);
+  let parsed;
+  try {
+    parsed = new URL(literal);
+  } catch {
+    throw new Error(`session.${role}_uri must be an absolute Connect URI`);
+  }
+  if (parsed.protocol !== "iroha:" || parsed.host !== "connect" || parsed.pathname || parsed.hash) {
+    throw new Error(`session.${role}_uri must use iroha://connect without a path or fragment`);
+  }
+  const query = new Map();
+  for (const [key, entry] of parsed.searchParams) {
+    if (!CONNECT_URI_FIELDS.has(key)) {
+      throw new Error(`session.${role}_uri contains unsupported parameter ${key}`);
+    }
+    if (query.has(key)) {
+      throw new Error(`session.${role}_uri contains duplicate parameter ${key}`);
+    }
+    query.set(key, entry);
+  }
+  const expectedValues = {
+    ...identity,
+    node: node ?? "",
+    v: CONNECT_URI_VERSION,
+    role,
+    token,
+    relay,
+  };
+  for (const field of CONNECT_URI_FIELDS) {
+    if (!query.has(field)) {
+      throw new Error(`session.${role}_uri is missing required parameter ${field}`);
+    }
+    if (query.get(field) !== expectedValues[field]) {
+      throw new Error(`session.${role}_uri substituted Connect parameter ${field}`);
+    }
+  }
+}
+
+function requireConnectToken(value, name) {
+  const token = requireExactNonEmptyString(value, name);
+  if (!CONNECT_TOKEN_PATTERN.test(token)) {
+    throw new TypeError(`${name} must be a canonical 32-byte unpadded base64url token`);
+  }
+  return token;
+}
+
+// Torii drops queued ciphertext when a session is deleted or a role detaches.
+const pendingSessionCloses = new Map();
+const CLOSE_DELIVERY_TIMEOUT_MS = 3000;
+
+function connectManagementUrl(baseUrl, sid) {
+  return new URL(
+    `/v1/connect/session/${encodeURIComponent(requireNonEmptyString(sid, "sid"))}`,
+    `${requireNonEmptyString(baseUrl, "baseUrl")}/`,
+  );
 }
 
 export async function deleteConnectSession(baseUrl, sid, options = {}) {
@@ -321,16 +448,10 @@ export async function deleteConnectSession(baseUrl, sid, options = {}) {
     Accept: "application/json",
     Authorization: `Bearer ${tokenManagement}`,
   };
-  const response = await getFetch(options.fetchImpl)(
-    new URL(
-      `/v1/connect/session/${encodeURIComponent(requireNonEmptyString(sid, "sid"))}`,
-      `${requireNonEmptyString(baseUrl, "baseUrl")}/`,
-    ),
-    {
-      method: "DELETE",
-      headers,
-    },
-  );
+  const url = connectManagementUrl(baseUrl, sid);
+  const pendingClose = pendingSessionCloses.get(url.href);
+  if (pendingClose) await pendingClose;
+  const response = await getFetch(options.fetchImpl)(url, { method: "DELETE", headers });
   if (!response.ok && response.status !== 404) {
     const message = await response.text().catch(() => response.statusText);
     throw new Error(`${response.status} ${response.statusText}: ${message || "unable to delete connect session"}`);
@@ -530,19 +651,52 @@ function encodeNoritoStruct(fields) {
   return concatBytes(...fields.map((field) => encodeLengthPrefixed(field)));
 }
 
+/** Element-frame raw bytes: each byte is its own u64-length-prefixed element. */
+function encodeElementFramedBytes(bytes) {
+  const out = new Uint8Array(bytes.length * CONNECT_ELEMENT_FRAME_BYTES);
+  bytes.forEach((byte, index) => {
+    const offset = index * CONNECT_ELEMENT_FRAME_BYTES;
+    out[offset] = 1;
+    out[offset + 8] = byte;
+  });
+  return out;
+}
+
+function decodeElementFramedBytes(bytes, count, label) {
+  if (bytes.length !== count * CONNECT_ELEMENT_FRAME_BYTES) {
+    throw new Error(`${label} must contain ${count} element-framed bytes`);
+  }
+  const out = new Uint8Array(count);
+  for (let index = 0; index < count; index += 1) {
+    const offset = index * CONNECT_ELEMENT_FRAME_BYTES;
+    if (readU64(bytes, offset, `${label}[${index}].length`) !== 1) {
+      throw new Error(`${label}[${index}] must be exactly one byte`);
+    }
+    out[index] = bytes[offset + 8];
+  }
+  return out;
+}
+
+/** Encode a native `[u8; 32]` field. */
+function encodeFixedByteArray(value, label) {
+  const bytes = toUint8Array(value, label);
+  if (bytes.length !== CONNECT_FIXED_ARRAY_BYTES) {
+    throw new TypeError(`${label} must be ${CONNECT_FIXED_ARRAY_BYTES} bytes`);
+  }
+  return encodeElementFramedBytes(bytes);
+}
+
+/** Strictly decode a native `[u8; 32]` field. */
+function decodeFixedByteArray(bytes, label) {
+  return decodeElementFramedBytes(bytes, CONNECT_FIXED_ARRAY_BYTES, label);
+}
+
 function encodeDir(dir) {
   return u32ToBytes(dir === DIR_WALLET_TO_APP ? DIR_WALLET_TO_APP : DIR_APP_TO_WALLET);
 }
 
 function encodeRole(role) {
   return u32ToBytes(role === ROLE_WALLET ? ROLE_WALLET : ROLE_APP);
-}
-
-function encodeWalletSignature(signature) {
-  return encodeNoritoStruct([
-    Uint8Array.of(signature.algorithm),
-    encodeNoritoBytes(signature.signature),
-  ]);
 }
 
 function normalizeAppMeta(appMeta) {
@@ -613,11 +767,11 @@ function encodePermissions(permissions) {
   );
 }
 
-function encodeOpenControl({ appPublicKey, chainId, appMeta, permissions }) {
+function encodeOpenControl({ appPublicKey, networkId, appMeta, permissions }) {
   const body = encodeNoritoStruct([
-    toUint8Array(appPublicKey, "appPublicKey"),
+    appPublicKey,
     encodeAppMeta(appMeta),
-    encodeNoritoStruct([encodeNoritoString(chainId)]),
+    encodeNoritoStruct([networkIdBytes(networkId, "networkId")]),
     encodePermissions(permissions),
   ]);
   return concatBytes(u32ToBytes(CONTROL_OPEN), u64ToBytes(body.length), body);
@@ -647,6 +801,14 @@ function encodeSignRequestTxPayload(txBytes) {
   return concatBytes(
     u32ToBytes(PAYLOAD_SIGN_REQUEST_TX),
     encodeLengthPrefixed(encodeNoritoBytes(txBytes)),
+  );
+}
+
+function encodeSignRequestRawPayload(domainTag, bytes) {
+  return concatBytes(
+    u32ToBytes(PAYLOAD_SIGN_REQUEST_RAW),
+    encodeLengthPrefixed(encodeNoritoString(domainTag)),
+    encodeLengthPrefixed(encodeNoritoBytes(bytes)),
   );
 }
 
@@ -684,7 +846,7 @@ function encodeControlFrame({ sidBytes, dir, seq, control }) {
 
 function encodeConnectFrame({ sidBytes, dir, seq, kind }) {
   return encodeNoritoStruct([
-    toUint8Array(sidBytes, "sidBytes"),
+    encodeFixedByteArray(sidBytes, "sidBytes"),
     encodeDir(dir),
     u64ToBytes(seq),
     kind,
@@ -700,6 +862,13 @@ function readLengthPrefixedSlice(bytes, state, label) {
   const payload = bytes.subarray(state.offset, state.offset + length);
   state.offset += length;
   return payload;
+}
+
+function decodeConnectU64(bytes, label) {
+  if (bytes.length !== 8) {
+    throw new Error(`${label} must contain eight bytes`);
+  }
+  return readU64(bytes, 0, label);
 }
 
 function decodeDir(bytes, label) {
@@ -734,22 +903,31 @@ function decodeNoritoBytes(bytes, label) {
   return payload;
 }
 
-function decodeWalletSignature(bytes, label) {
+/**
+ * Strictly decode a plain-frame `WalletSignatureV1`: a u32 algorithm field and a
+ * u64 count followed by that many element-framed signature bytes.
+ */
+function decodeRelayWalletSignature(bytes, label) {
   const state = { offset: 0 };
   const algorithmBytes = readLengthPrefixedSlice(bytes, state, `${label}.algorithm`);
-  if (algorithmBytes.length !== 1) {
-    throw new Error(`${label}.algorithm must be 1 byte`);
+  if (algorithmBytes.length !== 4) {
+    throw new Error(`${label}.algorithm must be a 4-byte discriminant`);
   }
-  const signature = decodeNoritoBytes(
-    readLengthPrefixedSlice(bytes, state, `${label}.signature`),
-    `${label}.signature`,
-  );
+  const sequence = readLengthPrefixedSlice(bytes, state, `${label}.signature`);
   if (state.offset !== bytes.length) {
     throw new Error(`${label} length mismatch`);
   }
+  if (sequence.length < 8) {
+    throw new Error(`${label}.signature is truncated`);
+  }
+  const count = readU64(sequence, 0, `${label}.signature.count`);
+  const algorithm = readU32(algorithmBytes, 0, `${label}.algorithm`);
+  if (count !== connectSignatureSuite(algorithm).signatureLength) {
+    throw new Error(`${label} signature length does not match its algorithm`);
+  }
   return {
-    algorithm: algorithmBytes[0],
-    signature,
+    algorithm,
+    signature: decodeElementFramedBytes(sequence.subarray(8), count, `${label}.signature`),
   };
 }
 
@@ -759,26 +937,35 @@ function decodeConnectControl(bytes) {
   }
   const tag = readU32(bytes, 0, "control.tag");
   const bodyLength = readU64(bytes, 4, "control.length");
-  if (12 + bodyLength > bytes.length) {
-    throw new Error("control frame body exceeded available bytes");
+  if (12 + bodyLength !== bytes.length) {
+    throw new Error("control frame body length mismatch");
   }
   const body = bytes.subarray(12, 12 + bodyLength);
   const state = { offset: 0 };
+  const requireConsumed = (label) => {
+    if (state.offset !== body.length) {
+      throw new Error(`${label} length mismatch`);
+    }
+  };
   if (tag === CONTROL_APPROVE) {
-    const walletPk = readLengthPrefixedSlice(body, state, "approve.wallet_pk");
+    const walletCiphertext = readLengthPrefixedSlice(body, state, "approve.wallet_ct");
+    if (walletCiphertext.length !== WALLET_CIPHERTEXT_BYTES || !walletCiphertext.some(Boolean)) {
+      throw new RangeError("invalid ML-KEM-768 wallet ciphertext length");
+    }
     const accountId = decodeNoritoString(
       readLengthPrefixedSlice(body, state, "approve.account_id"),
       "approve.account_id",
     );
     const permissions = readLengthPrefixedSlice(body, state, "approve.permissions");
     const proof = readLengthPrefixedSlice(body, state, "approve.proof");
-    const signature = decodeWalletSignature(
+    const signature = decodeRelayWalletSignature(
       readLengthPrefixedSlice(body, state, "approve.sig_wallet"),
       "approve.sig_wallet",
     );
+    requireConsumed("approve");
     return {
       kind: "approve",
-      walletPublicKey: walletPk,
+      walletCiphertext,
       accountId,
       permissions,
       proof,
@@ -796,6 +983,7 @@ function decodeConnectControl(bytes) {
       readLengthPrefixedSlice(body, state, "reject.reason"),
       "reject.reason",
     );
+    requireConsumed("reject");
     return { kind: "reject", code, codeId, reason };
   }
   if (tag === CONTROL_CLOSE) {
@@ -813,6 +1001,10 @@ function decodeConnectControl(bytes) {
       "close.reason",
     );
     const retryableBytes = readLengthPrefixedSlice(body, state, "close.retryable");
+    requireConsumed("close");
+    if (retryableBytes.length !== 1 || retryableBytes[0] > 1) {
+      throw new Error("close.retryable must be one boolean byte");
+    }
     return {
       kind: "close",
       who,
@@ -858,17 +1050,20 @@ function decodeConnectCiphertext(bytes) {
 
 function decodeConnectFrame(bytes) {
   const state = { offset: 0 };
-  const sidBytes = readLengthPrefixedSlice(bytes, state, "frame.sid");
+  const sidBytes = decodeFixedByteArray(
+    readLengthPrefixedSlice(bytes, state, "frame.sid"),
+    "frame.sid",
+  );
   const dir = decodeDir(readLengthPrefixedSlice(bytes, state, "frame.dir"), "frame.dir");
-  const seq = readU64(readLengthPrefixedSlice(bytes, state, "frame.seq"), 0, "frame.seq");
+  const seq = decodeConnectU64(readLengthPrefixedSlice(bytes, state, "frame.seq"), "frame.seq");
   const kindBytes = readLengthPrefixedSlice(bytes, state, "frame.kind");
   if (state.offset !== bytes.length) {
     throw new Error("connect frame length mismatch");
   }
   const tag = readU32(kindBytes, 0, "frame.kind.tag");
   const bodyLength = readU64(kindBytes, 4, "frame.kind.length");
-  if (12 + bodyLength > kindBytes.length) {
-    throw new Error("connect frame kind body exceeded available bytes");
+  if (12 + bodyLength !== kindBytes.length) {
+    throw new Error("connect frame kind body length mismatch");
   }
   const body = kindBytes.subarray(12, 12 + bodyLength);
   if (tag === FRAME_KIND_CONTROL) {
@@ -890,23 +1085,8 @@ function decodeConnectFrame(bytes) {
   throw new Error(`unsupported connect frame kind ${tag}`);
 }
 
-function crc64Ecma(payload) {
-  let crc = UINT64_MASK;
-  for (const byte of payload) {
-    const index = Number((crc ^ BigInt(byte)) & 0xffn);
-    crc = CRC64_TABLE[index] ^ (crc >> 8n);
-  }
-  return BigInt.asUintN(64, crc ^ UINT64_MASK);
-}
-
 function noritoSchemaHash(typeName) {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of encoder.encode(typeName)) {
-    hash ^= BigInt(byte);
-    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-  }
-  const low = u64ToBytes(hash);
-  return concatBytes(low, low);
+  return sha256(concatBytes(encoder.encode("norito:v1:type-name\0"), encoder.encode(typeName))).subarray(0, 16);
 }
 
 function frameNoritoPayload(typeName, payload) {
@@ -916,7 +1096,7 @@ function frameNoritoPayload(typeName, payload) {
     noritoSchemaHash(typeName),
     Uint8Array.of(0),
     u64ToBytes(payload.length),
-    u64ToBytes(crc64Ecma(payload)),
+    u64ToBytes(crc64Xz(payload)),
     Uint8Array.of(0),
     payload,
   );
@@ -943,10 +1123,10 @@ function decodeNoritoFrame(bytes, label, typeName = CONNECT_ENVELOPE_TYPE_NAME) 
   const payloadLength = readU64(bytes, 23, `${label}.payloadLength`);
   const checksum = new DataView(bytes.buffer, bytes.byteOffset + 31, 8).getBigUint64(0, true);
   const payload = bytes.subarray(40, 40 + payloadLength);
-  if (payload.length !== payloadLength) {
+  if (payload.length !== payloadLength || bytes.length !== 40 + payloadLength) {
     throw new Error(`${label} payload exceeded available bytes`);
   }
-  if (crc64Ecma(payload) !== checksum) {
+  if (crc64Xz(payload) !== checksum) {
     throw new Error(`${label} CRC64 mismatch`);
   }
   return payload;
@@ -962,7 +1142,7 @@ function encodeEnvelope(seq, payload) {
 function decodeEnvelope(bytes) {
   const payload = decodeNoritoFrame(bytes, "Connect envelope");
   const state = { offset: 0 };
-  const seq = readU64(readLengthPrefixedSlice(payload, state, "envelope.seq"), 0, "envelope.seq");
+  const seq = decodeConnectU64(readLengthPrefixedSlice(payload, state, "envelope.seq"), "envelope.seq");
   const payloadBytes = readLengthPrefixedSlice(payload, state, "envelope.payload");
   if (state.offset !== payload.length) {
     throw new Error("Connect envelope length mismatch");
@@ -978,10 +1158,13 @@ function decodeConnectPayload(bytes) {
   const body = bytes.subarray(4);
   const state = { offset: 0 };
   if (tag === PAYLOAD_SIGN_RESULT_OK) {
-    const signature = decodeWalletSignature(
+    const signature = decodeRelayWalletSignature(
       readLengthPrefixedSlice(body, state, "payload.signature"),
       "payload.signature",
     );
+    if (state.offset !== body.length) {
+      throw new Error("sign_result_ok length mismatch");
+    }
     return {
       kind: "sign_result_ok",
       signature,
@@ -1036,11 +1219,10 @@ function decodeConnectPayload(bytes) {
 }
 
 function deriveDirectionKeys(sharedSecret, sidBytes) {
-  const sessionKey = hkdf(sha256, sharedSecret, X25519_HKDF_SALT, X25519_HKDF_INFO, 32);
   const salt = blake2b(concatBytes(CONNECT_SALT_PREFIX, sidBytes), { dkLen: 32 });
   return {
-    appKey: hkdf(sha256, sessionKey, salt, CONNECT_K_APP, 32),
-    walletKey: hkdf(sha256, sessionKey, salt, CONNECT_K_WALLET, 32),
+    appKey: hkdf(sha256, sharedSecret, salt, CONNECT_K_APP, 32),
+    walletKey: hkdf(sha256, sharedSecret, salt, CONNECT_K_WALLET, 32),
   };
 }
 
@@ -1060,41 +1242,143 @@ function isNoritoNoneOption(bytes) {
   return bytes.length === 4 && readU32(bytes, 0, "option.tag") === 0;
 }
 
-function accountEd25519PublicKey(accountId) {
-  const address = AccountAddress.fromI105(accountId);
-  const controller = address._controller;
-  if (!controller || controller.tag !== 0 || controller.curve !== 1 || controller.publicKey.length !== 32) {
-    throw new Error("Connect approval account id must be a canonical single-key Ed25519 I105 address");
+function unwrapNoritoOption(bytes, context) {
+  if (isNoritoNoneOption(bytes)) {
+    return null;
   }
-  return Uint8Array.from(controller.publicKey);
+  if (bytes[0] !== 1) {
+    throw new Error(`${context} has an invalid option tag`);
+  }
+  const state = { offset: 1 };
+  const value = readLengthPrefixedSlice(bytes, state, context);
+  if (state.offset !== bytes.length) {
+    throw new Error(`${context} has trailing bytes`);
+  }
+  return value;
+}
+
+/**
+ * Canonical address bytes of an approved account: from its Torii native
+ * identity when one was inspected (browsers have no native codec), otherwise
+ * from the native I105 codec.
+ */
+function approvedAccountCanonicalBytes(accountId, nativeIdentity, binding) {
+  if (nativeIdentity === undefined) {
+    return AccountAddress.fromAccountId(accountId).canonicalBytes();
+  }
+  const { canonicalHex } = requireToriiNativeIdentity(nativeIdentity, binding);
+  return Uint8Array.from(canonicalHex.slice(2).match(/../gu), (pair) => Number.parseInt(pair, 16));
+}
+
+/**
+ * Verify a wallet's raw-request signature against the approved account's
+ * off-chain signing key over the off-chain envelope. The account's transaction
+ * key never signs raw bytes, so its signature is refused here.
+ */
+function requireValidOffchainSignature(signature, { signingKey, networkId, accountCanonicalBytes, domainTag, bytes }) {
+  const normalizedSignature = toUint8Array(signature, "wallet signature");
+  if (normalizedSignature.length !== 64) {
+    throw new ConnectSignRequestError(
+      "INVALID_SIGNATURE",
+      `wallet Ed25519 signature must be 64 bytes (received ${normalizedSignature.length})`,
+    );
+  }
+  let valid = false;
+  try {
+    valid = verifyOffchainSignatureV1({
+      signingKey,
+      purpose: offchainPurposeForConnectRawTag(domainTag),
+      networkId,
+      accountCanonicalBytes,
+      domainTag,
+      bytes,
+      signature: normalizedSignature,
+    });
+  } catch {
+    // Use one stable error for every malformed or mismatched wallet signature.
+  }
+  if (!valid) {
+    throw new ConnectSignRequestError(
+      "INVALID_SIGNATURE",
+      "wallet signature does not match the account's off-chain signing key and requested bytes",
+    );
+  }
+  return normalizedSignature;
+}
+
+/**
+ * Read an account's off-chain signing key from Torii committed state.
+ * Resolves `null` when the account has none.
+ */
+async function fetchAccountSigningKey(baseUrl, fetchImpl, accountId, { signal } = {}) {
+  const url = `${baseUrl.replace(/\/+$/u, "")}/v1/accounts/${encodeURIComponent(accountId)}/signing-key`;
+  const response = await fetchImpl(url, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new ConnectSignRequestError(
+      "SIGNING_KEY_UNAVAILABLE",
+      `account signing key lookup failed with HTTP ${response.status}`,
+    );
+  }
+  return response.json();
 }
 
 function buildApprovalPreimage(preview, control, relayToken) {
-  if (!isNoritoNoneOption(control.permissions) || !isNoritoNoneOption(control.proof)) {
-    throw new Error("Connect approval verification does not support permission/proof payloads yet");
-  }
-  return concatBytes(
+  const permissions = unwrapNoritoOption(control.permissions, "approve.permissions");
+  const proof = unwrapNoritoOption(control.proof, "approve.proof");
+  const constraints = encodeNoritoStruct([networkIdBytes(preview.networkId, "preview.networkId")]);
+  const fields = [
     taggedApproveField("domain", APPROVE_DOMAIN),
+    taggedApproveField("kem", encoder.encode("ml-kem-768")),
+    taggedApproveField("network_id", networkIdBytes(preview.networkId, "preview.networkId")),
+    taggedApproveField("constraints", blake2b(constraints, { dkLen: 32 })),
     taggedApproveField("sid", preview.sidBytes),
     taggedApproveField("app_pk", preview.appKeyPair.publicKey),
-    taggedApproveField("wallet_pk", control.walletPublicKey),
+    taggedApproveField("wallet_ct", control.walletCiphertext),
     taggedApproveField("account_id", encoder.encode(control.accountId)),
-    taggedApproveField("relay_auth", relayAuthHash(preview.sidBytes, relayToken)),
+  ];
+  if (permissions !== null) {
+    fields.push(taggedApproveField("permissions", blake2b(permissions, { dkLen: 32 })));
+  }
+  if (proof !== null) {
+    fields.push(taggedApproveField("proof", blake2b(proof, { dkLen: 32 })));
+  }
+  fields.push(taggedApproveField("relay_auth", relayAuthHash(preview.sidBytes, relayToken)));
+  return concatBytes(
+    ...fields,
   );
 }
 
-function verifyApproval(preview, control, relayToken) {
-  if (control.signature.algorithm !== ALGORITHM_ED25519) {
-    throw new Error(`unsupported Connect approval signature algorithm ${control.signature.algorithm}`);
+function verifyApproval(preview, control, relayToken, nativeIdentity, baseUrl) {
+  const tag = control.signature.algorithm;
+  const { algorithm } = connectSignatureSuite(tag);
+  let publicKey;
+  if (nativeIdentity === undefined) {
+    const controller = AccountAddress.fromI105(control.accountId).controllerInfo();
+    if (controller?.tag !== 0 || getCurveEntryById(controller.curve)?.algorithm !== algorithm) {
+      throw new Error("Connect approval algorithm does not match the account controller");
+    }
+    publicKey = Uint8Array.from(controller.publicKey);
+  } else {
+    const { controller } = requireToriiNativeIdentity(nativeIdentity, {
+      accountId: control.accountId, networkId: preview.networkId, baseUrl,
+    });
+    if (controller.kind !== "single" || controller.algorithm !== algorithm) {
+      throw new Error("Connect approval algorithm does not match the account controller");
+    }
+    publicKey = Uint8Array.from(controller.publicKeyHex.match(/../gu), byte => Number.parseInt(byte, 16));
   }
-  if (control.signature.signature.length !== 64) {
-    throw new Error("Connect approval Ed25519 signature must be 64 bytes");
-  }
-  const publicKey = accountEd25519PublicKey(control.accountId);
   const preimage = buildApprovalPreimage(preview, control, relayToken);
-  if (!ed25519.verify(control.signature.signature, preimage, publicKey)) {
+  if (!verifyConnectSignature(tag, control.signature.signature, preimage, publicKey)) {
     throw new Error("Connect approval signature verification failed");
   }
+  return publicKey;
 }
 
 function buildAad(sidBytes, dir, seq) {
@@ -1174,12 +1458,17 @@ function normalizePreviewInput(preview) {
   }
   const publicKey = toUint8Array(preview.appKeyPair?.publicKey, "preview.appKeyPair.publicKey");
   const privateKey = toUint8Array(preview.appKeyPair?.privateKey, "preview.appKeyPair.privateKey");
-  if (publicKey.length !== 32 || privateKey.length !== 32) {
-    throw new RangeError("preview.appKeyPair must contain 32-byte X25519 keys");
+  connectKeyPair({ publicKey, privateKey });
+  const network = networkIdBytes(preview.networkId, "preview.networkId");
+  const nonce = toUint8Array(preview.nonce, "preview.nonce");
+  const derivedSid = deriveConnectSid(network, publicKey, nonce);
+  if (toHex(sidBytes) !== toHex(derivedSid)) {
+    throw new Error("Connect preview SID differs from its network, app public key and nonce");
   }
   return {
     sidBytes,
-    chainId: requireNonEmptyString(preview.chainId, "preview.chainId"),
+    networkId: preview.networkId,
+    nonce,
     appKeyPair: {
       publicKey,
       privateKey,
@@ -1193,6 +1482,17 @@ function rejectDeferred(deferred, error) {
   }
 }
 
+function copyConnectApproval(approval) {
+  return Object.freeze({
+    accountId: approval.accountId,
+    networkId: approval.networkId,
+    ...(approval.nativeIdentity === undefined ? {} : { nativeIdentity: approval.nativeIdentity }),
+    signingPublicKey: Uint8Array.from(approval.signingPublicKey),
+    walletCiphertext: Uint8Array.from(approval.walletCiphertext),
+    signature: Uint8Array.from(approval.signature),
+  });
+}
+
 export function createConnectAppSession(options = {}) {
   if (!options || typeof options !== "object") {
     throw new TypeError("options must be an object");
@@ -1200,6 +1500,31 @@ export function createConnectAppSession(options = {}) {
   const baseUrl = requireNonEmptyString(options.baseUrl, "baseUrl");
   const preview = normalizePreviewInput(options.preview);
   const session = normalizeSessionInput(options.session);
+  if (session.sid !== toBase64Url(preview.sidBytes)) {
+    throw new Error("Connect session SID differs from the app preview");
+  }
+  const inspectAccountIdentity = options.inspectAccountIdentity;
+  if (inspectAccountIdentity !== undefined && typeof inspectAccountIdentity !== "function") {
+    throw new TypeError("inspectAccountIdentity must be a function");
+  }
+  // Raw requests verify against the account's off-chain signing key from
+  // committed state. The default reads Torii `/v1/accounts/{id}/signing-key`.
+  let resolveAccountSigningKey = options.resolveAccountSigningKey;
+  if (resolveAccountSigningKey === undefined) {
+    const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    resolveAccountSigningKey = (accountId, context) => {
+      if (typeof fetchImpl !== "function") {
+        throw new ConnectSignRequestError(
+          "SIGNING_KEY_UNAVAILABLE",
+          "no fetch implementation to read the account signing key; pass resolveAccountSigningKey",
+        );
+      }
+      return fetchAccountSigningKey(baseUrl, fetchImpl, accountId, context);
+    };
+  } else if (typeof resolveAccountSigningKey !== "function") {
+    throw new TypeError("resolveAccountSigningKey must be a function");
+  }
+  const inspectionAbort = new AbortController();
   const socket = openConnectWebSocket(baseUrl, session.sid, session.tokenApp, "app", {
     webSocketImpl: options.webSocketImpl,
     protocols: options.protocols,
@@ -1210,24 +1535,80 @@ export function createConnectAppSession(options = {}) {
   }
 
   const approval = createDeferred();
+  const transportDone = createDeferred();
+  const managementUrl = connectManagementUrl(baseUrl, session.sid).href;
+  let transportReleased = false;
+  let closeTimer;
+  // Observe early socket failures so a session that fails before the caller
+  // awaits waitForApproval() does not raise an unhandled rejection (which
+  // terminates Node.js); waitForApproval() still rejects with that error.
+  approval.promise.catch(() => {});
   let pendingSign = null;
   let appSeq = 1;
   let walletSeq = 1;
   let serverSeqWalletToApp = 1;
   let closed = false;
   let approved = null;
+  let approvalFailure = null;
   let keys = null;
+  let approvedAccountBytes = null;
+  let approvedAlgorithm = null;
+  let signingKeyResolution = null;
 
-  function failSession(error) {
+  // One lookup per session; a failed lookup is retried by the next request.
+  function resolveApprovedSigningKey() {
+    if (signingKeyResolution === null) {
+      const accountId = approved.accountId;
+      signingKeyResolution = (async () => {
+        const resolved = await resolveAccountSigningKey(accountId, { signal: inspectionAbort.signal });
+        if (resolved === null || resolved === undefined) {
+          throw new ConnectSignRequestError(
+            "SIGNING_KEY_REQUIRED",
+            "the approved account has no registered off-chain signing key; raw requests are signed only by that key",
+          );
+        }
+        return normalizeAccountSigningKey(resolved);
+      })();
+      signingKeyResolution.catch(() => {
+        signingKeyResolution = null;
+      });
+    }
+    return signingKeyResolution;
+  }
+
+  function endSession(error) {
     if (closed) {
       return;
     }
     closed = true;
+    inspectionAbort.abort(error);
     rejectDeferred(approval, error);
     if (pendingSign) {
       pendingSign.reject(error);
       pendingSign = null;
     }
+  }
+
+  function releaseTransport(closeSocket = true) {
+    if (transportReleased) return;
+    transportReleased = true;
+    clearTimeout(closeTimer);
+    if (pendingSessionCloses.get(managementUrl) === transportDone.promise) {
+      pendingSessionCloses.delete(managementUrl);
+    }
+    if (closeSocket && typeof socket.close === "function" && socket.readyState !== 2 && socket.readyState !== 3) {
+      try {
+        socket.close();
+      } catch {
+        // Preserve the original session failure even if transport cleanup fails.
+      }
+    }
+    transportDone.resolve();
+  }
+
+  function failSession(error) {
+    endSession(error);
+    releaseTransport();
   }
 
   function sendFrame(bytes) {
@@ -1264,9 +1645,52 @@ export function createConnectAppSession(options = {}) {
     appSeq += 1;
   }
 
+  function requestSignature(payloadBytes, verification) {
+    if (pendingSign) {
+      throw new ConnectSignRequestError(
+        "REQUEST_IN_FLIGHT",
+        "a wallet signature request is already in flight",
+      );
+    }
+    const request = {
+      ...createDeferred(),
+      verification,
+      signingKey: null,
+    };
+    pendingSign = request;
+    void (async () => {
+      try {
+        await approval.promise;
+        if (approvalFailure !== null) {
+          throw approvalFailure;
+        }
+        if (closed) throw new ConnectSessionClosedError("connect session closed");
+        if (pendingSign !== request) {
+          return;
+        }
+        if (verification.kind === "raw") {
+          // Resolve the key before the wallet prompt: a raw request whose
+          // signature cannot be verified is never sent.
+          request.signingKey = await resolveApprovedSigningKey();
+          if (pendingSign !== request) {
+            return;
+          }
+        }
+        sendEncrypted(payloadBytes);
+      } catch (error) {
+        if (pendingSign === request) {
+          pendingSign = null;
+          request.reject(error);
+        }
+      }
+    })();
+    return request.promise;
+  }
+
   async function handleMessage(event) {
     try {
       const bytes = await bytesFromWebSocketMessage(event.data);
+      if (closed) return;
       const frame = decodeConnectFrame(bytes);
       if (toHex(frame.sidBytes) !== toHex(preview.sidBytes)) {
         throw new Error("received a connect frame for a different session");
@@ -1286,17 +1710,38 @@ export function createConnectAppSession(options = {}) {
         }
         walletSeq += 1;
         if (control.kind === "approve") {
-          verifyApproval(preview, control, session.tokenRelay);
+          if (approved !== null) {
+            const error = new ConnectSessionClosedError(
+              "connect session received more than one wallet approval",
+            );
+            approvalFailure = error;
+            failSession(error);
+            return;
+          }
+          const nativeIdentity = inspectAccountIdentity === undefined ? undefined
+            : await inspectAccountIdentity(control.accountId, { signal: inspectionAbort.signal });
+          if (closed) return;
+          if (inspectAccountIdentity !== undefined) {
+            requireToriiNativeIdentity(nativeIdentity, { accountId: control.accountId, networkId: preview.networkId, baseUrl });
+          }
+          const signingPublicKey = verifyApproval(preview, control, session.tokenRelay, nativeIdentity, baseUrl);
+          approvedAlgorithm = control.signature.algorithm;
+          approvedAccountBytes = approvedAccountCanonicalBytes(control.accountId, nativeIdentity, {
+            accountId: control.accountId, networkId: preview.networkId, baseUrl,
+          });
           keys = deriveDirectionKeys(
-            x25519.getSharedSecret(preview.appKeyPair.privateKey, control.walletPublicKey),
+            decapsulateConnectSecret(preview.appKeyPair.privateKey, control.walletCiphertext),
             preview.sidBytes,
           );
-          approved = {
+          approved = Object.freeze({
             accountId: control.accountId,
-            walletPublicKey: control.walletPublicKey,
-            signature: control.signature.signature,
-          };
-          approval.resolve(approved);
+            networkId: preview.networkId,
+            ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
+            signingPublicKey: Uint8Array.from(signingPublicKey),
+            walletCiphertext: Uint8Array.from(control.walletCiphertext),
+            signature: Uint8Array.from(control.signature.signature),
+          });
+          approval.resolve();
           return;
         }
         if (control.kind === "reject") {
@@ -1325,7 +1770,7 @@ export function createConnectAppSession(options = {}) {
         if (!pendingSign) {
           return;
         }
-        if (envelope.payload.signature.algorithm !== ALGORITHM_ED25519) {
+        if (envelope.payload.signature.algorithm !== (pendingSign.verification.kind === "transaction" ? approvedAlgorithm : ALGORITHM_ED25519)) {
           pendingSign.reject(
             new ConnectSignRequestError(
               "UNSUPPORTED_ALGORITHM",
@@ -1335,8 +1780,31 @@ export function createConnectAppSession(options = {}) {
           pendingSign = null;
           return;
         }
-        pendingSign.resolve(envelope.payload.signature.signature);
+        const request = pendingSign;
+        let signature = envelope.payload.signature.signature;
+        if (request.verification.kind === "transaction") {
+          if (!verifyConnectSignature(approvedAlgorithm, signature, request.verification.digest, approved.signingPublicKey)) {
+            request.reject(new ConnectSignRequestError("INVALID_SIGNATURE", "wallet signature does not verify for the requested transaction"));
+            pendingSign = null;
+            return;
+          }
+        } else {
+          try {
+            signature = requireValidOffchainSignature(signature, {
+              signingKey: request.signingKey,
+              networkId: preview.networkId,
+              accountCanonicalBytes: approvedAccountBytes,
+              domainTag: request.verification.domainTag,
+              bytes: request.verification.bytes,
+            });
+          } catch (error) {
+            request.reject(error);
+            pendingSign = null;
+            return;
+          }
+        }
         pendingSign = null;
+        request.resolve(Uint8Array.from(signature));
         return;
       }
       if (envelope.payload.kind === "sign_result_err") {
@@ -1383,7 +1851,7 @@ export function createConnectAppSession(options = {}) {
       sendControl(
         encodeOpenControl({
           appPublicKey: preview.appKeyPair.publicKey,
-          chainId: preview.chainId,
+          networkId: preview.networkId,
           appMeta: options.appMeta ?? null,
           permissions: options.permissions ?? null,
         }),
@@ -1392,55 +1860,149 @@ export function createConnectAppSession(options = {}) {
       failSession(error instanceof Error ? error : new Error("failed to open connect session"));
     }
   });
+  // Native inspection is asynchronous. Serialize frames so a second approval
+  // cannot race the first and swap the key while its inspection is pending.
+  let messageQueue = Promise.resolve();
   attachSocketHandler(socket, "message", (event) => {
-    void handleMessage(event);
+    messageQueue = messageQueue.then(() => closed ? undefined : handleMessage(event));
   });
   attachSocketHandler(socket, "error", () => {
     failSession(new ConnectSessionClosedError("connect socket errored"));
   });
   attachSocketHandler(socket, "close", () => {
-    failSession(new ConnectSessionClosedError("connect socket closed"));
+    endSession(new ConnectSessionClosedError("connect socket closed"));
+    releaseTransport(false);
   });
 
   return {
     socket,
-    waitForApproval() {
-      return approval.promise;
+    async waitForApproval() {
+      await approval.promise;
+      if (approvalFailure !== null) {
+        throw approvalFailure;
+      }
+      return copyConnectApproval(approved);
     },
     async signTransaction(unsignedTxBytes) {
-      if (pendingSign) {
-        throw new Error("a wallet signature request is already in flight");
-      }
-      await approval.promise;
       const txBytes = toUint8Array(unsignedTxBytes, "unsignedTxBytes");
-      pendingSign = createDeferred();
-      sendEncrypted(encodeSignRequestTxPayload(txBytes));
-      return pendingSign.promise;
+      const digest = blake2b(txBytes, { dkLen: 32 });
+      digest[31] |= 1;
+      return requestSignature(encodeSignRequestTxPayload(txBytes), { kind: "transaction", digest });
+    },
+    async signRaw(domainTag, bytes) {
+      const normalizedDomainTag = requireExactNonEmptyString(
+        domainTag,
+        "domainTag",
+      );
+      const message = Uint8Array.from(toUint8Array(bytes, "bytes"));
+      // The wallet signs the off-chain envelope of the tag and bytes with the
+      // account's signing key; the signature is verified before it resolves.
+      return requestSignature(
+        encodeSignRequestRawPayload(normalizedDomainTag, message),
+        { kind: "raw", domainTag: normalizedDomainTag, bytes: message },
+      );
+    },
+    async accountSigningKey() {
+      await approval.promise;
+      if (approvalFailure !== null) {
+        throw approvalFailure;
+      }
+      if (closed) throw new ConnectSessionClosedError("connect session closed");
+      return resolveApprovedSigningKey();
     },
     close(reason = "client closed session") {
-      if (closed) {
-        return;
-      }
+      if (closed) return transportDone.promise;
+      let sentClose = false;
       if (keys) {
         try {
           sendEncrypted(encodeEncryptedClosePayload(reason));
+          sentClose = true;
         } catch {
-          // Best-effort close only.
+          // A failed send leaves nothing for the peer to receive.
         }
       }
-      closed = true;
-      if (typeof socket.close === "function") {
-        socket.close();
+      const waitForWallet = sentClose && !transportReleased && socket.readyState !== 2 && socket.readyState !== 3;
+      if (waitForWallet) {
+        // Let the wallet receive Close and detach first. Torii then closes our socket.
+        // Older or unresponsive peers may never detach, so bound the wait.
+        pendingSessionCloses.set(managementUrl, transportDone.promise);
+        closeTimer = setTimeout(releaseTransport, CLOSE_DELIVERY_TIMEOUT_MS);
       }
-      const error = new ConnectSessionClosedError(reason);
-      rejectDeferred(approval, error);
-      if (pendingSign) {
-        pendingSign.reject(error);
-        pendingSign = null;
-      }
+      endSession(new ConnectSessionClosedError(reason));
+      if (!waitForWallet) releaseTransport();
+      return transportDone.promise;
     },
     get approvedAccountId() {
       return approved?.accountId ?? null;
     },
   };
+}
+
+/**
+ * Bind Torii canonical-request authentication to an approved Connect identity.
+ * The signer sends the exact canonical message bytes to the wallet as a raw
+ * request under the Torii canonical-request tag. The wallet signs their
+ * off-chain envelope with the account's signing key, the signature Torii
+ * accepts once the account registered that key; no private key material is
+ * accepted or exposed by this adapter.
+ *
+ * @param {{waitForApproval: () => Promise<{accountId: string, networkId: NetworkId}>, signRaw: (domainTag: string, bytes: Uint8Array) => Promise<Uint8Array>, accountSigningKey: () => Promise<{publicKey: Uint8Array, generation: number}>}} session
+ * @returns {Promise<{readonly authAccountId: string, readonly sign: (input: {message: ArrayBuffer | ArrayBufferView}) => Promise<Uint8Array>}>}
+ */
+export async function createConnectCanonicalRequestAuth(session) {
+  if (!session || typeof session !== "object") {
+    throw new TypeError("session must be an object");
+  }
+  if (typeof session.waitForApproval !== "function") {
+    throw new TypeError("session.waitForApproval must be a function");
+  }
+  if (typeof session.signRaw !== "function") {
+    throw new TypeError("session.signRaw must be a function");
+  }
+  if (typeof session.accountSigningKey !== "function") {
+    throw new TypeError("session.accountSigningKey must be a function");
+  }
+  const approved = await session.waitForApproval();
+  if (!approved || typeof approved !== "object") {
+    throw new TypeError("session approval must be an object");
+  }
+  const authAccountId = requireExactNonEmptyString(
+    approved.accountId,
+    "approval.accountId",
+  );
+  const nativeIdentity = approved.nativeIdentity;
+  const inspectedBinding = nativeIdentity === undefined ? null : {
+    accountId: authAccountId,
+    networkId: NetworkId.parse(nativeIdentity.networkId),
+    baseUrl: nativeIdentity.baseUrl,
+  };
+  if (nativeIdentity !== undefined) requireToriiNativeIdentity(nativeIdentity, inspectedBinding);
+  const networkId = approved.networkId;
+  networkIdBytes(networkId, "approval.networkId");
+  const accountCanonicalBytes = approvedAccountCanonicalBytes(authAccountId, nativeIdentity, {
+    accountId: authAccountId,
+    networkId,
+    baseUrl: nativeIdentity?.baseUrl,
+  });
+  const signingKey = normalizeAccountSigningKey(await session.accountSigningKey());
+  const sign = async (input) => {
+    if (!input || typeof input !== "object") {
+      throw new TypeError("canonical signer input must be an object");
+    }
+    const message = Uint8Array.from(
+      toUint8Array(input.message, "canonical signer input.message"),
+    );
+    const signature = await session.signRaw(
+      TORII_CANONICAL_REQUEST_DOMAIN_TAG,
+      Uint8Array.from(message),
+    );
+    return requireValidOffchainSignature(signature, {
+      signingKey,
+      networkId,
+      accountCanonicalBytes,
+      domainTag: TORII_CANONICAL_REQUEST_DOMAIN_TAG,
+      bytes: message,
+    });
+  };
+  return Object.freeze({ authAccountId, sign, ...(nativeIdentity === undefined ? {} : { nativeIdentity }) });
 }

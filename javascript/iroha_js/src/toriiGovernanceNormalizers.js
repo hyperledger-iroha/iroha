@@ -1,0 +1,1044 @@
+// Closed V1 governance and ministry-agenda request/response normalizers.
+
+export const VERIFYING_KEY_PRIVATE_KEY_FIELDS = new Set([
+  "private_key",
+  "privateKey",
+  "private_key_hex",
+  "privateKeyHex",
+  "private_key_bytes",
+  "privateKeyBytes",
+  "private_key_seed",
+  "privateKeySeed",
+  "private_key_multihash",
+  "privateKeyMultihash",
+  "private_key_algorithm",
+  "privateKeyAlgorithm",
+]);
+
+export function createToriiGovernanceNormalizers({
+  LocalSigningContext,
+  NetworkId,
+  ToriiClient,
+  ValidationErrorCode,
+  assertSupportedOptionKeys,
+  createValidationError,
+  ensureCanonicalAccountId,
+  ensureRecord,
+  isPlainObject,
+  normalizeArbitraryHex,
+  normalizeGovernanceUint64Integer,
+  normalizeHex32String,
+  normalizeManifestProvenancePayload,
+  normalizeNetworkId,
+  normalizeVpnSessionOptions,
+  networkIdBytes,
+  normalizeQuantityInput,
+  normalizeRequiredBase64Payload,
+  normalizeUint64DecimalString,
+  requireCanonicalTransactionHashString,
+  requireExactNonEmptyString,
+  requireExactTokenString,
+  requireGovernanceSelectorString,
+  requireNonEmptyString,
+}) {
+  const GOVERNANCE_DEPLOY_CONTRACT_REQUEST_KEYS = new Set([
+    "proposalOperator",
+    "contractAddress",
+    "contractAlias",
+    "abiVersion",
+    "codeHash",
+    "abiHash",
+    "manifestProvenance",
+  ]);
+  const GOVERNANCE_PROPOSAL_DRAFT_RESPONSE_KEYS = new Set([
+    "proposal_id",
+    "tx_instructions",
+  ]);
+  const GOVERNANCE_PROPOSAL_INSTRUCTION_DRAFT_KEYS = new Set([
+    "wire_id",
+    "payload_hex",
+  ]);
+  const GOVERNANCE_BALLOT_DRAFT_RESPONSE_KEYS = new Set([
+    "drafted",
+    "tx_instructions",
+  ]);
+  const GOVERNANCE_MANIFEST_PROVENANCE_KEYS = new Set(["signer", "signature"]);
+  const GOVERNANCE_PLAIN_BALLOT_REQUEST_KEYS = new Set([
+    "authority",
+    "networkId",
+    "referendumId",
+    "owner",
+    "amount",
+    "durationBlocks",
+    "direction",
+  ]);
+  const GOVERNANCE_ZK_BALLOT_V1_REQUEST_KEYS = new Set([
+    "authority",
+    "networkId",
+    "electionId",
+    "backend",
+    "envelope",
+    "rootHint",
+    "owner",
+    "amount",
+    "durationBlocks",
+    "direction",
+    "nullifier",
+  ]);
+  const GOVERNANCE_ZK_BALLOT_PROOF_REQUEST_KEYS = new Set([
+    "authority",
+    "networkId",
+    "electionId",
+    "ballot",
+  ]);
+  const GOVERNANCE_BALLOT_PROOF_KEYS = new Set([
+    "backend",
+    "envelopeBytes",
+    "rootHint",
+    "owner",
+    "nullifier",
+    "amount",
+    "durationBlocks",
+    "direction",
+  ]);
+
+  function requireExactLowercaseHex(value, context, expectedBytes = null) {
+    const literal = requireExactNonEmptyString(value, context);
+    const hasExpectedLength = expectedBytes === null
+      ? literal.length % 2 === 0
+      : literal.length === expectedBytes * 2;
+    if (!hasExpectedLength || !/^[0-9a-f]+$/u.test(literal)) {
+      const size = expectedBytes === null
+        ? "a non-empty even-length"
+        : `exactly ${expectedBytes}-byte`;
+      throw new TypeError(`${context} must be ${size} lowercase hexadecimal`);
+    }
+    return literal;
+  }
+
+  function rejectGovernancePrivateKeyFieldsDeep(value, context) {
+    const pending = [{ value, path: context }];
+    const visited = new WeakSet();
+    while (pending.length > 0) {
+      const current = pending.pop();
+      const candidate = current.value;
+      if (candidate === null || typeof candidate !== "object") {
+        continue;
+      }
+      if (visited.has(candidate)) {
+        continue;
+      }
+      visited.add(candidate);
+      if (Array.isArray(candidate)) {
+        for (let index = candidate.length - 1; index >= 0; index -= 1) {
+          pending.push({ value: candidate[index], path: `${current.path}[${index}]` });
+        }
+        continue;
+      }
+      if (!isPlainObject(candidate)) {
+        continue;
+      }
+      const fields = Object.keys(candidate).filter((key) =>
+        VERIFYING_KEY_PRIVATE_KEY_FIELDS.has(key),
+      );
+      if (fields.length > 0) {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_OBJECT,
+          `${current.path} does not accept private-key fields (${fields.join(", ")}); sign the returned transaction draft locally`,
+          `${current.path}.${fields[0]}`,
+        );
+      }
+      for (const [key, nested] of Object.entries(candidate)) {
+        pending.push({ value: nested, path: `${current.path}.${key}` });
+      }
+    }
+  }
+
+  const MINISTRY_AGENDA_DRAFT_REQUEST_KEYS = new Set(["proposal", "authority"]);
+  const MINISTRY_AGENDA_PROPOSAL_KEYS = new Set([
+    "version",
+    "proposal_id",
+    "submitted_at_unix_ms",
+    "language",
+    "action",
+    "summary",
+    "tags",
+    "targets",
+    "evidence",
+    "submitter",
+    "duplicates",
+  ]);
+  const MINISTRY_AGENDA_SUMMARY_KEYS = new Set([
+    "title",
+    "motivation",
+    "expected_impact",
+  ]);
+  const MINISTRY_AGENDA_TARGET_KEYS = new Set([
+    "label",
+    "hash_family",
+    "hash_hex",
+    "reason",
+  ]);
+  const MINISTRY_AGENDA_EVIDENCE_KEYS = new Set([
+    "kind",
+    "uri",
+    "digest_blake3_hex",
+    "description",
+  ]);
+  const MINISTRY_AGENDA_SUBMITTER_KEYS = new Set([
+    "name",
+    "contact",
+    "organization",
+    "pgp_fingerprint",
+  ]);
+  const MINISTRY_AGENDA_ACTIONS = new Set([
+    "add-to-denylist",
+    "remove-from-denylist",
+    "amend-policy",
+  ]);
+  const MINISTRY_AGENDA_TAGS = new Set([
+    "csam",
+    "malware",
+    "fraud",
+    "harassment",
+    "impersonation",
+    "policy-escalation",
+    "terrorism",
+    "spam",
+  ]);
+  const MINISTRY_AGENDA_EVIDENCE_KINDS = new Set([
+    "url",
+    "torii-case",
+    "sorafs-cid",
+    "attachment",
+  ]);
+
+  function requireMinistryAgendaArray(value, context, { nonEmpty = false } = {}) {
+    if (!Array.isArray(value) || (nonEmpty && value.length === 0)) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_OBJECT,
+        `${context} must be ${nonEmpty ? "a non-empty array" : "an array"}`,
+        context,
+      );
+    }
+    return value;
+  }
+
+  function normalizeMinistryAgendaOptionalText(value, context) {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value !== "string") {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_STRING,
+        `${context} must be a string or null`,
+        context,
+      );
+    }
+    return value;
+  }
+
+  function requireMinistryAgendaText(value, context) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_STRING,
+        `${context} must contain non-whitespace text`,
+        context,
+      );
+    }
+    return value;
+  }
+
+  function normalizeMinistryAgendaProposal(input, context) {
+    const proposal = ensureRecord(input, context);
+    assertSupportedOptionKeys(proposal, MINISTRY_AGENDA_PROPOSAL_KEYS, context);
+
+    const version = normalizeGovernanceUint64Integer(
+      proposal.version,
+      `${context}.version`,
+    );
+    if (version !== 1) {
+      throw createValidationError(
+        ValidationErrorCode.VALUE_OUT_OF_RANGE,
+        `${context}.version must be exactly 1`,
+        `${context}.version`,
+      );
+    }
+
+    const proposalId = requireExactNonEmptyString(
+      proposal.proposal_id,
+      `${context}.proposal_id`,
+    );
+    if (!/^AC-[0-9]{4}-[0-9]{3}$/u.test(proposalId)) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_STRING,
+        `${context}.proposal_id must follow AC-YYYY-###`,
+        `${context}.proposal_id`,
+      );
+    }
+
+    const submittedAt = normalizeGovernanceUint64Integer(
+      proposal.submitted_at_unix_ms,
+      `${context}.submitted_at_unix_ms`,
+    );
+    if (submittedAt === 0) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_NUMERIC,
+        `${context}.submitted_at_unix_ms must be positive`,
+        `${context}.submitted_at_unix_ms`,
+      );
+    }
+
+    const language = requireExactNonEmptyString(
+      proposal.language,
+      `${context}.language`,
+    );
+    if (
+      language.length < 2 ||
+      language.length > 32 ||
+      !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/u.test(language)
+    ) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_STRING,
+        `${context}.language must be an exact BCP-47 language tag`,
+        `${context}.language`,
+      );
+    }
+
+    const action = requireExactNonEmptyString(proposal.action, `${context}.action`);
+    if (!MINISTRY_AGENDA_ACTIONS.has(action)) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_STRING,
+        `${context}.action is unsupported`,
+        `${context}.action`,
+      );
+    }
+
+    const summaryContext = `${context}.summary`;
+    const summary = ensureRecord(proposal.summary, summaryContext);
+    assertSupportedOptionKeys(summary, MINISTRY_AGENDA_SUMMARY_KEYS, summaryContext);
+    const normalizedSummary = {
+      title: requireMinistryAgendaText(summary.title, `${summaryContext}.title`),
+      motivation: requireMinistryAgendaText(
+        summary.motivation,
+        `${summaryContext}.motivation`,
+      ),
+      expected_impact: requireMinistryAgendaText(
+        summary.expected_impact,
+        `${summaryContext}.expected_impact`,
+      ),
+    };
+
+    const tags = requireMinistryAgendaArray(
+      proposal.tags ?? [],
+      `${context}.tags`,
+    ).map((tag, index) => {
+      const normalized = requireExactNonEmptyString(tag, `${context}.tags[${index}]`);
+      if (!MINISTRY_AGENDA_TAGS.has(normalized)) {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_STRING,
+          `${context}.tags[${index}] is unsupported`,
+          `${context}.tags[${index}]`,
+        );
+      }
+      return normalized;
+    });
+
+    const fingerprints = new Set();
+    const targets = requireMinistryAgendaArray(
+      proposal.targets,
+      `${context}.targets`,
+      { nonEmpty: true },
+    ).map((entry, index) => {
+      const targetContext = `${context}.targets[${index}]`;
+      const target = ensureRecord(entry, targetContext);
+      assertSupportedOptionKeys(target, MINISTRY_AGENDA_TARGET_KEYS, targetContext);
+      const hashFamily = requireExactNonEmptyString(
+        target.hash_family,
+        `${targetContext}.hash_family`,
+      );
+      if (
+        hashFamily.length > 48 ||
+        !/^[A-Za-z0-9._-]+$/u.test(hashFamily)
+      ) {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_STRING,
+          `${targetContext}.hash_family is invalid`,
+          `${targetContext}.hash_family`,
+        );
+      }
+      const hashHex = requireExactNonEmptyString(
+        target.hash_hex,
+        `${targetContext}.hash_hex`,
+      );
+      if (hashHex.length < 32 || !/^[0-9a-fA-F]+$/u.test(hashHex)) {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_STRING,
+          `${targetContext}.hash_hex must contain at least 16 bytes of hexadecimal`,
+          `${targetContext}.hash_hex`,
+        );
+      }
+      const fingerprint = `${hashFamily.toLowerCase()}:${hashHex.toLowerCase()}`;
+      if (fingerprints.has(fingerprint)) {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_OBJECT,
+          `${targetContext} duplicates an earlier target`,
+          targetContext,
+        );
+      }
+      fingerprints.add(fingerprint);
+      return {
+        label: requireMinistryAgendaText(target.label, `${targetContext}.label`),
+        hash_family: hashFamily,
+        hash_hex: hashHex,
+        reason: requireMinistryAgendaText(target.reason, `${targetContext}.reason`),
+      };
+    });
+
+    const evidence = requireMinistryAgendaArray(
+      proposal.evidence,
+      `${context}.evidence`,
+      { nonEmpty: true },
+    ).map((entry, index) => {
+      const evidenceContext = `${context}.evidence[${index}]`;
+      const attachment = ensureRecord(entry, evidenceContext);
+      assertSupportedOptionKeys(attachment, MINISTRY_AGENDA_EVIDENCE_KEYS, evidenceContext);
+      const kind = requireExactNonEmptyString(
+        attachment.kind,
+        `${evidenceContext}.kind`,
+      );
+      if (!MINISTRY_AGENDA_EVIDENCE_KINDS.has(kind)) {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_STRING,
+          `${evidenceContext}.kind is unsupported`,
+          `${evidenceContext}.kind`,
+        );
+      }
+      const normalized = {
+        kind,
+        uri: requireMinistryAgendaText(attachment.uri, `${evidenceContext}.uri`),
+      };
+      if (attachment.digest_blake3_hex !== undefined && attachment.digest_blake3_hex !== null) {
+        const digest = requireExactNonEmptyString(
+          attachment.digest_blake3_hex,
+          `${evidenceContext}.digest_blake3_hex`,
+        );
+        if (!/^[0-9a-fA-F]{64}$/u.test(digest)) {
+          throw createValidationError(
+            ValidationErrorCode.INVALID_STRING,
+            `${evidenceContext}.digest_blake3_hex must be exactly 32 bytes of hexadecimal`,
+            `${evidenceContext}.digest_blake3_hex`,
+          );
+        }
+        normalized.digest_blake3_hex = digest;
+      } else if (kind === "sorafs-cid" || kind === "attachment") {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_STRING,
+          `${evidenceContext}.digest_blake3_hex is required for ${kind}`,
+          `${evidenceContext}.digest_blake3_hex`,
+        );
+      } else if (attachment.digest_blake3_hex === null) {
+        normalized.digest_blake3_hex = null;
+      }
+      if (attachment.description !== undefined) {
+        normalized.description = normalizeMinistryAgendaOptionalText(
+          attachment.description,
+          `${evidenceContext}.description`,
+        );
+      }
+      return normalized;
+    });
+
+    const submitterContext = `${context}.submitter`;
+    const submitter = ensureRecord(proposal.submitter, submitterContext);
+    assertSupportedOptionKeys(submitter, MINISTRY_AGENDA_SUBMITTER_KEYS, submitterContext);
+    const normalizedSubmitter = {
+      name: requireMinistryAgendaText(submitter.name, `${submitterContext}.name`),
+      contact: requireMinistryAgendaText(
+        submitter.contact,
+        `${submitterContext}.contact`,
+      ),
+    };
+    for (const field of ["organization", "pgp_fingerprint"]) {
+      if (submitter[field] !== undefined) {
+        normalizedSubmitter[field] = normalizeMinistryAgendaOptionalText(
+          submitter[field],
+          `${submitterContext}.${field}`,
+        );
+      }
+    }
+
+    const duplicates = requireMinistryAgendaArray(
+      proposal.duplicates ?? [],
+      `${context}.duplicates`,
+    ).map((duplicate, index) => {
+      if (typeof duplicate !== "string") {
+        throw createValidationError(
+          ValidationErrorCode.INVALID_STRING,
+          `${context}.duplicates[${index}] must be a string`,
+          `${context}.duplicates[${index}]`,
+        );
+      }
+      return duplicate;
+    });
+
+    return {
+      version,
+      proposal_id: proposalId,
+      submitted_at_unix_ms: submittedAt,
+      language,
+      action,
+      summary: normalizedSummary,
+      tags,
+      targets,
+      evidence,
+      submitter: normalizedSubmitter,
+      duplicates,
+    };
+  }
+
+  function normalizeMinistryAgendaProposalDraftRequest(input) {
+    const context = "draftMinistryAgendaProposal payload";
+    const record = ensureRecord(input, context);
+    rejectGovernancePrivateKeyFieldsDeep(record, context);
+    assertSupportedOptionKeys(record, MINISTRY_AGENDA_DRAFT_REQUEST_KEYS, context);
+    return {
+      proposal: normalizeMinistryAgendaProposal(
+        record.proposal,
+        `${context}.proposal`,
+      ),
+      authority: requireExactTokenString(
+        record.authority,
+        `${context}.authority`,
+      ),
+    };
+  }
+
+  function normalizeMinistryAgendaProposalRecord(
+    payload,
+    context = "ministry agenda proposal record",
+  ) {
+    const record = ensureRecord(payload, context);
+    return {
+      proposal: ensureRecord(record.proposal, `${context}.proposal`),
+      authority: requireNonEmptyString(record.authority, `${context}.authority`),
+      submitted_tx_hash_hex: requireCanonicalTransactionHashString(
+        record.submitted_tx_hash_hex,
+        `${context}.submitted_tx_hash_hex`,
+      ),
+      submitted_height: ToriiClient._normalizeUnsignedInteger(
+        record.submitted_height,
+        `${context}.submitted_height`,
+        { allowZero: true },
+      ),
+    };
+  }
+
+  function normalizeMinistryAgendaProposalDraftResponse(
+    payload,
+    context = "ministry agenda proposal draft response",
+  ) {
+    const record = ensureRecord(payload, context);
+    const base = normalizeGovernanceDraftResponse(
+      {
+        ok: record.ok,
+        tx_instructions: record.tx_instructions ?? [],
+      },
+      context,
+    );
+    return {
+      ok: base.ok,
+      agenda_proposal_id: requireNonEmptyString(
+        record.agenda_proposal_id,
+        `${context}.agenda_proposal_id`,
+      ),
+      authority: requireNonEmptyString(record.authority, `${context}.authority`),
+      tx_instructions: base.tx_instructions,
+      signable_transaction_b64: requireNonEmptyString(
+        record.signable_transaction_b64,
+        `${context}.signable_transaction_b64`,
+      ),
+    };
+  }
+
+  function normalizeMinistryAgendaProposalGetResponse(
+    payload,
+    context = "ministry agenda proposal lookup response",
+  ) {
+    const record = ensureRecord(payload, context);
+    const found = Boolean(record.found);
+    const proposalRecord =
+      record.record === undefined || record.record === null
+        ? null
+        : normalizeMinistryAgendaProposalRecord(record.record, `${context}.record`);
+    return {
+      found,
+      record: proposalRecord,
+    };
+  }
+
+  function normalizeGovernanceDraftResponse(
+    payload,
+    context = "governance draft response",
+  ) {
+    const record = ensureRecord(payload, context);
+    const instructionsValue = record.tx_instructions ?? [];
+    if (!Array.isArray(instructionsValue)) {
+      throw new TypeError(`${context}.tx_instructions must be an array`);
+    }
+    const txInstructions = instructionsValue.map((entry, index) => {
+      const item = ensureRecord(entry, `${context}.tx_instructions[${index}]`);
+      const wireId = requireNonEmptyString(
+        item.wire_id,
+        `${context}.tx_instructions[${index}].wire_id`,
+      );
+      const payloadHexValue = item.payload_hex;
+      const normalizedPayload =
+        payloadHexValue === undefined || payloadHexValue === null
+          ? null
+          : normalizeArbitraryHex(
+              payloadHexValue,
+              `${context}.tx_instructions[${index}].payload_hex`,
+            );
+      return normalizedPayload === null
+        ? { wire_id: wireId }
+        : { wire_id: wireId, payload_hex: normalizedPayload };
+    });
+    let proposalId = record.proposal_id ?? null;
+    if (proposalId !== null && proposalId !== undefined) {
+      proposalId = normalizeHex32String(proposalId, `${context}.proposal_id`);
+    } else {
+      proposalId = null;
+    }
+    const normalized = {
+      ok: Boolean(record.ok),
+      proposal_id: proposalId,
+      tx_instructions: txInstructions,
+    };
+    if (record.accepted !== undefined) {
+      normalized.accepted = Boolean(record.accepted);
+    }
+    if (record.reason !== undefined) {
+      normalized.reason =
+        record.reason === null || record.reason === undefined
+          ? null
+          : requireNonEmptyString(record.reason, `${context}.reason`);
+    }
+    return normalized;
+  }
+
+  function normalizeGovernanceProposalDraftResponseV1(
+    payload,
+    expectedWireId,
+    context = "governance proposal draft response",
+  ) {
+    const record = ensureRecord(payload, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_PROPOSAL_DRAFT_RESPONSE_KEYS, context);
+    const proposalId = requireExactLowercaseHex(
+      record.proposal_id,
+      `${context}.proposal_id`,
+      32,
+    );
+    if (!Array.isArray(record.tx_instructions) || record.tx_instructions.length !== 1) {
+      throw new TypeError(`${context}.tx_instructions must contain exactly one instruction`);
+    }
+    const itemContext = `${context}.tx_instructions[0]`;
+    const item = ensureRecord(record.tx_instructions[0], itemContext);
+    assertSupportedOptionKeys(item, GOVERNANCE_PROPOSAL_INSTRUCTION_DRAFT_KEYS, itemContext);
+    const wireId = requireExactNonEmptyString(item.wire_id, `${itemContext}.wire_id`);
+    if (wireId !== expectedWireId) {
+      throw new TypeError(`${itemContext}.wire_id must be exactly ${expectedWireId}`);
+    }
+    if (item.payload_hex === undefined || item.payload_hex === null) {
+      throw new TypeError(`${itemContext}.payload_hex is required`);
+    }
+    return {
+      proposal_id: proposalId,
+      tx_instructions: [{
+        wire_id: wireId,
+        payload_hex: requireExactLowercaseHex(
+          item.payload_hex,
+          `${itemContext}.payload_hex`,
+        ),
+      }],
+    };
+  }
+
+  function normalizeGovernanceBallotResponse(payload, context) {
+    const record = ensureRecord(payload, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_BALLOT_DRAFT_RESPONSE_KEYS, context);
+    if (record.drafted !== true) {
+      throw new TypeError(`${context}.drafted must be exactly true`);
+    }
+    if (!Array.isArray(record.tx_instructions) || record.tx_instructions.length !== 1) {
+      throw new TypeError(`${context}.tx_instructions must contain exactly one instruction`);
+    }
+    const itemContext = `${context}.tx_instructions[0]`;
+    const item = ensureRecord(record.tx_instructions[0], itemContext);
+    assertSupportedOptionKeys(item, GOVERNANCE_PROPOSAL_INSTRUCTION_DRAFT_KEYS, itemContext);
+    return {
+      drafted: true,
+      tx_instructions: [{
+        wire_id: requireExactTokenString(item.wire_id, `${itemContext}.wire_id`),
+        payload_hex: requireExactLowercaseHex(
+          item.payload_hex,
+          `${itemContext}.payload_hex`,
+        ),
+      }],
+    };
+  }
+
+  function normalizeGovernanceDeployContractProposalPayload(input) {
+    const context = "governanceProposeDeployContract payload";
+    const record = ensureRecord(input, context);
+    rejectGovernancePrivateKeyFieldsDeep(record, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_DEPLOY_CONTRACT_REQUEST_KEYS, context);
+    const proposalOperator = ensureCanonicalAccountId(
+      record.proposalOperator,
+      `${context}.proposalOperator`,
+    );
+    const contractAddressValue = record.contractAddress ?? null;
+    const contractAliasValue = record.contractAlias ?? null;
+    if ((contractAddressValue == null) === (contractAliasValue == null)) {
+      throw new TypeError(
+        "governanceProposeDeployContract requires exactly one of contractAddress or contractAlias",
+      );
+    }
+    const abiVersion = record.abiVersion === undefined ? 1 : record.abiVersion;
+    if (abiVersion !== 1) {
+      throw createValidationError(
+        ValidationErrorCode.VALUE_OUT_OF_RANGE,
+        "governanceProposeDeployContract.abiVersion must be exactly 1",
+        "governanceProposeDeployContract.abiVersion",
+      );
+    }
+    const codeHashValue = record.codeHash;
+    if (codeHashValue === undefined || codeHashValue === null) {
+      throw new TypeError("governanceProposeDeployContract.codeHash is required");
+    }
+    const abiHashValue = record.abiHash;
+    if (abiHashValue === undefined || abiHashValue === null) {
+      throw new TypeError("governanceProposeDeployContract.abiHash is required");
+    }
+    const payload = {
+      proposal_operator: proposalOperator,
+      abi_version: abiVersion,
+      code_hash: normalizeHex32String(
+        codeHashValue,
+        "governanceProposeDeployContract.codeHash",
+        { allowScheme: true, scheme: "blake2b32", exactString: true },
+      ),
+      abi_hash: normalizeHex32String(
+        abiHashValue,
+        "governanceProposeDeployContract.abiHash",
+        { allowScheme: true, scheme: "blake2b32", exactString: true },
+      ),
+    };
+    if (contractAddressValue != null) {
+      payload.contract_address = requireNonEmptyString(
+        contractAddressValue,
+        "governanceProposeDeployContract.contractAddress",
+      );
+    } else {
+      payload.contract_alias = requireNonEmptyString(
+        contractAliasValue,
+        "governanceProposeDeployContract.contractAlias",
+      );
+    }
+    const manifestProvenance = record.manifestProvenance;
+    if (manifestProvenance !== undefined) {
+      payload.manifest_provenance =
+        manifestProvenance === null
+          ? null
+          : normalizeGovernanceManifestProvenancePayload(
+              manifestProvenance,
+              "governanceProposeDeployContract.manifestProvenance",
+            );
+    }
+    return payload;
+  }
+
+  function normalizeGovernanceManifestProvenancePayload(value, context) {
+    const record = ensureRecord(value, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_MANIFEST_PROVENANCE_KEYS, context);
+    return normalizeManifestProvenancePayload(record, context);
+  }
+
+  function normalizeGovernanceBallotIdentity(
+    payload,
+    options,
+    localSigningContext,
+    context,
+  ) {
+    const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
+    if (canonicalAuth.accountId !== payload.authority) {
+      throw new TypeError(
+        `${context} canonicalAuth.accountId must equal the exact payload authority`,
+      );
+    }
+    if (!(localSigningContext instanceof LocalSigningContext)) {
+      throw new TypeError(`${context} requires an immutable LocalSigningContext`);
+    }
+    const exactNetworkId = NetworkId.parse(payload.network_id);
+    const actual = networkIdBytes(exactNetworkId, `${context}.networkId`);
+    const expected = networkIdBytes(
+      localSigningContext.networkId,
+      `${context}.localSigningContext.networkId`,
+    );
+    if (!actual.every((byte, index) => byte === expected[index])) {
+      throw new TypeError(
+        `${context} networkId must equal the client's exact LocalSigningContext`,
+      );
+    }
+    return { signal, canonicalAuth, exactNetworkId };
+  }
+
+  function normalizeGovernancePlainBallotPayload(input) {
+    const context = "governanceSubmitPlainBallot payload";
+    const record = ensureRecord(input, context);
+    rejectGovernancePrivateKeyFieldsDeep(record, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_PLAIN_BALLOT_REQUEST_KEYS, context);
+    const direction = record.direction;
+    const payload = {
+      authority: ToriiClient._normalizeAccountId(
+        record.authority,
+        "governanceSubmitPlainBallot.authority",
+      ),
+      network_id: normalizeNetworkId(
+        record.networkId,
+        "governanceSubmitPlainBallot.networkId",
+      ),
+      referendum_id: requireGovernanceSelectorString(
+        record.referendumId,
+        "governanceSubmitPlainBallot.referendumId",
+      ),
+      owner: ToriiClient._normalizeAccountId(
+        record.owner,
+        "governanceSubmitPlainBallot.owner",
+      ),
+      amount: normalizeQuantityInput(
+        record.amount,
+        "governanceSubmitPlainBallot.amount",
+      ),
+      duration_blocks: normalizeUint64DecimalString(
+        record.durationBlocks,
+        "governanceSubmitPlainBallot.durationBlocks",
+        { allowZero: true },
+      ),
+      direction: normalizeGovernanceBallotDirection(
+        direction,
+        "governanceSubmitPlainBallot.direction",
+      ),
+    };
+    return payload;
+  }
+
+  function normalizeGovernanceBallotDirection(value, name) {
+    const canonical = requireExactNonEmptyString(value, name);
+    if (canonical === "Aye" || canonical === "Nay" || canonical === "Abstain") {
+      return canonical;
+    }
+    throw new TypeError(`${name} must be one of Aye, Nay, or Abstain`);
+  }
+
+  function ensureGovernanceLockHintsComplete(source, name) {
+    const hasOwner = source.owner !== undefined && source.owner !== null;
+    const hasAmount = source.amount !== undefined && source.amount !== null;
+    const hasDuration =
+      source.durationBlocks !== undefined && source.durationBlocks !== null;
+    const hasAnyLockHint = hasOwner || hasAmount || hasDuration;
+    if (hasAnyLockHint && !(hasOwner && hasAmount && hasDuration)) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_OBJECT,
+        `${name} must include owner, amount, and durationBlocks when providing lock hints`,
+        name,
+      );
+    }
+  }
+
+  function normalizeGovernanceZkBallotV1Payload(input) {
+    const context = "governanceSubmitZkBallotV1 payload";
+    const record = ensureRecord(input, context);
+    rejectGovernancePrivateKeyFieldsDeep(record, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_ZK_BALLOT_V1_REQUEST_KEYS, context);
+    const payload = {
+      authority: ToriiClient._normalizeAccountId(
+        record.authority,
+        "governanceSubmitZkBallotV1.authority",
+      ),
+      network_id: normalizeNetworkId(
+        record.networkId,
+        "governanceSubmitZkBallotV1.networkId",
+      ),
+      election_id: requireGovernanceSelectorString(
+        record.electionId,
+        "governanceSubmitZkBallotV1.electionId",
+      ),
+      backend: requireExactTokenString(
+        record.backend,
+        "governanceSubmitZkBallotV1.backend",
+      ),
+      envelope_b64: normalizeRequiredBase64Payload(
+        record.envelope,
+        "governanceSubmitZkBallotV1.envelope",
+      ),
+    };
+    ensureGovernanceLockHintsComplete(record, "governanceSubmitZkBallotV1");
+    const rootHint = record.rootHint;
+    if (rootHint !== undefined && rootHint !== null) {
+      payload.root_hint = normalizeHex32String(
+        rootHint,
+        "governanceSubmitZkBallotV1.rootHint",
+        { allowScheme: true, scheme: "blake2b32", exactString: true },
+      );
+    }
+    if (record.owner !== undefined && record.owner !== null) {
+      payload.owner = requireNonEmptyString(
+        record.owner,
+        "governanceSubmitZkBallotV1.owner",
+      );
+    }
+    if (record.amount !== undefined && record.amount !== null) {
+      payload.amount = normalizeQuantityInput(
+        record.amount,
+        "governanceSubmitZkBallotV1.amount",
+      );
+    }
+    const durationBlocks = record.durationBlocks;
+    if (durationBlocks !== undefined && durationBlocks !== null) {
+      payload.duration_blocks = normalizeGovernanceUint64Integer(
+        durationBlocks,
+        "governanceSubmitZkBallotV1.durationBlocks",
+      );
+    }
+    if (record.direction !== undefined && record.direction !== null) {
+      payload.direction = normalizeGovernanceBallotDirection(
+        record.direction,
+        "governanceSubmitZkBallotV1.direction",
+      );
+    }
+    const nullifier = record.nullifier;
+    if (nullifier !== undefined && nullifier !== null) {
+      payload.nullifier = normalizeHex32String(
+        nullifier,
+        "governanceSubmitZkBallotV1.nullifier",
+        { allowScheme: true, scheme: "blake2b32", exactString: true },
+      );
+    }
+    if (payload.owner !== undefined && payload.owner !== null) {
+      payload.owner = ensureCanonicalAccountId(
+        payload.owner,
+        "governanceSubmitZkBallotV1.owner",
+      );
+    }
+    return payload;
+  }
+
+  function normalizeGovernanceZkBallotProofPayload(input) {
+    const context = "governanceSubmitZkBallotProofV1 payload";
+    const record = ensureRecord(input, context);
+    rejectGovernancePrivateKeyFieldsDeep(record, context);
+    assertSupportedOptionKeys(record, GOVERNANCE_ZK_BALLOT_PROOF_REQUEST_KEYS, context);
+    const ballot = ensureRecord(
+      record.ballot,
+      "governanceSubmitZkBallotProofV1.ballot",
+    );
+    const ballotContext = "governanceSubmitZkBallotProofV1.ballot";
+    rejectGovernancePrivateKeyFieldsDeep(ballot, ballotContext);
+    assertSupportedOptionKeys(ballot, GOVERNANCE_BALLOT_PROOF_KEYS, ballotContext);
+    ensureGovernanceLockHintsComplete(ballot, ballotContext);
+    if (ballot.envelopeBytes === undefined || ballot.envelopeBytes === null) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_STRING,
+        `${ballotContext}.envelopeBytes is required`,
+        `${ballotContext}.envelopeBytes`,
+      );
+    }
+    const normalizedBallot = {
+      backend: requireExactTokenString(ballot.backend, `${ballotContext}.backend`),
+      envelope_bytes: normalizeRequiredBase64Payload(
+        ballot.envelopeBytes,
+        `${ballotContext}.envelopeBytes`,
+      ),
+    };
+    if (Object.prototype.hasOwnProperty.call(ballot, "rootHint")) {
+      normalizedBallot.root_hint =
+        ballot.rootHint === null
+          ? null
+          : normalizeHex32String(ballot.rootHint, `${ballotContext}.rootHint`, {
+              allowScheme: true,
+              scheme: "blake2b32",
+              exactString: true,
+            });
+    }
+    if (Object.prototype.hasOwnProperty.call(ballot, "nullifier")) {
+      normalizedBallot.nullifier =
+        ballot.nullifier === null
+          ? null
+          : normalizeHex32String(ballot.nullifier, `${ballotContext}.nullifier`, {
+              allowScheme: true,
+              scheme: "blake2b32",
+              exactString: true,
+            });
+    }
+    if (Object.prototype.hasOwnProperty.call(ballot, "amount")) {
+      normalizedBallot.amount =
+        ballot.amount === null
+          ? null
+          : normalizeQuantityInput(ballot.amount, `${ballotContext}.amount`);
+    }
+    if (Object.prototype.hasOwnProperty.call(ballot, "owner")) {
+      normalizedBallot.owner =
+        ballot.owner === null
+          ? null
+          : ensureCanonicalAccountId(ballot.owner, `${ballotContext}.owner`);
+    }
+    if (Object.prototype.hasOwnProperty.call(ballot, "durationBlocks")) {
+      normalizedBallot.duration_blocks =
+        ballot.durationBlocks === null
+          ? null
+          : normalizeGovernanceUint64Integer(
+              ballot.durationBlocks,
+              `${ballotContext}.durationBlocks`,
+            );
+    }
+    if (Object.prototype.hasOwnProperty.call(ballot, "direction")) {
+      normalizedBallot.direction =
+        ballot.direction === null
+          ? null
+          : normalizeGovernanceBallotDirection(
+              ballot.direction,
+              `${ballotContext}.direction`,
+            );
+    }
+    const payload = {
+      authority: ToriiClient._normalizeAccountId(
+        record.authority,
+        "governanceSubmitZkBallotProofV1.authority",
+      ),
+      network_id: normalizeNetworkId(
+        record.networkId,
+        "governanceSubmitZkBallotProofV1.networkId",
+      ),
+      election_id: requireGovernanceSelectorString(
+        record.electionId,
+        "governanceSubmitZkBallotProofV1.electionId",
+      ),
+      ballot: normalizedBallot,
+    };
+    return payload;
+  }
+
+  return {
+    normalizeGovernanceBallotIdentity,
+    normalizeGovernanceBallotResponse,
+    normalizeGovernanceDeployContractProposalPayload,
+    normalizeGovernanceDraftResponse,
+    normalizeGovernanceProposalDraftResponseV1,
+    normalizeGovernancePlainBallotPayload,
+    normalizeGovernanceZkBallotProofPayload,
+    normalizeGovernanceZkBallotV1Payload,
+    normalizeMinistryAgendaProposalDraftRequest,
+    normalizeMinistryAgendaProposalDraftResponse,
+    normalizeMinistryAgendaProposalGetResponse,
+  };
+}

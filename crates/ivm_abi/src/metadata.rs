@@ -2,56 +2,138 @@
 //!
 //! Each compiled program begins with a small header describing the VM version,
 //! enabled features and optional cycle limit.  This module defines a
-//! [`ProgramMetadata`] structure and helpers for encoding and decoding this
-//! header.
+//! [`ProgramMetadata`] structure and helpers for encoding and decoding this header.
 //!
-//! The metadata header encodes the VM version, execution mode flags, optional
-//! vector length and cycle limit.  It also reserves bits for hardware
-//! transactional memory (HTM) support.
-
-use std::io::Write;
+//! The 48-byte metadata header encodes the VM version, the ABI-v1 `ZK` mode flag,
+//! the execution budget, the ABI version and the authenticated ABI descriptor hash.
+use crate::error::VmTrap;
+mod literal_table;
+mod manifest_projection;
+#[cfg(test)]
+#[path = "metadata/native_allocation_tests.rs"]
+mod native_allocation_tests;
+mod section_decode;
+pub use literal_table::{LiteralDirectory, ValidatedLiteral};
 
 use crate::error::VMError;
 use iroha_data_model::smart_contract::manifest::{
-    AccessSetHints, EntryPointKind, EntrypointDescriptor, KotobaTranslationEntry, TriggerDescriptor,
+    AccessSetHints, ContractEnumTypeDescriptorV1, ContractErrorMessage,
+    ContractErrorTypeDescriptor, ContractPermissionDescriptorV1, EntryPointKind,
+    EntrypointAuthorizationV1, EntrypointDescriptor, KotobaTranslationEntry, TriggerDescriptor,
 };
+pub use iroha_data_model::smart_contract::{CONTRACT_CODE_HASH_DOMAIN, contract_code_hash};
 use norito::{
     Decode, Encode,
-    core::{Archived, DecodeFromSlice, Error as NoritoError, NoritoDeserialize, NoritoSerialize},
+    core::{
+        Archived, DecodeFromSlice, DecodeLimits, DeserializePayload, Error as NoritoError,
+        SerializePayload, serialize_to_buffer,
+    },
 };
-
-/// Maximum accepted logical vector length for admission.
-pub const VECTOR_LENGTH_MAX: u8 = 64;
-
+use std::io::Write;
 /// Magic prefix identifying IVM bytecode.
 pub const MAGIC: &[u8; 4] = b"IVM\0";
-pub const HEADER_SIZE: usize = 17;
-
+/// Fixed IVM V1 header size: 16 bytes of execution metadata followed by the
+/// authenticated 32-byte ABI descriptor hash.
+pub const HEADER_SIZE: usize = 48;
+/// Header offset of the little-endian `u64` execution budget.
+pub const HEADER_BUDGET_OFFSET: usize = 7;
+/// Header offset of the ABI version byte.
+pub const HEADER_ABI_VERSION_OFFSET: usize = 15;
+/// Header offset of the authenticated 32-byte ABI descriptor hash.
+pub const HEADER_ABI_HASH_OFFSET: usize = 16;
+/// Maximum bytes after the fixed header in one first-release IVM image.
+pub const MAX_PROGRAM_IMAGE_BYTES_V1: usize = 0x0010_0000;
+/// Maximum cumulative native allocation while decoding a `CNTR` section.
+pub const CONTRACT_INTERFACE_MAX_DECODE_ALLOCATION_BYTES_V1: usize = 32 * 1024 * 1024;
+/// Maximum cumulative native allocation while decoding a `DBG1` section.
+pub const CONTRACT_DEBUG_MAX_DECODE_ALLOCATION_BYTES_V1: usize = 16 * 1024 * 1024;
+const CONTRACT_INTERFACE_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
+    MAX_PROGRAM_IMAGE_BYTES_V1,
+    MAX_PROGRAM_IMAGE_BYTES_V1,
+    MAX_PROGRAM_IMAGE_BYTES_V1 * 8,
+    CONTRACT_INTERFACE_MAX_DECODE_ALLOCATION_BYTES_V1,
+    MAX_EMBEDDED_STATE_TYPE_DEPTH_V1,
+);
+const CONTRACT_DEBUG_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
+    MAX_PROGRAM_IMAGE_BYTES_V1,
+    MAX_PROGRAM_IMAGE_BYTES_V1,
+    MAX_PROGRAM_IMAGE_BYTES_V1 * 8,
+    CONTRACT_DEBUG_MAX_DECODE_ALLOCATION_BYTES_V1,
+    32,
+);
 /// Literal table section marker placed immediately after the metadata header
 /// when compiled bytecode includes literal fixups.
 pub const LITERAL_SECTION_MAGIC: [u8; 4] = *b"LTLB";
+/// Bit shift of the ABI-v1 literal kind in an `LTLB` table descriptor.
+pub const LITERAL_KIND_SHIFT: u32 = 56;
+/// Mask selecting the section-relative offset in an ABI-v1 literal descriptor.
+pub const LITERAL_OFFSET_MASK: u64 = (1_u64 << LITERAL_KIND_SHIFT) - 1;
+/// Canonical kinds carried by ABI-v1 indexed-literal table descriptors.
+///
+/// Each descriptor is one little-endian `u64`: the high byte is this kind and the low 56 bits are
+/// an offset relative to the `LTLB` marker. Keeping the kind in the authenticated table prevents
+/// `LDLIT` and `LDI64` from giving the same bytes two incompatible interpretations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LiteralKindV1 {
+    /// A complete pointer-ABI TLV envelope.
+    PointerTlv = 0,
+    /// Exactly eight little-endian bytes representing a signed `i64`.
+    I64 = 1,
+}
+impl TryFrom<u8> for LiteralKindV1 {
+    type Error = VMError;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::PointerTlv),
+            1 => Ok(Self::I64),
+            _ => Err(VMError::Trap(VmTrap::InvalidMetadata)),
+        }
+    }
+}
+/// Encode one canonical ABI-v1 `LTLB` table descriptor.
+#[must_use]
+pub const fn encode_literal_descriptor(kind: LiteralKindV1, relative_offset: u64) -> Option<u64> {
+    if relative_offset > LITERAL_OFFSET_MASK {
+        return None;
+    }
+    Some(((kind as u64) << LITERAL_KIND_SHIFT) | relative_offset)
+}
+/// Decode one canonical ABI-v1 `LTLB` table descriptor.
+pub fn decode_literal_descriptor(raw: u64) -> Result<(LiteralKindV1, u64), VMError> {
+    let kind = LiteralKindV1::try_from((raw >> LITERAL_KIND_SHIFT) as u8)?;
+    Ok((kind, raw & LITERAL_OFFSET_MASK))
+}
 /// Embedded contract interface section marker used by self-describing contract artifacts.
 pub const CONTRACT_INTERFACE_SECTION_MAGIC: [u8; 4] = *b"CNTR";
+/// Stable nominal Norito schema name for the first-release contract interface.
+pub const CONTRACT_INTERFACE_SCHEMA_NAME_V1: &str = "iroha.kotodama.EmbeddedContractInterfaceV1";
+/// Stable nominal Norito schema name for embedded durable-state type trees.
+pub const EMBEDDED_STATE_TYPE_SCHEMA_NAME_V1: &str = "iroha.kotodama.EmbeddedStateTypeV1";
 /// Embedded contract debug section marker used by self-describing contract artifacts.
 pub const CONTRACT_DEBUG_SECTION_MAGIC: [u8; 4] = *b"DBG1";
-/// Embedded contract feature bit: zero-knowledge mode.
+/// Embedded contract execution-capability bit: zero-knowledge mode.
 pub const CONTRACT_FEATURE_BIT_ZK: u64 = 1 << 0;
-/// Embedded contract feature bit: vector mode.
-pub const CONTRACT_FEATURE_BIT_VECTOR: u64 = 1 << 1;
-/// Bitmask of all currently supported embedded contract feature bits.
-pub const CONTRACT_FEATURE_KNOWN_BITS: u64 = CONTRACT_FEATURE_BIT_ZK | CONTRACT_FEATURE_BIT_VECTOR;
-
+/// Bitmask of all currently supported embedded execution-capability bits.
+pub const CONTRACT_FEATURE_KNOWN_BITS: u64 = CONTRACT_FEATURE_BIT_ZK;
 const CONTRACT_INTERFACE_SECTION_HEADER_SIZE: usize = 8;
 const CONTRACT_DEBUG_SECTION_HEADER_SIZE: usize = 8;
-
 /// Artifact-local entrypoint metadata carried inside the required `CNTR` section.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedEntrypointDescriptor")]
 pub struct EmbeddedEntrypointDescriptor {
     pub name: String,
     pub kind: EntryPointKind,
     pub params: Vec<iroha_data_model::smart_contract::manifest::EntrypointParamDescriptor>,
+    /// Exact schema used to encode a parameterized V1 public argument record.
+    /// Zero-parameter entrypoints have no record and therefore no schema.
+    pub argument_schema: Option<crate::entrypoint::EntrypointArgumentSchemaV1>,
     pub return_type: Option<String>,
-    pub permission: Option<String>,
+    /// Exact recursive schema for every public return value, including one zero scalar Unit.
+    /// Public entrypoint admission rejects an absent schema.
+    pub return_schema: Option<crate::entrypoint::EntrypointValueTypeV1>,
+    /// Explicit invocation policy resolved against the authenticated permission declarations.
+    pub authorization: EntrypointAuthorizationV1,
     pub read_keys: Vec<String>,
     pub write_keys: Vec<String>,
     pub access_hints_complete: Option<bool>,
@@ -60,7 +142,6 @@ pub struct EmbeddedEntrypointDescriptor {
     /// Entrypoint PC relative to the executable instruction stream (not the artifact start).
     pub entry_pc: u64,
 }
-
 impl EmbeddedEntrypointDescriptor {
     #[must_use]
     pub fn to_manifest_descriptor(&self) -> EntrypointDescriptor {
@@ -68,8 +149,10 @@ impl EmbeddedEntrypointDescriptor {
             name: self.name.clone(),
             kind: self.kind,
             params: self.params.clone(),
+            argument_schema: self.argument_schema.clone(),
             return_type: self.return_type.clone(),
-            permission: self.permission.clone(),
+            return_schema: self.return_schema.clone(),
+            authorization: self.authorization.clone(),
             read_keys: self.read_keys.clone(),
             write_keys: self.write_keys.clone(),
             access_hints_complete: self.access_hints_complete,
@@ -78,24 +161,36 @@ impl EmbeddedEntrypointDescriptor {
         }
     }
 }
-
 /// Field descriptor for embedded durable state record types.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedStateFieldDescriptor")]
 pub struct EmbeddedStateFieldDescriptor {
     pub name: String,
     pub ty: EmbeddedStateType,
 }
-
 /// Compact durable-state type schema embedded in contract artifacts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Equality and destruction walk the recursive type tree iteratively so the complete V1 nesting
+/// budget remains safe on constrained runtime stacks. `Clone` and `Debug` remain recursively
+/// derived for tooling; production boundary code must borrow rather than clone or format an
+/// untrusted maximum-depth tree.
+#[derive(Clone, Debug, norito::NoritoSchema)]
+#[norito_schema(
+    name = "ivm_abi::metadata::EmbeddedStateType",
+    frame = "iroha.kotodama.EmbeddedStateTypeV1"
+)]
 pub enum EmbeddedStateType {
+    /// Unit value represented by one zero scalar.
+    Unit,
+    /// A nominal finite error type with an exact canonical variant schema.
+    Error(ContractErrorTypeDescriptor),
+    /// Opaque cursor bound to one scalar durable-map key kind.
+    StateCursor(iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1),
     Int,
-    FixedU128,
-    Amount,
-    Balance,
+    Decimal,
+    Quantity,
     Bool,
     String,
-    Blob,
     Bytes,
     DataSpaceId,
     AccountId,
@@ -110,32 +205,343 @@ pub enum EmbeddedStateType {
         name: String,
         fields: Vec<EmbeddedStateFieldDescriptor>,
     },
-    Map {
+    StateMap {
         key: Box<EmbeddedStateType>,
         value: Box<EmbeddedStateType>,
     },
+    Option(Box<EmbeddedStateType>),
+    Result {
+        ok: Box<EmbeddedStateType>,
+        err: Box<EmbeddedStateType>,
+    },
+    /// Bounded contiguous list whose capacity is part of the V1 schema.
+    List {
+        element: Box<EmbeddedStateType>,
+        capacity: u8,
+    },
+    /// A finite ordinary enum with an exact nominal variant schema.
+    Enum(ContractEnumTypeDescriptorV1),
 }
-
+impl PartialEq for EmbeddedStateType {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            match (left, right) {
+                (Self::StateCursor(left), Self::StateCursor(right)) if left == right => {}
+                (Self::Error(left), Self::Error(right)) if left == right => {}
+                (Self::Enum(left), Self::Enum(right)) if left == right => {}
+                (Self::Unit, Self::Unit)
+                | (Self::Int, Self::Int)
+                | (Self::Decimal, Self::Decimal)
+                | (Self::Quantity, Self::Quantity)
+                | (Self::Bool, Self::Bool)
+                | (Self::String, Self::String)
+                | (Self::Bytes, Self::Bytes)
+                | (Self::DataSpaceId, Self::DataSpaceId)
+                | (Self::AccountId, Self::AccountId)
+                | (Self::AssetDefinitionId, Self::AssetDefinitionId)
+                | (Self::AssetId, Self::AssetId)
+                | (Self::NftId, Self::NftId)
+                | (Self::DomainId, Self::DomainId)
+                | (Self::Name, Self::Name)
+                | (Self::Json, Self::Json) => {}
+                (Self::Tuple(left), Self::Tuple(right)) => {
+                    if left.len() != right.len() {
+                        return false;
+                    }
+                    pending.extend(left.iter().zip(right).rev());
+                }
+                (
+                    Self::Struct {
+                        name: left_name,
+                        fields: left_fields,
+                    },
+                    Self::Struct {
+                        name: right_name,
+                        fields: right_fields,
+                    },
+                ) => {
+                    if left_name != right_name || left_fields.len() != right_fields.len() {
+                        return false;
+                    }
+                    for (left, right) in left_fields.iter().zip(right_fields).rev() {
+                        if left.name != right.name {
+                            return false;
+                        }
+                        pending.push((&left.ty, &right.ty));
+                    }
+                }
+                (
+                    Self::StateMap {
+                        key: left_key,
+                        value: left_value,
+                    },
+                    Self::StateMap {
+                        key: right_key,
+                        value: right_value,
+                    },
+                ) => {
+                    pending.push((left_value, right_value));
+                    pending.push((left_key, right_key));
+                }
+                (Self::Option(left), Self::Option(right)) => {
+                    pending.push((left, right));
+                }
+                (
+                    Self::Result {
+                        ok: left_ok,
+                        err: left_err,
+                    },
+                    Self::Result {
+                        ok: right_ok,
+                        err: right_err,
+                    },
+                ) => {
+                    pending.push((left_err, right_err));
+                    pending.push((left_ok, right_ok));
+                }
+                (
+                    Self::List {
+                        element: left_element,
+                        capacity: left_capacity,
+                    },
+                    Self::List {
+                        element: right_element,
+                        capacity: right_capacity,
+                    },
+                ) => {
+                    if left_capacity != right_capacity {
+                        return false;
+                    }
+                    pending.push((left_element, right_element));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl Eq for EmbeddedStateType {}
+fn move_embedded_state_type_children(
+    value: &mut EmbeddedStateType,
+    pending: &mut Vec<EmbeddedStateType>,
+) {
+    match value {
+        EmbeddedStateType::Tuple(items) => pending.append(items),
+        EmbeddedStateType::Struct { fields, .. } => {
+            pending.extend(fields.drain(..).map(|field| field.ty));
+        }
+        EmbeddedStateType::StateMap { key, value } => {
+            pending.push(core::mem::replace(key.as_mut(), EmbeddedStateType::Bool));
+            pending.push(core::mem::replace(value.as_mut(), EmbeddedStateType::Bool));
+        }
+        EmbeddedStateType::Option(inner) => {
+            pending.push(core::mem::replace(inner.as_mut(), EmbeddedStateType::Bool));
+        }
+        EmbeddedStateType::Result { ok, err } => {
+            pending.push(core::mem::replace(ok.as_mut(), EmbeddedStateType::Bool));
+            pending.push(core::mem::replace(err.as_mut(), EmbeddedStateType::Bool));
+        }
+        EmbeddedStateType::List { element, .. } => {
+            pending.push(core::mem::replace(
+                element.as_mut(),
+                EmbeddedStateType::Bool,
+            ));
+        }
+        EmbeddedStateType::Unit
+        | EmbeddedStateType::StateCursor(_)
+        | EmbeddedStateType::Error(_)
+        | EmbeddedStateType::Enum(_)
+        | EmbeddedStateType::Int
+        | EmbeddedStateType::Decimal
+        | EmbeddedStateType::Quantity
+        | EmbeddedStateType::Bool
+        | EmbeddedStateType::String
+        | EmbeddedStateType::Bytes
+        | EmbeddedStateType::DataSpaceId
+        | EmbeddedStateType::AccountId
+        | EmbeddedStateType::AssetDefinitionId
+        | EmbeddedStateType::AssetId
+        | EmbeddedStateType::NftId
+        | EmbeddedStateType::DomainId
+        | EmbeddedStateType::Name
+        | EmbeddedStateType::Json => {}
+    }
+}
+impl Drop for EmbeddedStateType {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        move_embedded_state_type_children(self, &mut pending);
+        while let Some(mut child) = pending.pop() {
+            move_embedded_state_type_children(&mut child, &mut pending);
+        }
+    }
+}
+impl EmbeddedStateType {
+    /// Return the stable one-byte tag used by the custom CNTR type-tree codec.
+    #[must_use]
+    pub const fn wire_tag(&self) -> u8 {
+        match self {
+            Self::Unit => EMBEDDED_STATE_TYPE_TAG_UNIT,
+            Self::Error(_) => EMBEDDED_STATE_TYPE_TAG_ERROR,
+            Self::Enum(_) => EMBEDDED_STATE_TYPE_TAG_ENUM,
+            Self::StateCursor(_) => EMBEDDED_STATE_TYPE_TAG_STATE_CURSOR,
+            Self::Int => EMBEDDED_STATE_TYPE_TAG_INT,
+            Self::Decimal => EMBEDDED_STATE_TYPE_TAG_DECIMAL,
+            Self::Quantity => EMBEDDED_STATE_TYPE_TAG_QUANTITY,
+            Self::Bool => EMBEDDED_STATE_TYPE_TAG_BOOL,
+            Self::String => EMBEDDED_STATE_TYPE_TAG_STRING,
+            Self::Bytes => EMBEDDED_STATE_TYPE_TAG_BYTES,
+            Self::DataSpaceId => EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID,
+            Self::AccountId => EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID,
+            Self::AssetDefinitionId => EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID,
+            Self::AssetId => EMBEDDED_STATE_TYPE_TAG_ASSET_ID,
+            Self::NftId => EMBEDDED_STATE_TYPE_TAG_NFT_ID,
+            Self::DomainId => EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID,
+            Self::Name => EMBEDDED_STATE_TYPE_TAG_NAME,
+            Self::Json => EMBEDDED_STATE_TYPE_TAG_JSON,
+            Self::Tuple(_) => EMBEDDED_STATE_TYPE_TAG_TUPLE,
+            Self::Struct { .. } => EMBEDDED_STATE_TYPE_TAG_STRUCT,
+            Self::StateMap { .. } => EMBEDDED_STATE_TYPE_TAG_STATE_MAP,
+            Self::Option(_) => EMBEDDED_STATE_TYPE_TAG_OPTION,
+            Self::Result { .. } => EMBEDDED_STATE_TYPE_TAG_RESULT,
+            Self::List { .. } => EMBEDDED_STATE_TYPE_TAG_LIST,
+        }
+    }
+}
 const EMBEDDED_STATE_TYPE_TAG_INT: u8 = 0;
-const EMBEDDED_STATE_TYPE_TAG_FIXED_U128: u8 = 1;
-const EMBEDDED_STATE_TYPE_TAG_AMOUNT: u8 = 2;
-const EMBEDDED_STATE_TYPE_TAG_BALANCE: u8 = 3;
-const EMBEDDED_STATE_TYPE_TAG_BOOL: u8 = 4;
-const EMBEDDED_STATE_TYPE_TAG_STRING: u8 = 5;
-const EMBEDDED_STATE_TYPE_TAG_BLOB: u8 = 6;
-const EMBEDDED_STATE_TYPE_TAG_BYTES: u8 = 7;
-const EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID: u8 = 8;
-const EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID: u8 = 9;
-const EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID: u8 = 10;
-const EMBEDDED_STATE_TYPE_TAG_ASSET_ID: u8 = 11;
-const EMBEDDED_STATE_TYPE_TAG_NFT_ID: u8 = 12;
-const EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID: u8 = 13;
-const EMBEDDED_STATE_TYPE_TAG_NAME: u8 = 14;
-const EMBEDDED_STATE_TYPE_TAG_JSON: u8 = 15;
-const EMBEDDED_STATE_TYPE_TAG_TUPLE: u8 = 16;
-const EMBEDDED_STATE_TYPE_TAG_STRUCT: u8 = 17;
-const EMBEDDED_STATE_TYPE_TAG_MAP: u8 = 18;
-
+const EMBEDDED_STATE_TYPE_TAG_DECIMAL: u8 = 1;
+const EMBEDDED_STATE_TYPE_TAG_QUANTITY: u8 = 2;
+const EMBEDDED_STATE_TYPE_TAG_BOOL: u8 = 3;
+const EMBEDDED_STATE_TYPE_TAG_STRING: u8 = 4;
+const EMBEDDED_STATE_TYPE_TAG_BYTES: u8 = 5;
+const EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID: u8 = 6;
+const EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID: u8 = 7;
+const EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID: u8 = 8;
+const EMBEDDED_STATE_TYPE_TAG_ASSET_ID: u8 = 9;
+const EMBEDDED_STATE_TYPE_TAG_NFT_ID: u8 = 10;
+const EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID: u8 = 11;
+const EMBEDDED_STATE_TYPE_TAG_NAME: u8 = 12;
+const EMBEDDED_STATE_TYPE_TAG_JSON: u8 = 13;
+const EMBEDDED_STATE_TYPE_TAG_TUPLE: u8 = 14;
+const EMBEDDED_STATE_TYPE_TAG_STRUCT: u8 = 15;
+const EMBEDDED_STATE_TYPE_TAG_STATE_MAP: u8 = 16;
+const EMBEDDED_STATE_TYPE_TAG_OPTION: u8 = 17;
+const EMBEDDED_STATE_TYPE_TAG_RESULT: u8 = 18;
+const EMBEDDED_STATE_TYPE_TAG_LIST: u8 = 19;
+const EMBEDDED_STATE_TYPE_TAG_UNIT: u8 = 20;
+const EMBEDDED_STATE_TYPE_TAG_ERROR: u8 = 21;
+const EMBEDDED_STATE_TYPE_TAG_STATE_CURSOR: u8 = 22;
+const EMBEDDED_STATE_TYPE_TAG_ENUM: u8 = 23;
+/// Maximum recursive depth accepted by the first-release CNTR state-type codec.
+pub const MAX_EMBEDDED_STATE_TYPE_DEPTH_V1: usize = 256;
+fn embedded_state_type_depth_error(operation: &str) -> NoritoError {
+    NoritoError::Message(format!(
+        "embedded state type {operation} nesting exceeds {MAX_EMBEDDED_STATE_TYPE_DEPTH_V1} levels"
+    ))
+}
+fn validate_embedded_state_type_iterative(
+    root: &EmbeddedStateType,
+    operation: &str,
+) -> Result<(), NoritoError> {
+    let mut pending = vec![(root, 1_usize, false)];
+    while let Some((value, depth, inside_list)) = pending.pop() {
+        if depth > MAX_EMBEDDED_STATE_TYPE_DEPTH_V1 {
+            return Err(embedded_state_type_depth_error(operation));
+        }
+        let child_depth = depth
+            .checked_add(1)
+            .ok_or_else(|| embedded_state_type_depth_error(operation))?;
+        if let EmbeddedStateType::StateCursor(key) = value {
+            let key_depth =
+                iroha_data_model::smart_contract::entrypoint::state_key_schema_depth_v1(key)
+                    .ok_or_else(|| {
+                        NoritoError::Message("invalid state cursor key schema".into())
+                    })?;
+            if depth
+                .checked_add(key_depth)
+                .is_none_or(|total| total > MAX_EMBEDDED_STATE_TYPE_DEPTH_V1)
+            {
+                return Err(embedded_state_type_depth_error(operation));
+            }
+        }
+        if let EmbeddedStateType::Error(error) = value
+            && !error.validate()
+        {
+            return Err(NoritoError::Message(
+                "invalid nominal error descriptor".to_owned(),
+            ));
+        }
+        if let EmbeddedStateType::Enum(error) = value
+            && !error.validate()
+        {
+            return Err(NoritoError::Message(
+                "invalid nominal ordinary enum descriptor".to_owned(),
+            ));
+        }
+        match value {
+            EmbeddedStateType::Tuple(items) => {
+                pending.extend(
+                    items
+                        .iter()
+                        .rev()
+                        .map(|item| (item, child_depth, inside_list)),
+                );
+            }
+            EmbeddedStateType::Struct { fields, .. } => {
+                pending.extend(
+                    fields
+                        .iter()
+                        .rev()
+                        .map(|field| (&field.ty, child_depth, inside_list)),
+                );
+            }
+            EmbeddedStateType::StateMap { key, value } => {
+                if inside_list {
+                    return Err(NoritoError::Message(
+                        "embedded List elements cannot contain resource handles".to_owned(),
+                    ));
+                }
+                pending.push((value, child_depth, false));
+                pending.push((key, child_depth, false));
+            }
+            EmbeddedStateType::Option(value) => {
+                pending.push((value, child_depth, inside_list));
+            }
+            EmbeddedStateType::Result { ok, err } => {
+                pending.push((err, child_depth, inside_list));
+                pending.push((ok, child_depth, inside_list));
+            }
+            EmbeddedStateType::List { element, capacity } => {
+                if !(1..=64).contains(capacity) {
+                    return Err(NoritoError::Message(format!(
+                        "embedded List capacity must be in 1..=64, got {capacity}"
+                    )));
+                }
+                pending.push((element, child_depth, true));
+            }
+            EmbeddedStateType::Unit
+            | EmbeddedStateType::StateCursor(_)
+            | EmbeddedStateType::Error(_)
+            | EmbeddedStateType::Enum(_)
+            | EmbeddedStateType::Int
+            | EmbeddedStateType::Decimal
+            | EmbeddedStateType::Quantity
+            | EmbeddedStateType::Bool
+            | EmbeddedStateType::String
+            | EmbeddedStateType::Bytes
+            | EmbeddedStateType::DataSpaceId
+            | EmbeddedStateType::AccountId
+            | EmbeddedStateType::AssetDefinitionId
+            | EmbeddedStateType::AssetId
+            | EmbeddedStateType::NftId
+            | EmbeddedStateType::DomainId
+            | EmbeddedStateType::Name
+            | EmbeddedStateType::Json => {}
+        }
+    }
+    Ok(())
+}
 fn expect_payload_consumed(
     consumed: usize,
     total: usize,
@@ -148,16 +554,128 @@ fn expect_payload_consumed(
         "trailing bytes in {context} payload"
     )))
 }
-
+fn encode_embedded_state_owned_child(
+    encoded: &[u8],
+    writer: &mut Vec<u8>,
+) -> Result<(), NoritoError> {
+    let encoded_len = u64::try_from(encoded.len()).map_err(|_| NoritoError::LengthMismatch)?;
+    let owned_payload_len = encoded
+        .len()
+        .checked_add(core::mem::size_of::<u64>())
+        .and_then(|len| u64::try_from(len).ok())
+        .ok_or(NoritoError::LengthMismatch)?;
+    norito::core::write_len_header(writer, owned_payload_len)?;
+    norito::core::write_seq_len(writer, encoded_len)?;
+    writer.write_all(encoded)?;
+    Ok(())
+}
+fn decode_embedded_state_owned_child(encoded: &[u8]) -> Result<(&[u8], usize), NoritoError> {
+    let (owned_payload_len, header_len) = norito::core::inspect_len_from_slice(encoded)?;
+    let end = header_len
+        .checked_add(owned_payload_len)
+        .ok_or(NoritoError::LengthMismatch)?;
+    let owned_payload = encoded
+        .get(header_len..end)
+        .ok_or(NoritoError::LengthMismatch)?;
+    let (child, child_used) = decode_embedded_state_byte_vec(owned_payload)?;
+    expect_payload_consumed(
+        child_used,
+        owned_payload.len(),
+        "EmbeddedStateType owned child",
+    )?;
+    Ok((child, end))
+}
+fn decode_embedded_state_byte_vec(encoded: &[u8]) -> Result<(&[u8], usize), NoritoError> {
+    let (value_len, header_len) = norito::core::inspect_seq_len_slice(encoded)?;
+    let end = header_len
+        .checked_add(value_len)
+        .ok_or(NoritoError::LengthMismatch)?;
+    let value = encoded
+        .get(header_len..end)
+        .ok_or(NoritoError::LengthMismatch)?;
+    Ok((value, end))
+}
+fn decode_embedded_state_byte_vec_sequence(
+    encoded: &[u8],
+) -> Result<(Vec<&[u8]>, usize), NoritoError> {
+    let flags =
+        norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags);
+    let plan = norito::core::plan_binary_sequence(encoded, flags)?;
+    let mut values = try_embedded_decode_vec(plan.spans.len())?;
+    for span in &plan.spans {
+        let field = span.get(encoded)?;
+        let (value, used) = decode_embedded_state_byte_vec(field)?;
+        expect_payload_consumed(used, field.len(), "EmbeddedStateType byte sequence child")?;
+        values.push(value);
+    }
+    Ok((values, plan.used))
+}
+fn reserve_embedded_decode_items<T>(count: usize) -> Result<(), NoritoError> {
+    let bytes = count
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or(NoritoError::LengthMismatch)?;
+    norito::core::reserve_decode_allocation(bytes)
+}
+fn try_embedded_decode_vec<T>(capacity: usize) -> Result<Vec<T>, NoritoError> {
+    reserve_embedded_decode_items::<T>(capacity)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|_| NoritoError::LengthMismatch)?;
+    if values.capacity() > capacity {
+        reserve_embedded_decode_items::<T>(values.capacity() - capacity)?;
+    }
+    Ok(values)
+}
+fn reserve_embedded_decode_capacity<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), NoritoError> {
+    let required = values
+        .len()
+        .checked_add(additional)
+        .ok_or(NoritoError::LengthMismatch)?;
+    let previous_capacity = values.capacity();
+    if required <= previous_capacity {
+        return Ok(());
+    }
+    // Grow geometrically so a deeply nested type cannot force one allocation
+    // and copy per decoder event. Known batches can still request their exact
+    // larger bound in one step.
+    let geometric_capacity = previous_capacity.checked_mul(2).unwrap_or(required);
+    let target_capacity = required.max(geometric_capacity).max(4);
+    let reserve = target_capacity
+        .checked_sub(values.len())
+        .ok_or(NoritoError::LengthMismatch)?;
+    // A growth may allocate a complete replacement buffer before releasing
+    // the old one. Charge that cumulative allocation before asking the
+    // allocator for memory; capacity reuse above remains free.
+    reserve_embedded_decode_items::<T>(target_capacity)?;
+    values
+        .try_reserve_exact(reserve)
+        .map_err(|_| NoritoError::LengthMismatch)?;
+    if values.capacity() > target_capacity {
+        reserve_embedded_decode_items::<T>(values.capacity() - target_capacity)?;
+    }
+    Ok(())
+}
+fn push_embedded_decode_item<T>(values: &mut Vec<T>, value: T) -> Result<(), NoritoError> {
+    reserve_embedded_decode_capacity(values, 1)?;
+    values.push(value);
+    Ok(())
+}
+fn boxed_embedded_decode_value<T>(value: T) -> Result<Box<T>, NoritoError> {
+    reserve_embedded_decode_items::<T>(1)?;
+    Ok(Box::new(value))
+}
 fn encode_embedded_state_field_payload(
     value: &EmbeddedStateFieldDescriptor,
 ) -> Result<Vec<u8>, NoritoError> {
     let mut payload = Vec::new();
-    value.name.serialize(&mut payload)?;
-    value.ty.serialize(&mut payload)?;
+    serialize_to_buffer(&value.name, &mut payload)?;
+    serialize_to_buffer(&value.ty, &mut payload)?;
     Ok(payload)
 }
-
 fn decode_embedded_state_field_payload(
     encoded: &[u8],
 ) -> Result<EmbeddedStateFieldDescriptor, NoritoError> {
@@ -171,126 +689,631 @@ fn decode_embedded_state_field_payload(
     )?;
     Ok(EmbeddedStateFieldDescriptor { name, ty })
 }
-
 fn encode_embedded_state_type_payload(value: &EmbeddedStateType) -> Result<Vec<u8>, NoritoError> {
-    let mut payload = Vec::new();
-    match value {
-        EmbeddedStateType::Int => EMBEDDED_STATE_TYPE_TAG_INT.serialize(&mut payload)?,
-        EmbeddedStateType::FixedU128 => {
-            EMBEDDED_STATE_TYPE_TAG_FIXED_U128.serialize(&mut payload)?
-        }
-        EmbeddedStateType::Amount => EMBEDDED_STATE_TYPE_TAG_AMOUNT.serialize(&mut payload)?,
-        EmbeddedStateType::Balance => EMBEDDED_STATE_TYPE_TAG_BALANCE.serialize(&mut payload)?,
-        EmbeddedStateType::Bool => EMBEDDED_STATE_TYPE_TAG_BOOL.serialize(&mut payload)?,
-        EmbeddedStateType::String => EMBEDDED_STATE_TYPE_TAG_STRING.serialize(&mut payload)?,
-        EmbeddedStateType::Blob => EMBEDDED_STATE_TYPE_TAG_BLOB.serialize(&mut payload)?,
-        EmbeddedStateType::Bytes => EMBEDDED_STATE_TYPE_TAG_BYTES.serialize(&mut payload)?,
-        EmbeddedStateType::DataSpaceId => {
-            EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID.serialize(&mut payload)?
-        }
-        EmbeddedStateType::AccountId => {
-            EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID.serialize(&mut payload)?
-        }
-        EmbeddedStateType::AssetDefinitionId => {
-            EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID.serialize(&mut payload)?
-        }
-        EmbeddedStateType::AssetId => EMBEDDED_STATE_TYPE_TAG_ASSET_ID.serialize(&mut payload)?,
-        EmbeddedStateType::NftId => EMBEDDED_STATE_TYPE_TAG_NFT_ID.serialize(&mut payload)?,
-        EmbeddedStateType::DomainId => EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID.serialize(&mut payload)?,
-        EmbeddedStateType::Name => EMBEDDED_STATE_TYPE_TAG_NAME.serialize(&mut payload)?,
-        EmbeddedStateType::Json => EMBEDDED_STATE_TYPE_TAG_JSON.serialize(&mut payload)?,
-        EmbeddedStateType::Tuple(values) => {
-            EMBEDDED_STATE_TYPE_TAG_TUPLE.serialize(&mut payload)?;
-            values.serialize(&mut payload)?;
-        }
-        EmbeddedStateType::Struct { name, fields } => {
-            EMBEDDED_STATE_TYPE_TAG_STRUCT.serialize(&mut payload)?;
-            name.serialize(&mut payload)?;
-            fields.serialize(&mut payload)?;
-        }
-        EmbeddedStateType::Map { key, value } => {
-            EMBEDDED_STATE_TYPE_TAG_MAP.serialize(&mut payload)?;
-            key.serialize(&mut payload)?;
-            value.serialize(&mut payload)?;
+    enum Event<'a> {
+        Enter(&'a EmbeddedStateType),
+        Finish(&'a EmbeddedStateType),
+    }
+    validate_embedded_state_type_iterative(value, "encoding")?;
+    let mut pending = vec![Event::Enter(value)];
+    let mut encoded_values = Vec::<Vec<u8>>::new();
+    while let Some(event) = pending.pop() {
+        match event {
+            Event::Enter(value) => {
+                pending.push(Event::Finish(value));
+                match value {
+                    EmbeddedStateType::Tuple(items) => {
+                        pending.extend(items.iter().rev().map(Event::Enter));
+                    }
+                    EmbeddedStateType::Struct { fields, .. } => {
+                        pending.extend(fields.iter().rev().map(|field| Event::Enter(&field.ty)));
+                    }
+                    EmbeddedStateType::StateMap { key, value } => {
+                        pending.push(Event::Enter(value));
+                        pending.push(Event::Enter(key));
+                    }
+                    EmbeddedStateType::Option(value) => pending.push(Event::Enter(value)),
+                    EmbeddedStateType::Result { ok, err } => {
+                        pending.push(Event::Enter(err));
+                        pending.push(Event::Enter(ok));
+                    }
+                    EmbeddedStateType::List { element, .. } => {
+                        pending.push(Event::Enter(element));
+                    }
+                    EmbeddedStateType::Unit
+                    | EmbeddedStateType::StateCursor(_)
+                    | EmbeddedStateType::Error(_)
+                    | EmbeddedStateType::Enum(_)
+                    | EmbeddedStateType::Int
+                    | EmbeddedStateType::Decimal
+                    | EmbeddedStateType::Quantity
+                    | EmbeddedStateType::Bool
+                    | EmbeddedStateType::String
+                    | EmbeddedStateType::Bytes
+                    | EmbeddedStateType::DataSpaceId
+                    | EmbeddedStateType::AccountId
+                    | EmbeddedStateType::AssetDefinitionId
+                    | EmbeddedStateType::AssetId
+                    | EmbeddedStateType::NftId
+                    | EmbeddedStateType::DomainId
+                    | EmbeddedStateType::Name
+                    | EmbeddedStateType::Json => {}
+                }
+            }
+            Event::Finish(value) => {
+                let child_count = match value {
+                    EmbeddedStateType::Tuple(items) => items.len(),
+                    EmbeddedStateType::Struct { fields, .. } => fields.len(),
+                    EmbeddedStateType::StateMap { .. } | EmbeddedStateType::Result { .. } => 2,
+                    EmbeddedStateType::Option(_) | EmbeddedStateType::List { .. } => 1,
+                    EmbeddedStateType::Unit
+                    | EmbeddedStateType::StateCursor(_)
+                    | EmbeddedStateType::Error(_)
+                    | EmbeddedStateType::Enum(_)
+                    | EmbeddedStateType::Int
+                    | EmbeddedStateType::Decimal
+                    | EmbeddedStateType::Quantity
+                    | EmbeddedStateType::Bool
+                    | EmbeddedStateType::String
+                    | EmbeddedStateType::Bytes
+                    | EmbeddedStateType::DataSpaceId
+                    | EmbeddedStateType::AccountId
+                    | EmbeddedStateType::AssetDefinitionId
+                    | EmbeddedStateType::AssetId
+                    | EmbeddedStateType::NftId
+                    | EmbeddedStateType::DomainId
+                    | EmbeddedStateType::Name
+                    | EmbeddedStateType::Json => 0,
+                };
+                let children_start =
+                    encoded_values
+                        .len()
+                        .checked_sub(child_count)
+                        .ok_or_else(|| {
+                            NoritoError::Message(
+                                "invalid iterative embedded state encoder state".to_owned(),
+                            )
+                        })?;
+                let children = encoded_values.split_off(children_start);
+                let mut child = children.into_iter();
+                let mut payload = Vec::new();
+                match value {
+                    EmbeddedStateType::StateCursor(key) => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_STATE_CURSOR, &mut payload)?;
+                        serialize_to_buffer(key, &mut payload)?;
+                    }
+                    EmbeddedStateType::Unit => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_UNIT, &mut payload)?
+                    }
+                    EmbeddedStateType::Error(error) => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_ERROR, &mut payload)?;
+                        serialize_to_buffer(error, &mut payload)?;
+                    }
+                    EmbeddedStateType::Enum(error) => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_ENUM, &mut payload)?;
+                        serialize_to_buffer(error, &mut payload)?;
+                    }
+                    EmbeddedStateType::Int => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_INT, &mut payload)?
+                    }
+                    EmbeddedStateType::Decimal => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_DECIMAL, &mut payload)?
+                    }
+                    EmbeddedStateType::Quantity => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_QUANTITY, &mut payload)?
+                    }
+                    EmbeddedStateType::Bool => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_BOOL, &mut payload)?
+                    }
+                    EmbeddedStateType::String => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_STRING, &mut payload)?
+                    }
+                    EmbeddedStateType::Bytes => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_BYTES, &mut payload)?
+                    }
+                    EmbeddedStateType::DataSpaceId => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID, &mut payload)?
+                    }
+                    EmbeddedStateType::AccountId => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID, &mut payload)?
+                    }
+                    EmbeddedStateType::AssetDefinitionId => serialize_to_buffer(
+                        &EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID,
+                        &mut payload,
+                    )?,
+                    EmbeddedStateType::AssetId => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_ASSET_ID, &mut payload)?
+                    }
+                    EmbeddedStateType::NftId => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_NFT_ID, &mut payload)?
+                    }
+                    EmbeddedStateType::DomainId => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID, &mut payload)?
+                    }
+                    EmbeddedStateType::Name => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_NAME, &mut payload)?
+                    }
+                    EmbeddedStateType::Json => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_JSON, &mut payload)?
+                    }
+                    EmbeddedStateType::Tuple(_) => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_TUPLE, &mut payload)?;
+                        serialize_to_buffer(&child.by_ref().collect::<Vec<_>>(), &mut payload)?;
+                    }
+                    EmbeddedStateType::Struct { name, fields } => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_STRUCT, &mut payload)?;
+                        serialize_to_buffer(name, &mut payload)?;
+                        let mut encoded_fields = Vec::with_capacity(fields.len());
+                        for field in fields {
+                            let mut encoded_field = Vec::new();
+                            serialize_to_buffer(&field.name, &mut encoded_field)?;
+                            let encoded_child = child.next().ok_or_else(|| {
+                                NoritoError::Message(
+                                    "missing iterative embedded state field value".to_owned(),
+                                )
+                            })?;
+                            serialize_to_buffer(&encoded_child, &mut encoded_field)?;
+                            encoded_fields.push(encoded_field);
+                        }
+                        serialize_to_buffer(&encoded_fields, &mut payload)?;
+                    }
+                    EmbeddedStateType::StateMap { .. } => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_STATE_MAP, &mut payload)?;
+                        let key = child.next().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state map key".to_owned(),
+                            )
+                        })?;
+                        encode_embedded_state_owned_child(&key, &mut payload)?;
+                        let value = child.next().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state map value".to_owned(),
+                            )
+                        })?;
+                        encode_embedded_state_owned_child(&value, &mut payload)?;
+                    }
+                    EmbeddedStateType::Option(_) => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_OPTION, &mut payload)?;
+                        let value = child.next().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state option value".to_owned(),
+                            )
+                        })?;
+                        encode_embedded_state_owned_child(&value, &mut payload)?;
+                    }
+                    EmbeddedStateType::Result { .. } => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_RESULT, &mut payload)?;
+                        let ok = child.next().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state result ok value".to_owned(),
+                            )
+                        })?;
+                        encode_embedded_state_owned_child(&ok, &mut payload)?;
+                        let err = child.next().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state result error value".to_owned(),
+                            )
+                        })?;
+                        encode_embedded_state_owned_child(&err, &mut payload)?;
+                    }
+                    EmbeddedStateType::List { capacity, .. } => {
+                        serialize_to_buffer(&EMBEDDED_STATE_TYPE_TAG_LIST, &mut payload)?;
+                        let element = child.next().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state list element".to_owned(),
+                            )
+                        })?;
+                        encode_embedded_state_owned_child(&element, &mut payload)?;
+                        serialize_to_buffer(capacity, &mut payload)?;
+                    }
+                }
+                if child.next().is_some() {
+                    return Err(NoritoError::Message(
+                        "extra iterative embedded state encoder child".to_owned(),
+                    ));
+                }
+                encoded_values.push(payload);
+            }
         }
     }
-    Ok(payload)
+    if encoded_values.len() != 1 {
+        return Err(NoritoError::Message(
+            "invalid iterative embedded state encoder result".to_owned(),
+        ));
+    }
+    encoded_values.pop().ok_or(NoritoError::LengthMismatch)
 }
-
 fn decode_embedded_state_type_payload(encoded: &[u8]) -> Result<EmbeddedStateType, NoritoError> {
-    let (tag, tag_used) = <u8 as DecodeFromSlice>::decode_from_slice(encoded)?;
-    let payload = &encoded[tag_used..];
-    let (value, consumed) = match tag {
-        EMBEDDED_STATE_TYPE_TAG_INT => (EmbeddedStateType::Int, 0),
-        EMBEDDED_STATE_TYPE_TAG_FIXED_U128 => (EmbeddedStateType::FixedU128, 0),
-        EMBEDDED_STATE_TYPE_TAG_AMOUNT => (EmbeddedStateType::Amount, 0),
-        EMBEDDED_STATE_TYPE_TAG_BALANCE => (EmbeddedStateType::Balance, 0),
-        EMBEDDED_STATE_TYPE_TAG_BOOL => (EmbeddedStateType::Bool, 0),
-        EMBEDDED_STATE_TYPE_TAG_STRING => (EmbeddedStateType::String, 0),
-        EMBEDDED_STATE_TYPE_TAG_BLOB => (EmbeddedStateType::Blob, 0),
-        EMBEDDED_STATE_TYPE_TAG_BYTES => (EmbeddedStateType::Bytes, 0),
-        EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID => (EmbeddedStateType::DataSpaceId, 0),
-        EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID => (EmbeddedStateType::AccountId, 0),
-        EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID => (EmbeddedStateType::AssetDefinitionId, 0),
-        EMBEDDED_STATE_TYPE_TAG_ASSET_ID => (EmbeddedStateType::AssetId, 0),
-        EMBEDDED_STATE_TYPE_TAG_NFT_ID => (EmbeddedStateType::NftId, 0),
-        EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID => (EmbeddedStateType::DomainId, 0),
-        EMBEDDED_STATE_TYPE_TAG_NAME => (EmbeddedStateType::Name, 0),
-        EMBEDDED_STATE_TYPE_TAG_JSON => (EmbeddedStateType::Json, 0),
-        EMBEDDED_STATE_TYPE_TAG_TUPLE => {
-            let (values, values_used) =
-                <Vec<EmbeddedStateType> as DecodeFromSlice>::decode_from_slice(payload)?;
-            (EmbeddedStateType::Tuple(values), values_used)
+    enum Constructor {
+        Tuple(usize),
+        Struct {
+            name: String,
+            field_names: Vec<String>,
+        },
+        StateMap,
+        Option,
+        Result,
+        List(u8),
+    }
+    impl Constructor {
+        fn child_count(&self) -> usize {
+            match self {
+                Self::Tuple(count) => *count,
+                Self::Struct { field_names, .. } => field_names.len(),
+                Self::StateMap | Self::Result => 2,
+                Self::Option | Self::List(_) => 1,
+            }
         }
-        EMBEDDED_STATE_TYPE_TAG_STRUCT => {
-            let (name, name_used) = <String as DecodeFromSlice>::decode_from_slice(payload)?;
-            let (fields, fields_used) =
-                <Vec<EmbeddedStateFieldDescriptor> as DecodeFromSlice>::decode_from_slice(
-                    &payload[name_used..],
+    }
+    enum Event<'a> {
+        Decode { encoded: &'a [u8], depth: usize },
+        Finish(Constructor),
+    }
+    struct DecodedValue {
+        value: EmbeddedStateType,
+        contains_resource_handle: bool,
+    }
+    let mut pending = Vec::new();
+    push_embedded_decode_item(&mut pending, Event::Decode { encoded, depth: 1 })?;
+    let mut decoded_values = Vec::<DecodedValue>::new();
+    while let Some(event) = pending.pop() {
+        match event {
+            Event::Decode { encoded, depth } => {
+                if depth > MAX_EMBEDDED_STATE_TYPE_DEPTH_V1 {
+                    return Err(embedded_state_type_depth_error("decoding"));
+                }
+                let child_depth = depth
+                    .checked_add(1)
+                    .ok_or_else(|| embedded_state_type_depth_error("decoding"))?;
+                let (tag, tag_used) = <u8 as DecodeFromSlice>::decode_from_slice(encoded)?;
+                let payload = &encoded[tag_used..];
+                if tag == EMBEDDED_STATE_TYPE_TAG_STATE_CURSOR {
+                    let (key, used) = norito::core::decode_field_canonical::<
+                        iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1,
+                    >(payload)?;
+                    expect_payload_consumed(used, payload.len(), "StateCursor")?;
+                    if !iroha_data_model::smart_contract::entrypoint::validate_state_key_schema_v1(
+                        &key,
+                    ) {
+                        return Err(NoritoError::Message(
+                            "invalid state cursor key schema".into(),
+                        ));
+                    }
+                    if depth.checked_add(iroha_data_model::smart_contract::entrypoint::state_key_schema_depth_v1(&key).ok_or_else(|| embedded_state_type_depth_error("decoding"))?)
+                        .is_none_or(|total| total > MAX_EMBEDDED_STATE_TYPE_DEPTH_V1) {
+                        return Err(embedded_state_type_depth_error("decoding"));
+                    }
+                    push_embedded_decode_item(
+                        &mut decoded_values,
+                        DecodedValue {
+                            value: EmbeddedStateType::StateCursor(key),
+                            contains_resource_handle: false,
+                        },
+                    )?;
+                    continue;
+                }
+                if tag == EMBEDDED_STATE_TYPE_TAG_ERROR {
+                    let (error, used) = ContractErrorTypeDescriptor::decode_from_slice(payload)?;
+                    expect_payload_consumed(used, payload.len(), "error descriptor")?;
+                    if !error.validate() {
+                        return Err(NoritoError::Message("invalid error descriptor".into()));
+                    }
+                    push_embedded_decode_item(
+                        &mut decoded_values,
+                        DecodedValue {
+                            value: EmbeddedStateType::Error(error),
+                            contains_resource_handle: false,
+                        },
+                    )?;
+                    continue;
+                }
+                if tag == EMBEDDED_STATE_TYPE_TAG_ENUM {
+                    let (error, used) = ContractEnumTypeDescriptorV1::decode_from_slice(payload)?;
+                    expect_payload_consumed(used, payload.len(), "ordinary enum descriptor")?;
+                    if !error.validate() {
+                        return Err(NoritoError::Message(
+                            "invalid ordinary enum descriptor".into(),
+                        ));
+                    }
+                    push_embedded_decode_item(
+                        &mut decoded_values,
+                        DecodedValue {
+                            value: EmbeddedStateType::Enum(error),
+                            contains_resource_handle: false,
+                        },
+                    )?;
+                    continue;
+                }
+                let (constructor, children, consumed) = match tag {
+                    EMBEDDED_STATE_TYPE_TAG_UNIT
+                    | EMBEDDED_STATE_TYPE_TAG_INT
+                    | EMBEDDED_STATE_TYPE_TAG_DECIMAL
+                    | EMBEDDED_STATE_TYPE_TAG_QUANTITY
+                    | EMBEDDED_STATE_TYPE_TAG_BOOL
+                    | EMBEDDED_STATE_TYPE_TAG_STRING
+                    | EMBEDDED_STATE_TYPE_TAG_BYTES
+                    | EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID
+                    | EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID
+                    | EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID
+                    | EMBEDDED_STATE_TYPE_TAG_ASSET_ID
+                    | EMBEDDED_STATE_TYPE_TAG_NFT_ID
+                    | EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID
+                    | EMBEDDED_STATE_TYPE_TAG_NAME
+                    | EMBEDDED_STATE_TYPE_TAG_JSON => {
+                        expect_payload_consumed(0, payload.len(), "EmbeddedStateType")?;
+                        let value = match tag {
+                            EMBEDDED_STATE_TYPE_TAG_UNIT => EmbeddedStateType::Unit,
+                            EMBEDDED_STATE_TYPE_TAG_INT => EmbeddedStateType::Int,
+                            EMBEDDED_STATE_TYPE_TAG_DECIMAL => EmbeddedStateType::Decimal,
+                            EMBEDDED_STATE_TYPE_TAG_QUANTITY => EmbeddedStateType::Quantity,
+                            EMBEDDED_STATE_TYPE_TAG_BOOL => EmbeddedStateType::Bool,
+                            EMBEDDED_STATE_TYPE_TAG_STRING => EmbeddedStateType::String,
+                            EMBEDDED_STATE_TYPE_TAG_BYTES => EmbeddedStateType::Bytes,
+                            EMBEDDED_STATE_TYPE_TAG_DATASPACE_ID => EmbeddedStateType::DataSpaceId,
+                            EMBEDDED_STATE_TYPE_TAG_ACCOUNT_ID => EmbeddedStateType::AccountId,
+                            EMBEDDED_STATE_TYPE_TAG_ASSET_DEFINITION_ID => {
+                                EmbeddedStateType::AssetDefinitionId
+                            }
+                            EMBEDDED_STATE_TYPE_TAG_ASSET_ID => EmbeddedStateType::AssetId,
+                            EMBEDDED_STATE_TYPE_TAG_NFT_ID => EmbeddedStateType::NftId,
+                            EMBEDDED_STATE_TYPE_TAG_DOMAIN_ID => EmbeddedStateType::DomainId,
+                            EMBEDDED_STATE_TYPE_TAG_NAME => EmbeddedStateType::Name,
+                            EMBEDDED_STATE_TYPE_TAG_JSON => EmbeddedStateType::Json,
+                            other => {
+                                return Err(NoritoError::invalid_tag(
+                                    "EmbeddedStateType::try_deserialize",
+                                    other,
+                                ));
+                            }
+                        };
+                        push_embedded_decode_item(
+                            &mut decoded_values,
+                            DecodedValue {
+                                value,
+                                contains_resource_handle: false,
+                            },
+                        )?;
+                        continue;
+                    }
+                    EMBEDDED_STATE_TYPE_TAG_TUPLE => {
+                        let (children, used) = decode_embedded_state_byte_vec_sequence(payload)?;
+                        (Constructor::Tuple(children.len()), children, used)
+                    }
+                    EMBEDDED_STATE_TYPE_TAG_STRUCT => {
+                        let (name, name_used) =
+                            <String as DecodeFromSlice>::decode_from_slice(payload)?;
+                        let (encoded_fields, fields_used) =
+                            decode_embedded_state_byte_vec_sequence(&payload[name_used..])?;
+                        let mut field_names = try_embedded_decode_vec(encoded_fields.len())?;
+                        let mut children = try_embedded_decode_vec(encoded_fields.len())?;
+                        for encoded_field in encoded_fields {
+                            let (field_name, field_name_used) =
+                                <String as DecodeFromSlice>::decode_from_slice(encoded_field)?;
+                            let (field_type, field_type_used) =
+                                decode_embedded_state_byte_vec(&encoded_field[field_name_used..])?;
+                            expect_payload_consumed(
+                                field_name_used + field_type_used,
+                                encoded_field.len(),
+                                "EmbeddedStateFieldDescriptor",
+                            )?;
+                            field_names.push(field_name);
+                            children.push(field_type);
+                        }
+                        (
+                            Constructor::Struct { name, field_names },
+                            children,
+                            name_used + fields_used,
+                        )
+                    }
+                    EMBEDDED_STATE_TYPE_TAG_STATE_MAP => {
+                        let (key, key_used) = decode_embedded_state_owned_child(payload)?;
+                        let (value, value_used) =
+                            decode_embedded_state_owned_child(&payload[key_used..])?;
+                        let mut children = try_embedded_decode_vec(2)?;
+                        children.push(key);
+                        children.push(value);
+                        (Constructor::StateMap, children, key_used + value_used)
+                    }
+                    EMBEDDED_STATE_TYPE_TAG_OPTION => {
+                        let (value, value_used) = decode_embedded_state_owned_child(payload)?;
+                        let mut children = try_embedded_decode_vec(1)?;
+                        children.push(value);
+                        (Constructor::Option, children, value_used)
+                    }
+                    EMBEDDED_STATE_TYPE_TAG_RESULT => {
+                        let (ok, ok_used) = decode_embedded_state_owned_child(payload)?;
+                        let (err, err_used) =
+                            decode_embedded_state_owned_child(&payload[ok_used..])?;
+                        let mut children = try_embedded_decode_vec(2)?;
+                        children.push(ok);
+                        children.push(err);
+                        (Constructor::Result, children, ok_used + err_used)
+                    }
+                    EMBEDDED_STATE_TYPE_TAG_LIST => {
+                        let (element, element_used) = decode_embedded_state_owned_child(payload)?;
+                        let (capacity, capacity_used) =
+                            <u8 as DecodeFromSlice>::decode_from_slice(&payload[element_used..])?;
+                        if !(1..=64).contains(&capacity) {
+                            return Err(NoritoError::Message(format!(
+                                "embedded List capacity must be in 1..=64, got {capacity}"
+                            )));
+                        }
+                        let mut children = try_embedded_decode_vec(1)?;
+                        children.push(element);
+                        (
+                            Constructor::List(capacity),
+                            children,
+                            element_used + capacity_used,
+                        )
+                    }
+                    other => {
+                        return Err(NoritoError::invalid_tag(
+                            "EmbeddedStateType::try_deserialize",
+                            other,
+                        ));
+                    }
+                };
+                expect_payload_consumed(consumed, payload.len(), "EmbeddedStateType")?;
+                let event_count = children
+                    .len()
+                    .checked_add(1)
+                    .ok_or(NoritoError::LengthMismatch)?;
+                reserve_embedded_decode_capacity(&mut pending, event_count)?;
+                pending.push(Event::Finish(constructor));
+                pending.extend(children.into_iter().rev().map(|encoded| Event::Decode {
+                    encoded,
+                    depth: child_depth,
+                }));
+            }
+            Event::Finish(constructor) => {
+                let child_count = constructor.child_count();
+                let children_start =
+                    decoded_values
+                        .len()
+                        .checked_sub(child_count)
+                        .ok_or_else(|| {
+                            NoritoError::Message(
+                                "invalid iterative embedded state decoder state".to_owned(),
+                            )
+                        })?;
+                let contains_resource_handle = decoded_values[children_start..]
+                    .iter()
+                    .any(|child| child.contains_resource_handle);
+                let value = match constructor {
+                    Constructor::Tuple(count) => {
+                        let mut items = try_embedded_decode_vec(count)?;
+                        for _ in 0..count {
+                            let child = decoded_values.pop().ok_or_else(|| {
+                                NoritoError::Message(
+                                    "missing iterative embedded state tuple child".to_owned(),
+                                )
+                            })?;
+                            items.push(child.value);
+                        }
+                        items.reverse();
+                        EmbeddedStateType::Tuple(items)
+                    }
+                    Constructor::Struct {
+                        name,
+                        mut field_names,
+                    } => {
+                        let mut fields = try_embedded_decode_vec(field_names.len())?;
+                        while let Some(field_name) = field_names.pop() {
+                            let child = decoded_values.pop().ok_or_else(|| {
+                                NoritoError::Message(
+                                    "missing iterative embedded state struct child".to_owned(),
+                                )
+                            })?;
+                            fields.push(EmbeddedStateFieldDescriptor {
+                                name: field_name,
+                                ty: child.value,
+                            });
+                        }
+                        fields.reverse();
+                        EmbeddedStateType::Struct { name, fields }
+                    }
+                    Constructor::StateMap => {
+                        let value = decoded_values.pop().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state map value".to_owned(),
+                            )
+                        })?;
+                        let key = decoded_values.pop().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state map key".to_owned(),
+                            )
+                        })?;
+                        EmbeddedStateType::StateMap {
+                            key: boxed_embedded_decode_value(key.value)?,
+                            value: boxed_embedded_decode_value(value.value)?,
+                        }
+                    }
+                    Constructor::Option => {
+                        let value = decoded_values.pop().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state option value".to_owned(),
+                            )
+                        })?;
+                        EmbeddedStateType::Option(boxed_embedded_decode_value(value.value)?)
+                    }
+                    Constructor::Result => {
+                        let err = decoded_values.pop().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state result error value".to_owned(),
+                            )
+                        })?;
+                        let ok = decoded_values.pop().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state result ok value".to_owned(),
+                            )
+                        })?;
+                        EmbeddedStateType::Result {
+                            ok: boxed_embedded_decode_value(ok.value)?,
+                            err: boxed_embedded_decode_value(err.value)?,
+                        }
+                    }
+                    Constructor::List(capacity) => {
+                        if contains_resource_handle {
+                            return Err(NoritoError::Message(
+                                "embedded List elements cannot contain resource handles".to_owned(),
+                            ));
+                        }
+                        let element = decoded_values.pop().ok_or_else(|| {
+                            NoritoError::Message(
+                                "missing iterative embedded state list element".to_owned(),
+                            )
+                        })?;
+                        EmbeddedStateType::List {
+                            element: boxed_embedded_decode_value(element.value)?,
+                            capacity,
+                        }
+                    }
+                };
+                if decoded_values.len() != children_start {
+                    return Err(NoritoError::Message(
+                        "invalid iterative embedded state decoder child count".to_owned(),
+                    ));
+                }
+                push_embedded_decode_item(
+                    &mut decoded_values,
+                    DecodedValue {
+                        contains_resource_handle: matches!(
+                            value,
+                            EmbeddedStateType::StateMap { .. }
+                        ) || contains_resource_handle,
+                        value,
+                    },
                 )?;
-            (
-                EmbeddedStateType::Struct { name, fields },
-                name_used + fields_used,
-            )
+            }
         }
-        EMBEDDED_STATE_TYPE_TAG_MAP => {
-            let (key, key_used) =
-                <Box<EmbeddedStateType> as DecodeFromSlice>::decode_from_slice(payload)?;
-            let (value, value_used) =
-                <Box<EmbeddedStateType> as DecodeFromSlice>::decode_from_slice(
-                    &payload[key_used..],
-                )?;
-            (EmbeddedStateType::Map { key, value }, key_used + value_used)
-        }
-        other => {
-            return Err(NoritoError::invalid_tag(
-                "EmbeddedStateType::try_deserialize",
-                other,
-            ));
-        }
-    };
-    expect_payload_consumed(consumed, payload.len(), "EmbeddedStateType")?;
-    Ok(value)
+    }
+    if decoded_values.len() != 1 {
+        return Err(NoritoError::Message(
+            "invalid iterative embedded state decoder result".to_owned(),
+        ));
+    }
+    decoded_values
+        .pop()
+        .map(|decoded| decoded.value)
+        .ok_or(NoritoError::LengthMismatch)
 }
 
-impl NoritoSerialize for EmbeddedStateFieldDescriptor {
-    fn serialize<W: Write>(&self, mut writer: W) -> Result<(), NoritoError> {
+impl SerializePayload for EmbeddedStateFieldDescriptor {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoError> {
         let encoded = encode_embedded_state_field_payload(self)?;
-        encoded.serialize(&mut writer)
+        encoded.serialize(writer)
     }
 }
 
-impl<'a> NoritoDeserialize<'a> for EmbeddedStateFieldDescriptor {
+impl<'a> DeserializePayload<'a> for EmbeddedStateFieldDescriptor {
     fn deserialize(archived: &'a Archived<Self>) -> Self {
         Self::try_deserialize(archived).expect("EmbeddedStateFieldDescriptor decode")
     }
-
     fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, NoritoError> {
-        let encoded = <Vec<u8> as NoritoDeserialize>::try_deserialize(archived.cast::<Vec<u8>>())?;
+        let encoded = <Vec<u8> as DeserializePayload>::try_deserialize(archived.cast::<Vec<u8>>())?;
         decode_embedded_state_field_payload(&encoded)
     }
 }
-
 impl<'a> DecodeFromSlice<'a> for EmbeddedStateFieldDescriptor {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), NoritoError> {
         let (encoded, used) = <Vec<u8> as DecodeFromSlice>::decode_from_slice(bytes)?;
@@ -299,24 +1322,22 @@ impl<'a> DecodeFromSlice<'a> for EmbeddedStateFieldDescriptor {
     }
 }
 
-impl NoritoSerialize for EmbeddedStateType {
-    fn serialize<W: Write>(&self, mut writer: W) -> Result<(), NoritoError> {
+impl SerializePayload for EmbeddedStateType {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoError> {
         let encoded = encode_embedded_state_type_payload(self)?;
-        encoded.serialize(&mut writer)
+        encoded.serialize(writer)
     }
 }
 
-impl<'a> NoritoDeserialize<'a> for EmbeddedStateType {
+impl<'a> DeserializePayload<'a> for EmbeddedStateType {
     fn deserialize(archived: &'a Archived<Self>) -> Self {
         Self::try_deserialize(archived).expect("EmbeddedStateType decode")
     }
-
     fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, NoritoError> {
-        let encoded = <Vec<u8> as NoritoDeserialize>::try_deserialize(archived.cast::<Vec<u8>>())?;
+        let encoded = <Vec<u8> as DeserializePayload>::try_deserialize(archived.cast::<Vec<u8>>())?;
         decode_embedded_state_type_payload(&encoded)
     }
 }
-
 impl<'a> DecodeFromSlice<'a> for EmbeddedStateType {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), NoritoError> {
         let (encoded, used) = <Vec<u8> as DecodeFromSlice>::decode_from_slice(bytes)?;
@@ -324,36 +1345,70 @@ impl<'a> DecodeFromSlice<'a> for EmbeddedStateType {
         Ok((value, used))
     }
 }
-
-/// Contract-level durable state declaration descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// Seiyaku-level durable state declaration descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedStateDescriptor")]
 pub struct EmbeddedStateDescriptor {
     pub name: String,
     pub ty: EmbeddedStateType,
 }
-
 /// Decoded payload of the required `CNTR` section carried by contract artifacts.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "ivm_abi::metadata::EmbeddedContractInterfaceV1",
+    frame = "iroha.kotodama.EmbeddedContractInterfaceV1"
+)]
 pub struct EmbeddedContractInterfaceV1 {
+    /// Canonical source-level seiyaku identity.
+    pub seiyaku_name: String,
     pub compiler_fingerprint: String,
+    /// Canonical hash of the exact ABI-v1 descriptor targeted by this artifact.
+    ///
+    /// The verifier compares this authenticated field with its local ABI
+    /// descriptor before accepting the artifact, so an old artifact cannot be
+    /// silently reinterpreted under changed syscall, pointer, gas, or state
+    /// semantics while retaining `abi_version = 1`.
+    pub abi_hash: [u8; 32],
+    /// Compiler-derived ZK capability bit mirrored from the execution header.
+    ///
+    /// The complete `CNTR` section is covered by the artifact hash. These bits
+    /// are unrelated to optional host hardware acceleration.
     pub features_bitmap: u64,
     pub access_set_hints: Option<AccessSetHints>,
+    /// Sorted, unique permission declarations, including explicit chain imports.
+    pub permissions: Vec<ContractPermissionDescriptorV1>,
+    /// Sorted, unique authenticated native event declarations.
+    pub events: Vec<iroha_data_model::smart_contract::event::ContractEventDescriptorV1>,
     pub kotoba: Vec<KotobaTranslationEntry>,
     pub entrypoints: Vec<EmbeddedEntrypointDescriptor>,
+    /// Complete sorted table of callable roots, exact slot roles, and frame reservations.
+    pub callables: Vec<crate::call::EmbeddedCallableV1>,
     pub states: Vec<EmbeddedStateDescriptor>,
+    /// Stable application error codes accepted by `require`.
+    pub error_types: Vec<ContractErrorTypeDescriptor>,
+    /// Sorted exact ordinary enum declarations, separate from application errors.
+    pub enum_types: Vec<ContractEnumTypeDescriptorV1>,
+    /// Authenticated presentation catalog, sorted by nominal identity and code.
+    pub error_messages: Vec<ContractErrorMessage>,
 }
-
-/// Source location emitted for function-level compiler debug metadata.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// Exact source location emitted for hash-keyed compiler debug sidecars.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedSourceLocation")]
 pub struct EmbeddedSourceLocation {
     #[norito(default)]
     pub source_path: Option<String>,
+    /// Stable source identity inside the compiler graph.
+    pub source_id: u32,
+    /// First included UTF-8 byte offset in the source.
+    pub byte_start: u32,
+    /// First excluded UTF-8 byte offset in the source.
+    pub byte_end: u32,
     pub line: u32,
     pub column: u32,
 }
-
-/// Function-level source mapping emitted inside the optional `DBG1` section.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// One exact bytecode/source segment in compiler debug metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedSourceMapEntryV1")]
 pub struct EmbeddedSourceMapEntryV1 {
     pub function_name: String,
     /// Function start PC relative to the executable instruction stream.
@@ -362,9 +1417,9 @@ pub struct EmbeddedSourceMapEntryV1 {
     pub pc_end: u64,
     pub source: EmbeddedSourceLocation,
 }
-
 /// Function-level budget summary emitted inside the optional `DBG1` section.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedFunctionBudgetReportV1")]
 pub struct EmbeddedFunctionBudgetReportV1 {
     pub function_name: String,
     pub pc_start: u64,
@@ -376,19 +1431,18 @@ pub struct EmbeddedFunctionBudgetReportV1 {
     pub jump_range_risk: bool,
     pub source: Option<EmbeddedSourceLocation>,
 }
-
 /// Decoded payload of the optional `DBG1` section carried by contract artifacts.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "ivm_abi::metadata::EmbeddedContractDebugInfoV1")]
 pub struct EmbeddedContractDebugInfoV1 {
     pub source_map: Vec<EmbeddedSourceMapEntryV1>,
     pub budget_report: Vec<EmbeddedFunctionBudgetReportV1>,
 }
-
 impl EmbeddedContractDebugInfoV1 {
     #[must_use]
     pub fn encode_section(&self) -> Vec<u8> {
-        let payload =
-            norito::to_bytes(self).expect("embedded contract debug encoding must succeed");
+        let payload = norito::encode_canonical(self)
+            .expect("embedded contract debug canonical encoding must succeed");
         let payload_len =
             u32::try_from(payload.len()).expect("embedded contract debug exceeds u32");
         let mut section = Vec::with_capacity(CONTRACT_DEBUG_SECTION_HEADER_SIZE + payload.len());
@@ -398,51 +1452,59 @@ impl EmbeddedContractDebugInfoV1 {
         section
     }
 }
-
 impl EmbeddedContractInterfaceV1 {
+    /// Encode the complete canonical `CNTR` section.
     #[must_use]
     pub fn encode_section(&self) -> Vec<u8> {
-        let payload =
-            norito::to_bytes(self).expect("embedded contract interface encoding must succeed");
-        let payload_len =
-            u32::try_from(payload.len()).expect("embedded contract interface exceeds u32");
-        let mut section =
-            Vec::with_capacity(CONTRACT_INTERFACE_SECTION_HEADER_SIZE + payload.len());
-        section.extend_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
-        section.extend_from_slice(&payload_len.to_le_bytes());
-        section.extend_from_slice(&payload);
-        section
+        self.encode_section_with_prefix(Vec::new())
+    }
+
+    /// Encode the supplied prefix followed by `CNTR`, its frame length, and the canonical frame.
+    /// The length counts the complete Norito frame, whose bytes are independent of the prefix.
+    ///
+    /// # Panics
+    /// Panics if canonical encoding fails or the frame exceeds the section's `u32` length.
+    #[must_use]
+    pub fn encode_section_with_prefix(&self, mut prefix: Vec<u8>) -> Vec<u8> {
+        prefix.extend_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
+        let length_start = prefix.len();
+        prefix.extend_from_slice(&0_u32.to_le_bytes());
+        let frame_start = prefix.len();
+        let mut out = norito::encode_canonical_with_prefix(self, &prefix)
+            .expect("embedded contract interface canonical encoding must succeed");
+        let frame_len = u32::try_from(out.len() - frame_start)
+            .expect("embedded contract interface exceeds u32");
+        out[length_start..frame_start].copy_from_slice(&frame_len.to_le_bytes());
+        out
     }
 }
-
 /// Execution mode flags used in the metadata header.
 pub mod mode {
     /// Zero-knowledge proof mode enabled.
-    #[allow(dead_code)]
     pub const ZK: u8 = 0x01;
-    /// Vector extension (SIMD/crypto ops) enabled.
-    pub const VECTOR: u8 = 0x02;
-    /// Hardware transactional memory enabled.
-    #[allow(dead_code)]
-    pub const HTM: u8 = 0x04;
 }
-
 #[derive(Clone, Debug)]
 pub struct ProgramMetadata {
     pub version_major: u8,
     pub version_minor: u8,
     pub mode: u8,
-    /// Logical vector length in lanes. `0` selects the maximum supported value.
-    pub vector_length: u8,
     pub max_cycles: u64,
     /// ABI version for syscall table and pointer-ABI schema.
     pub abi_version: u8,
 }
+mod program_header;
+pub use program_header::ParsedProgramHeader;
 
 /// Result of parsing metadata and locating the code segment inside a program artifact.
 #[derive(Clone, Debug)]
 pub struct ParsedProgramMetadata {
     pub metadata: ProgramMetadata,
+    /// Exact named policy authenticated by the original fixed header.
+    pub syscall_policy: crate::SyscallPolicy,
+    /// Profile (engine and named policy) whose header layout authenticated the artifact.
+    pub profile: crate::IvmProfileId,
+    /// Logical vector length declared by a baseline-engine header; zero for C10 headers.
+    pub vector_length: u8,
     /// Number of bytes occupied by the metadata header.
     pub header_len: usize,
     /// Absolute offset within the artifact where executable code begins.
@@ -451,134 +1513,122 @@ pub struct ParsedProgramMetadata {
     pub contract_interface: Option<EmbeddedContractInterfaceV1>,
     /// Optional compiler debug metadata for self-describing 1.1 contract artifacts.
     pub contract_debug: Option<EmbeddedContractDebugInfoV1>,
+    /// Validated location metadata for the optional indexed literal table.
+    pub literal_section: Option<ParsedLiteralSection>,
 }
-
+/// Structurally validated byte ranges for an `LTLB` indexed literal section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedLiteralSection {
+    /// Absolute artifact offset of the `LTLB` marker.
+    pub start: usize,
+    /// Absolute artifact offset of the first `u64` literal-table descriptor.
+    pub entries_start: usize,
+    /// Absolute artifact offset of the first typed literal payload.
+    pub data_start: usize,
+    /// Exclusive absolute artifact offset of literal data, before alignment padding.
+    pub data_end: usize,
+    /// Number of indexed literal entries.
+    pub count: usize,
+    /// Absolute artifact offset where executable code begins.
+    pub code_offset: usize,
+}
 impl ParsedProgramMetadata {
     /// Length of the ordered prefix sections placed between the header and executable code.
     pub fn prefix_len(&self) -> usize {
         self.code_offset.saturating_sub(self.header_len)
     }
-
-    /// Backward-compatible alias for callers that still refer to the old literal-only prefix.
-    pub fn literal_prefix_len(&self) -> usize {
-        self.prefix_len()
-    }
 }
-
 impl ProgramMetadata {
-    pub fn parse(bytes: &[u8]) -> Result<ParsedProgramMetadata, VMError> {
-        if bytes.len() < HEADER_SIZE {
-            return Err(VMError::InvalidMetadata);
-        }
-        let magic = &bytes[0..4];
-        let version_major = bytes[4];
-        if magic != MAGIC {
-            return Err(VMError::InvalidMetadata);
-        }
-        let abi_version = bytes[16];
-        let header_len = HEADER_SIZE;
-        let version_minor = bytes[5];
-        let mode = bytes[6];
-        let vector_length = bytes[7];
-        let max_cycles_bytes: [u8; 8] = bytes[8..16]
-            .try_into()
-            .map_err(|_| VMError::InvalidMetadata)?;
-        let max_cycles = u64::from_le_bytes(max_cycles_bytes);
-
-        // Validate header fields according to the current implementation policy.
-        // - Accept generic version 1.0 and 1.1 headers.
-        // - Self-describing contract artifacts remain a 1.1-only concept and are
-        //   validated by higher-level artifact verification.
-        // - Mode must not contain unknown bits (only ZK, VECTOR, HTM).
-        // - `vector_length` is advisory and may be set regardless of the VECTOR bit.
-        // - ABI version is carried as-is; admission enforces allowed values.
-        const KNOWN_MODE_BITS: u8 = mode::ZK | mode::VECTOR | mode::HTM;
-        if version_major != 1 {
-            return Err(VMError::InvalidMetadata);
-        }
-        if !matches!(version_minor, 0 | 1) {
-            return Err(VMError::InvalidMetadata);
-        }
-        if mode & !KNOWN_MODE_BITS != 0 {
-            return Err(VMError::InvalidMetadata);
-        }
-        // Note: vector_length may be non-zero even if VECTOR flag is off; the
-        // host/runtime may clamp or ignore it depending on policy.
-        let mut code_offset = header_len;
-        let mut contract_interface = None;
-        let mut contract_debug = None;
-
-        if bytes.len() >= code_offset + 4
-            && bytes[code_offset..code_offset + 4] == CONTRACT_INTERFACE_SECTION_MAGIC
-        {
-            let (decoded_interface, next_offset) =
-                parse_contract_interface_section(bytes, header_len)?;
-            contract_interface = Some(decoded_interface);
-            code_offset = next_offset;
-        }
-
-        if bytes.len() >= code_offset + 4
-            && bytes[code_offset..code_offset + 4] == CONTRACT_DEBUG_SECTION_MAGIC
-        {
-            let (decoded_debug, next_offset) = parse_contract_debug_section(bytes, code_offset)?;
-            contract_debug = Some(decoded_debug);
-            code_offset = next_offset;
-        }
-
-        // Optional literal section begins immediately after the header for
-        // generic 1.1 artifacts, or immediately after the `CNTR` section when
-        // present in self-describing contract artifacts.
-        if bytes.len() >= code_offset + 4
-            && bytes[code_offset..code_offset + 4] == LITERAL_SECTION_MAGIC
-        {
-            code_offset = parse_literal_section_end(bytes, code_offset)?;
-        } else if bytes.len() >= header_len + 4 {
-            // Reject prefixed layouts that insert zero padding before the literal table marker.
-            let max_scan = header_len + 32;
-            let limit = bytes.len().saturating_sub(4);
-            let end = max_scan.min(limit);
-            let mut idx = header_len;
-            while idx <= end {
-                if bytes[idx..idx + 4] == LITERAL_SECTION_MAGIC {
-                    let pad = &bytes[header_len..idx];
-                    if pad.iter().all(|b| *b == 0) {
-                        return Err(VMError::InvalidMetadata);
-                    }
-                    break;
-                } else if bytes[idx] != 0 {
-                    break;
-                }
-                idx += 1;
-            }
-        }
-        Ok(ParsedProgramMetadata {
-            metadata: Self {
-                version_major,
-                version_minor,
-                mode,
-                vector_length,
-                max_cycles,
-                abi_version,
-            },
-            header_len,
-            code_offset,
-            contract_interface,
-            contract_debug,
-        })
+    /// Validate a C10 fixed header (the explicit [`crate::IvmProfileId::C10_ABI_V1`] profile)
+    /// while borrowing the unchanged original artifact.
+    ///
+    /// This does not decode or validate CNTR/DBG1 payloads or executable code. Callers may use
+    /// the fixed-position marker only to select the canonical admission owner, not as approval.
+    /// Header policy and error precedence are identical to [`Self::parse`]. An artifact
+    /// submitted to a root is parsed under the profile resolved for it
+    /// ([`Self::parse_header_for_profile`]), never with this C10 convenience.
+    pub fn parse_header(bytes: &[u8]) -> Result<ParsedProgramHeader<'_>, VMError> {
+        Self::parse_header_for_profile(bytes, crate::IvmProfileId::C10_ABI_V1)
     }
 
+    /// Validate the fixed header against one explicitly selected named host policy.
+    /// Callers with a committed root must obtain this policy from that root's selection.
+    ///
+    /// The policy is resolved before this call and decides the parser: the header is read only
+    /// in the layout of the policy's engine, and a refusal never falls back to another layout.
+    pub fn parse_header_for_policy(
+        bytes: &[u8],
+        policy: crate::SyscallPolicy,
+    ) -> Result<ParsedProgramHeader<'_>, VMError> {
+        Self::parse_header_for_profile(bytes, crate::IvmProfileId::of_policy(policy))
+    }
+
+    /// Validate the fixed header in the layout of one explicitly resolved profile's engine.
+    ///
+    /// The engine decides the layout and the rejection precedence; a refusal never falls back
+    /// to another engine's layout.
+    pub fn parse_header_for_profile(
+        bytes: &[u8],
+        profile: crate::IvmProfileId,
+    ) -> Result<ParsedProgramHeader<'_>, VMError> {
+        match profile.engine() {
+            crate::IvmEngine::C10 => program_header::parse(bytes, profile.policy()),
+            crate::IvmEngine::Baseline => program_header::parse_baseline(bytes),
+        }
+    }
+
+    /// Parse the header and ordered sections of one explicitly resolved profile.
+    pub fn parse_for_profile(
+        bytes: &[u8],
+        profile: crate::IvmProfileId,
+    ) -> Result<ParsedProgramMetadata, VMError> {
+        Self::parse_header_for_profile(bytes, profile)?.parse_sections()
+    }
+    /// Parse a C10 header and its ordered sections under the explicit
+    /// [`crate::IvmProfileId::C10_ABI_V1`] profile (see [`Self::parse_header`]).
+    pub fn parse(bytes: &[u8]) -> Result<ParsedProgramMetadata, VMError> {
+        Self::parse_header(bytes)?.parse_sections()
+    }
+    /// Parse the unchanged header and ordered sections for an explicit named host policy, in
+    /// the layout of the engine [`crate::IvmProfileId::of_policy`] binds it to.
+    pub fn parse_for_policy(
+        bytes: &[u8],
+        policy: crate::SyscallPolicy,
+    ) -> Result<ParsedProgramMetadata, VMError> {
+        Self::parse_header_for_policy(bytes, policy)?.parse_sections()
+    }
+    /// Encode a C10 header of the explicit [`crate::IvmProfileId::C10_ABI_V1`] profile.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_for_policy(crate::SyscallPolicy::AbiV1)
+    }
+    /// Encode the fixed header of one resolved profile in its engine's layout.
+    ///
+    /// A baseline header carries `vector_length` after the mode byte; a C10 header has no such
+    /// field and ignores it.
+    #[must_use]
+    pub fn encode_for_profile(&self, profile: crate::IvmProfileId, vector_length: u8) -> Vec<u8> {
+        match profile.engine() {
+            crate::IvmEngine::C10 => self.encode_for_policy(profile.policy()),
+            crate::IvmEngine::Baseline => crate::baseline::encode_header(self, vector_length),
+        }
+    }
+    /// Encode a 48-byte C10 header carrying the C10 surface hash of a named host policy.
+    /// Admission still rejects an unsupported ABI version or malformed metadata.
+    pub fn encode_for_policy(&self, policy: crate::SyscallPolicy) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(MAGIC);
         v.push(self.version_major);
         v.push(self.version_minor);
         v.push(self.mode);
-        v.push(self.vector_length);
         v.extend_from_slice(&self.max_cycles.to_le_bytes());
         v.push(self.abi_version);
+        let abi_hash = match self.abi_version {
+            1 => crate::syscalls::compute_c10_abi_hash(policy),
+            _ => [0; 32],
+        };
+        v.extend_from_slice(&abi_hash);
         v
     }
-
     /// Construct a default header for a specific `version_major.version_minor`
     /// and `abi_version`. Other fields are set to zero.
     pub fn default_for(version_major: u8, version_minor: u8, abi_version: u8) -> Self {
@@ -586,11 +1636,89 @@ impl ProgramMetadata {
             version_major,
             version_minor,
             mode: 0,
-            vector_length: 0,
             max_cycles: 0,
             abi_version,
         }
     }
+}
+fn parse_program_sections(
+    bytes: &[u8],
+    metadata: ProgramMetadata,
+    profile: crate::IvmProfileId,
+    header_len: usize,
+    vector_length: u8,
+) -> Result<ParsedProgramMetadata, VMError> {
+    let syscall_policy = profile.policy();
+    let mut code_offset = header_len;
+    let mut contract_interface = None;
+    let mut contract_debug = None;
+    let mut literal_section = None;
+    if bytes.len() >= code_offset + 4
+        && bytes[code_offset..code_offset + 4] == CONTRACT_INTERFACE_SECTION_MAGIC
+    {
+        let (decoded_interface, next_offset) = parse_contract_interface_section(bytes, header_len)?;
+        contract_interface = Some(decoded_interface);
+        code_offset = next_offset;
+    }
+    if bytes.len() >= code_offset + 4
+        && bytes[code_offset..code_offset + 4] == CONTRACT_DEBUG_SECTION_MAGIC
+    {
+        let (decoded_debug, next_offset) = parse_contract_debug_section(bytes, code_offset)?;
+        contract_debug = Some(decoded_debug);
+        code_offset = next_offset;
+    }
+    // Optional literal section begins immediately after the header for
+    // generic 1.1 artifacts, or after the ordered `CNTR`/`DBG1` sections
+    // present in self-describing contract artifacts.
+    if bytes.len() >= code_offset + 4
+        && bytes[code_offset..code_offset + 4] == LITERAL_SECTION_MAGIC
+    {
+        let parsed = parse_literal_section(bytes, code_offset, header_len)?;
+        code_offset = parsed.code_offset;
+        literal_section = Some(parsed);
+    } else if bytes.len() >= header_len + 4 {
+        // Reject prefixed layouts that insert zero padding before the literal table marker.
+        let max_scan = header_len + 32;
+        let limit = bytes.len().saturating_sub(4);
+        let end = max_scan.min(limit);
+        let mut idx = header_len;
+        while idx <= end {
+            if bytes[idx..idx + 4] == LITERAL_SECTION_MAGIC {
+                let pad = &bytes[header_len..idx];
+                if pad.iter().all(|b| *b == 0) {
+                    return Err(VMError::Trap(VmTrap::InvalidMetadata));
+                }
+                break;
+            } else if bytes[idx] != 0 {
+                break;
+            }
+            idx += 1;
+        }
+    }
+    // Runtime lifecycle calls require an admitted contract identity. No generic artifact
+    // or generic test harness claims this named profile through a header alone.
+    if syscall_policy == crate::SyscallPolicy::AbiV1RuntimeLifecycle && contract_interface.is_none()
+    {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
+    // The independently selected carrier interface invokes only raw C10 `main`; it cannot
+    // borrow deployed-contract identity, private inputs or debug entrypoints from CNTR.
+    if syscall_policy == crate::SyscallPolicy::AbiV1GenericCarrier
+        && (contract_interface.is_some() || contract_debug.is_some())
+    {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
+    Ok(ParsedProgramMetadata {
+        metadata,
+        syscall_policy,
+        profile,
+        vector_length,
+        header_len,
+        code_offset,
+        contract_interface,
+        contract_debug,
+        literal_section,
+    })
 }
 
 impl Default for ProgramMetadata {
@@ -599,168 +1727,773 @@ impl Default for ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
             max_cycles: 0,
             abi_version: 1,
         }
     }
 }
-
 fn parse_contract_interface_section(
     bytes: &[u8],
     start: usize,
 ) -> Result<(EmbeddedContractInterfaceV1, usize), VMError> {
     if bytes.len() < start + CONTRACT_INTERFACE_SECTION_HEADER_SIZE {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     if bytes[start..start + 4] != CONTRACT_INTERFACE_SECTION_MAGIC {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let len_bytes: [u8; 4] = bytes[start + 4..start + 8]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     let payload_start = start + CONTRACT_INTERFACE_SECTION_HEADER_SIZE;
     let payload_end = payload_start
         .checked_add(payload_len)
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     if payload_end > bytes.len() {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
-    let decoded = norito::decode_from_bytes::<EmbeddedContractInterfaceV1>(
+    let decoded = section_decode::decode::<EmbeddedContractInterfaceV1>(
         &bytes[payload_start..payload_end],
-    )
-    .map_err(|_| VMError::InvalidMetadata)?;
+        CONTRACT_INTERFACE_DECODE_LIMITS_V1,
+    )?;
     Ok((decoded, payload_end))
 }
-
 fn parse_contract_debug_section(
     bytes: &[u8],
     start: usize,
 ) -> Result<(EmbeddedContractDebugInfoV1, usize), VMError> {
     if bytes.len() < start + CONTRACT_DEBUG_SECTION_HEADER_SIZE {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     if bytes[start..start + 4] != CONTRACT_DEBUG_SECTION_MAGIC {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let len_bytes: [u8; 4] = bytes[start + 4..start + 8]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     let payload_start = start + CONTRACT_DEBUG_SECTION_HEADER_SIZE;
     let payload_end = payload_start
         .checked_add(payload_len)
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     if payload_end > bytes.len() {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
-    let decoded = norito::decode_from_bytes::<EmbeddedContractDebugInfoV1>(
+    let decoded = section_decode::decode::<EmbeddedContractDebugInfoV1>(
         &bytes[payload_start..payload_end],
-    )
-    .map_err(|_| VMError::InvalidMetadata)?;
+        CONTRACT_DEBUG_DECODE_LIMITS_V1,
+    )?;
     Ok((decoded, payload_end))
 }
-
-fn parse_literal_section_end(bytes: &[u8], start: usize) -> Result<usize, VMError> {
+fn parse_literal_section(
+    bytes: &[u8],
+    start: usize,
+    header_len: usize,
+) -> Result<ParsedLiteralSection, VMError> {
     if bytes.len() < start + 16 {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let count_bytes: [u8; 4] = bytes[start + 4..start + 8]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let post_bytes: [u8; 4] = bytes[start + 8..start + 12]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let data_bytes: [u8; 4] = bytes[start + 12..start + 16]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let lit_count = u32::from_le_bytes(count_bytes) as usize;
     let post_pad = u32::from_le_bytes(post_bytes) as usize;
     let data_len = u32::from_le_bytes(data_bytes) as usize;
-    let lit_len = lit_count
-        .checked_mul(8)
-        .and_then(|n| n.checked_add(16))
-        .and_then(|n| n.checked_add(post_pad))
-        .and_then(|n| n.checked_add(data_len))
-        .ok_or(VMError::InvalidMetadata)?;
-    let code_offset = start.checked_add(lit_len).ok_or(VMError::InvalidMetadata)?;
-    if code_offset > bytes.len() {
-        return Err(VMError::InvalidMetadata);
+    if lit_count > usize::from(u16::MAX) + 1 || post_pad > 3 {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
-    Ok(code_offset)
+    let entries_len = lit_count
+        .checked_mul(8)
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
+    let data_start = start
+        .checked_add(16)
+        .and_then(|offset| offset.checked_add(entries_len))
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
+    let data_end = data_start
+        .checked_add(data_len)
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
+    let code_offset = data_end
+        .checked_add(post_pad)
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
+    if code_offset > bytes.len() || start < header_len {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
+    let unpadded_len_from_header = start
+        .checked_sub(header_len)
+        .and_then(|prefix_len| prefix_len.checked_add(16))
+        .and_then(|len| len.checked_add(entries_len))
+        .and_then(|len| len.checked_add(data_len))
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
+    let expected_pad = (4 - (unpadded_len_from_header % 4)) % 4;
+    if post_pad != expected_pad {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
+    if bytes[data_end..code_offset].iter().any(|byte| *byte != 0) {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
+    Ok(ParsedLiteralSection {
+        start,
+        entries_start: start + 16,
+        data_start,
+        data_end,
+        count: lit_count,
+        code_offset,
+    })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::VmTrap;
+    #[test]
+    fn header_encoders_follow_the_profile_engine() {
+        let meta = ProgramMetadata {
+            max_cycles: 7,
+            ..ProgramMetadata::default()
+        };
+        let baseline = meta.encode_for_profile(crate::IvmProfileId::BASELINE_ABI_V1, 3);
+        assert_eq!(baseline, crate::baseline::encode_header(&meta, 3));
+        assert_eq!(baseline.len(), crate::baseline::HEADER_SIZE);
+        let c10 = ProgramMetadata::default().encode_for_profile(crate::IvmProfileId::C10_ABI_V1, 3);
+        assert_eq!(c10, ProgramMetadata::default().encode());
+        assert_eq!(c10.len(), HEADER_SIZE);
+        assert_eq!(
+            &c10[HEADER_ABI_HASH_OFFSET..HEADER_SIZE],
+            crate::IvmProfileId::C10_ABI_V1.abi_hash().as_slice(),
+            "the C10 encoder carries C10's own surface hash"
+        );
+        assert_eq!(
+            ProgramMetadata::parse_header(&c10)
+                .expect("the C10 convenience parser reads C10")
+                .profile(),
+            crate::IvmProfileId::C10_ABI_V1
+        );
+        assert!(
+            ProgramMetadata::parse_for_policy(&c10, crate::SyscallPolicy::AbiV1).is_err(),
+            "the interface policy reads the baseline layout"
+        );
+        assert_eq!(
+            ProgramMetadata::parse_for_policy(&baseline, crate::SyscallPolicy::AbiV1)
+                .expect("the interface policy reads the baseline")
+                .profile,
+            crate::IvmProfileId::BASELINE_ABI_V1
+        );
+    }
+    #[test]
+    fn fixed_header_policy_errors_have_stable_precedence() {
+        let mut bytes = ProgramMetadata::default().encode();
+        bytes[4] = 2;
+        bytes[6] = 0x80;
+        bytes[HEADER_ABI_VERSION_OFFSET] = 3;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("version must win"),
+            VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 2, minor: 1 })
+        ));
+        bytes[4] = 1;
+        bytes[5] = 2;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("minor version must be explicit"),
+            VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 1, minor: 2 })
+        ));
+        bytes[5] = 1;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("feature bits must precede ABI"),
+            VMError::Trap(VmTrap::UnsupportedProgramFeatureBits { bits: 0x80 })
+        ));
+        bytes[6] = 0;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("ABI version must precede ABI hash"),
+            VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 3 })
+        ));
+        bytes[HEADER_ABI_VERSION_OFFSET] = 1;
+        bytes[HEADER_ABI_HASH_OFFSET] ^= 1;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes),
+            Err(VMError::Trap(VmTrap::ArtifactAbiHashMismatch { .. }))
+        ));
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes[..HEADER_SIZE - 1])
+                .expect_err("truncated fixed header is structural corruption"),
+            VMError::Trap(VmTrap::InvalidMetadata)
+        ));
+        bytes[0] ^= 0xff;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("bad magic is structural corruption"),
+            VMError::Trap(VmTrap::InvalidMetadata)
+        ));
+    }
+    #[test]
+    fn program_image_limit_is_enforced_before_section_decoding() {
+        let mut exact = ProgramMetadata::default().encode();
+        exact.resize(HEADER_SIZE + MAX_PROGRAM_IMAGE_BYTES_V1, 0);
+        ProgramMetadata::parse(&exact).expect("the exact V1 image budget must remain valid");
 
+        exact.push(0);
+        assert!(matches!(
+            ProgramMetadata::parse(&exact)
+                .expect_err("an image above the V1 budget must fail before decoding sections"),
+            VMError::Trap(VmTrap::InvalidMetadata)
+        ));
+
+        exact[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
+        assert!(matches!(
+            ProgramMetadata::parse(&exact)
+                .expect_err("an oversized CNTR-shaped image must not reach Norito decoding"),
+            VMError::Trap(VmTrap::InvalidMetadata)
+        ));
+    }
+    #[test]
+    fn literal_descriptors_roundtrip_kind_and_full_offset_domain() {
+        for kind in [LiteralKindV1::PointerTlv, LiteralKindV1::I64] {
+            for offset in [0, 1, 0x00ff_ffff, LITERAL_OFFSET_MASK] {
+                let raw = encode_literal_descriptor(kind, offset).expect("encodable offset");
+                assert_eq!(
+                    (decode_literal_descriptor(raw)).expect("expected successful fixture result"),
+                    (kind, offset)
+                );
+            }
+        }
+        assert!(encode_literal_descriptor(LiteralKindV1::I64, LITERAL_OFFSET_MASK + 1).is_none());
+        assert!(decode_literal_descriptor(0xff00_0000_0000_0000).is_err());
+    }
+    #[test]
+    fn contract_code_hash_binds_header_and_body() {
+        let mut artifact = vec![0_u8; HEADER_SIZE + 4];
+        let original = contract_code_hash(&artifact);
+        artifact[7] ^= 1;
+        assert_ne!(contract_code_hash(&artifact), original);
+        artifact[7] ^= 1;
+        artifact[HEADER_SIZE] ^= 1;
+        assert_ne!(contract_code_hash(&artifact), original);
+        artifact[HEADER_SIZE] ^= 1;
+        assert_eq!(contract_code_hash(&artifact), original);
+        assert_ne!(original, iroha_crypto::Hash::new(&artifact));
+    }
+    #[test]
+    fn literal_section_parse_reports_validated_ranges() {
+        let mut artifact = ProgramMetadata::default().encode();
+        let start = artifact.len();
+        artifact.extend_from_slice(&LITERAL_SECTION_MAGIC);
+        artifact.extend_from_slice(&1u32.to_le_bytes());
+        artifact.extend_from_slice(&1u32.to_le_bytes());
+        artifact.extend_from_slice(&3u32.to_le_bytes());
+        artifact.extend_from_slice(&24u64.to_le_bytes());
+        artifact.extend_from_slice(&[1, 2, 3]);
+        artifact.push(0);
+        artifact.extend_from_slice(&0x4900_0000u32.to_le_bytes());
+        let parsed = ProgramMetadata::parse(&artifact).expect("literal section parses");
+        let section = parsed.literal_section.expect("literal section metadata");
+        assert_eq!(section.start, start);
+        assert_eq!(section.entries_start, start + 16);
+        assert_eq!(section.data_start, start + 24);
+        assert_eq!(section.data_end, start + 27);
+        assert_eq!(section.code_offset, start + 28);
+        assert_eq!(section.count, 1);
+        assert_eq!(parsed.code_offset, section.code_offset);
+        assert_eq!(parsed.prefix_len(), section.code_offset - HEADER_SIZE);
+    }
     fn nested_state_type() -> EmbeddedStateType {
         EmbeddedStateType::Struct {
-            name: "WalletState".to_owned(),
+            name: "Fixture::WalletState".to_owned(),
             fields: vec![
                 EmbeddedStateFieldDescriptor {
                     name: "balances".to_owned(),
-                    ty: EmbeddedStateType::Map {
+                    ty: EmbeddedStateType::StateMap {
                         key: Box::new(EmbeddedStateType::AccountId),
                         value: Box::new(EmbeddedStateType::Tuple(vec![
                             EmbeddedStateType::AssetDefinitionId,
-                            EmbeddedStateType::Balance,
+                            EmbeddedStateType::Quantity,
                         ])),
                     },
                 },
                 EmbeddedStateFieldDescriptor {
                     name: "metadata".to_owned(),
-                    ty: EmbeddedStateType::Struct {
-                        name: "Metadata".to_owned(),
+                    ty: EmbeddedStateType::Option(Box::new(EmbeddedStateType::Struct {
+                        name: "Fixture::Metadata".to_owned(),
                         fields: vec![EmbeddedStateFieldDescriptor {
                             name: "active".to_owned(),
-                            ty: EmbeddedStateType::Bool,
+                            ty: EmbeddedStateType::Result {
+                                ok: Box::new(EmbeddedStateType::Bool),
+                                err: Box::new(EmbeddedStateType::String),
+                            },
                         }],
+                    })),
+                },
+                EmbeddedStateFieldDescriptor {
+                    name: "recent_amounts".to_owned(),
+                    ty: EmbeddedStateType::List {
+                        element: Box::new(EmbeddedStateType::Option(Box::new(
+                            EmbeddedStateType::Quantity,
+                        ))),
+                        capacity: 16,
                     },
                 },
             ],
         }
     }
-
+    fn option_chain(wrappers: usize, leaf: EmbeddedStateType) -> EmbeddedStateType {
+        (0..wrappers).fold(leaf, |inner, _| EmbeddedStateType::Option(Box::new(inner)))
+    }
+    fn raw_bool_option_payload(wrappers: usize) -> Vec<u8> {
+        let mut payload = vec![EMBEDDED_STATE_TYPE_TAG_BOOL];
+        for _ in 0..wrappers {
+            let mut outer = vec![EMBEDDED_STATE_TYPE_TAG_OPTION];
+            encode_embedded_state_owned_child(&payload, &mut outer)
+                .expect("serialize adversarial nested payload");
+            payload = outer;
+        }
+        payload
+    }
+    fn test_section(magic: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut section = Vec::with_capacity(8 + payload.len());
+        section.extend_from_slice(&magic);
+        section.extend_from_slice(
+            &u32::try_from(payload.len())
+                .expect("test section length fits u32")
+                .to_le_bytes(),
+        );
+        section.extend_from_slice(payload);
+        section
+    }
+    fn alternate_frame<T>(value: &T) -> Vec<u8>
+    where
+        T: norito::NoritoSerialize,
+    {
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        norito::to_bytes(value).expect("encode alternate-layout test frame")
+    }
     #[test]
     fn embedded_state_field_descriptor_roundtrips() {
         let value = EmbeddedStateFieldDescriptor {
             name: "root".to_owned(),
             ty: nested_state_type(),
         };
-
         let bytes = norito::to_bytes(&value).expect("encode embedded state field");
         let decoded: EmbeddedStateFieldDescriptor =
             norito::decode_from_bytes(&bytes).expect("decode embedded state field");
-
         assert_eq!(decoded, value);
     }
-
     #[test]
     fn embedded_state_type_roundtrips() {
         let value = nested_state_type();
-
         let bytes = norito::to_bytes(&value).expect("encode embedded state type");
         let decoded: EmbeddedStateType =
             norito::decode_from_bytes(&bytes).expect("decode embedded state type");
-
         assert_eq!(decoded, value);
     }
-
+    #[test]
+    fn embedded_state_type_borrowed_children_honor_layout_and_allocation_limits() {
+        let value = EmbeddedStateType::Struct {
+            name: "Fixture::Wide".to_owned(),
+            fields: (0..32)
+                .map(|index| EmbeddedStateFieldDescriptor {
+                    name: format!("field_{index:02}"),
+                    ty: EmbeddedStateType::Tuple(vec![
+                        EmbeddedStateType::Bool,
+                        EmbeddedStateType::Quantity,
+                    ]),
+                })
+                .collect(),
+        };
+        for flags in [0, norito::core::header_flags::COMPACT_LEN] {
+            let _layout = norito::core::DecodeFlagsGuard::enter(flags);
+            let payload =
+                encode_embedded_state_type_payload(&value).expect("encode embedded state type");
+            assert_eq!(
+                decode_embedded_state_type_payload(&payload)
+                    .expect("decode tuple and struct children"),
+                value
+            );
+            let tight = norito::DecodeLimits::new(256, payload.len(), 512, payload.len(), 256);
+            assert!(matches!(
+                norito::with_decode_limits(tight, || {
+                    decode_embedded_state_type_payload(&payload)
+                }),
+                Err(NoritoError::TotalAllocationExceeded { .. })
+            ));
+            let generous_allocation = payload
+                .len()
+                .checked_mul(64)
+                .and_then(|bytes| bytes.checked_add(64 * 1024))
+                .expect("test allocation limit fits usize");
+            let generous =
+                norito::DecodeLimits::new(256, payload.len(), 512, generous_allocation, 256);
+            assert_eq!(
+                norito::with_decode_limits(generous, || {
+                    decode_embedded_state_type_payload(&payload)
+                })
+                .expect("budgeted decoder accepts a sufficient allocation limit"),
+                value
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+    }
+    #[test]
+    fn embedded_decode_push_charges_only_geometric_capacity_growth() {
+        let mut values = Vec::<u64>::new();
+        values
+            .try_reserve_exact(8)
+            .expect("preallocate decoder stack outside the decode budget");
+        let initial_capacity = values.capacity();
+        let no_allocation =
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let error = norito::with_decode_limits(no_allocation, || {
+            for _ in 0..initial_capacity {
+                push_embedded_decode_item(&mut values, 0)?;
+            }
+            push_embedded_decode_item(&mut values, 0)
+        })
+        .expect_err("growing a full decoder stack must charge its new capacity");
+        assert!(matches!(error, NoritoError::TotalAllocationExceeded { .. }));
+        assert_eq!(
+            values.len(),
+            initial_capacity,
+            "a rejected growth must not insert the pending decoder item"
+        );
+        assert_eq!(
+            values.capacity(),
+            initial_capacity,
+            "the allocation budget must reject growth before allocating a replacement buffer"
+        );
+        let target_capacity = initial_capacity.saturating_mul(2).max(4);
+        let growth_budget = target_capacity
+            .checked_mul(core::mem::size_of::<u64>())
+            .expect("growth budget fits usize");
+        let one_growth = norito::DecodeLimits::new(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            growth_budget,
+            usize::MAX,
+        );
+        norito::with_decode_limits(one_growth, || push_embedded_decode_item(&mut values, 0))
+            .expect("one fully budgeted geometric growth succeeds");
+        assert!(
+            values.capacity() >= target_capacity,
+            "decoder stacks must grow geometrically instead of one slot at a time"
+        );
+    }
+    #[test]
+    fn embedded_state_type_tags_and_nominal_schema_names_are_stable() {
+        let variants = vec![
+            EmbeddedStateType::Int,
+            EmbeddedStateType::Decimal,
+            EmbeddedStateType::Quantity,
+            EmbeddedStateType::Bool,
+            EmbeddedStateType::String,
+            EmbeddedStateType::Bytes,
+            EmbeddedStateType::DataSpaceId,
+            EmbeddedStateType::AccountId,
+            EmbeddedStateType::AssetDefinitionId,
+            EmbeddedStateType::AssetId,
+            EmbeddedStateType::NftId,
+            EmbeddedStateType::DomainId,
+            EmbeddedStateType::Name,
+            EmbeddedStateType::Json,
+            EmbeddedStateType::Tuple(vec![EmbeddedStateType::Int, EmbeddedStateType::Decimal]),
+            EmbeddedStateType::Struct {
+                name: "Fixture::Stable".to_owned(),
+                fields: vec![EmbeddedStateFieldDescriptor {
+                    name: "value".to_owned(),
+                    ty: EmbeddedStateType::Quantity,
+                }],
+            },
+            EmbeddedStateType::StateMap {
+                key: Box::new(EmbeddedStateType::AccountId),
+                value: Box::new(EmbeddedStateType::Quantity),
+            },
+            EmbeddedStateType::Option(Box::new(EmbeddedStateType::Int)),
+            EmbeddedStateType::Result {
+                ok: Box::new(EmbeddedStateType::Int),
+                err: Box::new(EmbeddedStateType::String),
+            },
+            EmbeddedStateType::List {
+                element: Box::new(EmbeddedStateType::Quantity),
+                capacity: 64,
+            },
+            EmbeddedStateType::Unit,
+            EmbeddedStateType::Error(crate::error_types::list_error_type()),
+            EmbeddedStateType::StateCursor(crate::entrypoint::EntrypointValueTypeV1 {
+                nodes: vec![crate::entrypoint::EntrypointValueTypeNodeV1::Leaf(
+                    iroha_data_model::smart_contract::entrypoint::EntrypointValueKindV1::Int,
+                )],
+            }),
+            EmbeddedStateType::Enum(crate::enum_tests::descriptor()),
+        ];
+        for (expected_tag, value) in (0_u8..).zip(variants) {
+            assert_eq!(value.wire_tag(), expected_tag);
+            let payload =
+                encode_embedded_state_type_payload(&value).expect("encode stable CNTR type");
+            assert_eq!(payload.first(), Some(&expected_tag));
+        }
+        assert_eq!(
+            norito::schema::identity::frame_hash::<EmbeddedStateType>(),
+            norito::core::schema_hash_for_name(EMBEDDED_STATE_TYPE_SCHEMA_NAME_V1)
+        );
+        assert_eq!(
+            norito::schema::identity::frame_hash::<EmbeddedContractInterfaceV1>(),
+            norito::core::schema_hash_for_name(CONTRACT_INTERFACE_SCHEMA_NAME_V1)
+        );
+    }
+    #[test]
+    fn embedded_state_type_nesting_is_bounded_before_recursive_work() {
+        std::thread::Builder::new()
+            .name("embedded-state-depth-boundary".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let accepted_wrappers = MAX_EMBEDDED_STATE_TYPE_DEPTH_V1 - 1;
+                encode_embedded_state_type_payload(&option_chain(
+                    accepted_wrappers,
+                    EmbeddedStateType::Bool,
+                ))
+                .expect("the exact nesting budget remains valid");
+                decode_embedded_state_type_payload(&raw_bool_option_payload(accepted_wrappers))
+                    .expect("the exact decoding budget remains valid");
+                let error = encode_embedded_state_type_payload(&option_chain(
+                    MAX_EMBEDDED_STATE_TYPE_DEPTH_V1,
+                    EmbeddedStateType::Bool,
+                ))
+                .expect_err("encoding above the state-type nesting budget must fail");
+                assert!(error.to_string().contains("nesting exceeds 256 levels"));
+                let error = decode_embedded_state_type_payload(&raw_bool_option_payload(
+                    MAX_EMBEDDED_STATE_TYPE_DEPTH_V1,
+                ))
+                .expect_err(
+                    "decoding above the state-type nesting budget must fail before admission",
+                );
+                assert!(error.to_string().contains("nesting exceeds 256 levels"));
+                decode_embedded_state_type_payload(&[EMBEDDED_STATE_TYPE_TAG_BOOL])
+                    .expect("a rejected payload must not poison the next decode");
+            })
+            .expect("spawn constrained-stack state-schema test")
+            .join()
+            .expect("state-schema depth checks must not overflow the native stack");
+    }
+    #[test]
+    fn embedded_state_type_equality_observes_nominal_and_structural_fields() {
+        assert!(nested_state_type() == nested_state_type());
+        let unequal = vec![
+            (
+                EmbeddedStateType::Tuple(vec![EmbeddedStateType::Int, EmbeddedStateType::Bool]),
+                EmbeddedStateType::Tuple(vec![EmbeddedStateType::Bool, EmbeddedStateType::Int]),
+            ),
+            (
+                EmbeddedStateType::Struct {
+                    name: "Fixture::Left".to_owned(),
+                    fields: vec![EmbeddedStateFieldDescriptor {
+                        name: "value".to_owned(),
+                        ty: EmbeddedStateType::Int,
+                    }],
+                },
+                EmbeddedStateType::Struct {
+                    name: "Fixture::Right".to_owned(),
+                    fields: vec![EmbeddedStateFieldDescriptor {
+                        name: "value".to_owned(),
+                        ty: EmbeddedStateType::Int,
+                    }],
+                },
+            ),
+            (
+                EmbeddedStateType::Struct {
+                    name: "Fixture::Same".to_owned(),
+                    fields: vec![EmbeddedStateFieldDescriptor {
+                        name: "left".to_owned(),
+                        ty: EmbeddedStateType::Int,
+                    }],
+                },
+                EmbeddedStateType::Struct {
+                    name: "Fixture::Same".to_owned(),
+                    fields: vec![EmbeddedStateFieldDescriptor {
+                        name: "right".to_owned(),
+                        ty: EmbeddedStateType::Int,
+                    }],
+                },
+            ),
+            (
+                EmbeddedStateType::StateMap {
+                    key: Box::new(EmbeddedStateType::AccountId),
+                    value: Box::new(EmbeddedStateType::Quantity),
+                },
+                EmbeddedStateType::StateMap {
+                    key: Box::new(EmbeddedStateType::AssetId),
+                    value: Box::new(EmbeddedStateType::Quantity),
+                },
+            ),
+            (
+                EmbeddedStateType::Option(Box::new(EmbeddedStateType::Int)),
+                EmbeddedStateType::Option(Box::new(EmbeddedStateType::String)),
+            ),
+            (
+                EmbeddedStateType::Result {
+                    ok: Box::new(EmbeddedStateType::Int),
+                    err: Box::new(EmbeddedStateType::String),
+                },
+                EmbeddedStateType::Result {
+                    ok: Box::new(EmbeddedStateType::String),
+                    err: Box::new(EmbeddedStateType::Int),
+                },
+            ),
+            (
+                EmbeddedStateType::List {
+                    element: Box::new(EmbeddedStateType::Quantity),
+                    capacity: 8,
+                },
+                EmbeddedStateType::List {
+                    element: Box::new(EmbeddedStateType::Quantity),
+                    capacity: 9,
+                },
+            ),
+        ];
+        for (left, right) in unequal {
+            assert!(left != right);
+        }
+    }
+    #[test]
+    fn embedded_state_type_equality_and_success_drop_are_stack_safe() {
+        std::thread::Builder::new()
+            .name("embedded-state-equality-drop-boundary".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let wrappers = MAX_EMBEDDED_STATE_TYPE_DEPTH_V1 - 1;
+                let left = option_chain(wrappers, EmbeddedStateType::Bool);
+                let equal = option_chain(wrappers, EmbeddedStateType::Bool);
+                let unequal = option_chain(wrappers, EmbeddedStateType::Int);
+                assert!(left == equal);
+                assert!(left != unequal);
+                drop(left);
+                drop(equal);
+                drop(unequal);
+                let decoded =
+                    decode_embedded_state_type_payload(&raw_bool_option_payload(wrappers))
+                        .expect("decode the complete depth-255 wrapper boundary");
+                drop(decoded);
+            })
+            .expect("spawn constrained-stack equality/drop test")
+            .join()
+            .expect("depth-255 equality and destruction must not overflow the native stack");
+    }
+    #[test]
+    fn embedded_state_type_malformed_decode_cleanup_is_stack_safe() {
+        std::thread::Builder::new()
+            .name("embedded-state-error-drop-boundary".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let child_wrappers = MAX_EMBEDDED_STATE_TYPE_DEPTH_V1 - 2;
+                let children = vec![raw_bool_option_payload(child_wrappers), vec![u8::MAX]];
+                let mut malformed_tuple = vec![EMBEDDED_STATE_TYPE_TAG_TUPLE];
+                serialize_to_buffer(&children, &mut malformed_tuple)
+                    .expect("serialize tuple with malformed second child");
+                let result = decode_embedded_state_type_payload(&malformed_tuple);
+                assert!(
+                    result.is_err(),
+                    "the malformed second child must reject after the depth-255 first child"
+                );
+                drop(result);
+                let decoded =
+                    decode_embedded_state_type_payload(&[EMBEDDED_STATE_TYPE_TAG_QUANTITY])
+                        .expect("failed cleanup must not poison a later valid decode");
+                drop(decoded);
+            })
+            .expect("spawn constrained-stack decoder cleanup test")
+            .join()
+            .expect("malformed decoder cleanup must not overflow the native stack");
+    }
+    #[test]
+    fn iterative_state_decoder_rejects_malformed_or_forbidden_nested_children() {
+        fn option_payload(child: Vec<u8>) -> Vec<u8> {
+            let mut payload = vec![EMBEDDED_STATE_TYPE_TAG_OPTION];
+            encode_embedded_state_owned_child(&child, &mut payload)
+                .expect("serialize adversarial option child");
+            payload
+        }
+        for child in [
+            Vec::new(),
+            vec![EMBEDDED_STATE_TYPE_TAG_BOOL, 0],
+            vec![u8::MAX],
+        ] {
+            decode_embedded_state_type_payload(&option_payload(child))
+                .expect_err("malformed nested type payload must reject");
+        }
+        let state_map = EmbeddedStateType::StateMap {
+            key: Box::new(EmbeddedStateType::AccountId),
+            value: Box::new(EmbeddedStateType::Quantity),
+        };
+        let encoded_map =
+            encode_embedded_state_type_payload(&state_map).expect("encode root StateMap");
+        let mut forbidden_list = vec![EMBEDDED_STATE_TYPE_TAG_LIST];
+        encode_embedded_state_owned_child(&encoded_map, &mut forbidden_list)
+            .expect("embed StateMap payload without invoking List validation");
+        serialize_to_buffer(&1_u8, &mut forbidden_list).expect("serialize List capacity");
+        let error = decode_embedded_state_type_payload(&forbidden_list)
+            .expect_err("decoded List element cannot hide a StateMap resource handle");
+        assert!(error.to_string().contains("resource handles"));
+        decode_embedded_state_type_payload(&[EMBEDDED_STATE_TYPE_TAG_QUANTITY])
+            .expect("rejections must not poison a later valid decode");
+    }
+    #[test]
+    fn embedded_list_uses_stable_tag_and_validates_capacity() {
+        let value = EmbeddedStateType::List {
+            element: Box::new(EmbeddedStateType::Quantity),
+            capacity: 64,
+        };
+        let mut payload = encode_embedded_state_type_payload(&value).expect("encode List schema");
+        assert_eq!(payload[0], EMBEDDED_STATE_TYPE_TAG_LIST);
+        *payload.last_mut().expect("capacity byte") = 0;
+        let err = decode_embedded_state_type_payload(&payload).expect_err("reject zero capacity");
+        assert!(err.to_string().contains("capacity must be in 1..=64"));
+        let invalid = EmbeddedStateType::List {
+            element: Box::new(EmbeddedStateType::Bool),
+            capacity: 65,
+        };
+        let err = encode_embedded_state_type_payload(&invalid).expect_err("reject capacity 65");
+        assert!(err.to_string().contains("capacity must be in 1..=64"));
+    }
+    #[test]
+    fn embedded_list_rejects_nested_resource_handles() {
+        let value = EmbeddedStateType::List {
+            element: Box::new(EmbeddedStateType::Option(Box::new(
+                EmbeddedStateType::StateMap {
+                    key: Box::new(EmbeddedStateType::AccountId),
+                    value: Box::new(EmbeddedStateType::Quantity),
+                },
+            ))),
+            capacity: 4,
+        };
+        let err = encode_embedded_state_type_payload(&value)
+            .expect_err("nested StateMap cannot cross a List boundary");
+        assert!(err.to_string().contains("resource handles"));
+    }
     #[test]
     fn contract_interface_section_roundtrips_nested_states() {
         let interface = EmbeddedContractInterfaceV1 {
+            permissions: Vec::new(),
+            events: Vec::new(),
+            callables: Vec::new(),
+            seiyaku_name: "TestContract".to_owned(),
             compiler_fingerprint: "metadata-tests".to_owned(),
+            abi_hash: crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
             features_bitmap: 0,
             access_set_hints: None,
             kotoba: Vec::new(),
             entrypoints: vec![EmbeddedEntrypointDescriptor {
                 name: "main".to_owned(),
-                kind: EntryPointKind::Public,
+                kind: EntryPointKind::View,
                 params: Vec::new(),
-                return_type: None,
-                permission: None,
+                argument_schema: None,
+                return_type: Some("()".to_owned()),
+                return_schema: Some(crate::entrypoint::EntrypointValueTypeV1 {
+                    nodes: vec![crate::entrypoint::EntrypointValueTypeNodeV1::Unit],
+                }),
+                authorization:
+                    iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
                 read_keys: Vec::new(),
                 write_keys: Vec::new(),
                 access_hints_complete: Some(true),
@@ -768,17 +2501,156 @@ mod tests {
                 triggers: Vec::new(),
                 entry_pc: 0,
             }],
+            error_messages: Vec::new(),
+            enum_types: Vec::new(),
+            error_types: vec![ContractErrorTypeDescriptor {
+                identity: "PaymentError".to_owned(),
+                variants: vec![
+                    iroha_data_model::smart_contract::manifest::ContractErrorVariantDescriptor {
+                        name: "Unauthorized".to_owned(),
+                        code: 1001,
+                    },
+                ],
+            }],
             states: vec![EmbeddedStateDescriptor {
                 name: "wallet".to_owned(),
                 ty: nested_state_type(),
             }],
         };
-
         let section = interface.encode_section();
+        let frame =
+            norito::encode_canonical(&interface).expect("encode independent canonical frame");
+        let reference = test_section(CONTRACT_INTERFACE_SECTION_MAGIC, &frame);
+        assert_eq!(section, reference);
         let (decoded, next_offset) =
             parse_contract_interface_section(&section, 0).expect("parse CNTR section");
-
         assert_eq!(next_offset, section.len());
         assert_eq!(decoded, interface);
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(
+                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
+            );
+            assert_eq!(interface.encode_section(), section);
+            let metadata = ProgramMetadata::default();
+            for prefix in [
+                vec![0xca, 0xfe, 0x00],
+                metadata.encode(),
+                crate::baseline::encode_header(&metadata, 0),
+            ] {
+                let encoded = interface.encode_section_with_prefix(prefix.clone());
+                assert_eq!(&encoded[..prefix.len()], prefix.as_slice());
+                assert_eq!(&encoded[prefix.len()..], reference.as_slice());
+                let (decoded, end) = parse_contract_interface_section(&encoded, prefix.len())
+                    .expect("parse CNTR at its prefix offset");
+                assert_eq!(decoded, interface);
+                assert_eq!(end, encoded.len());
+            }
+        }
+        let alternate = test_section(
+            CONTRACT_INTERFACE_SECTION_MAGIC,
+            &alternate_frame(&interface),
+        );
+        assert!(matches!(
+            parse_contract_interface_section(&alternate, 0)
+                .expect_err("alternate-layout CNTR payload must be rejected"),
+            VMError::Trap(VmTrap::InvalidMetadata)
+        ));
+        let mut artifact = ProgramMetadata::default().encode();
+        artifact.extend_from_slice(&section);
+        artifact.extend_from_slice(&0x4900_0000_u32.to_le_bytes());
+        let parsed = ProgramMetadata::parse(&artifact).expect("parse artifact with CNTR prefix");
+        assert_eq!(parsed.header_len, HEADER_SIZE);
+        assert_eq!(parsed.prefix_len(), section.len());
+        assert_eq!(parsed.code_offset, HEADER_SIZE + section.len());
+    }
+    #[test]
+    fn contract_debug_section_is_canonical() {
+        let source = EmbeddedSourceLocation {
+            source_path: Some("contracts/payment.ko".to_owned()),
+            source_id: 7,
+            byte_start: 3,
+            byte_end: 19,
+            line: 2,
+            column: 4,
+        };
+        let debug = EmbeddedContractDebugInfoV1 {
+            source_map: vec![EmbeddedSourceMapEntryV1 {
+                function_name: "main".to_owned(),
+                pc_start: 0,
+                pc_end: 8,
+                source: source.clone(),
+            }],
+            budget_report: vec![EmbeddedFunctionBudgetReportV1 {
+                function_name: "main".to_owned(),
+                pc_start: 0,
+                pc_end: 8,
+                bytecode_bytes: 32,
+                bytecode_words: 8,
+                frame_bytes: 16,
+                jump_span_words: 2,
+                jump_range_risk: false,
+                source: Some(source),
+            }],
+        };
+        let section = debug.encode_section();
+        let (decoded, next_offset) =
+            parse_contract_debug_section(&section, 0).expect("parse canonical DBG1 section");
+        assert_eq!(decoded, debug);
+        assert_eq!(next_offset, section.len());
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(
+                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
+            );
+            assert_eq!(debug.encode_section(), section);
+        }
+        let alternate = test_section(CONTRACT_DEBUG_SECTION_MAGIC, &alternate_frame(&debug));
+        assert!(matches!(
+            parse_contract_debug_section(&alternate, 0)
+                .expect_err("alternate-layout DBG1 payload must be rejected"),
+            VMError::Trap(VmTrap::InvalidMetadata)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod captured_frame_identity_tests {
+    #[test]
+    fn observed_declared_identities() {
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedEntrypointDescriptor>(
+            "ivm_abi::metadata::EmbeddedEntrypointDescriptor",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedStateDescriptor>(
+            "ivm_abi::metadata::EmbeddedStateDescriptor",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedContractInterfaceV1>(
+            "ivm_abi::metadata::EmbeddedContractInterfaceV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedSourceLocation>(
+            "ivm_abi::metadata::EmbeddedSourceLocation",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedSourceMapEntryV1>(
+            "ivm_abi::metadata::EmbeddedSourceMapEntryV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedFunctionBudgetReportV1>(
+            "ivm_abi::metadata::EmbeddedFunctionBudgetReportV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EmbeddedContractDebugInfoV1>(
+            "ivm_abi::metadata::EmbeddedContractDebugInfoV1",
+        );
+    }
+    #[test]
+    fn observed_manual_frames() {
+        use super::*;
+        crate::captured_identity_tests::assert_manual::<EmbeddedStateFieldDescriptor>(
+            "EmbeddedStateFieldDescriptor",
+            &(EmbeddedStateFieldDescriptor {
+                name: "balance".to_owned(),
+                ty: EmbeddedStateType::Quantity,
+            }),
+        );
+        crate::captured_identity_tests::assert_manual::<EmbeddedStateType>(
+            "EmbeddedStateType",
+            &(EmbeddedStateType::Option(Box::new(EmbeddedStateType::Bool))),
+        );
     }
 }

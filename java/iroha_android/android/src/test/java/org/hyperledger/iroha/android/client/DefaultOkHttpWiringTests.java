@@ -10,7 +10,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Base64;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import okhttp3.mockwebserver.MockResponse;
@@ -22,6 +21,7 @@ import okio.ByteString;
 import org.hyperledger.iroha.android.client.ClientResponse;
 import org.hyperledger.iroha.android.client.okhttp.OkHttpTransportExecutor;
 import org.hyperledger.iroha.android.client.okhttp.OkHttpWebSocketConnector;
+import org.hyperledger.iroha.android.client.okhttp.OkHttpWebSocketConnectorFactory;
 import org.hyperledger.iroha.android.client.stream.ServerSentEvent;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStream;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStreamClient;
@@ -49,7 +49,7 @@ public final class DefaultOkHttpWiringTests {
     try (MockWebServer server = new MockWebServer()) {
       final String uaidHex = "11".repeat(32);
       final String canonicalUaid = "uaid:" + uaidHex;
-      final String responseUaid = "UAID:" + uaidHex.toUpperCase(Locale.ROOT);
+      final String responseUaid = canonicalUaid;
       final String responseBody =
           String.format(
               """
@@ -80,7 +80,7 @@ public final class DefaultOkHttpWiringTests {
 
       final HttpClientTransport transport = HttpClientTransport.createDefault(config);
       final UaidBindingsResponse response =
-          transport.getUaidBindings(uaidHex).get(2, TimeUnit.SECONDS);
+          transport.getUaidBindings(canonicalUaid).get(2, TimeUnit.SECONDS);
 
       assertEquals(canonicalUaid, response.uaid());
       assertEquals(1, response.dataspaces().size());
@@ -114,7 +114,7 @@ public final class DefaultOkHttpWiringTests {
               .build();
 
       try (ToriiEventStream stream =
-          client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener)) {
+          client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener)) {
         stream.completion().get(2, TimeUnit.SECONDS);
       }
 
@@ -126,13 +126,13 @@ public final class DefaultOkHttpWiringTests {
 
       final RecordedRequest recorded = server.takeRequest(1, TimeUnit.SECONDS);
       assertNotNull("request not received", recorded);
-      assertEquals("/events", recorded.getPath());
+      assertEquals("/v1/events/sse", recorded.getPath());
       assertEquals("text/event-stream", recorded.getHeader("Accept"));
     }
   }
 
   @Test
-  public void toriiWebSocketDefaultsToOkHttpConnector() throws Exception {
+  public void toriiWebSocketUsesInjectedOkHttpConnector() throws Exception {
     try (MockWebServer server = new MockWebServer()) {
       server.enqueue(new MockResponse().withWebSocketUpgrade(new ScriptedWebSocket()));
       server.start();
@@ -141,6 +141,7 @@ public final class DefaultOkHttpWiringTests {
       final ToriiWebSocketClient client =
           ToriiWebSocketClient.builder()
               .setBaseUri(new URI(server.url("/").toString()))
+              .setWebSocketConnector(OkHttpWebSocketConnectorFactory.createDefault())
               .build();
 
       final ToriiWebSocketSession session =
@@ -175,6 +176,8 @@ public final class DefaultOkHttpWiringTests {
           GatewayProvider.builder()
               .setName("alpha")
               .setProviderIdHex("aa".repeat(32))
+              .setGatewayPublicKeyHex(
+                  "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
               .setBaseUrl("https://providers.example")
               .setStreamTokenBase64(Base64.getEncoder().encodeToString("token".getBytes(StandardCharsets.UTF_8)))
               .build();
@@ -187,20 +190,17 @@ public final class DefaultOkHttpWiringTests {
 
       final SorafsGatewayClient client =
           SorafsGatewayClient.builder()
-              .setBaseUri(new URI(server.url("/").toString()))
+              .setBaseUri(new URI("https://gateway.example/"))
               .build();
 
-      final ClientResponse response = client.fetch(request).get(2, TimeUnit.SECONDS);
-      assertEquals(200, response.statusCode());
       assertTrue(extractExecutor(client) instanceof OkHttpTransportExecutor);
-
-      final RecordedRequest recorded = server.takeRequest(1, TimeUnit.SECONDS);
-      assertNotNull("request not received", recorded);
-      assertEquals("/v1/sorafs/gateway/fetch", recorded.getPath());
-      assertEquals("POST", recorded.getMethod());
-      final String body = recorded.getBody().readString(StandardCharsets.UTF_8);
-      assertTrue(body.contains("\"manifest_id_hex\":\"" + "deadbeef".repeat(8) + "\""));
-      assertEquals("application/json", recorded.getHeader("Content-Type"));
+      org.junit.Assert.assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SorafsGatewayClient.builder()
+                  .setBaseUri(new URI(server.url("/").toString()))
+                  .build());
+      assertEquals(0, server.getRequestCount());
     }
   }
 

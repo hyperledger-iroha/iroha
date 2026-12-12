@@ -3,17 +3,25 @@
 //! These types mirror the structured policy hints embedded in GAR v2 payloads.
 //! They allow hosts, gateways, and governance tooling to exchange licensing,
 //! moderation, and telemetry directives without relying on ad-hoc JSON maps.
+use crate::account::AccountId;
 
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-
-use crate::account::AccountId;
-#[cfg(feature = "json")]
-use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
-
 /// Licensing bundle referenced by a GAR payload.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarLicenseSetV1")]
 pub struct GarLicenseSetV1 {
     /// Human-readable identifier (e.g., `sg-2026-pilot`).
     pub slug: String,
@@ -31,10 +39,21 @@ pub struct GarLicenseSetV1 {
     #[norito(default)]
     pub reference_uri: Option<String>,
 }
-
 /// CDN-facing policy embedded in GAR v2 payloads.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarCdnPolicyV1")]
 pub struct GarCdnPolicyV1 {
     /// Optional TTL override applied by gateways (seconds).
     #[norito(default)]
@@ -58,10 +77,20 @@ pub struct GarCdnPolicyV1 {
     #[norito(default)]
     pub legal_hold: bool,
 }
-
 /// Moderation directive embedded in GAR v2.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarModerationDirectiveV1")]
 pub struct GarModerationDirectiveV1 {
     /// Unique label for the directive.
     pub slug: String,
@@ -74,28 +103,28 @@ pub struct GarModerationDirectiveV1 {
     #[norito(default)]
     pub notes: Option<String>,
 }
-
 /// Moderation action enforced by the directive.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default, Hash, PartialOrd, Ord,
 )]
-#[cfg_attr(feature = "json", norito(tag = "kind", content = "data"))]
+#[norito(tag = "kind", content = "data")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarModerationAction")]
 pub enum GarModerationAction {
     /// Allow the request but record the directive metadata.
-    #[cfg_attr(feature = "json", norito(rename = "allow"))]
+    #[norito(rename = "allow")]
     Allow,
     /// Allow the request with an explicit warning/notice.
-    #[cfg_attr(feature = "json", norito(rename = "warn"))]
+    #[norito(rename = "warn")]
     Warn,
     /// Quarantine the request until an operator reviews it.
-    #[cfg_attr(feature = "json", norito(rename = "quarantine"))]
+    #[norito(rename = "quarantine")]
     Quarantine,
     /// Block the request outright.
     #[default]
-    #[cfg_attr(feature = "json", norito(rename = "block"))]
+    #[norito(rename = "block")]
     Block,
 }
-
 impl GarModerationAction {
     fn as_str(self) -> &'static str {
         match self {
@@ -106,7 +135,6 @@ impl GarModerationAction {
         }
     }
 
-    #[cfg(feature = "json")]
     fn parse(value: &str) -> Result<Self, norito::json::Error> {
         match value {
             "allow" => Ok(Self::Allow),
@@ -120,18 +148,20 @@ impl GarModerationAction {
     }
 }
 
-#[cfg(feature = "json")]
 mod gar_json_impl {
-    use norito::json::{Error, FastJsonWrite, JsonDeserialize, JsonSerialize, Parser};
-
     use super::GarModerationAction;
-
+    use norito::json::{Error, FastJsonWrite, JsonDeserialize, JsonSerialize, Parser};
     impl FastJsonWrite for GarModerationAction {
         fn write_json(&self, out: &mut String) {
             JsonSerialize::json_serialize(self.as_str(), out);
         }
+        fn write_json_to(
+            &self,
+            out: &mut dyn norito::json::JsonWriteSink,
+        ) -> Result<(), norito::json::BoundedJsonError> {
+            norito::json::write_json_string_to(self.as_str(), out)
+        }
     }
-
     impl JsonDeserialize for GarModerationAction {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let value = parser.parse_string()?;
@@ -139,10 +169,20 @@ mod gar_json_impl {
         }
     }
 }
-
 /// Metrics/telemetry policy surfaced through GAR.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarMetricsPolicyV1")]
 pub struct GarMetricsPolicyV1 {
     /// Identifier used in dashboards and audit reports.
     pub policy_id: String,
@@ -154,10 +194,21 @@ pub struct GarMetricsPolicyV1 {
     #[norito(default)]
     pub allowed_metrics: Vec<String>,
 }
-
 /// Structured policy payload embedded in GAR v2.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarPolicyPayloadV1")]
 pub struct GarPolicyPayloadV1 {
     /// Licensing bundles attached to the GAR.
     #[norito(default)]
@@ -175,67 +226,95 @@ pub struct GarPolicyPayloadV1 {
     #[norito(default)]
     pub telemetry_labels: Vec<String>,
     /// Digest of the latest Replication Proof Token bundle, when available.
-    #[cfg_attr(feature = "json", norito(with = "crate::sorafs::gar::rpt_digest_json"))]
+    #[norito(json = "crate::sorafs::gar::rpt_digest_json")]
     #[norito(default)]
     pub rpt_digest: Option<[u8; 32]>,
 }
 
-#[cfg(feature = "json")]
 mod rpt_digest_json {
-    use norito::json::{Error, Parser};
-
+    use norito::json::{BoundedJsonError, Error, JsonWriteSink, Parser};
     #[allow(clippy::ref_option)]
     pub fn serialize(value: &Option<[u8; 32]>, out: &mut String) {
         crate::json_helpers::fixed_bytes::option::serialize(value, out);
     }
-
+    #[expect(
+        clippy::ref_option,
+        reason = "Norito bounded serializers receive optional fields by shared reference"
+    )]
+    pub fn serialize_bounded(
+        value: &Option<[u8; 32]>,
+        out: &mut dyn JsonWriteSink,
+    ) -> Result<(), BoundedJsonError> {
+        crate::json_helpers::fixed_bytes::option::serialize_bounded(value, out)
+    }
     pub fn deserialize(parser: &mut Parser<'_>) -> Result<Option<[u8; 32]>, Error> {
         crate::json_helpers::fixed_bytes::option::deserialize(parser)
     }
 }
-
 /// Gateway enforcement actions recorded for audit/compliance (SNNet-15G1).
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "kind", content = "data"))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(tag = "kind", content = "data")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarEnforcementActionV1")]
 pub enum GarEnforcementActionV1 {
     /// Purge the gateway cache or static zone immediately.
-    #[cfg_attr(feature = "json", norito(rename = "purge_static_zone"))]
+    #[norito(rename = "purge_static_zone")]
     PurgeStaticZone,
     /// Temporarily bypass the cache and serve content directly from origin.
-    #[cfg_attr(feature = "json", norito(rename = "cache_bypass"))]
+    #[norito(rename = "cache_bypass")]
     CacheBypass,
     /// Override cache TTL according to GAR policy.
-    #[cfg_attr(feature = "json", norito(rename = "ttl_override"))]
+    #[norito(rename = "ttl_override")]
     TtlOverride,
     /// Apply or tighten rate limiting for the name or namespace.
-    #[cfg_attr(feature = "json", norito(rename = "rate_limit_override"))]
+    #[norito(rename = "rate_limit_override")]
     RateLimitOverride,
     /// Enforce a geofence or regional block.
-    #[cfg_attr(feature = "json", norito(rename = "geo_fence"))]
+    #[norito(rename = "geo_fence")]
     GeoFence,
     /// Place the asset or route under a legal/guardian freeze.
-    #[cfg_attr(feature = "json", norito(rename = "legal_hold"))]
+    #[norito(rename = "legal_hold")]
     LegalHold,
     /// Apply GAR-linked moderation directive (warn/quarantine/block).
-    #[cfg_attr(feature = "json", norito(rename = "moderation"))]
+    #[norito(rename = "moderation")]
     Moderation,
     /// Emit an operator-only audit notice without changing live routing.
-    #[cfg_attr(feature = "json", norito(rename = "audit_notice"))]
+    #[norito(rename = "audit_notice")]
     #[default]
     AuditNotice,
     /// Custom action recorded with a caller-specified slug.
-    #[cfg_attr(feature = "json", norito(rename = "custom"))]
+    #[norito(rename = "custom")]
     Custom(String),
 }
-
 /// Deterministic receipt recorded whenever a GAR policy action is enforced.
 ///
 /// These receipts allow the SNNet-15G1 compliance tooling to export audit-ready
 /// evidence bundles that link a GAR, canonical host, operator, and enforcement
 /// reason to the policy digest that triggered the action.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sorafs::gar::GarEnforcementReceiptV1")]
 pub struct GarEnforcementReceiptV1 {
     /// Unique identifier (e.g., ULID) that callers can correlate with logs.
     pub receipt_id: [u8; 16],
@@ -270,11 +349,9 @@ pub struct GarEnforcementReceiptV1 {
     #[norito(default)]
     pub labels: Vec<String>,
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn receipt_round_trip_via_norito_codec() {
         let receipt = GarEnforcementReceiptV1 {
@@ -289,7 +366,6 @@ mod tests {
             operator: AccountId::parse_encoded(
                 "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
             )
-            .map(crate::account::ParsedAccountId::into_account_id)
             .expect("account id"),
             reason: "Guardian freeze window".to_string(),
             notes: Some("Escalated during SNNet-15 drill".to_string()),
@@ -305,7 +381,6 @@ mod tests {
         assert_eq!(receipt, decoded);
     }
 
-    #[cfg(feature = "json")]
     #[test]
     fn receipt_round_trip_via_json() {
         let receipt = GarEnforcementReceiptV1 {
@@ -320,8 +395,7 @@ mod tests {
             operator: AccountId::parse_encoded(
                 "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
             )
-            .expect("account id")
-            .into_account_id(),
+            .expect("account id"),
             reason: "Taikai stream purge drill".to_string(),
             notes: None,
             evidence_uris: vec!["sora://gar/receipts/taikai/purge-l7".to_string()],
@@ -333,7 +407,6 @@ mod tests {
         assert_eq!(receipt, decoded);
     }
 
-    #[cfg(feature = "json")]
     #[test]
     fn cdn_policy_round_trip_via_json() {
         let payload = GarPolicyPayloadV1 {
@@ -350,12 +423,24 @@ mod tests {
             }),
             metrics_policy: None,
             telemetry_labels: vec!["cdn".to_string()],
-            rpt_digest: None,
+            rpt_digest: Some([0xCD; 32]),
         };
-
         let encoded = norito::json::to_vec(&payload).expect("encode policy");
+        let compact = norito::json::to_json(&payload).expect("encode compact policy JSON");
+        assert_eq!(
+            norito::json::to_json_bounded(&payload, compact.len())
+                .expect("encode policy at exact JSON limit"),
+            compact
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&payload, compact.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
         let decoded: GarPolicyPayloadV1 =
             norito::json::from_slice(&encoded).expect("decode policy");
         assert_eq!(payload, decoded);
     }
 }
+
+#[cfg(test)]
+mod captured_gar_schema_tests;

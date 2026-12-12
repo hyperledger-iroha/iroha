@@ -3,6 +3,9 @@ package org.hyperledger.iroha.android.tx;
 import java.util.Arrays;
 import java.util.Objects;
 import org.hyperledger.iroha.android.address.PublicKeyCodec;
+import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission;
+import org.hyperledger.iroha.android.crypto.MlDsaPublicKeyAdmission;
+import org.hyperledger.iroha.android.crypto.SignatureAdmission;
 
 /** Signature produced by a multisig member. */
 public final class MultisigSignature {
@@ -25,10 +28,26 @@ public final class MultisigSignature {
         Arrays.copyOf(Objects.requireNonNull(publicKey, "publicKey"), publicKey.length);
     this.signature =
         Arrays.copyOf(Objects.requireNonNull(signature, "signature"), signature.length);
+    if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(this.publicKey)) {
+      throw new IllegalArgumentException(
+          "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup");
+    }
+    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(this.publicKey)) {
+      throw new IllegalArgumentException(
+          "invalid ML-DSA-65 public key: expected 1952 bytes with nonzero material");
+    }
     if (this.publicKey.length == 0) {
       throw new IllegalArgumentException("publicKey must not be empty");
     }
-    if (this.signature.length == 0) {
+    if (!SignatureAdmission.isValidForCurveId(curveId, this.signature)) {
+      if (curveId == 0x01) {
+        throw new IllegalArgumentException(
+            "invalid Ed25519 signature: expected 64 nonzero bytes");
+      }
+      if (curveId == 0x02) {
+        throw new IllegalArgumentException(
+            "invalid ML-DSA-65 signature: expected 3309 nonzero bytes");
+      }
       throw new IllegalArgumentException("signature must not be empty");
     }
   }
@@ -38,10 +57,10 @@ public final class MultisigSignature {
    */
   public static MultisigSignature fromCurveId(
       final int curveId, final byte[] publicKey, final byte[] signature) {
-    final int algorithmTag = algorithmTagForCurveId(curveId);
-    if (algorithmTag < 0) {
-      throw new IllegalArgumentException("Unsupported curve id: " + curveId);
-    }
+    Objects.requireNonNull(publicKey, "publicKey");
+    // The compact public-key payload owns the curve-id to algorithm-tag mapping, so a signer is
+    // accepted exactly when its key can be encoded and decoded.
+    final int algorithmTag = PublicKeyCodec.compactPublicKeyPayload(curveId, publicKey)[0] & 0xFF;
     return new MultisigSignature(curveId, algorithmTag, publicKey, signature);
   }
 
@@ -85,32 +104,6 @@ public final class MultisigSignature {
 
   /** Norito public key payload (algorithm tag + raw key). */
   public byte[] publicKeyNoritoPayload() {
-    final byte[] payload = new byte[publicKey.length + 1];
-    payload[0] = (byte) algorithmTag;
-    System.arraycopy(publicKey, 0, payload, 1, publicKey.length);
-    return payload;
-  }
-
-  private static int algorithmTagForCurveId(final int curveId) {
-    switch (curveId) {
-      case 0x01:
-        return 0;
-      case 0x02:
-        return 4;
-      case 0x0A:
-        return 5;
-      case 0x0B:
-        return 6;
-      case 0x0C:
-        return 7;
-      case 0x0D:
-        return 8;
-      case 0x0E:
-        return 9;
-      case 0x0F:
-        return 10;
-      default:
-        return -1;
-    }
+    return PublicKeyCodec.compactPublicKeyPayload(curveId, publicKey);
   }
 }

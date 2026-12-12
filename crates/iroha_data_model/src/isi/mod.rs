@@ -14,7 +14,14 @@
 //!   enums that "box together" a family of related generic instructions into a
 //!   closed, visitable set. Despite the name, they are not heap boxes; they are
 //!   plain tagged unions that implement [`crate::isi::Instruction`].
-
+#![cfg_attr(test, allow(clippy::needless_pass_by_value))]
+use super::prelude::*;
+use crate::{Level, Registered, seal};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use derive_more::{Constructor, Display};
+use iroha_schema::{IntoSchema, Metadata as SchemaMetadata, UnnamedFieldsMeta};
+use norito::codec::{Decode, Encode};
+use rustc_hash::FxHashMap as HashMap;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::{
@@ -26,30 +33,88 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
     vec::Vec,
 };
+// Match direct byte-array syntax before a `ty` fragment makes it opaque.
+// Ordinary, optional, vector and nested array fields retain their canonical
+// value decoder; only the encoder's direct raw byte-array contract is special.
+macro_rules! impl_aos_decode_from_slice {
+    ($ty:ty { $first:ident: $($fields:tt)* }) => {
+        $crate::isi::impl_aos_decode_from_slice!(
+            @walk [$ty] [bytes flags offset] [] [];
+            $first: $($fields)* ,
+        );
+    };
+    (@walk [$ty:ty] [$bytes:ident $flags:ident $offset:ident]
+        [$($names:ident,)*] [$($reads:tt)*];) => {
+        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
+            fn decode_from_slice($bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+                let $flags = norito::core::effective_decode_flags()
+                    .unwrap_or_else(norito::core::default_encode_flags);
+                let mut $offset = 0usize;
+                $($reads)*
+                if $offset != $bytes.len() {
+                    return Err(norito::core::Error::LengthMismatch);
+                }
+                norito::core::note_payload_access($bytes, $offset);
+                Ok((Self { $($names),* }, $offset))
+            }
+        }
+    };
+    (@walk [$ty:ty] [$bytes:ident $flags:ident $offset:ident]
+        [$($names:ident,)*] [$($reads:tt)*]; ,) => {
+        $crate::isi::impl_aos_decode_from_slice!(
+            @walk [$ty] [$bytes $flags $offset] [$($names,)*] [$($reads)*];
+        );
+    };
+    (@walk [$ty:ty] [$bytes:ident $flags:ident $offset:ident]
+        [$($names:ident,)*] [$($reads:tt)*];
+        $field:ident: [u8; $length:expr], $($rest:tt)*) => {
+        $crate::isi::impl_aos_decode_from_slice!(
+            @walk [$ty] [$bytes $flags $offset] [$($names,)* $field,]
+            [$($reads)*
+                let $field = $crate::isi::decode_aos_byte_array_field::<{ $length }>(
+                    $bytes, &mut $offset, $flags,
+                )?;
+            ]; $($rest)*
+        );
+    };
+    (@walk [$ty:ty] [$bytes:ident $flags:ident $offset:ident]
+        [$($names:ident,)*] [$($reads:tt)*];
+        $field:ident: $field_ty:ty, $($rest:tt)*) => {
+        $crate::isi::impl_aos_decode_from_slice!(
+            @walk [$ty] [$bytes $flags $offset] [$($names,)* $field,]
+            [$($reads)*
+                let $field = $crate::isi::decode_aos_canonical_field::<$field_ty>(
+                    $crate::isi::read_aos_field($bytes, &mut $offset, $flags)?,
+                    $flags,
+                )?;
+            ]; $($rest)*
+        );
+    };
+}
+pub(crate) use impl_aos_decode_from_slice;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use derive_more::{Constructor, Display};
-use iroha_schema::{IntoSchema, Metadata as SchemaMetadata, UnnamedFieldsMeta};
-use norito::codec::{Decode, Encode};
-use rustc_hash::FxHashMap as HashMap;
-
-use super::prelude::*;
-use crate::{Level, Registered, seal};
+/// Explicit threshold administration of independently founded child roots.
+pub mod child_runtime;
 /// Consensus key lifecycle instructions.
 pub mod consensus_keys;
 /// Domain endorsement management instructions.
 pub mod endorsement;
 /// Governance instruction module
-#[cfg(feature = "governance")]
 pub mod governance;
 /// Ministry agenda intake instructions.
 pub mod ministry;
-
-/// Owned trait-object wrapper for any [`crate::isi::Instruction`].
+pub mod runtime_carrier;
+/// Typed one-time SoraFS successor repair instruction.
+pub mod sorafs_repair;
+pub mod taira_activation;
+pub mod taira_keyed_state;
+pub mod taira_parliament_bootstrap;
+pub mod taira_read_scope;
+/// Canonical registered instruction storage.
 ///
-/// This newtype wraps `Box<dyn Instruction>` to allow implementing blanket traits
-/// (e.g., `Send`/`Sync`) and to provide a stable, crate-owned type across the
-/// codebase while preserving existing ergonomics via `Deref` to `dyn Instruction`.
+/// Ordinary instructions own their trait object. Native AMX proof instructions can instead
+/// retain an exact physically charged shared graph; both storage choices borrow the same
+/// registered instruction, encode the same Norito tuple and execute the same native host.
 ///
 /// # Examples
 /// ```rust
@@ -59,109 +124,91 @@ pub mod ministry;
 ///     InstructionBox::from(Log::new(Level::INFO, "trait objects".into()));
 /// ```
 #[repr(transparent)]
-pub struct InstructionBox(Box<dyn Instruction>);
+pub struct InstructionBox(InstructionStorage);
 
-impl core::ops::Deref for InstructionBox {
-    type Target = dyn Instruction;
+mod amx_owner;
+pub use amx_owner::{
+    AmxInstructionAdmissionErrorV1, PendingAmxHandoffInstructionV1, PendingAmxInstructionV1,
+};
 
-    fn deref(&self) -> &Self::Target {
-        &*self.0
+enum InstructionStorage {
+    Boxed(Box<dyn Instruction>),
+    Amx(amx_owner::SharedAmxInstruction),
+}
+impl InstructionBox {
+    fn from_boxed(instruction: Box<dyn Instruction>) -> Self {
+        Self(InstructionStorage::Boxed(instruction))
+    }
+    /// The opaque envelope this instruction is, when this release kept its envelope opaque
+    /// (`specs/live_runtime_upgrades.md` §5.2).
+    #[must_use]
+    pub fn as_opaque(&self) -> Option<&OpaqueInstructionV1> {
+        self.as_any().downcast_ref::<OpaqueInstructionV1>()
     }
 }
-
+impl norito::NoritoSchema for InstructionBox {
+    fn nominal_name() -> String {
+        "iroha_data_model::isi::InstructionBox".to_owned()
+    }
+    fn frame_name() -> String {
+        // The root codec writes the registry wire ID and framed payload pair.
+        // Containers still compose the nominal instruction identity above.
+        <(String, Vec<u8>) as norito::NoritoSchema>::frame_name()
+    }
+}
+impl core::ops::Deref for InstructionBox {
+    type Target = dyn Instruction;
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            InstructionStorage::Boxed(instruction) => &**instruction,
+            InstructionStorage::Amx(owner) => owner.registered(),
+        }
+    }
+}
 impl core::fmt::Display for InstructionBox {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("InstructionBox")
     }
 }
-
 impl core::fmt::Debug for InstructionBox {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if let Some(opaque) = self.as_opaque() {
+            return f.debug_tuple("InstructionBox").field(opaque).finish();
+        }
         f.debug_tuple("InstructionBox")
             .field(&Instruction::id(&**self))
             .finish()
     }
 }
-
 impl Clone for InstructionBox {
     fn clone(&self) -> Self {
-        // Use the object-safe clone-on-trait mechanism.
-        self.0.dyn_box_clone()
+        match &self.0 {
+            InstructionStorage::Boxed(instruction) => instruction.dyn_box_clone(),
+            InstructionStorage::Amx(owner) => {
+                #[cfg(all(test, sumeragi_model_mutation = "DM1"))]
+                {
+                    owner.registered().dyn_box_clone()
+                }
+                #[cfg(not(all(test, sumeragi_model_mutation = "DM1")))]
+                {
+                    Self(InstructionStorage::Amx(owner.clone()))
+                }
+            }
+        }
     }
 }
-
 impl PartialEq for InstructionBox {
     fn eq(&self, other: &Self) -> bool {
         Instruction::id(&**self) == Instruction::id(&**other)
             && self.dyn_encode() == other.dyn_encode()
     }
 }
-
 impl Eq for InstructionBox {}
-
-/// Client-side wrapper preserving an instruction wire-id plus already encoded
-/// bare payload bytes.
-///
-/// This is intended for compatibility flows where a remote node returns a draft
-/// instruction in framed wire form and the local client needs to resubmit that
-/// exact payload without understanding its full semantic schema.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OpaqueInstruction {
-    wire_id: &'static str,
-    bare_payload: Vec<u8>,
-}
-
-impl OpaqueInstruction {
-    /// Build an opaque instruction from a framed wire payload returned by Torii.
-    ///
-    /// # Errors
-    /// Returns [`norito::core::Error`] when the framed payload is malformed.
-    pub fn from_framed(
-        wire_id: impl Into<String>,
-        framed_payload: &[u8],
-    ) -> Result<Self, norito::core::Error> {
-        let view = norito::core::from_bytes_view(framed_payload)?;
-        Ok(Self {
-            wire_id: Box::leak(wire_id.into().into_boxed_str()),
-            bare_payload: view.as_bytes().to_vec(),
-        })
-    }
-
-    /// Return the stable wire identifier carried by this opaque instruction.
-    #[must_use]
-    pub const fn wire_id(&self) -> &'static str {
-        self.wire_id
-    }
-}
-
-impl crate::seal::Instruction for OpaqueInstruction {}
-
-impl Instruction for OpaqueInstruction {
-    fn dyn_encode(&self) -> Vec<u8> {
-        self.bare_payload.clone()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn id(&self) -> &'static str {
-        self.wire_id
-    }
-}
-
-impl From<OpaqueInstruction> for InstructionBox {
-    fn from(i: OpaqueInstruction) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
 impl PartialOrd for InstructionBox {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-
 impl Ord for InstructionBox {
     fn cmp(&self, other: &Self) -> Ordering {
         let id_cmp = Instruction::id(&**self).cmp(Instruction::id(&**other));
@@ -172,1102 +219,529 @@ impl Ord for InstructionBox {
     }
 }
 
-// Implement the sealing marker for the wrapper so it participates in generic APIs
-// (e.g., `Executable: From<Vec<InstructionBox>>`). Special handling in the
-// blanket `Instruction` impl ensures `as_any` exposes the inner type.
-impl crate::seal::Instruction for InstructionBox {}
-
+macro_rules! impl_direct_instruction_box {
+    ($($instruction:ty),+ $(,)?) => {
+        $(
+            impl From<$instruction> for InstructionBox {
+                fn from(instruction: $instruction) -> Self {
+                    InstructionBox::from_boxed(Box::new(instruction))
+                }
+            }
+        )+
+    };
+}
 // Allow direct boxing of standalone instructions that are not part of a grouped enum.
-impl From<crate::isi::zk::VerifyProof> for InstructionBox {
-    fn from(i: crate::isi::zk::VerifyProof) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::PruneProofs> for InstructionBox {
-    fn from(i: crate::isi::zk::PruneProofs) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::SubmitBridgeProof> for InstructionBox {
-    fn from(i: crate::isi::bridge::SubmitBridgeProof) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RecordBridgeReceipt> for InstructionBox {
-    fn from(i: crate::isi::bridge::RecordBridgeReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RecordSccpMessage> for InstructionBox {
-    fn from(i: crate::isi::bridge::RecordSccpMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_alias::SetAssetDefinitionAlias> for InstructionBox {
-    fn from(i: crate::isi::asset_alias::SetAssetDefinitionAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_alias::SetAssetDefinitionBalancePolicy> for InstructionBox {
-    fn from(i: crate::isi::asset_alias::SetAssetDefinitionBalancePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferFreeze> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferFreeze) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferBlacklist> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferBlacklist) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferControl> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferControl) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(
+    crate::ivm_c10::RegisterSmartContractCodeC10V1,
+    crate::ivm_c10::RegisterTriggerC10V1,
+);
+impl_direct_instruction_box!(crate::isi::zk::VerifyProof);
+impl_direct_instruction_box!(crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1);
+impl_direct_instruction_box!(
+    crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
+    crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1,
+    crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
+);
+impl_direct_instruction_box!(crate::isi::zk::PruneProofs);
+impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyConsensusPolicyUpdateV1);
+impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyProtocolLimitsUpdateV1);
+impl_direct_instruction_box!(crate::isi::privacy::PublishPrivacyRootV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyOrchardPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyIronwoodPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyIronwoodProofV1);
+impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyIronwoodLimitsUpdateV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyPgcAccountsV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkAcePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkAcePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkAcePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyVegaIssuerV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyVegaIssuerV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyVegaIssuerV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkX509CrlV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkX509CrlV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CrlV1);
+impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyProofV1);
+impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyZkX509CertificateV1);
+impl_direct_instruction_box!(crate::isi::private_settlement::ActivatePrivateSettlementPoolV1);
+impl_direct_instruction_box!(crate::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1);
+impl_direct_instruction_box!(
+    crate::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1
+);
+impl_direct_instruction_box!(crate::isi::private_settlement::AbortAtomicPrivateSettlementV1);
+impl_direct_instruction_box!(crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1);
+impl_direct_instruction_box!(
+    crate::isi::private_swap::RegisterPrivateSwapPoolV1,
+    crate::isi::private_swap::UpdatePrivateSwapPoolV1,
+    crate::isi::private_swap::RegisterPricedSettlementPrepareV1,
+    crate::isi::private_swap::RecordPricedSettlementCommitV1,
+    crate::isi::private_swap::ReleaseExpiredPricedSettlementV1,
+);
+impl_direct_instruction_box!(crate::isi::bridge::SubmitBridgeProof);
+impl_direct_instruction_box!(crate::isi::bridge::RecordBridgeReceipt);
+impl_direct_instruction_box!(crate::isi::asset_alias::SetAssetDefinitionAlias);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetTransferAvailability);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetTransferBlacklist);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetTransferControl);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetHoldingLimit);
+impl_direct_instruction_box!(crate::isi::retail_daily_limit::ActivateRetailDailyLimitV1);
+impl_direct_instruction_box!(crate::isi::asset_uid::SetAssetUidPolicyV1);
+impl_direct_instruction_box!(crate::isi::asset_uid::SetAssetUidPolicyReaderV1);
+impl_direct_instruction_box!(crate::isi::asset_uid_enrollment::ActivateAssetUidEnrollmentV1);
+impl_direct_instruction_box!(crate::isi::asset_uid_enrollment::SetAssetUidSystemAccountV1);
+impl_direct_instruction_box!(crate::isi::asset_fi::SetAssetFiV1);
+impl_direct_instruction_box!(crate::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1);
+impl_direct_instruction_box!(crate::isi::asset_fi::SetAssetFiLinkAttestationV1);
+impl_direct_instruction_box!(crate::isi::asset_fi::SetAssetFiLinkV1);
+impl_direct_instruction_box!(crate::isi::asset_fi::TransferToLinkedFiV1);
+impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiContextV1);
+impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiTransferReceiptV1);
 
+impl_direct_instruction_box!(crate::isi::retail_daily_limit::BindRetailIdentityV1);
+impl_direct_instruction_box!(crate::isi::retail_daily_limit::RetailMonetaryMovementV1);
+impl_direct_instruction_box!(crate::isi::account_signing_key::SetAccountSigningKeyV1);
+impl_direct_instruction_box!(
+    crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
+    crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
+    crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1,
+    crate::governance::anonymous_ballot::RegisterParliamentCredentialV1,
+);
+impl_direct_instruction_box!(
+    crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1,
+    crate::isi::runtime_obligation::RegisterRuntimeObligationV1,
+    crate::isi::runtime_obligation::CompleteRuntimeObligationV1,
+    crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1,
+    crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1,
+    crate::isi::runtime_deferred::RegisterCurrentBindingTriggerV1,
+    crate::isi::runtime_deferred::ProposeCurrentBindingMultisigV1,
+);
+impl_direct_instruction_box!(
+    crate::isi::game_partition::InstallGamePartitionV1,
+    crate::isi::game_partition::RegisterGamePartitionPeerV1,
+    crate::isi::game_partition::SeedGameUnitV1,
+    crate::isi::game_partition::AdvanceGameUnitV1,
+    crate::isi::game_partition::ExportGameUnitV1,
+    crate::isi::game_partition::ImportGameUnitV1,
+    crate::isi::game_partition::ReserveGameUnitImportV1,
+    crate::isi::game_partition::RequestGameUnitExportV1,
+    crate::isi::runtime_retirement::RetireRuntimeDefinitionV1,
+    crate::isi::game_partition::ExportReservedGameUnitV1,
+    crate::isi::game_partition::ImportReservedGameUnitV1,
+    crate::isi::game_partition::AcknowledgeGameUnitImportV1,
+    crate::isi::game_partition::CancelGameUnitExportRequestV1,
+    crate::isi::game_partition::CancelReservedGameUnitImportV1,
+);
+impl_direct_instruction_box!(
+    crate::isi::sumeragi_amx::RegisterAmxDataspaceV1,
+    crate::isi::sumeragi_amx::BeginAmxV1,
+    crate::isi::sumeragi_amx::ExpireAmxV1,
+    crate::isi::sumeragi_amx::RelayAmxPreparedV1,
+    crate::isi::sumeragi_amx::RelayAmxHandoffV1,
+    crate::isi::sumeragi_amx::RegisterAmxParticipantV1,
+    crate::isi::sumeragi_amx::PrepareAmxV1,
+    crate::isi::sumeragi_amx::SettleAmxV1,
+    crate::isi::sumeragi_amx::RelayGlobalAmxHandoffV1,
+);
+impl_direct_instruction_box!(
+    crate::isi::private_dataspace::RegisterPrivateDataspace,
+    crate::isi::private_dataspace::AnchorPrivateDataspace,
+);
 // Allow direct boxing of ZK asset and voting instructions
-impl From<crate::isi::zk::RegisterZkAsset> for InstructionBox {
-    fn from(i: crate::isi::zk::RegisterZkAsset) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::ScheduleConfidentialPolicyTransition> for InstructionBox {
-    fn from(i: crate::isi::zk::ScheduleConfidentialPolicyTransition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::CancelConfidentialPolicyTransition> for InstructionBox {
-    fn from(i: crate::isi::zk::CancelConfidentialPolicyTransition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::Shield> for InstructionBox {
-    fn from(i: crate::isi::zk::Shield) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::ZkTransfer> for InstructionBox {
-    fn from(i: crate::isi::zk::ZkTransfer) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::Unshield> for InstructionBox {
-    fn from(i: crate::isi::zk::Unshield) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::CreateElection> for InstructionBox {
-    fn from(i: crate::isi::zk::CreateElection) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::SubmitBallot> for InstructionBox {
-    fn from(i: crate::isi::zk::SubmitBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::FinalizeElection> for InstructionBox {
-    fn from(i: crate::isi::zk::FinalizeElection) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::ActivatePublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::ActivatePublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::ExitPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::ExitPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::RebindPublicLaneValidatorPeer> for InstructionBox {
-    fn from(i: crate::isi::staking::RebindPublicLaneValidatorPeer) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::CreateKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::CreateKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::JoinKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::JoinKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::LeaveKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::LeaveKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::EndKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::EndKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::RecordKaigiUsage> for InstructionBox {
-    fn from(i: crate::isi::kaigi::RecordKaigiUsage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::SetKaigiRelayManifest> for InstructionBox {
-    fn from(i: crate::isi::kaigi::SetKaigiRelayManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::RegisterKaigiRelay> for InstructionBox {
-    fn from(i: crate::isi::kaigi::RegisterKaigiRelay) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::ReportKaigiRelayHealth> for InstructionBox {
-    fn from(i: crate::isi::kaigi::ReportKaigiRelayHealth) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::nexus::SetLaneRelayEmergencyValidators> for InstructionBox {
-    fn from(i: crate::isi::nexus::SetLaneRelayEmergencyValidators) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::nexus::RegisterVerifiedLaneRelay> for InstructionBox {
-    fn from(i: crate::isi::nexus::RegisterVerifiedLaneRelay) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::RegisterIdentifierPolicy> for InstructionBox {
-    fn from(i: crate::isi::identifier::RegisterIdentifierPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::ActivateIdentifierPolicy> for InstructionBox {
-    fn from(i: crate::isi::identifier::ActivateIdentifierPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::ClaimIdentifier> for InstructionBox {
-    fn from(i: crate::isi::identifier::ClaimIdentifier) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::RevokeIdentifier> for InstructionBox {
-    fn from(i: crate::isi::identifier::RevokeIdentifier) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeploySoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::UpgradeSoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::UpgradeSoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RollbackSoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RollbackSoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudServiceConfig> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudServiceConfig) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeleteSoracloudServiceConfig> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeleteSoracloudServiceConfig) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudServiceSecret> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudServiceSecret) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeleteSoracloudServiceSecret> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeleteSoracloudServiceSecret) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::MutateSoracloudState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::MutateSoracloudState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RunSoracloudFheJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RunSoracloudFheJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudDecryptionRequest> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudDecryptionRequest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::JoinSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::JoinSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::LeaveSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::LeaveSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RenewSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RenewSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdvertiseSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvertiseSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::HeartbeatSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::HeartbeatSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::WithdrawSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::WithdrawSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReconcileSoracloudModelHosts> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReconcileSoracloudModelHosts) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdvertiseSoracloudInrouHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvertiseSoracloudInrouHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::WithdrawSoracloudInrouHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::WithdrawSoracloudInrouHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReconcileSoracloudInrouPlacements> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReconcileSoracloudInrouPlacements) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReportSoracloudModelHostViolation> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReportSoracloudModelHostViolation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeploySoracloudAgentApartment> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudAgentApartment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RenewSoracloudAgentLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RenewSoracloudAgentLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RestartSoracloudAgentApartment> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RestartSoracloudAgentApartment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RevokeSoracloudAgentPolicy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RevokeSoracloudAgentPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RequestSoracloudAgentWalletSpend> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RequestSoracloudAgentWalletSpend) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ApproveSoracloudAgentWalletSpend> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ApproveSoracloudAgentWalletSpend) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::EnqueueSoracloudAgentMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::EnqueueSoracloudAgentMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AcknowledgeSoracloudAgentMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AcknowledgeSoracloudAgentMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RunSoracloudAgentAutonomy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RunSoracloudAgentAutonomy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::StartSoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::StartSoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::CheckpointSoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::CheckpointSoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RetrySoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RetrySoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RegisterSoracloudModelArtifact> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudModelArtifact) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RegisterSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::PromoteSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::PromoteSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RollbackSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RollbackSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RegisterSoracloudUploadedModelBundle> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudUploadedModelBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AppendSoracloudUploadedModelChunk> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AppendSoracloudUploadedModelChunk) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle> for InstructionBox {
-    fn from(i: crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdmitSoracloudPrivateCompileProfile> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdmitSoracloudPrivateCompileProfile) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AllowSoracloudUploadedModel> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AllowSoracloudUploadedModel) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::StartSoracloudPrivateInference> for InstructionBox {
-    fn from(i: crate::isi::soracloud::StartSoracloudPrivateInference) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudPrivateInferenceCheckpoint> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudPrivateInferenceCheckpoint) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdvanceSoracloudRollout> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvanceSoracloudRollout) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReportSoracloudServiceLeaseUsage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReportSoracloudServiceLeaseUsage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudMailboxMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudMailboxMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudRuntimeReceipt> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudRuntimeReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::zk::RegisterZkAsset);
+impl_direct_instruction_box!(crate::isi::zk::ScheduleConfidentialPolicyTransition);
+impl_direct_instruction_box!(crate::isi::zk::CancelConfidentialPolicyTransition);
+impl_direct_instruction_box!(crate::isi::zk::CreateElection);
+impl_direct_instruction_box!(crate::isi::zk::SubmitBallot);
+impl_direct_instruction_box!(crate::isi::zk::FinalizeElection);
+impl_direct_instruction_box!(crate::isi::staking::ActivatePublicLaneValidator);
+impl_direct_instruction_box!(crate::isi::staking::ExitPublicLaneValidator);
+impl_direct_instruction_box!(crate::isi::staking::RebindPublicLaneValidatorPeer);
+impl_direct_instruction_box!(crate::isi::kaigi::CreateKaigi);
+impl_direct_instruction_box!(crate::isi::kaigi::JoinKaigi);
+impl_direct_instruction_box!(crate::isi::kaigi::LeaveKaigi);
+impl_direct_instruction_box!(crate::isi::kaigi::EndKaigi);
+impl_direct_instruction_box!(crate::isi::kaigi::RecordKaigiUsage);
+impl_direct_instruction_box!(crate::isi::kaigi::SetKaigiRelayManifest);
+impl_direct_instruction_box!(crate::isi::kaigi::RegisterKaigiRelay);
+impl_direct_instruction_box!(crate::isi::kaigi::UnregisterKaigiRelay);
+impl_direct_instruction_box!(crate::isi::kaigi::ReportKaigiRelayHealth);
+impl_direct_instruction_box!(crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation);
+macro_rules! impl_nexus_program_instruction_box {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl From<crate::isi::nexus::$ty> for InstructionBox {
+                fn from(i: crate::isi::nexus::$ty) -> Self {
+                    InstructionBox::from_boxed(Box::new(i))
+                }
+            }
+        )+
+    };
+}
+impl_nexus_program_instruction_box!(
+    CreateFeeSponsorProgram,
+    StageFeeSponsorProgramRevision,
+    ActivateFeeSponsorProgramRevision,
+    PauseFeeSponsorProgram,
+    BeginCloseFeeSponsorProgram,
+    CloseFeeSponsorProgram,
+    EnrollFeeSponsorBeneficiary,
+    UnenrollFeeSponsorBeneficiary,
+    FundFeeSponsorProgram,
+    WithdrawFeeSponsorProgram,
+);
+impl_direct_instruction_box!(crate::isi::identifier::RegisterIdentifierPolicy);
+impl_direct_instruction_box!(crate::isi::identifier::ActivateIdentifierPolicy);
+impl_direct_instruction_box!(crate::isi::identifier::ClaimIdentifier);
+impl_direct_instruction_box!(crate::isi::identifier::RevokeIdentifier);
+impl_direct_instruction_box!(crate::isi::soracloud::DeploySoracloudService);
+impl_direct_instruction_box!(crate::isi::soracloud::UpgradeSoracloudService);
+impl_direct_instruction_box!(crate::isi::soracloud::DeploySoracloudAppInfra);
+impl_direct_instruction_box!(crate::isi::soracloud::UpgradeSoracloudAppInfra);
+impl_direct_instruction_box!(crate::isi::soracloud::RollbackSoracloudService);
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudServiceConfig);
+impl_direct_instruction_box!(crate::isi::soracloud::DeleteSoracloudServiceConfig);
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudServiceSecret);
+impl_direct_instruction_box!(crate::isi::soracloud::DeleteSoracloudServiceSecret);
+impl_direct_instruction_box!(crate::isi::soracloud::MutateSoracloudState);
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudFhePolicy);
+impl_direct_instruction_box!(crate::isi::soracloud::RotateSoracloudFhePolicy);
+impl_direct_instruction_box!(crate::isi::soracloud::RevokeSoracloudFhePolicy);
+impl_direct_instruction_box!(crate::isi::soracloud::RunSoracloudFheJob);
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudDecryptionRequest);
+impl_direct_instruction_box!(crate::isi::soracloud::JoinSoracloudHfSharedLease);
+impl_direct_instruction_box!(crate::isi::soracloud::LeaveSoracloudHfSharedLease);
+impl_direct_instruction_box!(crate::isi::soracloud::RenewSoracloudHfSharedLease);
+impl_direct_instruction_box!(crate::isi::soracloud::AdvertiseSoracloudInrouHost);
+impl_direct_instruction_box!(crate::isi::soracloud::WithdrawSoracloudInrouHost);
+impl_direct_instruction_box!(crate::isi::soracloud::ReconcileSoracloudInrouPlacements);
+impl_direct_instruction_box!(crate::isi::soracloud::DeploySoracloudAgentApartment);
+impl_direct_instruction_box!(crate::isi::soracloud::RenewSoracloudAgentLease);
+impl_direct_instruction_box!(crate::isi::soracloud::RestartSoracloudAgentApartment);
+impl_direct_instruction_box!(crate::isi::soracloud::RevokeSoracloudAgentPolicy);
+impl_direct_instruction_box!(crate::isi::soracloud::RequestSoracloudAgentWalletSpend);
+impl_direct_instruction_box!(crate::isi::soracloud::ApproveSoracloudAgentWalletSpend);
+impl_direct_instruction_box!(crate::isi::soracloud::EnqueueSoracloudAgentMessage);
+impl_direct_instruction_box!(crate::isi::soracloud::AcknowledgeSoracloudAgentMessage);
+impl_direct_instruction_box!(crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact);
+impl_direct_instruction_box!(crate::isi::soracloud::RunSoracloudAgentAutonomy);
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution);
+impl_direct_instruction_box!(crate::isi::soracloud::StartSoracloudTrainingJob);
+impl_direct_instruction_box!(crate::isi::soracloud::CheckpointSoracloudTrainingJob);
+impl_direct_instruction_box!(crate::isi::soracloud::RetrySoracloudTrainingJob);
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudModelArtifact);
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudModelWeight);
+impl_direct_instruction_box!(crate::isi::soracloud::PromoteSoracloudModelWeight);
+impl_direct_instruction_box!(crate::isi::soracloud::RollbackSoracloudModelWeight);
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudUploadedModelBundle);
+impl_direct_instruction_box!(crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle);
+impl_direct_instruction_box!(crate::isi::soracloud::AdvanceSoracloudRollout);
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudRuntimeState);
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState);
+impl_direct_instruction_box!(crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState);
+impl_direct_instruction_box!(crate::isi::soracloud::ReportSoracloudServiceLeaseUsage);
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudMailboxMessage);
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudRuntimeReceipt);
+impl_direct_instruction_box!(crate::isi::soracloud::ApplySoracloudOrderedMailboxResult);
 // Allow direct boxing of runtime upgrade instructions
-impl From<crate::isi::runtime_upgrade::ProposeRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::ProposeRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::runtime_upgrade::ActivateRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::ActivateRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::runtime_upgrade::CancelRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::CancelRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::runtime_upgrade::AttestRuntimeSupportV1);
+impl_direct_instruction_box!(crate::isi::runtime_upgrade::ContainRuntimeV1);
+impl_direct_instruction_box!(crate::isi::sorafs_repair::ApplySorafsRepairV1);
+impl_direct_instruction_box!(crate::isi::taira_activation::ScheduleTairaTimeIronwoodV1);
+impl_direct_instruction_box!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1);
+impl_direct_instruction_box!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1);
+impl_direct_instruction_box!(
+    crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1
+);
+impl_direct_instruction_box!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1);
+impl_direct_instruction_box!(crate::isi::child_runtime::AttestChildRuntimeSupportV1);
+impl_direct_instruction_box!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1);
 // Allow direct boxing of verifying-keys registry instructions
-impl From<crate::isi::verifying_keys::RegisterVerifyingKey> for InstructionBox {
-    fn from(i: crate::isi::verifying_keys::RegisterVerifyingKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::verifying_keys::UpdateVerifyingKey> for InstructionBox {
-    fn from(i: crate::isi::verifying_keys::UpdateVerifyingKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::verifying_keys::RegisterVerifyingKey);
+impl_direct_instruction_box!(crate::isi::verifying_keys::UpdateVerifyingKey);
 // Allow direct boxing of consensus key lifecycle instructions.
-impl From<crate::isi::consensus_keys::RegisterConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::RegisterConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::consensus_keys::RotateConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::RotateConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::consensus_keys::DisableConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::DisableConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::register::RegisterCommitteePeerWithPop);
+impl_direct_instruction_box!(
+    crate::isi::register_dataspace_asset_definition::RegisterDataspaceAssetDefinition
+);
+impl_direct_instruction_box!(crate::isi::consensus_keys::RegisterConsensusKey);
+impl_direct_instruction_box!(crate::isi::consensus_keys::RotateConsensusKey);
+impl_direct_instruction_box!(crate::isi::consensus_keys::DisableConsensusKey);
+impl_direct_instruction_box!(crate::isi::consensus_keys::ApplyThresholdKeyLifecycleCertificateV1);
 // Domain endorsement management instructions.
-impl From<crate::isi::endorsement::RegisterDomainCommittee> for InstructionBox {
-    fn from(i: crate::isi::endorsement::RegisterDomainCommittee) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::endorsement::SetDomainEndorsementPolicy> for InstructionBox {
-    fn from(i: crate::isi::endorsement::SetDomainEndorsementPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::endorsement::SubmitDomainEndorsement> for InstructionBox {
-    fn from(i: crate::isi::endorsement::SubmitDomainEndorsement) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::endorsement::RegisterDomainCommittee);
+impl_direct_instruction_box!(crate::isi::endorsement::SetDomainEndorsementPolicy);
+impl_direct_instruction_box!(crate::isi::endorsement::SubmitDomainEndorsement);
 // Allow direct boxing of social incentive instructions.
-impl From<crate::isi::social::ClaimTwitterFollowReward> for InstructionBox {
-    fn from(i: crate::isi::social::ClaimTwitterFollowReward) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::social::SendToTwitter> for InstructionBox {
-    fn from(i: crate::isi::social::SendToTwitter) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::social::CancelTwitterEscrow> for InstructionBox {
-    fn from(i: crate::isi::social::CancelTwitterEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::social::ClaimTwitterFollowReward);
+impl_direct_instruction_box!(crate::isi::social::SendToTwitter);
+impl_direct_instruction_box!(crate::isi::social::CancelTwitterEscrow);
+// Generic game session lifecycle is a public consensus-owned instruction surface.
+impl_direct_instruction_box!(crate::isi::game::RegisterExecutionProofProfileV1);
+impl_direct_instruction_box!(crate::isi::game::VerifyExecutionProofV1);
+impl_direct_instruction_box!(crate::isi::game::SettleGameSessionV1);
+impl_direct_instruction_box!(crate::isi::game::OpenGameSessionV1);
+impl_direct_instruction_box!(crate::isi::game::JoinGameSessionV1);
+impl_direct_instruction_box!(crate::isi::game::StartGameSessionV1);
+impl_direct_instruction_box!(crate::isi::game::CommitGameCheckpointV1);
+impl_direct_instruction_box!(crate::isi::game::ChallengeGameSessionV1);
+impl_direct_instruction_box!(crate::isi::game::CommitGameInputsV1);
+impl_direct_instruction_box!(crate::isi::game::RevealGameInputsV1);
+impl_direct_instruction_box!(crate::isi::game::AdvanceGameDeadlineV1);
+impl_direct_instruction_box!(crate::isi::game::ExpireGameSessionV1);
+impl_direct_instruction_box!(crate::isi::game::ClaimGamePayoutV1);
+impl_direct_instruction_box!(crate::isi::game::StakeGameItemV1);
+// Native exact-price NFT offers.
+impl_direct_instruction_box!(crate::isi::nft_market::OfferNftV1);
+impl_direct_instruction_box!(crate::isi::nft_market::BuyNftV1);
+impl_direct_instruction_box!(crate::isi::nft_market::CancelNftOfferV1);
 // Allow direct boxing of native asset escrow instructions.
-impl From<crate::isi::escrow::OpenAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AcceptAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::AcceptAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::MarkEscrowPaymentSent> for InstructionBox {
-    fn from(i: crate::isi::escrow::MarkEscrowPaymentSent) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ReleaseAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ReleaseAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ResolveEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::ResolveEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AcceptAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::AcceptAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::MarkAnonymousEscrowPaymentSent> for InstructionBox {
-    fn from(i: crate::isi::escrow::MarkAnonymousEscrowPaymentSent) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ReleaseAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ReleaseAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenAnonymousEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAnonymousEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ResolveAnonymousEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::ResolveAnonymousEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::escrow::OpenAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::AcceptAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::MarkEscrowPaymentSent);
+impl_direct_instruction_box!(crate::isi::escrow::ReleaseAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::CancelAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::OpenEscrowDispute);
+impl_direct_instruction_box!(crate::isi::escrow::ResolveEscrowDispute);
+impl_direct_instruction_box!(crate::isi::escrow::OpenAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow::OpenConditionalEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::AttestEscrowCondition);
+impl_direct_instruction_box!(crate::isi::escrow::ExpireConditionalEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::DrawdownAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow::CancelAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow::ExpireAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow_control::OpenControlledAssetLockV1);
+impl_direct_instruction_box!(crate::isi::escrow_control::DrawdownControlledAssetLockV1);
+impl_direct_instruction_box!(crate::isi::escrow_control::CancelControlledAssetLockV1);
+impl_direct_instruction_box!(crate::isi::escrow_control::ExpireControlledAssetLockV1);
+// Allow direct boxing of SoraNet VPN lease escrow instructions.
+impl_direct_instruction_box!(crate::isi::vpn::OpenVpnLeaseEscrow);
+impl_direct_instruction_box!(crate::isi::vpn::SettleVpnLease);
+impl_direct_instruction_box!(crate::isi::vpn::RefundExpiredVpnLease);
+impl_direct_instruction_box!(crate::isi::chain::Keepalive);
+// Allow direct boxing of the SCCP v1 instructions (`specs/sccp.md` §4).
+impl_direct_instruction_box!(
+    crate::isi::sccp::InitializeSccpV1,
+    crate::isi::sccp::SubmitSccpForgeryEvidenceV1,
+    crate::isi::sccp::RecordSccpMessage,
+    crate::isi::sccp::SubmitSccpInboundMessageV1,
+    crate::isi::sccp::SettleSccpV1,
+    crate::isi::sccp::SubmitSccpOutboundVoidV1,
+    crate::isi::sccp::ProveSccpForgedMintV1,
+    crate::isi::sccp::AcceptSccpPausePanelSeatV1,
+    crate::isi::sccp::EndorseSccpFastPauseV1,
+    crate::isi::sccp::AdvanceSccpLightClientV1,
+    crate::isi::sccp::ReportSccpLightClientEquivocationV1,
+);
 // Allow direct boxing of SoraFS capacity marketplace instructions.
-impl From<crate::isi::sorafs::RegisterCapacityDeclaration> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterCapacityDeclaration) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RecordCapacityTelemetry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RecordCapacityTelemetry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RegisterCapacityDispute> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterCapacityDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterCapacityDeclaration);
+impl_direct_instruction_box!(crate::isi::sorafs::RecordCapacityTelemetry);
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterCapacityDispute);
+impl_direct_instruction_box!(crate::isi::sorafs::ResolveSorafsCapacityDispute);
 // Allow direct boxing of SoraFS pin registry instructions
-impl From<crate::isi::sorafs::RegisterPinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterPinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ApprovePinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ApprovePinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RetirePinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RetirePinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterPinManifest);
+impl_direct_instruction_box!(crate::isi::sorafs::AssertSorafsPublicationV1);
+impl_direct_instruction_box!(crate::isi::sorafs::InitializeSorafsProviderAdmissionV1);
+impl_direct_instruction_box!(crate::isi::sorafs::ApprovePinManifest);
+impl_direct_instruction_box!(crate::isi::sorafs::RetirePinManifest);
 // Allow direct boxing of content lane instructions.
-impl From<crate::isi::content::PublishContentBundle> for InstructionBox {
-    fn from(i: crate::isi::content::PublishContentBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
+impl_direct_instruction_box!(crate::isi::content::PublishContentBundle);
+impl_direct_instruction_box!(crate::isi::content::RetireContentBundle);
+impl_direct_instruction_box!(crate::prelude::BindManifestAlias);
+impl_direct_instruction_box!(crate::prelude::IssueReplicationOrder);
+impl_direct_instruction_box!(crate::prelude::CompleteReplicationOrder);
+impl_direct_instruction_box!(crate::prelude::ReviseReplicationOrderAssignments);
+impl_direct_instruction_box!(crate::prelude::ExpireReplicationOrder);
+impl_direct_instruction_box!(crate::prelude::SetProviderIngestCompletionAuthority);
+impl_direct_instruction_box!(crate::prelude::RevokeProviderIngestCompletionAuthority);
+impl_direct_instruction_box!(crate::prelude::SetPricingSchedule);
+impl_direct_instruction_box!(crate::prelude::UpsertProviderCredit);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsOrderbookPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsOrderbookOrder);
+impl_direct_instruction_box!(crate::isi::sorafs::CancelSorafsOrderbookOrder);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsStreamTokenCustody);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsStreamTokenAuthority);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsStreamTokenGateway);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsFinalPromotionAuthority);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsFinalPromotionAccountCustody);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsReleaseManifestAuthority);
+impl_direct_instruction_box!(crate::isi::sorafs::MutateSorafsTopologyAuthority);
+impl_direct_instruction_box!(crate::isi::sorafs::MatchSorafsOrderbook);
+impl_direct_instruction_box!(crate::isi::sorafs::MaintainSorafsOrderbook);
+impl_direct_instruction_box!(crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsRepairTask);
+impl_direct_instruction_box!(crate::isi::sorafs::ApplySorafsRepairTaskAction);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsRepairAppeal);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsProofOutcome);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::AppendSorafsPorReputationJournalEntry);
+impl_direct_instruction_box!(crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry);
+macro_rules! impl_sorafs_reserve_instruction_box {
+    ($($instruction:ty),+ $(,)?) => {
+        $(
+            impl From<$instruction> for InstructionBox {
+                fn from(instruction: $instruction) -> Self {
+                    InstructionBox::from_boxed(Box::new(instruction))
+                }
+            }
+        )+
+    };
 }
-impl From<crate::isi::content::RetireContentBundle> for InstructionBox {
-    fn from(i: crate::isi::content::RetireContentBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
+impl_sorafs_reserve_instruction_box!(
+    crate::isi::sorafs::SetSorafsReservePolicy,
+    crate::isi::sorafs::RegisterSorafsReserveAccount,
+    crate::isi::sorafs::RequestSorafsReserveMovement,
+    crate::isi::sorafs::DecideSorafsReserveMovement,
+    crate::isi::sorafs::ChargeSorafsReserveRent,
+    crate::isi::sorafs::AdvanceSorafsReserveLifecycle,
+    crate::isi::sorafs::DrawSorafsReserveCredit,
+    crate::isi::sorafs::RepaySorafsReserveCredit,
+    crate::isi::sorafs::SubmitSorafsReserveAppeal,
+    crate::isi::sorafs::DecideSorafsReserveAppeal,
+);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsPopIssuerPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::CommitSorafsPopCredentialBatch);
+impl_direct_instruction_box!(crate::isi::sorafs::PublishSorafsPopRevocationList);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsModerationPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsModerationAppeal);
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterSorafsModerationJurorEligibility);
+impl_direct_instruction_box!(crate::isi::sorafs::FinalizeSorafsModerationSortition);
+impl_direct_instruction_box!(crate::isi::sorafs::AcceptSorafsModerationJurorAssignment);
+impl_direct_instruction_box!(crate::isi::sorafs::ActivateSorafsModerationCase);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsModerationCommit);
+impl_direct_instruction_box!(crate::isi::sorafs::RaiseSorafsModerationChallenge);
+impl_direct_instruction_box!(crate::isi::sorafs::ResolveSorafsModerationChallenge);
+impl_direct_instruction_box!(crate::isi::sorafs::ExpireSorafsModerationChallenge);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsModerationReveal);
+impl_direct_instruction_box!(crate::isi::sorafs::FinalizeSorafsModerationCase);
+impl_direct_instruction_box!(crate::isi::space_directory::PublishSpaceDirectoryManifest);
+impl_direct_instruction_box!(crate::isi::space_directory::RevokeSpaceDirectoryManifest);
+impl_direct_instruction_box!(crate::isi::space_directory::ExpireSpaceDirectoryManifest);
+impl_direct_instruction_box!(crate::isi::alias_setup::EnsureAlias);
+impl_direct_instruction_box!(crate::isi::alias_setup::RenewAliasLease);
+impl_direct_instruction_box!(crate::isi::alias_setup::ConfigureAliasAutoRenew);
+impl_direct_instruction_box!(crate::isi::alias_setup::RebindAccountAlias);
+impl_direct_instruction_box!(crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias);
+impl_direct_instruction_box!(crate::isi::account_recovery::ReplaceAccountController);
+impl_direct_instruction_box!(crate::isi::account_recovery::SetAccountRecoveryPolicy);
+impl_direct_instruction_box!(crate::isi::account_recovery::ClearAccountRecoveryPolicy);
+impl_direct_instruction_box!(crate::isi::account_recovery::ProposeAccountRecovery);
+impl_direct_instruction_box!(crate::isi::account_recovery::ApproveAccountRecovery);
+impl_direct_instruction_box!(crate::isi::account_recovery::CancelAccountRecovery);
+impl_direct_instruction_box!(crate::isi::account_recovery::FinalizeAccountRecovery);
+impl_direct_instruction_box!(crate::isi::contract_alias::SetContractAlias);
+// Allow direct boxing of first-release Musubi registry instructions.
+macro_rules! impl_musubi_instruction_box {
+    ($($instruction:ident),+ $(,)?) => {
+        $(
+            impl From<crate::isi::musubi::$instruction> for InstructionBox {
+                fn from(i: crate::isi::musubi::$instruction) -> Self {
+                    InstructionBox::from_boxed(Box::new(i))
+                }
+            }
+        )+
+    };
 }
-impl From<crate::prelude::BindManifestAlias> for InstructionBox {
-    fn from(i: crate::prelude::BindManifestAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::IssueReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::IssueReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::CompleteReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::CompleteReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::space_directory::PublishSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::PublishSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::space_directory::RevokeSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::RevokeSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::space_directory::ExpireSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::ExpireSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::domain_link::SetAccountAliasBinding> for InstructionBox {
-    fn from(i: crate::isi::domain_link::SetAccountAliasBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::domain_link::SetPrimaryAccountAlias> for InstructionBox {
-    fn from(i: crate::isi::domain_link::SetPrimaryAccountAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_alias_lease::AcquireAccountAliasLease> for InstructionBox {
-    fn from(i: crate::isi::account_alias_lease::AcquireAccountAliasLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_alias_lease::RenewAccountAliasLease> for InstructionBox {
-    fn from(i: crate::isi::account_alias_lease::RenewAccountAliasLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sns::RegisterSnsName> for InstructionBox {
-    fn from(i: crate::isi::sns::RegisterSnsName) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sns::RenewSnsName> for InstructionBox {
-    fn from(i: crate::isi::sns::RenewSnsName) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sns::TransferSnsName> for InstructionBox {
-    fn from(i: crate::isi::sns::TransferSnsName) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sns::UpdateSnsNameControllers> for InstructionBox {
-    fn from(i: crate::isi::sns::UpdateSnsNameControllers) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sns::FreezeSnsName> for InstructionBox {
-    fn from(i: crate::isi::sns::FreezeSnsName) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sns::UnfreezeSnsName> for InstructionBox {
-    fn from(i: crate::isi::sns::UnfreezeSnsName) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ReplaceAccountController> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ReplaceAccountController) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::SetAccountRecoveryPolicy> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::SetAccountRecoveryPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ClearAccountRecoveryPolicy> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ClearAccountRecoveryPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ProposeAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ProposeAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ApproveAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ApproveAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::CancelAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::CancelAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::FinalizeAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::FinalizeAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::contract_alias::SetContractAlias> for InstructionBox {
-    fn from(i: crate::isi::contract_alias::SetContractAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Allow direct boxing of Musubi package registry instructions.
-impl From<crate::isi::musubi::PublishMusubiRelease> for InstructionBox {
-    fn from(i: crate::isi::musubi::PublishMusubiRelease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::musubi::YankMusubiRelease> for InstructionBox {
-    fn from(i: crate::isi::musubi::YankMusubiRelease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::musubi::SetMusubiShortAlias> for InstructionBox {
-    fn from(i: crate::isi::musubi::SetMusubiShortAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::musubi::AssertMusubiReleaseExists> for InstructionBox {
-    fn from(i: crate::isi::musubi::AssertMusubiReleaseExists) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Allow direct boxing of Offline V2 note instructions.
-impl From<crate::isi::offline::IssueOfflineNoteV2> for InstructionBox {
-    fn from(i: crate::isi::offline::IssueOfflineNoteV2) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::offline::RedeemOfflineNoteV2> for InstructionBox {
-    fn from(i: crate::isi::offline::RedeemOfflineNoteV2) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::offline::AuditOfflineNoteV2> for InstructionBox {
-    fn from(i: crate::isi::offline::AuditOfflineNoteV2) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_musubi_instruction_box!(
+    RegisterMusubiNamespaceBindingV1,
+    RegisterMusubiArchiveV1,
+    AdvanceMusubiPinOutboxV1,
+    CheckMusubiPinOutboxV1,
+    RegisterMusubiProviderBundleAttestationV1,
+    AddMusubiArchiveLocationV1,
+    RetireMusubiArchiveLocationV1,
+    PublishMusubiReleaseV1,
+    SetMusubiReleaseYankV1,
+    SetMusubiPackageMetadataV1,
+    InviteMusubiPackageMaintainerV1,
+    AcceptMusubiPackageMaintainerV1,
+    RevokeMusubiPackageMaintainerInvitationV1,
+    SetMusubiPackageMaintainerRoleV1,
+    RemoveMusubiPackageMaintainerV1,
+    RegisterMusubiAliasV1,
+    RecoverMusubiPackageV1,
+    RetargetMusubiAliasV1,
+    SetMusubiArtifactTakedownV1,
+    SetMusubiRegistryPolicyV1,
+    AssertMusubiReleaseDigestV1,
+);
 // Allow direct boxing of oracle feed instructions.
-impl From<crate::isi::oracle::RegisterOracleFeed> for InstructionBox {
-    fn from(i: crate::isi::oracle::RegisterOracleFeed) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::SubmitOracleObservation> for InstructionBox {
-    fn from(i: crate::isi::oracle::SubmitOracleObservation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::AggregateOracleFeed> for InstructionBox {
-    fn from(i: crate::isi::oracle::AggregateOracleFeed) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::ProposeOracleChange> for InstructionBox {
-    fn from(i: crate::isi::oracle::ProposeOracleChange) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::VoteOracleChangeStage> for InstructionBox {
-    fn from(i: crate::isi::oracle::VoteOracleChangeStage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::RollbackOracleChange> for InstructionBox {
-    fn from(i: crate::isi::oracle::RollbackOracleChange) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::RecordTwitterBinding> for InstructionBox {
-    fn from(i: crate::isi::oracle::RecordTwitterBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::RevokeTwitterBinding> for InstructionBox {
-    fn from(i: crate::isi::oracle::RevokeTwitterBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::RegisterOracleFeed);
+impl_direct_instruction_box!(crate::isi::oracle::SubmitOracleObservation);
+impl_direct_instruction_box!(crate::isi::oracle::AggregateOracleFeed);
+impl_direct_instruction_box!(crate::isi::oracle::OpenOracleDispute);
+impl_direct_instruction_box!(crate::isi::oracle::ResolveOracleDispute);
+impl_direct_instruction_box!(crate::isi::oracle::ProposeOracleChange);
+impl_direct_instruction_box!(crate::isi::oracle::VoteOracleChangeStage);
+impl_direct_instruction_box!(crate::isi::oracle::RollbackOracleChange);
+impl_direct_instruction_box!(crate::isi::oracle::SubmitDefiOracleAttestation);
+impl_direct_instruction_box!(crate::isi::oracle::RecordTwitterBinding);
+impl_direct_instruction_box!(crate::isi::oracle::RevokeTwitterBinding);
+// Allow direct boxing of SoraDNS resolver-directory instructions.
+impl_direct_instruction_box!(crate::isi::soradns::SubmitDirectoryDraft);
+impl_direct_instruction_box!(crate::isi::soradns::PublishDirectory);
+impl_direct_instruction_box!(crate::isi::soradns::RevokeResolver);
+impl_direct_instruction_box!(crate::isi::soradns::UnrevokeResolver);
+impl_direct_instruction_box!(crate::isi::soradns::AddReleaseSigner);
+impl_direct_instruction_box!(crate::isi::soradns::RemoveReleaseSigner);
+impl_direct_instruction_box!(crate::isi::soradns::SetDirectoryRotationPolicy);
 // Allow direct boxing of public lane staking instructions.
-impl From<crate::isi::staking::RegisterPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::RegisterPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::BondPublicLaneStake> for InstructionBox {
-    fn from(i: crate::isi::staking::BondPublicLaneStake) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::SchedulePublicLaneUnbond> for InstructionBox {
-    fn from(i: crate::isi::staking::SchedulePublicLaneUnbond) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::FinalizePublicLaneUnbond> for InstructionBox {
-    fn from(i: crate::isi::staking::FinalizePublicLaneUnbond) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::SlashPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::SlashPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::CancelConsensusEvidencePenalty> for InstructionBox {
-    fn from(i: crate::isi::staking::CancelConsensusEvidencePenalty) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::RecordPublicLaneRewards> for InstructionBox {
-    fn from(i: crate::isi::staking::RecordPublicLaneRewards) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::ClaimPublicLaneRewards> for InstructionBox {
-    fn from(i: crate::isi::staking::ClaimPublicLaneRewards) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::RegisterPublicLaneCandidate);
+impl_direct_instruction_box!(crate::isi::staking::RegisterPublicLaneValidator);
+impl_direct_instruction_box!(crate::isi::staking::BondPublicLaneStake);
+impl_direct_instruction_box!(crate::isi::staking::SchedulePublicLaneUnbond);
+impl_direct_instruction_box!(crate::isi::staking::FinalizePublicLaneUnbond);
+impl_direct_instruction_box!(crate::isi::staking::SlashPublicLaneValidator);
+impl_direct_instruction_box!(crate::isi::staking::ClaimPublicLaneRewards);
 // Allow direct boxing of confidential parameter registry instructions
-impl From<crate::isi::confidential::PublishPedersenParams> for InstructionBox {
-    fn from(i: crate::isi::confidential::PublishPedersenParams) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::SetPedersenParamsLifecycle> for InstructionBox {
-    fn from(i: crate::isi::confidential::SetPedersenParamsLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::PublishPoseidonParams> for InstructionBox {
-    fn from(i: crate::isi::confidential::PublishPoseidonParams) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::SetPoseidonParamsLifecycle> for InstructionBox {
-    fn from(i: crate::isi::confidential::SetPoseidonParamsLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::confidential::PublishPedersenParams);
+impl_direct_instruction_box!(crate::isi::confidential::SetPedersenParamsLifecycle);
+impl_direct_instruction_box!(crate::isi::confidential::PublishPoseidonParams);
+impl_direct_instruction_box!(crate::isi::confidential::SetPoseidonParamsLifecycle);
 // Allow direct boxing of governance instructions
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeDeployContract> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeDeployContract) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeRuntimeUpgradeProposal> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeRuntimeUpgradeProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastZkBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastZkBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastPlainBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastPlainBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::SlashGovernanceLock> for InstructionBox {
-    fn from(i: crate::isi::governance::SlashGovernanceLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::RestituteGovernanceLock> for InstructionBox {
-    fn from(i: crate::isi::governance::RestituteGovernanceLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::governance::ProposeDeployContract);
+impl_direct_instruction_box!(crate::isi::governance::ProposeContractLifecycleGovernance);
+impl_direct_instruction_box!(crate::isi::governance::ProposeContractEmergencyHold);
+impl_direct_instruction_box!(crate::isi::governance::ProposeGlobalDataTriggerPermissionGovernance);
+impl_direct_instruction_box!(crate::isi::governance::ProposeRuntimeUpgradeProposal);
+impl_direct_instruction_box!(crate::isi::governance::ProposeEndorsedRuntimeUpgradeProposal);
+impl_direct_instruction_box!(crate::isi::governance::ProposeSccpRouteGovernance);
+impl_direct_instruction_box!(crate::isi::governance::ProposeSorafsProviderGovernance);
+impl_direct_instruction_box!(crate::isi::sorafs_authority::ProposeSorafsAuthorityGovernanceV1);
+impl_direct_instruction_box!(
+    crate::isi::sorafs_authority::CreateSorafsAuthorityParliamentAttemptV1
+);
+impl_direct_instruction_box!(crate::isi::governance::ProposeValidationFeePolicy);
+impl_direct_instruction_box!(crate::isi::governance::ProposeValidationFeePayoutLifecycle);
+impl_direct_instruction_box!(crate::isi::governance::CreateParliamentGovernanceAttemptV1);
+impl_direct_instruction_box!(crate::isi::governance::SubmitParliamentLifecycleTransitionV1);
+impl_direct_instruction_box!(crate::isi::governance::CastZkBallot);
+impl_direct_instruction_box!(crate::isi::governance::CastPlainBallot);
+impl_direct_instruction_box!(crate::isi::governance::UpdatePlainConviction);
+impl_direct_instruction_box!(crate::isi::governance::SlashGovernanceLock);
+impl_direct_instruction_box!(crate::isi::governance::RestituteGovernanceLock);
 // Allow direct boxing of asset metadata helpers
-impl From<crate::isi::transparent::SetAssetKeyValue> for InstructionBox {
-    fn from(i: crate::isi::transparent::SetAssetKeyValue) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::RemoveAssetKeyValue> for InstructionBox {
-    fn from(i: crate::isi::transparent::RemoveAssetKeyValue) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::AddSignatory> for InstructionBox {
-    fn from(i: crate::isi::transparent::AddSignatory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::RemoveSignatory> for InstructionBox {
-    fn from(i: crate::isi::transparent::RemoveSignatory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::SetAccountQuorum> for InstructionBox {
-    fn from(i: crate::isi::transparent::SetAccountQuorum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::EnactReferendum> for InstructionBox {
-    fn from(i: crate::isi::governance::EnactReferendum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::FinalizeReferendum> for InstructionBox {
-    fn from(i: crate::isi::governance::FinalizeReferendum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ApproveGovernanceProposal> for InstructionBox {
-    fn from(i: crate::isi::governance::ApproveGovernanceProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::ministry::SubmitAgendaProposal> for InstructionBox {
-    fn from(i: crate::isi::ministry::SubmitAgendaProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(crate::isi::transparent::SetAssetKeyValue);
+impl_direct_instruction_box!(crate::isi::transparent::RemoveAssetKeyValue);
+impl_direct_instruction_box!(crate::isi::transparent::AddSignatory);
+impl_direct_instruction_box!(crate::isi::transparent::RemoveSignatory);
+impl_direct_instruction_box!(crate::isi::transparent::SetAccountQuorum);
+impl_direct_instruction_box!(crate::isi::ministry::SubmitAgendaProposal);
 /// Object-safe cloning support for [`Instruction`] trait objects.
 pub trait InstructionDynClone {
     /// Clone the underlying instruction into a boxed trait object.
     fn dyn_box_clone(&self) -> InstructionBox;
 }
-
 /// Marker trait designating instruction.
 ///
 /// Instructions allow to change the state of `Iroha`.
@@ -1277,32 +751,64 @@ pub trait InstructionDynClone {
 pub trait Instruction: InstructionDynClone + seal::Instruction + Send + Sync + 'static {
     /// Execute instruction
     fn dyn_execute(&self) {}
-
     /// Encode instruction into bytes
     fn dyn_encode(&self) -> Vec<u8>;
-
+    /// Append encoded instruction bytes to `out`.
+    fn dyn_encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.dyn_encode());
+    }
+    /// Return a best-effort capacity hint for [`Self::dyn_encode_into`].
+    fn dyn_encode_capacity_hint(&self) -> Option<usize> {
+        self.dyn_encoded_len()
+    }
+    /// Return the encoded instruction payload length without allocating when available.
+    fn dyn_encoded_len(&self) -> Option<usize> {
+        None
+    }
+    /// Write the exact canonical Norito frame without materializing an intermediate payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if canonical frame encoding fails or the destination writer rejects the
+    /// frame.
+    fn dyn_write_frame(&self, writer: &mut dyn std::io::Write) -> Result<(), norito::core::Error>;
+    /// Write the registry wire identifier and framed instruction as one canonical tuple.
+    ///
+    /// The concrete instruction owns frame measurement while retaining the encoder's
+    /// destination, including length-only encoding passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns tuple-prefix, frame-measurement, or checked-output errors.
+    fn dyn_write_pair(
+        &self,
+        writer: &mut norito::core::Encoder<'_>,
+        wire_id: &str,
+    ) -> Result<(), norito::core::Error>;
+    /// Return the exact canonical Norito frame length without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the canonical frame length cannot be computed.
+    fn dyn_frame_len(&self) -> Result<usize, norito::core::Error>;
     /// Downcast to concrete type
     fn as_any(&self) -> &dyn Any;
-
     /// Identifier of this instruction type.
     ///
-    /// By default, it resolves to the name of the concrete type at
-    /// compile time, providing a stable identifier without relying on
-    /// runtime reflection.
+    /// By default, it resolves to the name of the concrete type at compile time, providing a stable
+    /// identifier without relying on runtime reflection.
     fn id(&self) -> &'static str {
         std::any::type_name::<Self>()
     }
-
     /// Convert into [`crate::isi::InstructionBox`]
     fn into_instruction_box(self: Box<Self>) -> InstructionBox
     where
         Self: Sized,
     {
         // Coerce `Box<Self>` to `Box<dyn Instruction>` and wrap
-        InstructionBox(self)
+        InstructionBox::from_boxed(self)
     }
 }
-
 /// Marker trait for built-in instructions.
 pub trait BuiltInInstruction: Instruction {
     /// [`Encode`] [`Self`] as [`crate::isi::InstructionBox`].
@@ -1318,164 +824,509 @@ where
         self.encode()
     }
 }
-
 impl<T> Instruction for T
 where
-    T: Clone + Debug + PartialEq + PartialOrd + Encode + seal::Instruction + Send + Sync + 'static,
+    T: Clone
+        + Debug
+        + PartialEq
+        + PartialOrd
+        + norito::NoritoSerialize
+        + seal::Instruction
+        + Send
+        + Sync
+        + 'static,
 {
     fn dyn_encode(&self) -> Vec<u8> {
         self.encode()
     }
-
-    fn as_any(&self) -> &dyn Any {
-        // Special-case: if `self` is `InstructionBox`, expose its inner instruction
-        // to preserve downcasting behavior used by the visitor helpers.
-        let any: &dyn Any = self;
-        any.downcast_ref::<InstructionBox>().map_or(any, |wrapper| {
-            let inner: &dyn Instruction = &*wrapper.0;
-            inner.as_any()
+    fn dyn_encode_into(&self, out: &mut Vec<u8>) {
+        Encode::encode_to(self, out);
+    }
+    fn dyn_encode_capacity_hint(&self) -> Option<usize> {
+        norito::SerializePayload::encoded_len_exact(self)
+            .or_else(|| norito::SerializePayload::encoded_len_hint(self))
+    }
+    fn dyn_encoded_len(&self) -> Option<usize> {
+        norito::SerializePayload::encoded_len_exact(self)
+    }
+    fn dyn_write_frame(&self, writer: &mut dyn std::io::Write) -> Result<(), norito::core::Error> {
+        let mut writer = writer;
+        norito::core::write_frame_to_writer(self, &mut writer)
+    }
+    fn dyn_write_pair(
+        &self,
+        writer: &mut norito::core::Encoder<'_>,
+        wire_id: &str,
+    ) -> Result<(), norito::core::Error> {
+        if norito::core::dense_layout_active() {
+            return write_dense_instruction_pair(writer, wire_id, self);
+        }
+        norito::core::write_frame_with_prefix(self, writer, |writer, frame_len| {
+            write_instruction_pair_prefix(writer, wire_id, frame_len)
         })
     }
+    fn dyn_frame_len(&self) -> Result<usize, norito::core::Error> {
+        norito::core::encoded_frame_len(self)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
-
 // Provide an object-safe cloning path for any `T` that implements `Instruction` + `Clone`.
 impl<T> InstructionDynClone for T
 where
     T: Instruction + Clone,
 {
     fn dyn_box_clone(&self) -> InstructionBox {
-        InstructionBox(Box::new(self.clone()))
+        InstructionBox::from_boxed(Box::new(self.clone()))
     }
 }
-
-impl norito::core::NoritoSerialize for InstructionBox {
-    fn schema_hash() -> [u8; 16]
-    where
-        Self: Sized,
-    {
-        // Match the archived layout used in `serialize`: `(type_name, payload_with_header)`.
-        norito::core::type_name_schema_hash::<(String, Vec<u8>)>()
+fn instruction_tuple_flags() -> u8 {
+    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
+}
+fn write_instruction_pair_prefix<W: std::io::Write>(
+    mut writer: W,
+    name: &str,
+    framed_payload_len: usize,
+) -> Result<(), norito::core::Error> {
+    let flags = instruction_tuple_flags();
+    let name_len = norito::core::len_prefix_len_with_flags(name.len(), flags)
+        .checked_add(name.len())
+        .ok_or(norito::core::Error::LengthMismatch)?;
+    norito::core::write_len_with_flags(
+        &mut writer,
+        u64::try_from(name_len).map_err(|_| norito::core::Error::LengthMismatch)?,
+        flags,
+    )?;
+    norito::core::write_len_with_flags(
+        &mut writer,
+        u64::try_from(name.len()).map_err(|_| norito::core::Error::LengthMismatch)?,
+        flags,
+    )?;
+    std::io::Write::write_all(&mut writer, name.as_bytes())?;
+    let payload_len = norito::core::seq_len_prefix_len_with_flags(framed_payload_len, flags)
+        .checked_add(framed_payload_len)
+        .ok_or(norito::core::Error::LengthMismatch)?;
+    norito::core::write_len_with_flags(
+        &mut writer,
+        u64::try_from(payload_len).map_err(|_| norito::core::Error::LengthMismatch)?,
+        flags,
+    )?;
+    norito::core::write_seq_len(
+        &mut writer,
+        u64::try_from(framed_payload_len).map_err(|_| norito::core::Error::LengthMismatch)?,
+    )?;
+    Ok(())
+}
+/// Write the dense instruction envelope: the pair `(wire_id, payload)` in the dense layout, where
+/// `payload` is the instruction's bare dense payload with no nested Norito header.
+///
+/// Each field keeps its dense length prefix, and the payload is a byte vector whose count is the
+/// payload length (`norito.md`, "Dense layout"). The type is identified by the wire ID alone.
+pub(crate) fn write_dense_instruction_pair(
+    writer: &mut norito::core::Encoder<'_>,
+    wire_id: &str,
+    payload: &dyn norito::core::SerializePayload,
+) -> Result<(), norito::core::Error> {
+    norito::core::write_len_prefixed(writer, &wire_id)?;
+    norito::core::write_len_prefixed(writer, &DensePairPayload(payload))
+}
+/// The payload field of a dense instruction pair: a byte vector holding the bare payload.
+///
+/// In the dense layout a byte vector's count and a per-value length prefix are the same varint,
+/// so this frames the payload once, in a single pass on buffers.
+struct DensePairPayload<'a>(&'a dyn norito::core::SerializePayload);
+impl norito::core::SerializePayload for DensePairPayload<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        norito::core::write_len_prefixed(writer, self.0)
     }
-
-    fn serialize<W: std::io::Write>(&self, writer: W) -> Result<(), norito::core::Error> {
-        // Unwrap any accidental nesting of InstructionBox to reach the concrete instruction
-        fn peel(mut instr: &dyn Instruction) -> &dyn Instruction {
-            loop {
-                if let Some(nested) = instr.as_any().downcast_ref::<InstructionBox>() {
-                    instr = &**nested;
-                } else {
-                    break instr;
-                }
-            }
+}
+/// Decode the bare dense payload of a registered instruction: exactly `input`, canonically.
+fn decode_dense_instruction_payload<T>(input: &[u8]) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + 'static + norito::NoritoSerialize,
+    for<'a> T: norito::NoritoDeserialize<'a>,
+{
+    let (instruction, used) = norito::core::decode_field_canonical::<T>(input)?;
+    if used != input.len() {
+        return Err(instruction_canonical_framing_error());
+    }
+    Ok(InstructionBox::from_boxed(Box::new(instruction)))
+}
+struct ExactInstructionFrameWriter<'a, W: std::io::Write + ?Sized> {
+    inner: &'a mut W,
+    expected: usize,
+    written: usize,
+    rejected_write: bool,
+}
+impl<'a, W: std::io::Write + ?Sized> ExactInstructionFrameWriter<'a, W> {
+    fn new(inner: &'a mut W, expected: usize) -> Self {
+        Self {
+            inner,
+            expected,
+            written: 0,
+            rejected_write: false,
         }
+    }
+    fn is_complete(&self) -> bool {
+        !self.rejected_write && self.written == self.expected
+    }
+    fn admit(&mut self, additional: usize) -> std::io::Result<()> {
+        let Some(end) = self.written.checked_add(additional) else {
+            self.rejected_write = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "instruction frame length overflow",
+            ));
+        };
+        if end > self.expected {
+            self.rejected_write = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "instruction frame exceeded its counted length",
+            ));
+        }
+        Ok(())
+    }
+}
+impl<W: std::io::Write + ?Sized> std::io::Write for ExactInstructionFrameWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.admit(bytes.len())?;
+        let written = self.inner.write(bytes)?;
+        self.written += written;
+        Ok(written)
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.admit(bytes.len())?;
+        self.inner.write_all(bytes)?;
+        self.written += bytes.len();
+        Ok(())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+/// Return the wire identifier an instruction is framed with: its type's stable registry wire
+/// identifier, or the wire identifier an opaque envelope carries (`specs/live_runtime_upgrades.md`
+/// §5.2).
+///
+/// `None` means an instruction type without a registered wire identifier, which no transaction
+/// or contract can carry.
+#[must_use]
+pub fn instruction_wire_id(instr: &InstructionBox) -> Option<&str> {
+    if let Some(opaque) = instr.as_opaque() {
+        return Some(opaque.wire_id());
+    }
+    let inner = &**instr;
+    let type_name = Instruction::id(inner);
+    instruction_encoding_entry(type_name).map(|entry| entry.wire_id)
+}
+/// Return the stable registry wire identifier of the instruction type `T`, if it is registered:
+/// the identifier [`instruction_wire_id`] returns for every value of `T`.
+#[must_use]
+pub fn wire_id_of<T: Instruction>() -> Option<&'static str> {
+    instruction_registry().wire_id(std::any::type_name::<T>())
+}
+/// Encode one instruction into its wire id and exact Norito frame.
+///
+/// The returned payload is the same framed byte sequence embedded in an [`InstructionBox`] wire
+/// tuple. For a registered instruction it can be decoded with [`decode_instruction_from_pair`] and
+/// is suitable for planner responses that clients must verify and submit without altering
+/// instruction bytes; an opaque envelope returns the wire ID and frame it carries
+/// ([`decode_instruction_envelope`] decodes those).
+#[must_use]
+pub fn framed_instruction_payload(instr: &InstructionBox) -> Option<(&str, Vec<u8>)> {
+    if let Some(opaque) = instr.as_opaque() {
+        return Some((opaque.wire_id(), opaque.frame().to_vec()));
+    }
+    let inner = &**instr;
+    let type_name = Instruction::id(inner);
+    let entry = {
+        let registry = instruction_registry();
+        registry.entry_for_type_name(type_name)
+    }?;
+    let framed_payload_len = inner.dyn_frame_len().ok()?;
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(framed_payload_len).ok()?;
+    let (write_result, complete) = {
+        let mut exact = ExactInstructionFrameWriter::new(&mut payload, framed_payload_len);
+        let write_result = inner.dyn_write_frame(&mut exact);
+        (write_result, exact.is_complete())
+    };
+    write_result.ok()?;
+    complete.then_some((entry.wire_id, payload))
+}
+/// Encode one instruction into its wire ID and exact envelope payload in an explicit layout.
+///
+/// [`norito::core::WireLayout::Compact`] returns the Norito frame of
+/// [`framed_instruction_payload`]; [`norito::core::WireLayout::Dense`] returns the bare dense
+/// payload a dense envelope carries, with no nested header (`norito.md`, "Dense layout"). An
+/// opaque envelope returns its payload only in the layout it was decoded from, because its bytes
+/// are never interpreted.
+///
+/// `None` means an unregistered instruction type, the fixed layout (no envelope is framed with
+/// fixed-width lengths) or a payload that cannot be encoded.
+#[must_use]
+pub fn instruction_payload_with_layout(
+    instr: &InstructionBox,
+    layout: norito::core::WireLayout,
+) -> Option<(&str, Vec<u8>)> {
+    match layout {
+        norito::core::WireLayout::Fixed => None,
+        norito::core::WireLayout::Compact => {
+            if instr.as_opaque().is_some_and(OpaqueInstructionV1::is_dense) {
+                return None;
+            }
+            let _current = norito::core::WireLayoutGuard::enter(layout);
+            framed_instruction_payload(instr)
+        }
+        norito::core::WireLayout::Dense => {
+            if let Some(opaque) = instr.as_opaque() {
+                return opaque
+                    .is_dense()
+                    .then(|| (opaque.wire_id(), opaque.frame().to_vec()));
+            }
+            let wire_id = instruction_wire_id(instr)?;
+            let pair = norito::codec::encode_bare_with_layout(instr, layout).ok()?;
+            let _dense = norito::core::WireLayoutGuard::enter(layout);
+            let (name, payload, used) = decode_instruction_pair_fields_from_slice(&pair).ok()?;
+            (name == wire_id && used == pair.len()).then(|| (wire_id, payload.to_vec()))
+        }
+    }
+}
+/// Strictly decode one registered instruction from its wire ID and envelope payload in an
+/// explicit layout.
+///
+/// [`norito::core::WireLayout::Compact`] decodes a Norito frame exactly as
+/// [`decode_instruction_from_pair`]; [`norito::core::WireLayout::Dense`] decodes the bare dense
+/// payload of a dense envelope, which must be consumed exactly. Unlike
+/// [`decode_instruction_envelope`], this never yields an [`OpaqueInstructionV1`]: it is the typed
+/// decoder for clients and tools, and the layout is the caller's selection, never inferred from
+/// the bytes.
+///
+/// # Errors
+/// Returns `norito::Error` for an unregistered wire ID, the fixed layout, or a payload that is
+/// not the instruction's payload in `layout`.
+pub fn decode_instruction_with_layout(
+    wire_id: &str,
+    payload: &[u8],
+    layout: norito::core::WireLayout,
+) -> Result<InstructionBox, norito::Error> {
+    match layout {
+        norito::core::WireLayout::Fixed => Err(norito::Error::UnsupportedFeature(
+            "instruction envelopes are not framed in the fixed layout",
+        )),
+        norito::core::WireLayout::Compact => decode_instruction_from_pair(wire_id, payload),
+        norito::core::WireLayout::Dense => {
+            let entry = {
+                let registry = instruction_registry();
+                registry.entry_for_wire_id(wire_id).copied()
+            }
+            .ok_or_else(|| {
+                norito::Error::Message("unknown instruction wire identifier".to_owned())
+            })?;
+            let _dense = norito::core::WireLayoutGuard::enter(layout);
+            norito::with_decode_limits(norito::canonical_decode_limits(payload.len()), || {
+                (entry.dense_ctor)(payload)
+            })
+        }
+    }
+}
+/// The static registry wire ID and exact frame of a registered instruction; `None` for an opaque
+/// envelope, which has no registry entry.
+#[cfg(test)]
+fn encoded_instruction_pair_payload(instr: &InstructionBox) -> Option<(&'static str, Vec<u8>)> {
+    let (_, frame) = framed_instruction_payload(instr)?;
+    let wire_id = instruction_registry()
+        .entry_for_type_name(Instruction::id(&**instr))?
+        .wire_id;
+    Some((wire_id, frame))
+}
+fn encoded_instruction_pair_len(instr: &InstructionBox) -> Option<usize> {
+    if norito::core::dense_layout_active() {
+        // A dense pair carries the bare payload; the writer measures it.
+        return None;
+    }
+    if let Some(opaque) = instr.as_opaque() {
+        return encoded_instruction_tuple_len(opaque.wire_id(), opaque.frame().len());
+    }
+    let inner = &**instr;
+    let type_name = Instruction::id(inner);
+    let entry = instruction_encoding_entry(type_name)?;
+    let framed_payload_len = inner.dyn_frame_len().ok()?;
+    encoded_instruction_tuple_len(entry.wire_id, framed_payload_len)
+}
+fn encoded_instruction_pair_hint(instr: &InstructionBox) -> Option<usize> {
+    if norito::core::dense_layout_active() {
+        return None;
+    }
+    if let Some(opaque) = instr.as_opaque() {
+        return encoded_instruction_tuple_len(opaque.wire_id(), opaque.frame().len());
+    }
+    let inner = &**instr;
+    let type_name = Instruction::id(inner);
+    let entry = instruction_encoding_entry(type_name)?;
+    let payload_len = {
+        let _guard = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        Instruction::dyn_encode_capacity_hint(inner)?
+    };
+    let framed_payload_len = (entry.frame_len)(payload_len)?;
+    encoded_instruction_tuple_len(entry.wire_id, framed_payload_len)
+}
+fn encoded_instruction_tuple_len(name: &str, framed_payload_len: usize) -> Option<usize> {
+    let flags = instruction_tuple_flags();
+    let name_len =
+        norito::core::len_prefix_len_with_flags(name.len(), flags).checked_add(name.len())?;
+    let payload_vec_len = norito::core::seq_len_prefix_len_with_flags(framed_payload_len, flags)
+        .checked_add(framed_payload_len)?;
+    tuple_field_len_with_flags(name_len, flags)?
+        .checked_add(tuple_field_len_with_flags(payload_vec_len, flags)?)
+}
+fn tuple_field_len_with_flags(elem_len: usize, flags: u8) -> Option<usize> {
+    let prefix_len = norito::core::len_prefix_len_with_flags(elem_len, flags);
+    prefix_len.checked_add(elem_len)
+}
+fn framed_instruction_payload_len_for<T>(payload_len: usize) -> Option<usize> {
+    let align = norito::core::archived_payload_align::<T>();
+    let padding = if align <= 1 {
+        0
+    } else {
+        let remainder = norito::core::Header::SIZE % align;
+        if remainder == 0 { 0 } else { align - remainder }
+    };
+    norito::core::Header::SIZE
+        .checked_add(padding)?
+        .checked_add(payload_len)
+}
 
-        let inner = peel(&**self);
+impl norito::core::SerializePayload for InstructionBox {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        let inner = &**self;
+        if let Some(opaque) = self.as_opaque() {
+            // The envelope writes back the exact pair it was decoded from.
+            return inner.dyn_write_pair(writer, opaque.wire_id());
+        }
         let type_name = Instruction::id(inner);
-        let name = instruction_registry()
-            .wire_id_for_type_name(type_name)
-            .to_string();
-        let payload = Instruction::dyn_encode(inner);
-        let payload = frame_instruction_payload(type_name, &payload)?;
-        norito::core::NoritoSerialize::serialize(&(name, payload), writer)
+        let entry =
+            instruction_encoding_entry(type_name).ok_or(norito::core::Error::InvalidValue {
+                context: "unregistered instruction",
+            })?;
+        inner.dyn_write_pair(writer, entry.wire_id)
+    }
+    fn encoded_len_hint(&self) -> Option<usize> {
+        encoded_instruction_pair_len(self).or_else(|| encoded_instruction_pair_hint(self))
+    }
+    fn encoded_len_exact(&self) -> Option<usize> {
+        encoded_instruction_pair_len(self)
     }
 }
 
-impl<'a> norito::core::NoritoDeserialize<'a> for InstructionBox {
-    fn schema_hash() -> [u8; 16] {
-        // Must match the schema used by `NoritoSerialize` for `InstructionBox`
-        // which serializes as a `(String, Vec<u8>)` pair.
-        norito::core::type_name_schema_hash::<(String, Vec<u8>)>()
-    }
-
+impl<'a> norito::core::DeserializePayload<'a> for InstructionBox {
     fn deserialize(archived: &'a norito::core::Archived<InstructionBox>) -> Self {
         const MAX_MESSAGE_LEN: usize = 256;
-
-        let truncate_message = |mut message: String| {
-            // Keep the placeholder bounded; it may end up in logs/errors.
-            if message.len() > MAX_MESSAGE_LEN {
-                message.truncate(MAX_MESSAGE_LEN);
-            }
-            message
+        let invalid = |name: &str, payload: Option<&[u8]>, error: norito::Error| {
+            let mut message = error.to_string();
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE_LEN));
+            let hash = payload.map_or([0; 32], |bytes| iroha_crypto::Hash::new(bytes).into());
+            InstructionBox::from(transparent::InvalidInstruction::new(name, hash, message))
         };
-
-        let pair: Result<(String, Vec<u8>), norito::core::Error> =
-            norito::core::NoritoDeserialize::try_deserialize(archived.cast());
-        match pair {
-            Ok((name, bytes)) => match decode_instruction_from_pair(&name, &bytes) {
-                Ok(inst) => inst,
-                Err(err) => {
-                    // Avoid panics on malformed instruction payloads (DoS vector).
-                    // Represent the decode error as a sentinel instruction that the executor rejects.
-                    let hash: [u8; 32] = iroha_crypto::Hash::new(&bytes).into();
-                    let message = truncate_message(err.to_string());
-                    InstructionBox::from(crate::isi::transparent::InvalidInstruction::new(
-                        name, hash, message,
-                    ))
-                }
-            },
-            Err(err) => {
-                let message = truncate_message(err.to_string());
-                InstructionBox::from(crate::isi::transparent::InvalidInstruction::new(
-                    "<norito>", [0u8; 32], message,
-                ))
-            }
+        let bytes = match norito::core::payload_slice(archived) {
+            Ok(bytes) => bytes,
+            Err(error) => return invalid("<norito>", None, error),
+        };
+        let (name, payload, used) = match decode_instruction_pair_fields_from_slice(bytes) {
+            Ok(fields) => fields,
+            Err(error) => return invalid("<norito>", None, error),
+        };
+        if used != bytes.len() {
+            return invalid(name, Some(payload), instruction_canonical_framing_error());
         }
+        decode_instruction_envelope(name, payload)
+            .unwrap_or_else(|error| invalid(name, Some(payload), error))
     }
-
     fn try_deserialize(
         archived: &'a norito::core::Archived<InstructionBox>,
     ) -> Result<Self, norito::core::Error> {
-        let (name, bytes): (String, Vec<u8>) =
-            norito::core::NoritoDeserialize::try_deserialize(archived.cast())?;
-        decode_instruction_from_pair(&name, &bytes)
+        let bytes = norito::core::payload_slice(archived)?;
+        // This is the sole canonical pair decoder. A refusal terminates this
+        // attempt; retrying would spend the caller's remaining admission twice.
+        let (instruction, used) =
+            decode_instruction_from_borrowed_pair(bytes).or_else(|error| {
+                if cfg!(all(test, sumeragi_model_mutation = "DM28"))
+                    && error.is_decode_resource_limit()
+                {
+                    return decode_instruction_from_borrowed_pair(bytes);
+                }
+                Err(error)
+            })?;
+        if used != bytes.len() {
+            return Err(instruction_canonical_framing_error());
+        }
+        Ok(instruction)
     }
 }
-
 impl<'a> norito::core::DecodeFromSlice<'a> for InstructionBox {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        fn canonical_framing_error() -> norito::core::Error {
-            norito::core::Error::Message(
-                "instruction payload must use canonical Norito framing".to_owned(),
-            )
+        let (inst, used) = decode_instruction_from_borrowed_pair(bytes).map_err(|error| {
+            if matches!(error, norito::Error::Message(_))
+                || (error.is_decode_resource_limit()
+                    && !cfg!(all(test, sumeragi_model_mutation = "DM29")))
+            {
+                error
+            } else {
+                instruction_canonical_framing_error()
+            }
+        })?;
+        if used != bytes.len() {
+            return Err(instruction_canonical_framing_error());
         }
-
-        let archived = norito::core::archived_from_slice::<InstructionBox>(bytes)
-            .map_err(|_| canonical_framing_error())?;
-        let _guard = norito::core::PayloadCtxGuard::enter(archived.bytes());
-        let inst = norito::core::NoritoDeserialize::try_deserialize(archived.archived()).map_err(
-            |err| match err {
-                norito::core::Error::Message(_) => err,
-                _ => canonical_framing_error(),
-            },
-        )?;
-        Ok((inst, archived.bytes().len()))
+        norito::core::note_payload_access(bytes, used);
+        Ok((inst, used))
     }
 }
-
 impl norito::json::FastJsonWrite for InstructionBox {
     fn write_json(&self, out: &mut String) {
         // JSON uses base64 of the canonical Norito-framed payload so clients can
         // round-trip without guessing decode flags.
-        let bytes = norito::to_bytes(self).expect("InstructionBox should Norito-frame");
-        let encoded = STANDARD.encode(bytes);
-        norito::json::JsonSerialize::json_serialize(&encoded, out);
+        norito::json::write_canonical_base64_json(self, out);
+    }
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_canonical_base64_json_to(self, out)
     }
 }
 
-#[cfg(feature = "json")]
 fn instruction_box_from_base64_literal(
     encoded: &str,
 ) -> Result<InstructionBox, norito::json::Error> {
-    let bytes = STANDARD
-        .decode(encoded.as_bytes())
-        .map_err(|err| norito::json::Error::Message(err.to_string()))?;
-    let archived = norito::from_bytes::<InstructionBox>(&bytes)
-        .map_err(|err| norito::json::Error::Message(err.to_string()))?;
-    norito::core::NoritoDeserialize::try_deserialize(archived)
-        .map_err(|err| norito::json::Error::Message(err.to_string()))
+    let scratch = base64::decoded_len_estimate(encoded.len());
+    // Admit the complete scratch allocation before base64 writes any bytes.
+    // This charges cumulative decode work; it does not grant physical pool ownership.
+    if !cfg!(all(test, sumeragi_model_mutation = "DM31")) {
+        norito::core::reserve_decode_allocation(scratch)
+            .map_err(norito::json::Error::from_decode_resource)?;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(scratch).map_err(|_| {
+        norito::json::Error::from_decode_resource(norito::Error::AllocationFailed {
+            bytes: u64::try_from(scratch).unwrap_or(u64::MAX),
+        })
+    })?;
+    bytes.resize(scratch, 0);
+    let used = STANDARD
+        .decode_slice(encoded.as_bytes(), &mut bytes)
+        .map_err(|error| norito::json::Error::Message(error.to_string()))?;
+    bytes.truncate(used);
+    norito::decode_canonical::<InstructionBox>(&bytes).map_err(|error| {
+        if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit() {
+            return norito::json::Error::Message(error.to_string());
+        }
+        norito::json::Error::from_decode_resource(error)
+    })
 }
 
-#[cfg(feature = "json")]
 fn json_required_string(map: &norito::json::Map, key: &str) -> Result<String, norito::json::Error> {
     map.get(key)
         .and_then(norito::json::Value::as_str)
@@ -1483,28 +1334,55 @@ fn json_required_string(map: &norito::json::Map, key: &str) -> Result<String, no
         .ok_or_else(|| norito::json::Error::Message(format!("instruction `{key}` is required")))
 }
 
-#[cfg(feature = "json")]
-fn json_optional_string(map: &norito::json::Map, key: &str) -> Option<String> {
-    map.get(key)
-        .and_then(norito::json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-#[cfg(feature = "json")]
 fn json_required_bool(map: &norito::json::Map, key: &str) -> Result<bool, norito::json::Error> {
     map.get(key)
         .and_then(norito::json::Value::as_bool)
         .ok_or_else(|| norito::json::Error::Message(format!("instruction `{key}` must be a bool")))
 }
 
-#[cfg(feature = "json")]
-fn json_numeric_opt(
-    value: Option<&norito::json::Value>,
-) -> Result<Option<iroha_primitives::numeric::Numeric>, norito::json::Error> {
-    use std::str::FromStr as _;
+fn json_required_u64(map: &norito::json::Map, key: &str) -> Result<u64, norito::json::Error> {
+    map.get(key)
+        .and_then(norito::json::Value::as_u64)
+        .ok_or_else(|| {
+            norito::json::Error::Message(format!("instruction `{key}` must be an unsigned integer"))
+        })
+}
 
+fn json_required_asset_transfer_availability(
+    map: &norito::json::Map,
+    key: &str,
+) -> Result<crate::asset::AssetTransferAvailability, norito::json::Error> {
+    match map.get(key).and_then(norito::json::Value::as_str) {
+        Some("Enabled") => Ok(crate::asset::AssetTransferAvailability::Enabled),
+        Some("Disabled") => Ok(crate::asset::AssetTransferAvailability::Disabled),
+        _ => Err(norito::json::Error::Message(format!(
+            "instruction `{key}` must be exactly `Enabled` or `Disabled`"
+        ))),
+    }
+}
+
+fn json_optional_exact_nonblank_string(
+    map: &norito::json::Map,
+    key: &str,
+) -> Result<Option<String>, norito::json::Error> {
+    match map.get(key) {
+        None | Some(norito::json::Value::Null) => Ok(None),
+        Some(norito::json::Value::String(value))
+            if !value.is_empty() && value.trim() == value.as_str() =>
+        {
+            Ok(Some(value.clone()))
+        }
+        _ => Err(norito::json::Error::Message(format!(
+            "instruction `{key}` must be non-empty exact text or null"
+        ))),
+    }
+}
+
+fn json_quantity_opt(
+    value: Option<&norito::json::Value>,
+    field: &str,
+) -> Result<Option<iroha_primitives::numeric::Quantity>, norito::json::Error> {
+    use std::str::FromStr as _;
     let Some(value) = value else {
         return Ok(None);
     };
@@ -1512,34 +1390,59 @@ fn json_numeric_opt(
         return Ok(None);
     }
     if let Some(value) = value.as_u64() {
-        return Ok(Some(iroha_primitives::numeric::Numeric::from(value)));
+        return Ok(Some(iroha_primitives::numeric::Quantity::from(value)));
     }
     if let Some(value) = value.as_i64() {
         if value < 0 {
-            return Err(norito::json::Error::Message(
-                "asset transfer cap_amount must be non-negative".to_owned(),
-            ));
+            return Err(norito::json::Error::Message(format!(
+                "asset transfer {field} must be non-negative"
+            )));
         }
-        return Ok(Some(iroha_primitives::numeric::Numeric::from(
+        return Ok(Some(iroha_primitives::numeric::Quantity::from(
             value.cast_unsigned(),
         )));
     }
     if let Some(value) = value.as_str() {
-        let parsed = iroha_primitives::numeric::Numeric::from_str(value.trim())
+        let parsed = iroha_primitives::numeric::Quantity::from_str(value.trim())
             .map_err(|err| norito::json::Error::Message(err.to_string()))?;
         return Ok(Some(parsed));
     }
-    Err(norito::json::Error::Message(
-        "asset transfer cap_amount must be a string, number, or null".to_owned(),
-    ))
+    Err(norito::json::Error::Message(format!(
+        "asset transfer {field} must be a string, number, or null"
+    )))
 }
 
-#[cfg(feature = "json")]
+fn json_asset_transfer_target(
+    params: &norito::json::Map,
+) -> Result<(crate::account::AccountId, crate::asset::AssetDefinitionId), norito::json::Error> {
+    use std::str::FromStr as _;
+    let account_literal = params
+        .get("account_id")
+        .and_then(norito::json::Value::as_str)
+        .ok_or_else(|| {
+            norito::json::Error::Message("instruction `account_id` is required".into())
+        })?;
+    let account_id =
+        <AccountId as norito::json::JsonObjectKeyOwned>::from_json_key_text(account_literal)
+            .map_err(|error| {
+                if cfg!(all(test, sumeragi_model_mutation = "DM32"))
+                    && error.is_decode_resource_limit()
+                {
+                    return norito::json::Error::Message(error.to_string());
+                }
+                error
+            })?;
+    let asset_definition_id = crate::asset::AssetDefinitionId::from_str(
+        json_required_string(params, "asset_definition_id")?.as_str(),
+    )
+    .map_err(|err| norito::json::Error::Message(err.to_string()))?;
+    Ok((account_id, asset_definition_id))
+}
+
 fn instruction_box_from_object(
     map: &norito::json::Map,
 ) -> Result<InstructionBox, norito::json::Error> {
     use std::str::FromStr as _;
-
     let name = json_required_string(map, "name")?;
     let params = map
         .get("params")
@@ -1548,36 +1451,48 @@ fn instruction_box_from_object(
             norito::json::Error::Message("instruction `params` must be an object".to_owned())
         })?;
     match name.as_str() {
-        "SetAssetTransferFreeze" => {
-            let account_id = crate::account::AccountId::parse_encoded(
-                json_required_string(params, "account_id")?.as_str(),
-            )
-            .map(crate::account::ParsedAccountId::into_account_id)
-            .map_err(|err| norito::json::Error::Message(err.to_string()))?;
-            let asset_definition_id = crate::asset::AssetDefinitionId::from_str(
-                json_required_string(params, "asset_definition_id")?.as_str(),
-            )
-            .map_err(|err| norito::json::Error::Message(err.to_string()))?;
+        "SetAssetTransferAvailability" => {
+            if let Some(unexpected) = params.keys().find(|key| {
+                !matches!(
+                    key.as_str(),
+                    "account_id"
+                        | "asset_definition_id"
+                        | "expected_revision"
+                        | "incoming"
+                        | "outgoing"
+                        | "reason"
+                )
+            }) {
+                return Err(norito::json::Error::Message(format!(
+                    "unsupported SetAssetTransferAvailability field `{unexpected}`"
+                )));
+            }
+            let (account_id, asset_definition_id) = json_asset_transfer_target(params)?;
             Ok(
-                crate::isi::asset_transfer_control::SetAssetTransferFreeze::new(
+                crate::isi::asset_transfer_control::SetAssetTransferAvailability::new(
                     account_id,
                     asset_definition_id,
-                    json_required_bool(params, "outgoing_frozen")?,
-                    json_optional_string(params, "reason"),
+                    json_required_u64(params, "expected_revision")?,
+                    json_required_asset_transfer_availability(params, "incoming")?,
+                    json_required_asset_transfer_availability(params, "outgoing")?,
+                    json_optional_exact_nonblank_string(params, "reason")?,
+                )
+                .into(),
+            )
+        }
+        "SetAssetHoldingLimit" => {
+            let (account_id, asset_definition_id) = json_asset_transfer_target(params)?;
+            Ok(
+                crate::isi::asset_transfer_control::SetAssetHoldingLimit::new(
+                    account_id,
+                    asset_definition_id,
+                    json_quantity_opt(params.get("holding_limit"), "holding_limit")?,
                 )
                 .into(),
             )
         }
         "SetAssetTransferBlacklist" => {
-            let account_id = crate::account::AccountId::parse_encoded(
-                json_required_string(params, "account_id")?.as_str(),
-            )
-            .map(crate::account::ParsedAccountId::into_account_id)
-            .map_err(|err| norito::json::Error::Message(err.to_string()))?;
-            let asset_definition_id = crate::asset::AssetDefinitionId::from_str(
-                json_required_string(params, "asset_definition_id")?.as_str(),
-            )
-            .map_err(|err| norito::json::Error::Message(err.to_string()))?;
+            let (account_id, asset_definition_id) = json_asset_transfer_target(params)?;
             Ok(
                 crate::isi::asset_transfer_control::SetAssetTransferBlacklist::new(
                     account_id,
@@ -1588,15 +1503,7 @@ fn instruction_box_from_object(
             )
         }
         "SetAssetTransferControl" => {
-            let account_id = crate::account::AccountId::parse_encoded(
-                json_required_string(params, "account_id")?.as_str(),
-            )
-            .map(crate::account::ParsedAccountId::into_account_id)
-            .map_err(|err| norito::json::Error::Message(err.to_string()))?;
-            let asset_definition_id = crate::asset::AssetDefinitionId::from_str(
-                json_required_string(params, "asset_definition_id")?.as_str(),
-            )
-            .map_err(|err| norito::json::Error::Message(err.to_string()))?;
+            let (account_id, asset_definition_id) = json_asset_transfer_target(params)?;
             let limits = params
                 .get("limits")
                 .and_then(norito::json::Value::as_array)
@@ -1616,7 +1523,7 @@ fn instruction_box_from_object(
                     .map_err(|err| norito::json::Error::Message(err.to_string()))?;
                     Ok(crate::asset::AssetTransferLimit {
                         window,
-                        cap_amount: json_numeric_opt(entry.get("cap_amount"))?,
+                        cap_amount: json_quantity_opt(entry.get("cap_amount"), "cap_amount")?,
                     })
                 })
                 .collect::<Result<Vec<_>, norito::json::Error>>()?;
@@ -1634,7 +1541,6 @@ fn instruction_box_from_object(
         ))),
     }
 }
-
 impl norito::json::JsonDeserialize for InstructionBox {
     fn json_deserialize(
         parser: &mut norito::json::Parser<'_>,
@@ -1648,57 +1554,203 @@ impl norito::json::JsonDeserialize for InstructionBox {
         }
     }
 }
-
 impl iroha_schema::TypeId for InstructionBox {
     fn id() -> iroha_schema::Ident {
         std::any::type_name::<Self>().to_owned()
     }
 }
-
 /// Decode a wire-framed ISI payload into a typed [`InstructionBox`].
 ///
-/// The `name` must be either the canonical Rust `type_name` or a wire-id
-/// registered in the instruction registry. The `payload` must be framed with
-/// the Norito header as produced by [`frame_instruction_payload`].
+/// The `wire_id` must be the canonical stable identifier registered for the instruction. Concrete
+/// Rust type names are encoding-side implementation details and are never accepted as decode
+/// aliases. The `payload` must be framed with the Norito header as produced by
+/// [`frame_instruction_payload`].
+///
+/// This is the strict typed decoder for clients and tools: it never yields an
+/// [`OpaqueInstructionV1`]. Transactions, blocks and contract output decode every instruction
+/// with [`decode_instruction_envelope`] instead.
 ///
 /// # Errors
-/// Returns `norito::Error` if the instruction name is not registered or payload
-/// decoding fails.
+/// Returns `norito::Error` if the wire identifier is not registered or payload decoding fails.
 pub fn decode_instruction_from_pair(
-    name: &str,
+    wire_id: &str,
     payload: &[u8],
 ) -> Result<InstructionBox, norito::Error> {
-    let registry = instruction_registry();
-    if let Some(res) = registry.decode(name, payload) {
-        return res;
+    if lifecycle_instruction_validation_active() {
+        return registry::decode_lifecycle_frame(wire_id, payload);
     }
-    Err(norito::Error::Message(format!(
-        "unknown instruction `{name}` (not registered)"
-    )))
+    let entry = {
+        let registry = instruction_registry();
+        registry.entry_for_wire_id(wire_id).copied()
+    };
+    if let Some(entry) = entry {
+        let header_flags = framed_instruction_payload_header_flags(payload)?;
+        return InstructionRegistry::decode_entry(&entry, header_flags, payload);
+    }
+    Err(norito::Error::Message(
+        "unknown instruction wire identifier".to_owned(),
+    ))
 }
-
-/// Frame a bare instruction payload with its Norito header using the registry metadata.
+/// Decode one instruction envelope `(wire_id, frame)` exactly as every release decodes it
+/// (`specs/live_runtime_upgrades.md` §5.2).
+///
+/// - A wire ID this release registers decodes into its typed instruction.
+/// - A tolerant registration, which an instruction added after the frozen baseline uses because
+///   earlier releases keep its envelope opaque, yields an [`OpaqueInstructionV1`] instead of an
+///   error when `frame` is not the canonical frame of a payload its decoder accepts.
+/// - Every other well-formed wire ID ([`is_well_formed_wire_id`]) decodes into an
+///   [`OpaqueInstructionV1`] that keeps `frame` byte for byte without interpreting it.
+///
+/// Every [`InstructionBox`] decoder uses this, so a block decodes alike on every release whatever
+/// instructions it carries; execution refuses an envelope whose interface is not active.
+///
+/// Inside the trigger lifecycle scanner's validation scope a nested instruction takes the same
+/// canonical lifecycle decoder as a top-level one ([`decode_instruction_from_pair`]): its frame
+/// is charged to the scanner's cumulative allowance and an unregistered wire ID is refused.
 ///
 /// # Errors
-/// Returns `norito::Error` if the type name is not registered or framing fails for the payload.
-pub fn frame_instruction_payload(
-    type_name: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>, norito::Error> {
-    let registry = instruction_registry();
-    if let Some(result) = registry.frame_payload_for_type(type_name, payload) {
-        return result;
+/// - a wire ID that is not well formed: malformed envelope framing on every release;
+/// - a registered, non-tolerant wire ID whose frame fails to decode;
+/// - a local refusal (an allocator failure or the caller's enclosing decode budget), which is no
+///   verdict about the bytes and never becomes an opaque envelope.
+pub fn decode_instruction_envelope(
+    wire_id: &str,
+    frame: &[u8],
+) -> Result<InstructionBox, norito::Error> {
+    if lifecycle_instruction_validation_active() {
+        return registry::decode_lifecycle_frame(wire_id, frame);
     }
-    Err(norito::Error::Message(format!(
-        "unknown instruction `{type_name}` (not registered)"
-    )))
+    let entry = {
+        let registry = instruction_registry();
+        registry.entry_for_wire_id(wire_id).copied()
+    };
+    let dense = norito::core::dense_layout_active();
+    let Some(entry) = entry else {
+        return OpaqueInstructionV1::decode_owned(wire_id, frame, dense).map(InstructionBox::from);
+    };
+    let decode = || {
+        if dense {
+            // A dense envelope carries the bare payload in the enclosing layout.
+            return (entry.dense_ctor)(frame);
+        }
+        let header_flags = framed_instruction_payload_header_flags(frame)?;
+        InstructionRegistry::decode_entry(&entry, header_flags, frame)
+    };
+    if !entry.tolerant {
+        return decode();
+    }
+    // Invalid bytes and the decoder's own protocol limits are deterministic verdicts about the
+    // frame: a release without the registration keeps it opaque, so this one does too. A local
+    // refusal depends on this node and stays an error.
+    match norito::core::classify_decode_attempt(decode) {
+        Ok(instruction) => Ok(instruction),
+        Err(attempt)
+            if matches!(
+                attempt.kind(),
+                norito::core::DecodeAttemptErrorKind::Allocator
+                    | norito::core::DecodeAttemptErrorKind::EnclosingLimit
+            ) =>
+        {
+            Err(attempt.into_error())
+        }
+        Err(_) => {
+            OpaqueInstructionV1::decode_owned(wire_id, frame, dense).map(InstructionBox::from)
+        }
+    }
 }
-
+fn framed_instruction_payload_header_flags(payload: &[u8]) -> Result<u8, norito::Error> {
+    let flags = *payload
+        .get(norito::core::Header::SIZE - 1)
+        .ok_or(norito::Error::LengthMismatch)?;
+    norito::core::validate_header_flags(flags)?;
+    Ok(flags)
+}
+fn instruction_canonical_framing_error() -> norito::Error {
+    norito::Error::Message("instruction payload must use canonical Norito framing".to_owned())
+}
+fn decode_instruction_pair_fields_from_slice(
+    bytes: &[u8],
+) -> Result<(&str, &[u8], usize), norito::Error> {
+    let flags =
+        norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags);
+    let (name_field_len, name_hdr) = norito::core::read_len_from_slice_with_flags(bytes, flags)?;
+    let name_field_start = name_hdr;
+    let name_field_end = name_field_start
+        .checked_add(name_field_len)
+        .ok_or(norito::Error::LengthMismatch)?;
+    let name_field = bytes
+        .get(name_field_start..name_field_end)
+        .ok_or(norito::Error::LengthMismatch)?;
+    let (name_len, inner_name_hdr) =
+        norito::core::read_len_from_slice_with_flags(name_field, flags)?;
+    let name_start = inner_name_hdr;
+    let name_end = name_start
+        .checked_add(name_len)
+        .ok_or(norito::Error::LengthMismatch)?;
+    if name_end != name_field.len() {
+        return Err(norito::Error::LengthMismatch);
+    }
+    let name = core::str::from_utf8(
+        name_field
+            .get(name_start..name_end)
+            .ok_or(norito::Error::LengthMismatch)?,
+    )
+    .map_err(|_| norito::Error::InvalidUtf8)?;
+    let payload_field_prefix = bytes
+        .get(name_field_end..)
+        .ok_or(norito::Error::LengthMismatch)?;
+    let (payload_field_len, payload_hdr) =
+        norito::core::read_len_from_slice_with_flags(payload_field_prefix, flags)?;
+    let payload_field_start = name_field_end
+        .checked_add(payload_hdr)
+        .ok_or(norito::Error::LengthMismatch)?;
+    let payload_field_end = payload_field_start
+        .checked_add(payload_field_len)
+        .ok_or(norito::Error::LengthMismatch)?;
+    let payload_field = bytes
+        .get(payload_field_start..payload_field_end)
+        .ok_or(norito::Error::LengthMismatch)?;
+    let (payload_len, payload_inner_hdr) = norito::core::read_seq_len_slice(payload_field)?;
+    let payload_start = payload_inner_hdr;
+    let payload_end = payload_start
+        .checked_add(payload_len)
+        .ok_or(norito::Error::LengthMismatch)?;
+    if payload_end != payload_field.len() {
+        return Err(norito::Error::LengthMismatch);
+    }
+    let payload = payload_field
+        .get(payload_start..payload_end)
+        .ok_or(norito::Error::LengthMismatch)?;
+    Ok((name, payload, payload_field_end))
+}
+fn decode_instruction_from_borrowed_pair(
+    bytes: &[u8],
+) -> Result<(InstructionBox, usize), norito::Error> {
+    let (name, payload, used) = decode_instruction_pair_fields_from_slice(bytes)?;
+    let instruction = decode_instruction_envelope(name, payload)?;
+    Ok((instruction, used))
+}
+/// Frame a bare instruction payload with its Norito header using its canonical wire identifier.
+///
+/// # Errors
+/// Returns `norito::Error` if the wire identifier is not registered or framing fails for the
+/// payload. Concrete Rust type names are not accepted as aliases.
+pub fn frame_instruction_payload(wire_id: &str, payload: &[u8]) -> Result<Vec<u8>, norito::Error> {
+    let entry = {
+        let registry = instruction_registry();
+        registry.entry_for_wire_id(wire_id).copied()
+    };
+    if let Some(entry) = entry {
+        return (entry.frame)(payload, norito::core::default_encode_flags());
+    }
+    Err(norito::Error::Message(
+        "unknown instruction wire identifier".to_owned(),
+    ))
+}
 impl IntoSchema for InstructionBox {
     fn type_name() -> iroha_schema::Ident {
         "InstructionBox".to_owned()
     }
-
     fn update_schema_map(map: &mut iroha_schema::MetaMap) {
         if map.contains_key::<Self>() {
             return;
@@ -1706,152 +1758,190 @@ impl IntoSchema for InstructionBox {
         map.insert::<Self>(SchemaMetadata::Tuple(UnnamedFieldsMeta { types: vec![] }));
     }
 }
-
 /// Function signature used to construct an [`crate::isi::Instruction`] from header-framed bytes.
 ///
-/// The `header_flags` argument propagates Norito metadata alongside the encoded
-/// payload. Existing constructors ignore the value, but keeping it in the
-/// signature allows future instructions to react to packed-layout flags without
-/// widening the registry interface again.
+/// The `header_flags` argument carries the frame's declared v1 layout (0 or `COMPACT_LEN`) to the
+/// constructor's decode guard.
 pub type InstructionConstructor = fn(u8, &[u8]) -> Result<InstructionBox, norito::Error>;
-
-/// Registry storing constructors for [`crate::isi::Instruction`] types keyed by their type names.
+/// Registry mapping concrete Rust type names for encoding and stable wire identifiers for decoding.
 #[derive(Default, Clone)]
 pub struct InstructionRegistry {
-    /// Concrete Rust `type_name` -> entry with preferred wire id.
+    /// Encoding-side lookup keyed only by the concrete Rust `type_name`.
     entries: HashMap<&'static str, RegistryEntry>,
-    /// Lookup table mapping either `type_name` or wire-id -> canonical `type_name`.
-    index: HashMap<&'static str, &'static str>,
+    /// Decoding-side lookup keyed only by the canonical wire identifier.
+    wire_entries: HashMap<&'static str, RegistryEntry>,
+}
+/// Borrowed wire identity and frame geometry; constructing this record owns no registry.
+#[derive(Clone, Copy)]
+struct InstructionEncodingEntry {
+    wire_id: &'static str,
+    frame_len: fn(usize) -> Option<usize>,
+}
+impl From<RegistryEntry> for InstructionEncodingEntry {
+    fn from(entry: RegistryEntry) -> Self {
+        Self {
+            wire_id: entry.wire_id,
+            frame_len: entry.frame_len,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct RegistryEntry {
+    type_name: &'static str,
     ctor: InstructionConstructor,
+    /// Decoder of the bare payload a dense envelope carries.
+    dense_ctor: fn(&[u8]) -> Result<InstructionBox, norito::Error>,
     wire_id: &'static str,
-    frame: fn(&[u8]) -> Result<Vec<u8>, norito::core::Error>,
+    frame: fn(&[u8], u8) -> Result<Vec<u8>, norito::core::Error>,
+    frame_len: fn(usize) -> Option<usize>,
+    /// Whether [`decode_instruction_envelope`] keeps a frame its constructor refuses as an
+    /// opaque envelope instead of failing; the constructor then accepts only canonical frames.
+    tolerant: bool,
 }
-
 impl InstructionRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Register a new [`crate::isi::Instruction`] type.
+    /// Register an [`crate::isi::Instruction`] with an explicit, path-independent wire identifier.
+    ///
+    /// The concrete Rust [`std::any::type_name`] is retained only as the encoding-side key;
+    /// decoders accept only `wire_id`.
     #[must_use]
-    pub fn register<T>(mut self) -> Self
+    pub fn register_with_id<T>(self, wire_id: &'static str) -> Self
     where
-        T: Instruction
-            + Decode
-            + 'static
-            + norito::NoritoSerialize
-            + for<'a> norito::NoritoDeserialize<'a>,
+        T: Instruction + Decode + 'static + norito::NoritoSerialize,
+        for<'a> T: norito::NoritoDeserialize<'a>,
     {
         fn ctor<T>(header_flags: u8, input: &[u8]) -> Result<InstructionBox, norito::Error>
         where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
+            T: Instruction + Decode + 'static + norito::NoritoSerialize,
+            for<'a> T: norito::NoritoDeserialize<'a>,
         {
             decode_instruction_payload::<T>(input, header_flags)
         }
-        fn frame<T>(payload: &[u8]) -> Result<Vec<u8>, norito::core::Error>
-        where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
-        {
-            norito::core::frame_bare_with_header_flags::<T>(
-                payload,
-                norito::core::default_encode_flags(),
-            )
-        }
-        let name = std::any::type_name::<T>();
-        let entry = RegistryEntry {
-            ctor: ctor::<T>,
-            wire_id: name,
-            frame: frame::<T>,
-        };
-        self.entries.insert(name, entry);
-        self.index.insert(name, name);
-        self.index.insert(entry.wire_id, name);
-        self
+        self.with_entry::<T>(wire_id, ctor::<T>, false)
     }
-
-    /// Register a new [`crate::isi::Instruction`] type using a stable wire identifier.
+    /// Register an [`crate::isi::Instruction`] with an explicit wire identifier
+    /// and the direct slice decoder.
+    ///
+    /// This is intentionally opt-in because not every built-in instruction has a
+    /// slice-safe decoder for all of its nested fields yet.
     #[must_use]
-    pub fn register_with_id<T>(mut self, wire_id: &'static str) -> Self
+    pub(crate) fn register_with_id_slice<T>(self, wire_id: &'static str) -> Self
     where
-        T: Instruction
-            + Decode
-            + 'static
-            + norito::NoritoSerialize
-            + for<'a> norito::NoritoDeserialize<'a>,
+        T: Instruction + Decode + 'static + norito::NoritoSerialize,
+        for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
     {
         fn ctor<T>(header_flags: u8, input: &[u8]) -> Result<InstructionBox, norito::Error>
         where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
+            T: Instruction + Decode + 'static + norito::NoritoSerialize,
+            for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
         {
-            decode_instruction_payload::<T>(input, header_flags)
+            decode_instruction_payload_from_slice::<T>(input, header_flags)
         }
-        fn frame<T>(payload: &[u8]) -> Result<Vec<u8>, norito::core::Error>
+        self.with_entry::<T>(wire_id, ctor::<T>, false)
+    }
+    /// Register tolerantly, like [`Self::register_with_id`]: the registration every instruction
+    /// added after the frozen baseline uses (`specs/live_runtime_upgrades.md` §5.2).
+    ///
+    /// Earlier releases keep the envelopes of such a wire ID opaque, so this release must never
+    /// fail to decode one either: [`decode_instruction_envelope`] yields the typed instruction only
+    /// for the canonical frame of a payload it decodes, which re-encodes byte for byte, and an
+    /// [`OpaqueInstructionV1`] for any other frame, including one that trips the decoder's own
+    /// protocol limits. A local refusal (an allocator failure or the caller's enclosing decode
+    /// budget) stays an error.
+    #[must_use]
+    pub fn register_with_id_tolerant<T>(self, wire_id: &'static str) -> Self
+    where
+        T: Instruction + Decode + 'static + norito::NoritoSerialize,
+        for<'a> T: norito::NoritoDeserialize<'a>,
+    {
+        fn ctor<T>(header_flags: u8, input: &[u8]) -> Result<InstructionBox, norito::Error>
         where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
+            T: Instruction + Decode + 'static + norito::NoritoSerialize,
+            for<'a> T: norito::NoritoDeserialize<'a>,
         {
-            norito::core::frame_bare_with_header_flags::<T>(
-                payload,
-                norito::core::default_encode_flags(),
-            )
+            decode_canonical_instruction_payload::<T>(input, header_flags)
         }
-        let name = std::any::type_name::<T>();
+        self.with_entry::<T>(wire_id, ctor::<T>, true)
+    }
+    /// Register tolerantly with the direct slice decoder: [`Self::register_with_id_tolerant`]
+    /// for an instruction with a slice-safe decoder.
+    #[must_use]
+    pub fn register_with_id_slice_tolerant<T>(self, wire_id: &'static str) -> Self
+    where
+        T: Instruction + Decode + 'static + norito::NoritoSerialize,
+        for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
+    {
+        fn ctor<T>(header_flags: u8, input: &[u8]) -> Result<InstructionBox, norito::Error>
+        where
+            T: Instruction + Decode + 'static + norito::NoritoSerialize,
+            for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
+        {
+            decode_canonical_instruction_payload_from_slice::<T>(input, header_flags)
+        }
+        self.with_entry::<T>(wire_id, ctor::<T>, true)
+    }
+    /// Insert the entry of `T` under `wire_id` with its frame geometry.
+    fn with_entry<T>(
+        mut self,
+        wire_id: &'static str,
+        ctor: InstructionConstructor,
+        tolerant: bool,
+    ) -> Self
+    where
+        T: Instruction + norito::NoritoSerialize + 'static,
+        for<'a> T: norito::NoritoDeserialize<'a>,
+    {
+        fn frame<T: norito::NoritoSerialize>(
+            payload: &[u8],
+            header_flags: u8,
+        ) -> Result<Vec<u8>, norito::core::Error> {
+            norito::core::frame_bare_with_header_flags::<T>(payload, header_flags)
+        }
         let entry = RegistryEntry {
-            ctor: ctor::<T>,
+            type_name: std::any::type_name::<T>(),
+            ctor,
+            dense_ctor: decode_dense_instruction_payload::<T>,
             wire_id,
             frame: frame::<T>,
+            frame_len: framed_instruction_payload_len_for::<T>,
+            tolerant,
         };
-        self.entries.insert(name, entry);
-        self.index.insert(name, name);
-        self.index.insert(wire_id, name);
+        self.insert_entry(entry);
         self
     }
-
-    /// Decode an [`crate::isi::Instruction`] using the registered constructor for the given type name.
+    /// Whether `wire_id` is registered tolerantly ([`Self::register_with_id_tolerant`]).
+    pub fn is_tolerant(&self, wire_id: &str) -> bool {
+        self.entry_for_wire_id(wire_id)
+            .is_some_and(|entry| entry.tolerant)
+    }
+    /// Decode an [`crate::isi::Instruction`] using its canonical wire identifier.
     pub fn decode(
         &self,
-        name: &str,
+        wire_id: &str,
         bytes: &[u8],
     ) -> Option<Result<InstructionBox, norito::Error>> {
-        self.decode_with_flags(name, 0, bytes)
+        self.entry_for_wire_id(wire_id).map(|entry| {
+            let header_flags = framed_instruction_payload_header_flags(bytes)?;
+            Self::decode_entry(entry, header_flags, bytes)
+        })
     }
-
     /// Decode an [`crate::isi::Instruction`] providing explicit Norito layout flags.
     ///
     /// The `header_flags` argument mirrors the values produced by
-    /// [`norito::codec::encode_with_header_flags`] and ensures the decoder
-    /// reconstructs packed-struct layouts consistently for instructions that
-    /// rely on adaptive encoding.
+    /// [`norito::codec::encode_with_header_flags`] and selects the payload layout explicitly.
     pub fn decode_with_flags(
         &self,
-        name: &str,
+        wire_id: &str,
         header_flags: u8,
         bytes: &[u8],
     ) -> Option<Result<InstructionBox, norito::Error>> {
-        self.entry_for_key(name)
+        self.entry_for_wire_id(wire_id)
             .map(|entry| Self::decode_entry(entry, header_flags, bytes))
     }
-
     /// Number of registered instruction types.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -1864,37 +1954,34 @@ impl InstructionRegistry {
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.entries.keys().copied()
     }
-    /// Check whether the registry can decode the given type name.
-    pub fn contains(&self, name: &str) -> bool {
-        self.entry_for_key(name).is_some()
+    /// Check whether the registry can decode the canonical wire identifier.
+    pub fn contains(&self, wire_id: &str) -> bool {
+        self.entry_for_wire_id(wire_id).is_some()
     }
     /// Return the stable wire identifier for the given type name, if registered.
-    pub fn wire_id(&self, type_name: &'static str) -> Option<&'static str> {
+    pub fn wire_id(&self, type_name: &str) -> Option<&'static str> {
         self.entries.get(type_name).map(|entry| entry.wire_id)
     }
-
-    fn wire_id_for_type_name(&self, type_name: &'static str) -> &'static str {
-        self.entries.get(type_name).map_or(type_name, |e| e.wire_id)
+    fn insert_entry(&mut self, entry: RegistryEntry) {
+        let collision = entry.type_name == entry.wire_id
+            || self.entries.contains_key(entry.type_name)
+            || self.entries.contains_key(entry.wire_id)
+            || self.wire_entries.contains_key(entry.type_name)
+            || self.wire_entries.contains_key(entry.wire_id);
+        assert!(
+            !collision,
+            "instruction registry key collision for type `{}` and wire identifier `{}`",
+            entry.type_name, entry.wire_id
+        );
+        self.entries.insert(entry.type_name, entry);
+        self.wire_entries.insert(entry.wire_id, entry);
     }
-
-    fn frame_payload_for_type(
-        &self,
-        type_name: &str,
-        payload: &[u8],
-    ) -> Option<Result<Vec<u8>, norito::core::Error>> {
-        self.entry_for_key(type_name)
-            .map(|entry| (entry.frame)(payload))
+    fn entry_for_type_name(&self, type_name: &'static str) -> Option<RegistryEntry> {
+        self.entries.get(type_name).copied()
     }
-
-    fn entry_for_key(&self, key: &str) -> Option<&RegistryEntry> {
-        if let Some(canonical) = self.index.get(key) {
-            return self.entries.get(canonical);
-        }
-        self.entries
-            .get(key)
-            .or_else(|| self.entries.values().find(|entry| entry.wire_id == key))
+    fn entry_for_wire_id(&self, wire_id: &str) -> Option<&RegistryEntry> {
+        self.wire_entries.get(wire_id)
     }
-
     fn decode_entry(
         entry: &RegistryEntry,
         header_flags: u8,
@@ -1903,7 +1990,6 @@ impl InstructionRegistry {
         (entry.ctor)(header_flags, bytes)
     }
 }
-
 fn decode_instruction_payload<T>(
     input: &[u8],
     header_flags: u8,
@@ -1912,28 +1998,111 @@ where
     T: Instruction + Decode + 'static + norito::NoritoSerialize,
     for<'a> T: norito::NoritoDeserialize<'a>,
 {
-    let _ = header_flags;
+    let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
     let instruction = norito::decode_from_bytes::<T>(input)?;
-    Ok(InstructionBox(Box::new(instruction)))
+    Ok(InstructionBox::from_boxed(Box::new(instruction)))
 }
-
-/// Build an [`InstructionRegistry`] populated with the provided instruction types.
-#[macro_export]
-macro_rules! instruction_registry {
-    ($($ty:ty),* $(,)?) => {{
-        let mut registry = $crate::isi::InstructionRegistry::new();
-        let registrars = [
-            $(
-                $crate::isi::InstructionRegistry::register::<$ty>
-            ),*
-        ];
-        for register in registrars {
-            registry = register(registry);
-        }
-        registry
-    }};
+fn decode_instruction_payload_from_slice<T>(
+    input: &[u8],
+    header_flags: u8,
+) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + Decode + 'static + norito::NoritoSerialize,
+    for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
+{
+    let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
+    let instruction = norito::core::from_bytes_view(input)?.decode::<T>()?;
+    Ok(InstructionBox::from_boxed(Box::new(instruction)))
 }
-
+/// Constructor of a tolerant registration: the typed instruction only when `input` is exactly
+/// its canonical frame, so it re-encodes byte for byte like the opaque envelope that releases
+/// without the registration keep (`specs/live_runtime_upgrades.md` §5.2).
+fn decode_canonical_instruction_payload<T>(
+    input: &[u8],
+    header_flags: u8,
+) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + Decode + 'static + norito::NoritoSerialize,
+    for<'a> T: norito::NoritoDeserialize<'a>,
+{
+    let instruction = {
+        let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
+        norito::decode_from_bytes::<T>(input)?
+    };
+    norito::verify_exact_canonical_frame(&instruction, input)?;
+    Ok(InstructionBox::from_boxed(Box::new(instruction)))
+}
+/// Slice-decoder form of [`decode_canonical_instruction_payload`].
+fn decode_canonical_instruction_payload_from_slice<T>(
+    input: &[u8],
+    header_flags: u8,
+) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + Decode + 'static + norito::NoritoSerialize,
+    for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
+{
+    let instruction = {
+        let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
+        norito::core::from_bytes_view(input)?.decode::<T>()?
+    };
+    norito::verify_exact_canonical_frame(&instruction, input)?;
+    Ok(InstructionBox::from_boxed(Box::new(instruction)))
+}
+pub(crate) fn read_aos_field<'a>(
+    bytes: &'a [u8],
+    offset: &mut usize,
+    flags: u8,
+) -> Result<&'a [u8], norito::core::Error> {
+    let remaining = bytes
+        .get(*offset..)
+        .ok_or(norito::core::Error::LengthMismatch)?;
+    let (field_len, hdr) = norito::core::read_len_from_slice_with_flags(remaining, flags)?;
+    let field_start = (*offset)
+        .checked_add(hdr)
+        .ok_or(norito::core::Error::LengthMismatch)?;
+    let field_end = field_start
+        .checked_add(field_len)
+        .ok_or(norito::core::Error::LengthMismatch)?;
+    let field = bytes
+        .get(field_start..field_end)
+        .ok_or(norito::core::Error::LengthMismatch)?;
+    *offset = field_end;
+    Ok(field)
+}
+/// Decode the encoder's direct raw byte-array member using the shared field prefix.
+pub(crate) fn decode_aos_byte_array_field<const N: usize>(
+    bytes: &[u8],
+    offset: &mut usize,
+    flags: u8,
+) -> Result<[u8; N], norito::core::Error> {
+    let _guard = norito::core::DecodeFlagsGuard::enter(flags);
+    norito::core::framed_byte_array_field::<N>(bytes, offset)?.decode_owned()
+}
+pub(crate) fn decode_aos_canonical_field<T>(
+    field: &[u8],
+    flags: u8,
+) -> Result<T, norito::core::Error>
+where
+    T: for<'de> norito::core::DeserializePayload<'de> + norito::core::SerializePayload,
+{
+    let _guard = norito::core::DecodeFlagsGuard::enter(flags);
+    let (value, used) = norito::core::decode_field_canonical::<T>(field)?;
+    if used != field.len() {
+        return Err(norito::core::Error::LengthMismatch);
+    }
+    Ok(value)
+}
+pub(crate) fn decode_aos_slice_field<T>(field: &[u8], flags: u8) -> Result<T, norito::core::Error>
+where
+    T: for<'de> norito::core::DeserializePayload<'de> + for<'de> norito::core::DecodeFromSlice<'de>,
+{
+    let _guard = norito::core::DecodeFlagsGuard::enter(flags);
+    let (value, used) = norito::core::decode_field_canonical_from_slice::<T>(field)?;
+    if used != field.len() {
+        return Err(norito::core::Error::LengthMismatch);
+    }
+    Ok(value)
+}
 /// Build an [`InstructionRegistry`] registering each type with its annotated stable
 /// wire identifier by reading its `WIRE_ID` associated constant.
 #[macro_export]
@@ -1946,16 +2115,38 @@ macro_rules! instruction_registry_with_ids {
         registry
     }};
 }
+// Semantic validator policy is private to the data-model scanner. The public
+// Norito prepaid capability only routes allocation and diagnostics; it cannot
+// substitute the installed instruction registry or normalize Action evidence.
+thread_local! {
+    static LIFECYCLE_INSTRUCTION_VALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn lifecycle_instruction_validation_active() -> bool {
+    LIFECYCLE_INSTRUCTION_VALIDATION.get()
+}
+
+pub(crate) fn with_lifecycle_instruction_validation<T>(validate: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LIFECYCLE_INSTRUCTION_VALIDATION.set(self.0);
+        }
+    }
+    let _guard = Guard(LIFECYCLE_INSTRUCTION_VALIDATION.replace(true));
+    validate()
+}
 
 static INSTRUCTION_REGISTRY: OnceLock<RwLock<Arc<InstructionRegistry>>> = OnceLock::new();
-
 #[cfg(test)]
 thread_local! {
     static INSTRUCTION_REGISTRY_OVERRIDE: RefCell<Option<Arc<InstructionRegistry>>> =
         const { RefCell::new(None) };
 }
-
 /// Set global [`InstructionRegistry`] used for deserializing [`crate::isi::InstructionBox`].
+///
+/// The supplied registry replaces an earlier registry even when decoder initialization races
+/// with this call. Test builds retain their independent thread-local override.
 pub fn set_instruction_registry(registry: InstructionRegistry) {
     let registry = Arc::new(registry);
     #[cfg(test)]
@@ -1965,32 +2156,48 @@ pub fn set_instruction_registry(registry: InstructionRegistry) {
         });
     }
     #[cfg(not(test))]
-    if let Some(lock) = INSTRUCTION_REGISTRY.get() {
-        let mut guard = lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = registry;
-    } else {
-        let _ = INSTRUCTION_REGISTRY.set(RwLock::new(registry));
-    }
+    registry_install::install(&INSTRUCTION_REGISTRY, registry);
 }
-
 enum InstructionRegistryReadGuard {
-    Global(Arc<InstructionRegistry>),
+    Global(std::sync::RwLockReadGuard<'static, Arc<InstructionRegistry>>),
     #[cfg(test)]
     Local(Arc<InstructionRegistry>),
 }
-
 impl std::ops::Deref for InstructionRegistryReadGuard {
     type Target = InstructionRegistry;
-
     fn deref(&self) -> &InstructionRegistry {
         match self {
-            Self::Global(registry) => registry,
+            Self::Global(registry) => {
+                let registry: &Arc<InstructionRegistry> = registry;
+                registry.as_ref()
+            }
             #[cfg(test)]
-            Self::Local(registry) => registry,
+            Self::Local(registry) => registry.as_ref(),
         }
     }
+}
+// Installed registries are authoritative, including an intentionally missing entry.
+// Only an uninstalled cold registry uses the sole static built-in inventory.
+fn instruction_encoding_entry(type_name: &'static str) -> Option<InstructionEncodingEntry> {
+    #[cfg(test)]
+    if let Some(local) = INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| {
+        cell.borrow().as_ref().map(|registry| {
+            registry
+                .entry_for_type_name(type_name)
+                .map(InstructionEncodingEntry::from)
+        })
+    }) {
+        return local;
+    }
+    if let Some(lock) = INSTRUCTION_REGISTRY.get() {
+        let registry = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        return registry
+            .entry_for_type_name(type_name)
+            .map(InstructionEncodingEntry::from);
+    }
+    registry::default_encoding_entry(type_name)
 }
 
 fn instruction_registry() -> InstructionRegistryReadGuard {
@@ -2005,15 +2212,14 @@ fn instruction_registry() -> InstructionRegistryReadGuard {
         .get_or_init(|| RwLock::new(Arc::new(crate::instruction_registry::default())))
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    InstructionRegistryReadGuard::Global(Arc::clone(&registry))
+    InstructionRegistryReadGuard::Global(registry)
 }
-
 macro_rules! isi {
     ($(#[$meta:meta])* pub struct $name:ident $($rest:tt)*) => {
         iroha_data_model_derive::model_single! {
             #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
             #[derive(getset::Getters)]
-            #[derive(Decode, Encode)]
+            #[derive(Decode, Encode, norito::NoritoSchema)]
             #[derive(iroha_schema::IntoSchema)]
             #[getset(get = "pub")]
             $(#[$meta])*
@@ -2021,7 +2227,7 @@ macro_rules! isi {
         }
     };
 }
-
+pub(crate) use isi;
 macro_rules! impl_display {
     (
         $ty:ident $(< $($generic:tt),+ >)?
@@ -2038,15 +2244,13 @@ macro_rules! impl_display {
         }
     }
 }
-
 macro_rules! impl_into_box {
     ( $($isi:ty)|* => $middle:ty ) => {
         impl From<$middle> for InstructionBox {
             fn from(instruction: $middle) -> Self {
-                InstructionBox(Box::new(instruction))
+                InstructionBox::from_boxed(Box::new(instruction))
             }
         }
-
         $(impl From<$isi> for InstructionBox {
             fn from(instruction: $isi) -> Self {
                 InstructionBox::from(<$middle>::from(instruction))
@@ -2054,9 +2258,9 @@ macro_rules! impl_into_box {
         })*
     };
 }
-
 macro_rules! isi_box {
     ($($meta:meta)* $item:item) => {
+        #[derive(norito::NoritoSchema)]
         #[derive(
             Debug,
             Clone,
@@ -2074,9 +2278,9 @@ macro_rules! isi_box {
         $item
     };
 }
-
 macro_rules! enum_type {
     ($(#[$meta:meta])* $vis:vis enum $name:ident { $( $(#[$variant_meta:meta])* $variant:ident ),+ $(,)? }) => {
+        #[derive(norito::NoritoSchema)]
         #[derive(
             Debug,
             Clone,
@@ -2099,7 +2303,6 @@ macro_rules! enum_type {
                 $variant
             ),+
         }
-
         impl ::core::fmt::Display for $name {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 f.write_str(match self {
@@ -2107,10 +2310,8 @@ macro_rules! enum_type {
                 })
             }
         }
-
         impl ::core::convert::TryFrom<u8> for $name {
             type Error = ();
-
             fn try_from(value: u8) -> Result<Self, Self::Error> {
                 match value {
                     $( x if x == Self::$variant as u8 => Ok(Self::$variant), )+
@@ -2119,7 +2320,6 @@ macro_rules! enum_type {
             }
         }
 
-        #[cfg(feature = "json")]
         impl norito::json::FastJsonWrite for $name {
             fn write_json(&self, out: &mut String) {
                 out.push('"');
@@ -2128,9 +2328,16 @@ macro_rules! enum_type {
                 });
                 out.push('"');
             }
+            fn write_json_to(
+                &self,
+                out: &mut dyn norito::json::JsonWriteSink,
+            ) -> Result<(), norito::json::BoundedJsonError> {
+                norito::json::write_json_string_to(match self {
+                    $( Self::$variant => stringify!($variant), )+
+                }, out)
+            }
         }
 
-        #[cfg(feature = "json")]
         impl norito::json::JsonDeserialize for $name {
             fn json_deserialize(
                 parser: &mut norito::json::Parser<'_>,
@@ -2146,30 +2353,44 @@ macro_rules! enum_type {
         }
     };
 }
-
-/// Canonical paid account-alias lease instructions.
-pub mod account_alias_lease;
 /// Native account controller replacement and social recovery instructions.
 pub mod account_recovery;
+/// Off-chain signing key install, rotation and revocation.
+pub mod account_signing_key;
+/// Declarative alias setup and explicit alias lifecycle instructions.
+pub mod alias_setup;
 /// Asset-definition alias binding instructions.
 pub mod asset_alias;
+pub mod asset_escrow_scope;
+pub mod asset_fi;
+pub mod asset_fi_context;
 /// Asset-scoped outbound transfer control instructions.
 pub mod asset_transfer_control;
-/// Confidential registry management instructions.
-/// Bridge proof ingestion instructions.
+/// Additive identity-wide asset holding and activity policy.
+pub mod asset_uid;
+pub mod asset_uid_enrollment;
+/// Native bond-servicing kernel instructions.
+pub mod bond;
+/// Confidential registry management instructions. Bridge proof ingestion instructions.
 pub mod bridge;
+/// Shared chain-level due-work maintenance.
+pub mod chain;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.
 pub mod content;
 /// Contract alias binding instructions.
 pub mod contract_alias;
-/// Account subject and domain link instructions.
-pub mod domain_link;
+/// DeFi-native instructions.
+pub mod defi;
+mod envelope;
 /// Ledger-managed asset escrow instructions.
 pub mod escrow;
+pub mod escrow_control;
 /// Hidden-function-backed identifier policy instructions.
 pub mod identifier;
+/// KAGEMUSHA wallet ledger boundary.
+pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.
 pub mod kaigi;
 /// Mint and burn instruction variants and helpers.
@@ -2178,28 +2399,43 @@ pub mod mint_burn;
 pub mod musubi;
 /// Nexus lane governance instructions.
 pub mod nexus;
-/// Offline allowance settlement instructions.
-pub mod offline;
 /// Oracle feed registration and aggregation instructions.
 pub mod oracle;
+/// First-release privacy governance and proof-admission instructions.
+pub mod privacy;
+pub mod private_dataspace;
+/// Atomic private cross-dataspace settlement carrier instructions.
+pub mod private_settlement;
+/// Private swap and priced private-settlement carrier instructions.
+pub mod private_swap;
 /// Generic RAM-LFE program-policy instructions.
 pub mod ram_lfe;
 /// Registration-related instructions (accounts, assets, domains, etc.).
 pub mod register;
+/// Asset definitions registered directly in an explicit dataspace namespace.
+pub mod register_dataspace_asset_definition;
 /// Instruction registries shared across instruction families.
 pub mod registry;
+mod registry_install;
 /// Repo settlement instructions.
 pub mod repo;
+pub mod retail_daily_limit;
+/// Ratification of a root's adoption anchor and raising of its startup floor.
+pub mod runtime_boundary;
+/// Explicit current-binding consent for new deferred execution occurrences.
+pub mod runtime_deferred;
+/// Kernel registration and completion of obligations.
+pub mod runtime_obligation;
 /// Runtime upgrade instructions and payloads.
 pub mod runtime_upgrade;
 /// Real-world asset lot instructions.
 pub mod rwa;
+/// SCCP v1 cross-chain instructions (`specs/sccp.md` §4).
+pub mod sccp;
 /// DvP/PvP settlement instructions.
 pub mod settlement;
 /// Smart contract code management instructions.
 pub mod smart_contract_code;
-/// Consensus-backed SNS mutation instructions.
-pub mod sns;
 /// Viral incentive and social reward instructions.
 pub mod social;
 /// Soracloud lifecycle and runtime-state instructions.
@@ -2208,51 +2444,66 @@ pub mod soracloud;
 pub mod soradns;
 /// `SoraFS` pin registry instructions.
 pub mod sorafs;
+/// Parliament-governed nondelegable SoraFS authorities.
+pub mod sorafs_authority;
 /// Space Directory manifest instructions.
 pub mod space_directory;
 /// Public lane staking instructions.
 pub mod staking;
+/// AMX two-phase-commit instructions of the global chain.
+pub mod sumeragi_amx;
 /// Asset, account, and value transfer instructions.
 pub mod transfer;
 mod transparent;
+pub use envelope::{MAX_INSTRUCTION_WIRE_ID_BYTES, OpaqueInstructionV1, is_well_formed_wire_id};
 /// Verifying-key management instructions.
 pub mod verifying_keys;
+/// `SoraNet` VPN lease escrow instructions.
+pub mod vpn;
 /// Zero-knowledge instruction wrappers.
 pub mod zk;
-
-pub use account_alias_lease::*;
 pub use account_recovery::*;
 pub use asset_alias::*;
 pub use asset_transfer_control::*;
 pub use confidential::*;
 pub use contract_alias::*;
-pub use domain_link::*;
+pub use defi::*;
 pub use identifier::*;
 pub use kaigi::*;
 pub use ministry::*;
 pub use mint_burn::*;
 pub use nexus::*;
-pub use offline::*;
 pub use oracle::*;
+pub use privacy::*;
 pub use ram_lfe::*;
 pub use register::*;
+pub use register_dataspace_asset_definition::*;
 pub use repo::*;
 pub use settlement::*;
-pub use sns::*;
 pub use soradns::*;
 pub use sorafs::*;
 pub use space_directory::*;
 pub use staking::*;
 pub use transfer::*;
 pub use transparent::*;
+pub use vpn::*;
+/// Generic game session lifecycle instructions.
+pub mod game;
+/// Bounded independent-root game-unit transport.
+pub mod game_partition;
+/// Generic native NFT sales.
+pub mod nft_market;
+/// Permanent definition-code exclusion and certified floor receipts.
+pub mod runtime_retirement;
+pub use game::*;
 pub use zk::*;
-
 isi_box! {
     /// Enum with all supported [`SetKeyValue`] instructions.
     ///
     /// Dev note: despite the "Box" suffix, this is an enum (tagged union),
     /// not a heap allocation. It groups related `SetKeyValue<T>` variants
     /// into a single visitable type that implements [`crate::isi::Instruction`].
+    #[norito_schema(name = "iroha_data_model::isi::SetKeyValueBox")]
     pub enum SetKeyValueBox {
         /// Set key value for [`Domain`].
         Domain(SetKeyValue<Domain>),
@@ -2266,14 +2517,13 @@ isi_box! {
         Trigger(SetKeyValue<Trigger>),
     }
 }
-
 impl SetKeyValueBox {
     /// Norito wire identifier for `SetKeyValueBox` payload framing.
     pub const WIRE_ID: &'static str = "iroha.set_key_value";
 }
-
 enum_type! {
     /// Type discriminator for [`SetKeyValueBox`] variants.
+    #[norito_schema(name = "iroha_data_model::isi::SetKeyValueType")]
     pub(crate) enum SetKeyValueType {
         Domain,
         Account,
@@ -2282,12 +2532,11 @@ enum_type! {
         Trigger,
     }
 }
-
 isi_box! {
     /// Enum with all supported [`RemoveKeyValue`] instructions.
     ///
-    /// Dev note: "Box" here means a boxed-up family of variants, not
-    /// heap allocation.
+    /// Dev note: "Box" here means a boxed-up family of variants, not heap allocation.
+    #[norito_schema(name = "iroha_data_model::isi::RemoveKeyValueBox")]
     pub enum RemoveKeyValueBox {
         /// Remove key value from [`Domain`].
         Domain(RemoveKeyValue<Domain>),
@@ -2301,14 +2550,13 @@ isi_box! {
         Trigger(RemoveKeyValue<Trigger>),
     }
 }
-
 impl RemoveKeyValueBox {
     /// Norito wire identifier for `RemoveKeyValueBox` payload framing.
     pub const WIRE_ID: &'static str = "iroha.remove_key_value";
 }
-
 enum_type! {
     /// Type discriminator for [`RemoveKeyValueBox`] variants.
+    #[norito_schema(name = "iroha_data_model::isi::RemoveKeyValueType")]
     pub(crate) enum RemoveKeyValueType {
         Domain,
         Account,
@@ -2317,12 +2565,12 @@ enum_type! {
         Trigger,
     }
 }
-
 isi_box! {
     /// Enum with all supported [`Grant`] instructions.
     ///
     /// Dev note: this enum aggregates concrete `Grant<_, _>` variants into
     /// one type for visiting and serialization; it is not a heap `Box`.
+    #[norito_schema(name = "iroha_data_model::isi::GrantBox")]
     pub enum GrantBox {
         /// Grant [`Permission`] to [`Account`].
         Permission(Grant<Permission, Account>),
@@ -2332,26 +2580,25 @@ isi_box! {
         RolePermission(Grant<Permission, Role>),
     }
 }
-
 impl GrantBox {
     /// Norito wire identifier for `GrantBox` payload framing.
     pub const WIRE_ID: &'static str = "iroha.grant";
 }
-
 enum_type! {
     /// Type discriminator for [`GrantBox`] variants.
+    #[norito_schema(name = "iroha_data_model::isi::GrantType")]
     pub(crate) enum GrantType {
         Permission,
         Role,
         RolePermission,
     }
 }
-
 isi_box! {
     /// Enum with all supported [`Revoke`] instructions.
     ///
     /// Dev note: this is a tagged union of concrete `Revoke<_, _>` variants,
     /// not a heap allocation.
+    #[norito_schema(name = "iroha_data_model::isi::RevokeBox")]
     pub enum RevokeBox {
         /// Revoke [`Permission`] from [`Account`].
         Permission(Revoke<Permission, Account>),
@@ -2361,14 +2608,13 @@ isi_box! {
         RolePermission(Revoke<Permission, Role>),
     }
 }
-
 impl RevokeBox {
     /// Norito wire identifier for `RevokeBox` payload framing.
     pub const WIRE_ID: &'static str = "iroha.revoke";
 }
-
 enum_type! {
     /// Type discriminator for [`RevokeBox`] variants.
+    #[norito_schema(name = "iroha_data_model::isi::RevokeType")]
     pub(crate) enum RevokeType {
         /// Revoke [`Permission`] from an [`Account`].
         Permission,
@@ -2378,9 +2624,9 @@ enum_type! {
         RolePermission,
     }
 }
-
 enum_type! {
     /// All built-in instruction kinds supported by the data model.
+    #[norito_schema(name = "iroha_data_model::isi::InstructionType")]
     pub enum InstructionType {
         /// Modify a system parameter.
         SetParameter,
@@ -2412,17 +2658,8 @@ enum_type! {
         Custom,
     }
 }
-
 pub mod error {
     //! Module containing errors that can occur during instruction evaluation
-
-    use std::{boxed::Box, fmt::Debug, format, string::String, vec::Vec};
-
-    use derive_more::Display;
-    use iroha_data_model_derive::model;
-    use iroha_schema::IntoSchema;
-    use norito::codec::{Decode, Encode};
-
     pub use self::model::*;
     use crate::{
         IdBox,
@@ -2430,13 +2667,15 @@ pub mod error {
         prelude::NumericSpec,
         query::error::{FindError, QueryExecutionFail},
     };
-
+    use derive_more::Display;
+    use iroha_data_model_derive::model;
+    use iroha_schema::IntoSchema;
+    use norito::codec::{Decode, Encode};
+    use std::{boxed::Box, fmt::Debug, format, string::String};
     #[model]
     mod model {
-        use getset::Getters;
-
         use super::*;
-
+        use getset::Getters;
         /// Instruction execution error type
         #[derive(
             Debug,
@@ -2450,15 +2689,12 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum InstructionExecutionError {
             /// Instruction does not adhere to Iroha DSL specification
             Evaluate(#[source] InstructionEvaluationError),
@@ -2478,12 +2714,49 @@ pub mod error {
             InvalidParameter(#[source] InvalidParameterError),
             /// Account admission rejected
             AccountAdmission(#[source] AccountAdmissionError),
+            /// Asset transfer admission rejected
+            AssetTransferAdmission(#[source] AssetTransferAdmissionError),
             /// Iroha invariant violation: {0}
             ///
             /// i.e. you can't burn last key
             InvariantViolation(Box<str>),
+            /// The root's selection does not admit the instruction: {0}
+            Runtime(#[source] crate::runtime::lifecycle::RuntimeRejectionV1),
         }
-
+        /// Typed asset-transfer policy failure.
+        ///
+        /// The variant is the stable machine classification. Human-readable detail is deliberately
+        /// carried separately so receipt codes never depend on matching display text.
+        #[derive(
+            Debug,
+            displaydoc::Display,
+            Clone,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
+        )]
+        #[norito(tag = "kind", content = "content")]
+        #[derive(thiserror::Error)]
+        pub enum AssetTransferAdmissionError {
+            /// `HoldingLimitExceeded`: {0}
+            HoldingLimitExceeded(Box<str>),
+            /// Incoming asset movement is disabled: {0}
+            IncomingDisabled(Box<str>),
+            /// Outgoing asset movement is disabled: {0}
+            OutgoingDisabled(Box<str>),
+            /// Availability revision did not match: {0}
+            AvailabilityRevisionMismatch(Box<str>),
+            /// Account is blacklisted for outbound transfer: {0}
+            Blacklisted(Box<str>),
+            /// Transfer policy rejected the operation: {0}
+            PolicyRejected(Box<str>),
+        }
         /// Quota scope used by [`AccountAdmissionError::QuotaExceeded`].
         #[derive(
             Debug,
@@ -2497,21 +2770,17 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum AccountAdmissionQuotaScope {
             /// Transaction-scoped quota.
             Transaction,
             /// Block-scoped quota.
             Block,
         }
-
         /// Errors raised while admitting implicit accounts under domain/chain policies.
         #[derive(
             Debug,
@@ -2524,15 +2793,12 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum AccountAdmissionError {
             /// Implicit account creation is disabled.
             ImplicitAccountCreationDisabled,
@@ -2551,7 +2817,6 @@ pub mod error {
             /// Receipt amount is below the minimum required to create an account implicitly.
             MinInitialAmountUnsatisfied(AccountAdmissionMinInitialAmountUnsatisfied),
         }
-
         /// Account admission policy payload is invalid: {reason}.
         #[derive(
             Debug,
@@ -2564,19 +2829,15 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
-        )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct AccountAdmissionInvalidPolicy {
             /// Human-readable reason describing the invalid payload.
             pub reason: String,
         }
-
         /// Default role assignment failed for `{role}`: {reason}.
         #[derive(
             Debug,
@@ -2589,21 +2850,17 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
-        )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct AccountAdmissionDefaultRoleError {
             /// Role that could not be assigned.
             pub role: crate::role::RoleId,
             /// Reason for the failure.
             pub reason: String,
         }
-
         /// Implicit account creation quota exceeded for {scope} (created {created}, cap {cap}).
         #[derive(
             Debug,
@@ -2616,14 +2873,11 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
-        )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct AccountAdmissionQuotaExceeded {
             /// Scope of the quota that was exceeded.
             pub scope: AccountAdmissionQuotaScope,
@@ -2632,7 +2886,6 @@ pub mod error {
             /// Allowed cap for implicit accounts within the scope.
             pub cap: u32,
         }
-
         /// Implicit account creation fee could not be paid for `{asset_definition}` (required `{required}`, available `{available}`).
         #[derive(
             Debug,
@@ -2645,23 +2898,19 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
-        )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct AccountAdmissionFeeUnsatisfied {
             /// Asset definition used to charge the fee.
             pub asset_definition: crate::asset::AssetDefinitionId,
             /// Fee required to create the account implicitly.
-            pub required: iroha_primitives::numeric::Numeric,
+            pub required: iroha_primitives::numeric::Quantity,
             /// Amount available in the payer account.
-            pub available: iroha_primitives::numeric::Numeric,
+            pub available: iroha_primitives::numeric::Quantity,
         }
-
         /// Minimum initial amount requirement is not satisfied for `{asset_definition}` (required {required}, provided {provided}).
         #[derive(
             Debug,
@@ -2674,23 +2923,19 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
-        )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct AccountAdmissionMinInitialAmountUnsatisfied {
             /// Asset definition subject to the minimum requirement.
             pub asset_definition: crate::asset::AssetDefinitionId,
             /// Amount required by policy.
-            pub required: iroha_primitives::numeric::Numeric,
+            pub required: iroha_primitives::numeric::Quantity,
             /// Amount supplied by the receipt operation.
-            pub provided: iroha_primitives::numeric::Numeric,
+            pub provided: iroha_primitives::numeric::Quantity,
         }
-
         /// Evaluation error. This error indicates instruction is not a valid Iroha DSL
         #[derive(
             Debug,
@@ -2704,14 +2949,11 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum InstructionEvaluationError {
             /// Unsupported parameter type for instruction of type `{0}`
             Unsupported(InstructionType),
@@ -2720,7 +2962,6 @@ pub mod error {
             /// Incorrect value type
             Type(#[source] TypeError),
         }
-
         /// Generic structure used to represent a mismatch
         #[derive(
             Debug,
@@ -2736,7 +2977,8 @@ pub mod error {
             thiserror::Error,
         )]
         #[display("Expected {expected:?}, actual {actual:?}")]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_data_model::isi::error::model::Mismatch")]
         pub struct Mismatch<T>
         where
             T: Debug,
@@ -2747,7 +2989,6 @@ pub mod error {
             pub actual: T,
         }
 
-        #[cfg(feature = "json")]
         impl<T> norito::json::JsonSerialize for Mismatch<T>
         where
             T: norito::json::JsonSerialize + Debug,
@@ -2763,9 +3004,25 @@ pub mod error {
                 self.actual.json_serialize(out);
                 out.push('}');
             }
+            fn json_serialize_to(
+                &self,
+                out: &mut dyn norito::json::JsonWriteSink,
+            ) -> Result<(), norito::json::BoundedJsonError> {
+                out.begin_container()?;
+                let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+                    out.push_str("{\"expected\":")?;
+                    self.expected.json_serialize_to(out)?;
+                    out.push_str(",\"actual\":")?;
+                    self.actual.json_serialize_to(out)?;
+                    out.push('}')?;
+                    Ok(())
+                })();
+                out.end_container();
+                result?;
+                Ok(())
+            }
         }
 
-        #[cfg(feature = "json")]
         impl<T> norito::json::JsonDeserialize for Mismatch<T>
         where
             T: norito::json::JsonDeserialize + Debug,
@@ -2774,11 +3031,9 @@ pub mod error {
                 parser: &mut norito::json::Parser<'_>,
             ) -> Result<Self, norito::json::Error> {
                 use norito::json::MapVisitor;
-
                 let mut visitor = MapVisitor::new(parser)?;
                 let mut expected: Option<T> = None;
                 let mut actual: Option<T> = None;
-
                 while let Some(key) = visitor.next_key()? {
                     match key.as_str() {
                         "expected" => {
@@ -2800,15 +3055,12 @@ pub mod error {
                     }
                 }
                 visitor.finish()?;
-
                 let expected =
                     expected.ok_or_else(|| norito::json::Error::missing_field("expected"))?;
                 let actual = actual.ok_or_else(|| norito::json::Error::missing_field("actual"))?;
-
                 Ok(Self { expected, actual })
             }
         }
-
         /// Type error
         #[derive(
             Debug,
@@ -2822,19 +3074,15 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum TypeError {
             /// Asset definition numeric spec mismatch (asset can't hold provided numeric value)
             AssetNumericSpec(#[source] Mismatch<NumericSpec>),
         }
-
         /// Math error, which occurs during instruction execution
         #[derive(
             Debug,
@@ -2848,15 +3096,12 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum MathError {
             /// Overflow error occurred inside instruction
             Overflow,
@@ -2875,7 +3120,6 @@ pub mod error {
             /// Conversion failed: {0}
             FixedPointConversion(String),
         }
-
         /// Mintability logic error
         #[derive(
             Debug,
@@ -2889,14 +3133,11 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         #[repr(u8)]
         pub enum MintabilityError {
             /// This asset cannot be minted more than once and it was already minted
@@ -2906,7 +3147,6 @@ pub mod error {
             /// Limited mintability token count `{0}` is invalid
             InvalidMintabilityTokens(u32),
         }
-
         /// Invalid instruction parameter error
         #[derive(
             Debug,
@@ -2919,15 +3159,12 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
+        #[norito(tag = "kind", content = "content")]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         #[repr(u8)]
         pub enum InvalidParameterError {
             /// Invalid smart contract: {0}
@@ -2935,7 +3172,6 @@ pub mod error {
             /// Attempt to register a time-trigger with `start` point in the past
             TimeTriggerInThePast,
         }
-
         /// Repetition of `{instruction}` for id `{id}`
         #[derive(
             Debug,
@@ -2949,13 +3185,11 @@ pub mod error {
             Decode,
             Encode,
             IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
+            thiserror::Error,
+            derive_more::Constructor,
         )]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-        )]
-        #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct RepetitionError {
             /// Instruction type
             #[getset(get = "pub")]
@@ -2964,798 +3198,426 @@ pub mod error {
             pub id: IdBox,
         }
     }
-
     impl<T: Debug> Mismatch<T> {
         /// The value that is needed for normal execution
         pub fn expected(&self) -> &T {
             &self.expected
         }
     }
-
     impl<T: Debug> Mismatch<T> {
         /// The value that caused the error
         pub fn actual(&self) -> &T {
             &self.actual
         }
     }
-
     impl From<&str> for InstructionExecutionError {
         fn from(error: &str) -> Self {
             Self::Conversion(error.to_owned())
         }
     }
-
     impl From<TypeError> for InstructionExecutionError {
         fn from(err: TypeError) -> Self {
             Self::Evaluate(InstructionEvaluationError::Type(err))
         }
     }
 }
-
 /// The prelude re-exports most commonly used traits, structs and macros from this crate.
 pub mod prelude {
+    pub use super::governance::parliament::*;
     pub use super::{
-        AggregateOracleFeed, Burn, BurnBox, CustomInstruction, ExecuteTrigger, Grant, GrantBox,
-        Instruction, InstructionBox, Log, Mint, MintBox, ProposeOracleChange, Register,
-        RegisterBox, RegisterOracleFeed, RemoveKeyValue, RemoveKeyValueBox, Revoke, RevokeBox,
-        RollbackOracleChange, SetKeyValue, SetKeyValueBox, SetParameter, SubmitOracleObservation,
-        Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox, Unregister,
-        UnregisterBox, Upgrade, VoteOracleChangeStage,
-        account_alias_lease::{AcquireAccountAliasLease, RenewAccountAliasLease},
+        GrantBox, Instruction, InstructionBox, RemoveKeyValueBox, RevokeBox, SetKeyValueBox,
         account_recovery::{
             ApproveAccountRecovery, CancelAccountRecovery, ClearAccountRecoveryPolicy,
             FinalizeAccountRecovery, ProposeAccountRecovery, ReplaceAccountController,
             SetAccountRecoveryPolicy,
         },
-        asset_transfer_control::{
-            SetAssetTransferBlacklist, SetAssetTransferControl, SetAssetTransferFreeze,
+        alias_setup::{
+            CompareAndSetPrimaryAccountAlias, ConfigureAliasAutoRenew, EnsureAlias,
+            RebindAccountAlias, RenewAliasLease,
         },
-        bridge::{RecordBridgeReceipt, RecordSccpMessage, SubmitBridgeProof},
+        asset_escrow_scope::InitializeAssetEscrowReadScopeV1,
+        asset_fi::{
+            SetAssetFiLinkAttestationV1, SetAssetFiLinkV1, SetAssetFiV1, TransferToLinkedFiV1,
+        },
+        asset_fi_context::{AssertAssetFiContextV1, AssertAssetFiTransferReceiptV1},
+        asset_transfer_control::{
+            SetAssetHoldingLimit, SetAssetTransferAvailability, SetAssetTransferBlacklist,
+            SetAssetTransferControl,
+        },
+        asset_uid::{SetAssetUidPolicyReaderV1, SetAssetUidPolicyV1},
+        asset_uid_enrollment::{ActivateAssetUidEnrollmentV1, SetAssetUidSystemAccountV1},
+        bond::{
+            BondInstructionBox, CallBond, ClaimBondCashflow, CloseBondCashflow, DeclareBondDefault,
+            FundBondCashflow, RecordBondCashflow, RegisterBond, ReplaceBondPayingAgent,
+            RetireBondTreasuryUnits,
+        },
+        bridge::{RecordBridgeReceipt, SubmitBridgeProof},
         confidential::{
             PublishPedersenParams, PublishPoseidonParams, SetPedersenParamsLifecycle,
             SetPoseidonParamsLifecycle,
         },
-        consensus_keys::{DisableConsensusKey, RegisterConsensusKey, RotateConsensusKey},
+        consensus_keys::{
+            ApplyThresholdKeyLifecycleCertificateV1, DisableConsensusKey, RegisterConsensusKey,
+            RotateConsensusKey,
+        },
         content::{PublishContentBundle, RetireContentBundle},
         contract_alias::SetContractAlias,
-        domain_link::{SetAccountAliasBinding, SetPrimaryAccountAlias},
         endorsement::{
             RegisterDomainCommittee, SetDomainEndorsementPolicy, SubmitDomainEndorsement,
         },
         escrow::{
-            AcceptAnonymousAssetEscrow, AcceptAssetEscrow, CancelAnonymousAssetEscrow,
-            CancelAssetEscrow, MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent,
-            OpenAnonymousAssetEscrow, OpenAnonymousEscrowDispute, OpenAssetEscrow,
-            OpenEscrowDispute, ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow,
-            ResolveAnonymousEscrowDispute, ResolveEscrowDispute,
+            AcceptAssetEscrow, AttestEscrowCondition, CancelAssetEscrow, CancelAssetLock,
+            DrawdownAssetLock, ExpireAssetLock, ExpireConditionalEscrow, MarkEscrowPaymentSent,
+            OpenAssetEscrow, OpenAssetLock, OpenConditionalEscrow, OpenEscrowDispute,
+            ReleaseAssetEscrow, ResolveEscrowDispute,
         },
         identifier::{
             ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,
         },
         ministry::SubmitAgendaProposal,
-        nexus::{RegisterVerifiedLaneRelay, SetLaneRelayEmergencyValidators},
+        mint_burn::{Burn, BurnBox, Mint, MintBox},
+        oracle::{
+            AggregateOracleFeed, OpenOracleDispute, ProposeOracleChange, RecordTwitterBinding,
+            RegisterOracleFeed, ResolveOracleDispute, RevokeTwitterBinding, RollbackOracleChange,
+            SubmitOracleObservation, VoteOracleChangeStage,
+        },
+        privacy::{
+            BootstrapPrivacyOrchardPoolV1, BootstrapPrivacyPgcAccountsV1,
+            BootstrapPrivacyProofManagedPoolV1, BootstrapPrivacyZkAmsRegistryV1,
+            PublishPrivacyRootV1, RegisterPrivacyBootleLanternIssuerPolicyV1,
+            RegisterPrivacyZkAcePolicyV1, RegisterPrivacyZkX509CertificatePolicyV1,
+            RegisterPrivacyZkX509CrlV1, RegisterPrivacyZkX509TrustAnchorV1,
+            RevokePrivacyBootleLanternIssuerPolicyV1, RevokePrivacyZkAcePolicyV1,
+            RevokePrivacyZkX509CertificatePolicyV1, RevokePrivacyZkX509CrlV1,
+            RevokePrivacyZkX509TrustAnchorV1, RotatePrivacyBootleLanternIssuerPolicyV1,
+            RotatePrivacyZkAcePolicyV1, RotatePrivacyZkX509CertificatePolicyV1,
+            RotatePrivacyZkX509CrlV1, RotatePrivacyZkX509TrustAnchorV1,
+            SchedulePrivacyConsensusPolicyUpdateV1, SchedulePrivacyProtocolLimitsUpdateV1,
+            SubmitPrivacyProofV1, SubmitPrivacyZkX509CertificateV1,
+        },
+        private_settlement::{
+            AbortAtomicPrivateSettlementV1, ActivatePrivateSettlementPoolV1,
+            FinalizeAtomicPrivateSettlementV1, PrivateSettlementPoolActivationValidationErrorV1,
+            PrivateSettlementPoolRotationValidationErrorV1, RotatePrivateSettlementPoolPolicyV1,
+        },
         ram_lfe::{
             ActivateRamLfeProgramPolicy, DeactivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy,
         },
+        register::{Register, RegisterBox, Unregister, UnregisterBox},
+        register_dataspace_asset_definition::RegisterDataspaceAssetDefinition,
         repo::{RepoInstructionBox, RepoIsi, ReverseRepoIsi},
+        retail_daily_limit::{
+            ActivateRetailDailyLimitV1, BindRetailIdentityV1, RetailMonetaryMovementV1,
+        },
         rwa::{
             ForceTransferRwa, FreezeRwa, HoldRwa, MergeRwas, RedeemRwa, RegisterRwa, ReleaseRwa,
             RwaInstructionBox, SetRwaControls, TransferRwa, UnfreezeRwa,
         },
         settlement::{
-            DvpIsi, PvpIsi, SettlementAtomicity, SettlementExecutionOrder, SettlementFailureRecord,
-            SettlementInstructionBox, SettlementKind, SettlementLedger, SettlementLedgerEntry,
-            SettlementLeg, SettlementLegRole, SettlementLegSnapshot, SettlementOutcomeRecord,
-            SettlementPlan, SettlementSuccessRecord,
-        },
-        sns::{
-            FreezeSnsName, RegisterSnsName, RenewSnsName, TransferSnsName, UnfreezeSnsName,
-            UpdateSnsNameControllers,
+            ATOMIC_SETTLEMENT_MAX_ESCROWS, ATOMIC_SETTLEMENT_MAX_MOVEMENTS,
+            ATOMIC_SETTLEMENT_MIN_LEGS, AtomicSettlementDetails, AtomicSettlementEscrow,
+            AtomicSettlementEscrows, AtomicSettlementMovement, AtomicSettlementMovements, DvpIsi,
+            DvpSettlementDetails, FundFxCorridorEscrow, FxCorridorId, FxCorridorOracleEvidence,
+            FxCorridorPolicy, FxCorridorPolicyRegistry, FxCorridorPricingContext,
+            FxCorridorSettlementDetails, FxCorridorUsage, PvpIsi, PvpSettlementDetails,
+            RefundFxCorridorEscrow, ResolvedSettlementMovement, ResolvedSettlementMovements,
+            SetFxCorridorPolicy, SettleAtomic, SettleFxCorridor, SettlementAtomicity,
+            SettlementDetails, SettlementExecutionOrder, SettlementInstructionBox, SettlementLeg,
+            SettlementPlan, SettlementReceipt,
         },
         social::{CancelTwitterEscrow, ClaimTwitterFollowReward, SendToTwitter},
         soracloud::{
-            AdvanceSoracloudRollout, DeploySoracloudService, MutateSoracloudState,
-            RecordSoracloudAgentAutonomyExecution, RecordSoracloudDecryptionRequest,
-            RecordSoracloudMailboxMessage, RecordSoracloudRuntimeReceipt,
-            ReportSoracloudServiceLeaseUsage, RollbackSoracloudService, RunSoracloudFheJob,
-            SetSoracloudRuntimeState, UpgradeSoracloudService,
+            AdvanceSoracloudRollout, ApplySoracloudOrderedMailboxResult, DeploySoracloudService,
+            MutateSoracloudState, RecordSoracloudAgentAutonomyExecution,
+            RecordSoracloudDecryptionRequest, RecordSoracloudMailboxMessage,
+            RecordSoracloudRuntimeReceipt, ReportSoracloudServiceLeaseUsage,
+            RollbackSoracloudService, RunSoracloudFheJob, SetSoracloudRuntimeState,
+            UpgradeSoracloudService,
         },
         soradns::{
             AddReleaseSigner, PublishDirectory, RemoveReleaseSigner, RevokeResolver,
             SetDirectoryRotationPolicy, SubmitDirectoryDraft, UnrevokeResolver,
         },
         sorafs::{
-            ApprovePinManifest, BindManifestAlias, CompleteReplicationOrder, IssueReplicationOrder,
-            RecordCapacityTelemetry, RegisterCapacityDeclaration, RegisterCapacityDispute,
-            RegisterPinManifest, RetirePinManifest,
+            AcceptSorafsModerationJurorAssignment, ActivateSorafsModerationCase,
+            AdvanceSorafsReserveLifecycle, AppendSorafsPorReputationJournalEntry,
+            AppendSorafsStreamTokenReputationJournalEntry, ApprovePinManifest,
+            AssertSorafsPublicationV1, BindManifestAlias, CancelSorafsOrderbookOrder,
+            ChargeSorafsReserveRent, CommitSorafsPopCredentialBatch, CompleteReplicationOrder,
+            DecideSorafsReserveAppeal, DecideSorafsReserveMovement, DrawSorafsReserveCredit,
+            ExpireReplicationOrder, ExpireSorafsModerationChallenge, FinalizeSorafsModerationCase,
+            FinalizeSorafsModerationSortition, InitializeSorafsProviderAdmissionV1,
+            IssueReplicationOrder, MaintainSorafsOrderbook, MatchSorafsOrderbook,
+            MutateSorafsFinalPromotionAccountCustody, MutateSorafsFinalPromotionAuthority,
+            MutateSorafsReleaseManifestAuthority, MutateSorafsStreamTokenAuthority,
+            MutateSorafsStreamTokenCustody, MutateSorafsStreamTokenGateway,
+            MutateSorafsTopologyAuthority, PublishSorafsPopRevocationList,
+            RaiseSorafsModerationChallenge, RecordCapacityTelemetry,
+            RecordSorafsOrderbookSettlementReceipt, RegisterCapacityDeclaration,
+            RegisterCapacityDispute, RegisterPinManifest, RegisterSorafsModerationJurorEligibility,
+            RegisterSorafsReserveAccount, RepaySorafsReserveCredit, RequestSorafsReserveMovement,
+            ResolveSorafsCapacityDispute, ResolveSorafsModerationChallenge, RetirePinManifest,
+            ReviseReplicationOrderAssignments, RevokeProviderIngestCompletionAuthority,
+            SetPricingSchedule, SetProviderIngestCompletionAuthority, SetSorafsModerationPolicy,
+            SetSorafsOrderbookPolicy, SetSorafsPopIssuerPolicy,
+            SetSorafsReputationJournalAuthorityPolicy, SetSorafsReservePolicy,
+            SubmitSorafsModerationAppeal, SubmitSorafsModerationCommit,
+            SubmitSorafsModerationReveal, SubmitSorafsOrderbookOrder, SubmitSorafsReserveAppeal,
+            UpsertProviderCredit,
         },
         space_directory::{
             ExpireSpaceDirectoryManifest, PublishSpaceDirectoryManifest,
             RevokeSpaceDirectoryManifest,
         },
-        staking::{ActivatePublicLaneValidator, ExitPublicLaneValidator},
+        staking::{
+            ActivatePublicLaneValidator, BondPublicLaneStake, ClaimPublicLaneRewards,
+            ExitPublicLaneValidator, FinalizePublicLaneUnbond, RebindPublicLaneValidatorPeer,
+            RegisterPublicLaneCandidate, RegisterPublicLaneValidator, SchedulePublicLaneUnbond,
+            SlashPublicLaneValidator,
+        },
+        transfer::{Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox},
+        transparent::{
+            CustomInstruction, ExecuteTrigger, Grant, Log, RemoveKeyValue, Revoke, SetKeyValue,
+            SetParameter, Upgrade,
+        },
+        vpn::{OpenVpnLeaseEscrow, RefundExpiredVpnLease, SettleVpnLease},
     };
+}
+#[cfg(test)]
+mod instruction_decode_refusal_tests;
+#[cfg(test)]
+#[path = "shared_test_helpers.rs"]
+mod test_support;
+#[cfg(test)]
+#[path = "instruction_enum_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod framing_tests;
+
+#[cfg(test)]
+mod envelope_tests;
+
+#[cfg(test)]
+mod aos_field_decode_tests;
+
+#[cfg(test)]
+mod generated_argument_identity_tests;
+
+#[cfg(test)]
+mod generated_enum_identity_tests;
+
+#[cfg(test)]
+mod generated_box_identity_tests;
+
+#[cfg(test)]
+pub(crate) mod generated_record_identity_tests;
+
+#[cfg(test)]
+mod wire_id_of_tests {
+    //! The type-level wire identifier agrees with the identifier of a value.
+    use super::*;
+
+    #[test]
+    fn a_registered_type_names_the_wire_id_of_its_values() {
+        let escrow_id = crate::escrow::EscrowId(iroha_crypto::Hash::prehashed([7; 32]));
+        let release = crate::isi::escrow::ReleaseAssetEscrow { escrow_id };
+        let cancel = crate::isi::escrow_control::CancelControlledAssetLockV1 {
+            cancel: crate::isi::escrow::CancelAssetLock {
+                escrow_id,
+                expected_remaining_amount: iroha_primitives::numeric::Quantity::one(),
+            },
+            waterfall: None,
+        };
+        let release_id = wire_id_of::<crate::isi::escrow::ReleaseAssetEscrow>();
+        assert!(release_id.is_some(), "a built-in instruction is registered");
+        assert_eq!(
+            release_id,
+            instruction_wire_id(&InstructionBox::from(release))
+        );
+        assert_eq!(
+            wire_id_of::<crate::isi::escrow_control::CancelControlledAssetLockV1>(),
+            instruction_wire_id(&InstructionBox::from(cancel))
+        );
+        assert_ne!(
+            release_id,
+            wire_id_of::<crate::isi::escrow_control::CancelControlledAssetLockV1>()
+        );
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use iroha_primitives::const_vec::ConstVec;
-    use iroha_primitives::numeric::Numeric;
+mod checked_container_cleanup_tests {
+    //! Original owning writer refusal and nested-depth controls.
+    use crate::checked_container_refusal_controls::audit;
 
+    #[test]
+    fn original_mismatch_checked_container_retains_bytes_errors_and_depth() {
+        audit(&crate::isi::error::Mismatch {
+            expected: 7_u64,
+            actual: 9_u64,
+        });
+    }
+}
+
+// These explicit transient validators share the sole built-in inventory. They
+// run only inside the lifecycle scanner's prepaid scope, never as fallback
+// decoders for ordinary instruction admission.
+fn validate_instruction_frame_for_lifecycle<T>(
+    frame: &[u8],
+    limits: norito::core::EncodeWorkLimits,
+) -> Result<(), norito::Error>
+where
+    T: Instruction + norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    norito::core::with_bounded_encode_work(limits, || {
+        let payload =
+            norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
+        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
+        if used != payload.len() {
+            return Err(norito::Error::LengthMismatch);
+        }
+        norito::codec::verify_exact_payload(&value, payload)
+    })
+    .map_err(|error| match error {
+        norito::core::BoundedEncodeWorkError::Codec(error) => error,
+        norito::core::BoundedEncodeWorkError::Refused(_) => norito::Error::InvalidValue {
+            context: "instruction canonical comparison work limit",
+        },
+    })
+}
+
+fn decode_instruction_frame_for_lifecycle<T>(frame: &[u8]) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    crate::block::execution_output::charge_typed_nested_frame(frame.len(), true)?;
+    let payload =
+        norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
+    if used != payload.len() {
+        return Err(norito::Error::LengthMismatch);
+    }
+    Ok(InstructionBox::from_boxed(
+        norito::core::try_box_for_decode(value)?,
+    ))
+}
+
+#[cfg(test)]
+mod lifecycle_registry_identity_tests {
     use super::*;
-    use crate::prelude::*;
-    fn run_or_skip() -> bool {
-        std::env::var("IROHA_RUN_IGNORED").ok().as_deref() == Some("1")
-    }
+    use iroha_allocation::AllocationBudget;
 
-    macro_rules! check_enum {
-        ($name:ident { $($variant:ident),+ $(,)? }) => {
-            $(assert_eq!($name::try_from($name::$variant as u8).unwrap(), $name::$variant);)+
-            assert!($name::try_from(u8::MAX).is_err());
-            $(assert_eq!(format!("{}", $name::$variant), stringify!($variant));)+
-        };
-    }
-
-    struct RegistryGuard;
-
+    struct RegistryGuard(Option<Arc<InstructionRegistry>>);
     impl RegistryGuard {
-        fn set(registry: InstructionRegistry) -> Self {
-            set_instruction_registry(registry);
-            Self
+        fn install(registry: InstructionRegistry) -> Self {
+            Self(INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| cell.replace(Some(Arc::new(registry)))))
         }
     }
-
     impl Drop for RegistryGuard {
         fn drop(&mut self) {
-            set_instruction_registry(crate::instruction_registry::default());
+            INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| {
+                cell.replace(self.0.take());
+            });
         }
     }
 
-    #[test]
-    fn aa_setup_instruction_registry() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-    }
-
-    #[test]
-    fn register_and_decode_instruction() {
-        if !run_or_skip() {
-            eprintln!(
-                "Skipping: registry decode uses bare-codec; Norito alignment pending. Set IROHA_RUN_IGNORED=1 to run."
-            );
-            return;
-        }
-        let registry = InstructionRegistry::new().register::<Log>();
-        // Sanity: decode map contains type name and entries are populated
-        assert!(
-            !registry.is_empty(),
-            "registry should contain at least one entry"
+    fn bounded_frame(
+        value: &InstructionBox,
+    ) -> Result<Vec<u8>, norito::core::BoundedEncodeWorkError> {
+        // InstructionBox's root frame intentionally projects to a generic
+        // tuple identity. The production hash encloses instruction payloads in
+        // its audited vector frame; this standalone regression supplies the
+        // equally audited exact tuple descriptor, without weakening the generic
+        // bounded-source refusal or changing type alignment.
+        const FRAME: &str = "(alloc::string::String, alloc::vec::Vec<u8>)";
+        assert_eq!(
+            <InstructionBox as norito::NoritoSchema>::frame_name(),
+            FRAME
         );
-        assert!(registry.contains(std::any::type_name::<Log>()));
-        let name = std::any::type_name::<Log>();
-        let instruction = Log {
-            level: Level::INFO,
-            msg: "test".into(),
-        };
-        let bytes = instruction.encode();
-        // Use the decode API directly to ensure local registry wiring works
-        let decoded = InstructionRegistry::decode(&registry, name, &bytes)
-            .expect("constructor not found in decode map")
-            .expect("failed to decode");
-        // Verify type id and payload equivalence without relying on downcast
-        assert_eq!(Instruction::id(&*decoded), name);
-        assert_eq!(Instruction::dyn_encode(&*decoded), bytes);
-    }
-
-    #[test]
-    fn decode_unregistered_instruction() {
-        let registry = InstructionRegistry::new();
-        assert!(registry.decode("missing", &[]).is_none());
-    }
-
-    #[test]
-    fn record_sccp_message_registry_roundtrip_preserves_payload_bytes() {
-        let registry = InstructionRegistry::new().register::<RecordSccpMessage>();
-        let instruction = RecordSccpMessage::new(vec![0xAA, 0xBB, 0xCC]);
-        let bytes = instruction.encode();
-        let framed = registry
-            .frame_payload_for_type(std::any::type_name::<RecordSccpMessage>(), &bytes)
-            .expect("record sccp message must be registered")
-            .expect("record sccp message must frame");
-        let decoded = InstructionRegistry::decode(
-            &registry,
-            std::any::type_name::<RecordSccpMessage>(),
-            &framed,
+        let pool = AllocationBudget::new(1_000_000);
+        let reservation = pool.try_reserve_bytes(500_000).unwrap();
+        let context = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::core::DecodeLimits::new(100_000, 100_000, 100_000, 500_000, 64),
+            &pool,
         )
-        .expect("record sccp message must be registered")
-        .expect("record sccp message must decode");
-        let decoded = decoded
-            .as_any()
-            .downcast_ref::<RecordSccpMessage>()
-            .expect("decoded instruction type");
-        assert_eq!(decoded.payload_bytes, vec![0xAA, 0xBB, 0xCC]);
+        .unwrap();
+        let mut result = None;
+        norito::core::with_prepaid_validation(&reservation, &context, || {
+            result = Some(norito::core::with_bounded_encode_work(
+                norito::core::EncodeWorkLimits {
+                    max_frame_bytes: 100_000,
+                    max_byte_visits: 1_000_000,
+                    max_operations: 100_000,
+                    max_depth: 64,
+                },
+                || {
+                    let mut bytes = Vec::new();
+                    norito::core::write_canonical_payload_with_identity::<InstructionBox, _, _>(
+                        value, &mut bytes, FRAME,
+                    )?;
+                    Ok(bytes)
+                },
+            ));
+            Ok(())
+        })
+        .unwrap();
+        result.unwrap()
     }
 
     #[test]
-    fn frame_payload_accepts_non_static_type_name() {
-        let log = Log::new(Level::INFO, "framed".to_string());
-        let payload = log.encode();
-        let type_name = std::any::type_name::<Log>().to_string();
-        let framed =
-            frame_instruction_payload(&type_name, &payload).expect("frame instruction payload");
-        let decoded: Log = norito::decode_from_bytes(&framed).expect("decode framed payload");
-        assert_eq!(decoded, log);
-    }
-
-    #[test]
-    fn dyn_encode_matches_instruction_box() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "test".to_string(),
-        };
-        let boxed = InstructionBox::from(log.clone());
-        let expected = Instruction::dyn_encode(&*boxed);
-        let actual = Instruction::dyn_encode(&log);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn as_any_downcasts() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "downcast".to_string(),
-        };
-        let instr: &dyn Instruction = &log;
-        assert!(instr.as_any().downcast_ref::<Log>().is_some());
-    }
-
-    #[test]
-    fn into_instruction_box_produces_equivalent() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "into".to_string(),
-        };
-        let boxed = Instruction::into_instruction_box(Box::new(log.clone()));
-        let expected = Instruction::dyn_encode(&*InstructionBox::from(log));
-        assert_eq!(Instruction::dyn_encode(&*boxed), expected);
-    }
-
-    #[test]
-    fn dyn_execute_does_not_panic() {
-        let log = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "exec".to_string(),
-        });
-        Instruction::dyn_execute(&*log);
-    }
-
-    #[test]
-    fn instruction_box_display() {
-        let log = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "display".to_string(),
-        });
-        assert_eq!(log.to_string(), "InstructionBox");
-    }
-
-    #[test]
-    fn norito_serialize_trait_object() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "serialize".to_string(),
-        };
-        let boxed = InstructionBox::from(log.clone());
-        let bytes = norito::core::to_bytes(&boxed).expect("serialize");
-        let archived = norito::core::from_bytes::<(String, Vec<u8>)>(&bytes).expect("from_bytes");
-        let (name, payload) =
-            norito::core::NoritoDeserialize::try_deserialize(archived).expect("deserialize");
-        assert_eq!(name, Log::WIRE_ID);
-        let bare = Instruction::dyn_encode(&log);
-        let payload_slice = payload.as_slice();
+    fn lifecycle_hash_encoding_uses_the_installed_registry_in_prepaid_mode() {
+        let _registry = RegistryGuard::install(
+            InstructionRegistry::new().register_with_id::<Log>("test.installed.log"),
+        );
+        let value = InstructionBox::from(Log::new(Level::INFO, "installed identity".into()));
+        let ordinary = norito::encode_canonical(&value).unwrap();
+        let bounded = bounded_frame(&value).unwrap();
+        assert_eq!(ordinary, bounded);
         assert!(
-            payload_slice.starts_with(&norito::core::MAGIC),
-            "Instruction payload must include Norito header",
-        );
-        assert!(
-            payload.len() >= norito::core::Header::SIZE,
-            "Instruction payload shorter than Norito header",
-        );
-        assert_eq!(
-            &payload_slice[norito::core::Header::SIZE..],
-            bare.as_slice()
+            bounded
+                .windows(b"test.installed.log".len())
+                .any(|bytes| bytes == b"test.installed.log")
         );
     }
 
     #[test]
-    fn norito_roundtrip_trait_object_deserialize() {
-        if !run_or_skip() {
-            eprintln!(
-                "Skipping: InstructionBox Norito nested decode pending fix. Set IROHA_RUN_IGNORED=1 to run."
-            );
-            return;
-        }
-        let log = Log {
-            level: Level::INFO,
-            msg: "deserialize".to_string(),
-        };
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let boxed = InstructionBox::from(log.clone());
-        let bytes = norito::core::to_bytes(&boxed).expect("serialize");
-        let archived = norito::core::from_bytes::<InstructionBox>(&bytes).expect("from_bytes");
-        let decoded =
-            norito::core::NoritoDeserialize::try_deserialize(archived).expect("deserialize");
-        // Validate via type id and payload equality rather than downcast
-        assert_eq!(Instruction::id(&*decoded), Instruction::id(&log));
-        assert_eq!(
-            Instruction::dyn_encode(&*decoded),
-            Instruction::dyn_encode(&log)
-        );
+    fn lifecycle_prepaid_encoding_respects_intentionally_missing_registry_entries() {
+        let _registry = RegistryGuard::install(InstructionRegistry::new());
+        let value = InstructionBox::from(Log::new(Level::INFO, "not installed".into()));
+        assert!(norito::encode_canonical(&value).is_err());
+        assert!(bounded_frame(&value).is_err());
     }
 
     #[test]
-    fn instruction_pair_canonical_decode_covers_payload_body() {
-        let expected = ("force-decode".to_owned(), vec![1_u8, 2, 3, 4]);
-        let framed =
-            norito::core::to_bytes(&expected).expect("serialize instruction tuple with Norito");
-        let archived =
-            norito::core::from_bytes::<(String, Vec<u8>)>(&framed).expect("decode framed tuple");
-        let decoded = norito::core::NoritoDeserialize::try_deserialize(archived).expect("decode");
-        assert_eq!(decoded, expected);
-    }
-
-    #[test]
-    fn instruction_box_rejects_non_norito_payload() {
-        use norito::core::DecodeFromSlice;
-
-        let err = InstructionBox::decode_from_slice(&[0x01, 0x02])
-            .expect_err("non-canonical payload must be rejected");
-        match err {
-            norito::core::Error::Message(msg) => assert!(
-                msg.contains("canonical Norito framing"),
-                "error should steer callers to the canonical encoding: {msg}"
-            ),
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn const_vec_instruction_box_decodes_with_varint_tail() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-
-        let instruction = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "varint tail regression".to_owned(),
+    fn lifecycle_semantic_validator_scope_is_private_nested_and_unwind_safe() {
+        assert!(!lifecycle_instruction_validation_active());
+        with_lifecycle_instruction_validation(|| {
+            assert!(lifecycle_instruction_validation_active());
+            with_lifecycle_instruction_validation(|| {
+                assert!(lifecycle_instruction_validation_active())
+            });
+            assert!(lifecycle_instruction_validation_active());
         });
-        let expected = vec![instruction.clone()];
-        let original = ConstVec::from(expected.clone());
-
-        let framed = norito::core::to_bytes(&original).expect("serialize ConstVec<InstructionBox>");
-        let flags = framed[norito::core::Header::SIZE - 1];
-        let payload = &framed[norito::core::Header::SIZE..];
-        let mut mutated = payload.to_vec();
-
-        let (len, used_hdr) = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-            norito::core::read_seq_len_slice(&mutated).expect("sequence header")
-        };
-        eprintln!("const_vec len={len} used_hdr={used_hdr}");
-        assert_eq!(len, expected.len());
-
-        {
-            let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-            let mut cursor = used_hdr;
-            for _ in 0..len {
-                let (_, hdr) =
-                    norito::core::read_len_dyn_slice(&mutated[cursor..]).expect("element header");
-                eprintln!("const_vec element hdr={hdr}");
-                for byte in &mut mutated[cursor..cursor + hdr] {
-                    *byte = 0;
-                }
-                cursor += hdr;
-            }
-        }
-
-        let decoded = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-            let (value, used) =
-                norito::core::decode_field_canonical::<ConstVec<InstructionBox>>(&mutated)
-                    .expect("decode const vec from tail offsets");
-            assert!(used > 0);
-            value
-        };
-        norito::core::reset_decode_state();
-        assert_eq!(decoded.into_vec(), expected);
-    }
-
-    #[test]
-    fn encode_as_instruction_box_uses_encode() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "encode".to_string(),
-        };
-        let expected = log.encode();
-        let actual = BuiltInInstruction::encode_as_instruction_box(&log);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn offline_note_v2_instructions_are_registered_and_boxable() {
-        use crate::offline::{
-            OfflineNoteAuditBundleV2, OfflineNoteIssueV2, OfflineNoteIssuedClaimV2,
-            OfflineNoteKeyCertificateV2, OfflineNoteRecursiveProofV2, OfflineNoteRedeemV2,
-        };
-        use crate::proof::{ProofBox, VerifyingKeyId};
-        use iroha_crypto::{Hash, Signature};
-
-        let registry = crate::instruction_registry::default();
-        let account_id = AccountId::new(
-            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-                .parse()
-                .expect("public key"),
-        );
-        let asset_definition_id = AssetDefinitionId::new(
-            DomainId::try_new("offline", "universal").expect("domain id"),
-            "xor".parse().expect("asset name"),
-        );
-        let asset_id = AssetId::of(asset_definition_id, account_id.clone());
-        let proof = OfflineNoteRecursiveProofV2 {
-            verifier_key_id: VerifyingKeyId::new("halo2/ipa", "offline-note-v2-recursive-v1"),
-            public_inputs_hash: Hash::new(b"offline-v2-public-inputs"),
-            proof: ProofBox::new("halo2/ipa".into(), vec![0xCA, 0xFE]),
-        };
-        let key_certificate = OfflineNoteKeyCertificateV2 {
-            version: 2,
-            platform: "ios-appattest".to_owned(),
-            key_id: "one-use-key".to_owned(),
-            device_id: "device-1".to_owned(),
-            account_id: account_id.clone(),
-            public_key: vec![0x01, 0x02, 0x03],
-            assertion_scheme: "apple-appattest-counter-v1".to_owned(),
-            assertion_key_algorithm: "app-attest-p256".to_owned(),
-            assertion_public_key: vec![0x04; 65],
-            assertion_usage_count_limit: None,
-            one_use: true,
-            issuer_signature: Signature::from_bytes(&[0xAB; 64]),
-        };
-
-        let issue = crate::isi::offline::IssueOfflineNoteV2::new(OfflineNoteIssueV2 {
-            note_commitment: Hash::new(b"note-commitment"),
-            key_certificate: key_certificate.clone(),
-            asset: asset_id.clone(),
-            amount: Numeric::new(10, 0),
+        assert!(!lifecycle_instruction_validation_active());
+        let result = std::panic::catch_unwind(|| {
+            with_lifecycle_instruction_validation(|| panic!("validator unwind"))
         });
-        let redemption = crate::isi::offline::RedeemOfflineNoteV2::new(OfflineNoteRedeemV2 {
-            source_note_commitment: Hash::new(b"note-commitment"),
-            input_nullifiers: vec![Hash::new(b"input-nullifier")],
-            sender_key_certificate: key_certificate.clone(),
-            recipient: account_id,
-            asset: asset_id.clone(),
-            amount: Numeric::new(10, 0),
-            recursive_proof: proof.clone(),
-        });
-        let audit = crate::isi::offline::AuditOfflineNoteV2::new(OfflineNoteAuditBundleV2 {
-            token_id: Hash::new(b"token"),
-            sender_key_certificate: key_certificate.clone(),
-            input_nullifiers: vec![Hash::new(b"audit-nullifier")],
-            input_claims: vec![
-                OfflineNoteIssuedClaimV2::from_issue(&issue.issue).expect("audit input claim"),
-            ],
-            output_commitments: vec![Hash::new(b"output-note")],
-            output_claims: vec![crate::offline::OfflineNoteAuditOutputClaimV2 {
-                note_commitment: Hash::new(b"output-note"),
-                key_certificate,
-                asset: asset_id,
-                amount: Numeric::new(10, 0),
-            }],
-            recursive_proof: proof,
-        });
-
-        let cases: Vec<(&'static str, InstructionBox, Vec<u8>)> = vec![
-            (
-                std::any::type_name::<crate::isi::offline::IssueOfflineNoteV2>(),
-                issue.clone().into(),
-                norito::to_bytes(&issue).expect("encode issue instruction"),
-            ),
-            (
-                std::any::type_name::<crate::isi::offline::RedeemOfflineNoteV2>(),
-                redemption.clone().into(),
-                norito::to_bytes(&redemption).expect("encode redemption instruction"),
-            ),
-            (
-                std::any::type_name::<crate::isi::offline::AuditOfflineNoteV2>(),
-                audit.clone().into(),
-                norito::to_bytes(&audit).expect("encode audit instruction"),
-            ),
-        ];
-
-        for (type_name, instruction, payload) in cases {
-            assert!(
-                registry.contains(type_name),
-                "default registry should contain {type_name}"
-            );
-            let decoded = registry
-                .decode(type_name, &payload)
-                .unwrap_or_else(|| panic!("missing decoder for {type_name}"))
-                .expect("decode instruction through registry");
-            assert_eq!(instruction, decoded);
-        }
-    }
-
-    #[test]
-    fn default_registry_roundtrip_selected_instructions() {
-        if !run_or_skip() {
-            eprintln!(
-                "Skipping: registry decode of header-extracted payload pending Norito fix. Set IROHA_RUN_IGNORED=1 to run."
-            );
-            return;
-        }
-        // Install default registry covering built-ins and keep a local handle
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let local_registry = crate::instruction_registry::default();
-
-        // Build a small suite of representative instructions
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let account_id = AccountId::new(
-            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-                .parse()
-                .unwrap(),
-        );
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_id = AssetId::of(asset_def_id.clone(), account_id.clone());
-        let nft_id: NftId = "n0$wonderland".parse().unwrap();
-        let role_id: RoleId = "auditor".parse().unwrap();
-        let key: Name = "k".parse().unwrap();
-
-        let cases: Vec<InstructionBox> = vec![
-            // Register/Unregister
-            Register::domain(Domain::new(domain_id.clone())).into(),
-            Unregister::domain(domain_id.clone()).into(),
-            // Set/Remove metadata
-            SetKeyValue::domain(domain_id.clone(), key.clone(), Json::new(1u32)).into(),
-            RemoveKeyValue::domain(domain_id.clone(), key.clone()).into(),
-            // Mint/Burn asset
-            Mint::asset_numeric(10_u32, asset_id.clone()).into(),
-            Burn::asset_numeric(5_u32, asset_id.clone()).into(),
-            // Transfer asset
-            Transfer::asset_numeric(asset_id.clone(), 1_u32, account_id.clone()).into(),
-            // NFT register + transfer
-            Register::nft(Nft::new(nft_id.clone(), Metadata::default())).into(),
-            Transfer::nft(account_id.clone(), nft_id.clone(), account_id.clone()).into(),
-            // Grant/Revoke role
-            Grant::account_role(role_id.clone(), account_id.clone()).into(),
-            Revoke::account_role(role_id.clone(), account_id.clone()).into(),
-            // SetParameter
-            SetParameter::new(Parameter::Transaction(
-                crate::parameter::TransactionParameter::MaxInstructions(nonzero_ext::nonzero!(
-                    10_u64
-                )),
-            ))
-            .into(),
-            // Log
-            Log::new(Level::INFO, "hello".into()).into(),
-        ];
-
-        for instr in cases {
-            let bytes = norito::to_bytes(&instr).expect("serialize");
-            // Decode without relying on the global registry during this window
-            let (name, payload) = norito::decode_from_bytes::<(String, Vec<u8>)>(&bytes)
-                .expect("extract tag + payload");
-            let decoded = local_registry
-                .decode(&name, &payload)
-                .unwrap_or_else(|| panic!("instruction `{name}` is not registered"))
-                .expect("decode via default registry");
-            assert_eq!(instr, decoded);
-        }
-    }
-
-    #[test]
-    fn revoke_encode_as_instruction_box_uses_encode() {
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let signatory = "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-            .parse()
-            .unwrap();
-        let account_id = AccountId::new(signatory);
-        let permission = Permission::new("dummy".parse().unwrap(), Json::new(()));
-        let revoke = Revoke::account_permission(permission, account_id);
-        let expected = revoke.encode();
-        let actual = BuiltInInstruction::encode_as_instruction_box(&revoke);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn discriminant_roundtrip() {
-        check_enum!(SetKeyValueType {
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Trigger
-        });
-        check_enum!(RemoveKeyValueType {
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Trigger
-        });
-        check_enum!(RegisterType {
-            Peer,
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Role,
-            Trigger
-        });
-        check_enum!(UnregisterType {
-            Peer,
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Role,
-            Trigger
-        });
-        check_enum!(MintType {
-            Asset,
-            TriggerRepetitions
-        });
-        check_enum!(BurnType {
-            Asset,
-            TriggerRepetitions
-        });
-        check_enum!(TransferType {
-            Domain,
-            AssetDefinition,
-            Asset,
-            Nft
-        });
-        check_enum!(GrantType {
-            Permission,
-            Role,
-            RolePermission
-        });
-        check_enum!(RevokeType {
-            Permission,
-            Role,
-            RolePermission
-        });
-    }
-
-    #[test]
-    fn ordering_is_preserved_across_roundtrip() {
-        if !run_or_skip() {
-            eprintln!(
-                "Skipping: header-framed nested InstructionBox decode pending fix. Set IROHA_RUN_IGNORED=1 to run."
-            );
-            return;
-        }
-        // Ensure the total ordering of InstructionBox is stable after Norito roundtrip.
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-
-        let domain_id: DomainId = DomainId::try_new("alice", "universal").unwrap();
-        let account_id = AccountId::new(
-            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-                .parse()
-                .expect("public key"),
-        );
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("alice", "universal").unwrap(),
-            "coin".parse().unwrap(),
-        );
-        let asset_id = AssetId::of(asset_def_id.clone(), account_id.clone());
-        let role_id: RoleId = "auditor".parse().unwrap();
-
-        let mut instrs = vec![
-            Register::domain(Domain::new(domain_id.clone())).into(),
-            Grant::account_role(role_id.clone(), account_id.clone()).into(),
-            Mint::asset_numeric(5_u32, asset_id.clone()).into(),
-            Transfer::asset_numeric(asset_id.clone(), 1_u32, account_id.clone()).into(),
-            Burn::asset_numeric(1_u32, asset_id.clone()).into(),
-            Unregister::domain(domain_id.clone()).into(),
-            Log::new(Level::INFO, "x".into()).into(),
-        ];
-        // Sort by Ord
-        instrs.sort();
-        // Roundtrip each via Norito bytes
-        let rt: Vec<InstructionBox> = instrs
-            .iter()
-            // Explicitly specify the generic type so the compiler knows which
-            // `NoritoSerialize` implementation to use for the `InstructionBox`
-            // trait object reference.
-            .map(|i| norito::to_bytes::<InstructionBox>(i).expect("encode"))
-            .map(|b| norito::decode_from_bytes::<InstructionBox>(&b).expect("decode"))
-            .collect();
-        let mut rt_sorted = rt.clone();
-        rt_sorted.sort();
-        assert_eq!(instrs, rt_sorted);
-    }
-
-    #[test]
-    fn default_registry_roundtrip_more_instructions() {
-        if !run_or_skip() {
-            eprintln!(
-                "Skipping: registry decode + nested Norito decoders pending fix. Set IROHA_RUN_IGNORED=1 to run."
-            );
-            return;
-        }
-        // Expand coverage across instruction families and variants
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let local_registry = crate::instruction_registry::default();
-
-        // Common fixtures
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let account_a = AccountId::new(
-            "ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                .parse()
-                .unwrap(),
-        );
-        let account_b = AccountId::new(
-            "ed0120BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
-                .parse()
-                .unwrap(),
-        );
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "coin".parse().unwrap(),
-        );
-        let asset_id = AssetId::of(asset_def_id.clone(), account_a.clone());
-        let nft_id: NftId = "n0$wonderland".parse().unwrap();
-        let role_id: RoleId = "auditor".parse().unwrap();
-        let key: Name = "k".parse().unwrap();
-        let trig_id: TriggerId = "nightly_tick".parse().unwrap();
-
-        // Permission token
-        let perm = Permission::new("mint".parse().unwrap(), Json::new(()));
-
-        // Upgrade executor placeholder
-        let exec = crate::executor::Executor::new(
-            crate::transaction::executable::IvmBytecode::from_compiled(vec![1, 2, 3]),
-        );
-
-        let cases: Vec<InstructionBox> = vec![
-            // SetKeyValue and RemoveKeyValue across all owners
-            SetKeyValue::account(account_a.clone(), key.clone(), Json::new(1u32)).into(),
-            SetKeyValue::asset_definition(asset_def_id.clone(), key.clone(), Json::new(2u32))
-                .into(),
-            SetKeyValue::nft(nft_id.clone(), key.clone(), Json::new(3u32)).into(),
-            SetKeyValue::trigger(trig_id.clone(), key.clone(), Json::new(4u32)).into(),
-            RemoveKeyValue::account(account_a.clone(), key.clone()).into(),
-            RemoveKeyValue::asset_definition(asset_def_id.clone(), key.clone()).into(),
-            RemoveKeyValue::nft(nft_id.clone(), key.clone()).into(),
-            RemoveKeyValue::trigger(trig_id.clone(), key.clone()).into(),
-            // Transfers for all variants
-            Transfer::domain(account_a.clone(), domain_id.clone(), account_b.clone()).into(),
-            Transfer::asset_definition(account_a.clone(), asset_def_id.clone(), account_b.clone())
-                .into(),
-            Transfer::asset_numeric(asset_id.clone(), 7_u32, account_b.clone()).into(),
-            Transfer::nft(account_a.clone(), nft_id.clone(), account_b.clone()).into(),
-            // Grants and revokes for permission and role targets
-            Grant::account_permission(perm.clone(), account_a.clone()).into(),
-            Grant::role_permission(perm.clone(), role_id.clone()).into(),
-            Revoke::account_permission(perm.clone(), account_a.clone()).into(),
-            Revoke::role_permission(perm.clone(), role_id.clone()).into(),
-            // ExecuteTrigger, Upgrade, CustomInstruction
-            ExecuteTrigger::new(trig_id.clone())
-                .with_args(norito::json!({"a": 1u32}))
-                .into(),
-            Upgrade::new(exec).into(),
-            // Use an explicit empty JSON payload since `Json` does not implement
-            // `From<()>`.
-            CustomInstruction::new(Json::new(())).into(),
-        ];
-
-        for instr in cases {
-            let bytes = norito::to_bytes(&instr).expect("encode");
-            let (name, payload) =
-                norito::decode_from_bytes::<(String, Vec<u8>)>(&bytes).expect("extract");
-            let decoded = local_registry
-                .decode(&name, &payload)
-                .unwrap_or_else(|| panic!("instruction `{name}` is not registered"))
-                .expect("decode via registry");
-            assert_eq!(instr, decoded);
-        }
+        assert!(result.is_err());
+        assert!(!lifecycle_instruction_validation_active());
+        let pool = AllocationBudget::new(1024);
+        let reservation = pool.try_reserve_bytes(256).unwrap();
+        let context = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::core::DecodeLimits::new(32, 256, 32, 256, 8),
+            &pool,
+        )
+        .unwrap();
+        norito::core::with_prepaid_validation(&reservation, &context, || {
+            assert!(!lifecycle_instruction_validation_active());
+            Ok(())
+        })
+        .unwrap();
     }
 }

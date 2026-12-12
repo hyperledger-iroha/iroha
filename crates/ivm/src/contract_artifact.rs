@@ -1,405 +1,493 @@
-use std::{collections::BTreeSet, error::Error as StdError, fmt};
-
-use iroha_crypto::Hash;
-use iroha_data_model::smart_contract::manifest::{
-    AccessSetHints, ContractManifest, EntryPointKind, KotobaTranslationEntry,
-};
-
+//! Native preparation adapter for the shared artifact-admission crate.
 use crate::{
-    ProgramMetadata, SyscallPolicy,
-    ivm_cache::IvmCache,
-    metadata::{
-        CONTRACT_FEATURE_BIT_VECTOR, CONTRACT_FEATURE_BIT_ZK, CONTRACT_FEATURE_KNOWN_BITS,
-        EmbeddedContractInterfaceV1, EmbeddedStateType, HEADER_SIZE, mode,
+    SyscallPolicy,
+    ivm::{
+        decode_literal_table, prepare_instruction_stream, validate_indexed_literal_instructions,
     },
+    ivm_cache::global_get,
+    metadata::EmbeddedContractInterfaceV1,
+    prepared::{PreparedContract, PreparedContractParts, PreparedControlFlow},
 };
-
-/// Verified contract artifact details derived from a self-describing `.to` image.
-#[derive(Clone, Debug)]
-pub struct VerifiedContractArtifact {
-    pub metadata: ProgramMetadata,
-    pub header_len: usize,
-    pub code_offset: usize,
-    pub code_hash: Hash,
-    pub abi_hash: Hash,
-    pub contract_interface: EmbeddedContractInterfaceV1,
-    pub manifest: ContractManifest,
+pub use ivm_artifact_admission::{
+    ContractArtifactError, VerifiedContractArtifact, verify_contract_artifact,
+    verify_contract_artifact_for_policy, verify_contract_artifact_for_profile,
+    verify_contract_artifact_with_declared_profile, verify_contract_artifact_with_memory_budget,
+    verify_contract_artifact_with_memory_budget_for_profile,
+};
+use std::sync::Arc;
+/// Prepare a validated self-describing contract for repeated VM loading.
+///
+/// Admission is delegated to [`ivm_artifact_admission`]. This module only constructs native cache
+/// and execution structures after that shared policy has accepted the immutable artifact bytes.
+pub fn prepare_contract(artifact: Arc<[u8]>) -> Result<PreparedContract, ContractArtifactError> {
+    PreparedContract::prepare(artifact)
 }
-
-/// Validation failure returned when a contract artifact is malformed or inconsistent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContractArtifactError {
-    message: String,
+/// Prepare an immutable contract under one explicitly selected named ABI V1 profile.
+pub fn prepare_contract_for_policy(
+    artifact: Arc<[u8]>,
+    policy: SyscallPolicy,
+) -> Result<PreparedContract, ContractArtifactError> {
+    PreparedContract::prepare_for_policy(artifact, policy)
 }
-
-impl ContractArtifactError {
-    fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            message: format!("invalid contract artifact: {}", message.into()),
-        }
-    }
+/// Prepare an immutable contract under one explicitly resolved profile, including the frozen
+/// baseline profile.
+///
+/// # Errors
+/// Returns the profile engine's admission rejection or a local preparation refusal.
+pub fn prepare_contract_for_profile(
+    artifact: Arc<[u8]>,
+    profile: crate::IvmProfileId,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified =
+        ivm_artifact_admission::verify_contract_artifact_for_profile(artifact.as_ref(), profile)?;
+    PreparedContract::prepare_shared_verified(artifact.as_ref(), verified, None)
 }
-
-impl fmt::Display for ContractArtifactError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl StdError for ContractArtifactError {}
-
-/// Verify a self-describing contract artifact and derive the canonical on-chain manifest from it.
-pub fn verify_contract_artifact(
+/// Prepare under an explicitly resolved profile with original State custody.
+///
+/// # Errors
+/// Returns the profile engine's admission rejection or a local preparation refusal.
+pub fn prepare_contract_with_memory_budget_for_profile(
     artifact: &[u8],
-) -> Result<VerifiedContractArtifact, ContractArtifactError> {
-    let parsed = ProgramMetadata::parse(artifact).map_err(|err| {
-        if header_declares_contract_minor_one(artifact) && cntr_section_missing(artifact) {
-            ContractArtifactError::invalid("missing required CNTR section")
-        } else {
-            ContractArtifactError::invalid(format!("metadata parse failed: {err}"))
-        }
-    })?;
-    let metadata = parsed.metadata.clone();
-    if metadata.version_major != 1 || metadata.version_minor != 1 {
-        return Err(ContractArtifactError::invalid(format!(
-            "expected IVM 1.1 contract artifact, got {}.{}",
-            metadata.version_major, metadata.version_minor
-        )));
-    }
-    if metadata.mode & !(mode::ZK | mode::VECTOR) != 0 {
-        return Err(ContractArtifactError::invalid(format!(
-            "unsupported contract execution mode bits 0x{:02x}",
-            metadata.mode
-        )));
-    }
-    if artifact.len() < HEADER_SIZE {
-        return Err(ContractArtifactError::invalid(
-            "artifact shorter than fixed IVM header",
-        ));
-    }
-    let contract_interface = parsed
-        .contract_interface
-        .clone()
-        .ok_or_else(|| ContractArtifactError::invalid("missing required CNTR section"))?;
-    let syscall_policy = match metadata.abi_version {
-        1 => SyscallPolicy::AbiV1,
-        other => {
-            return Err(ContractArtifactError::invalid(format!(
-                "unsupported abi_version {other}; expected 1"
-            )));
-        }
-    };
-
-    validate_contract_interface(
-        &metadata,
-        &contract_interface,
-        &artifact[parsed.code_offset..],
+    budget: &iroha_allocation::AllocationBudget,
+    profile: crate::IvmProfileId,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified = ivm_artifact_admission::verify_contract_artifact_with_memory_budget_for_profile(
+        artifact, budget, profile,
     )?;
+    PreparedContract::prepare_shared_verified(artifact, verified, Some(budget))
+}
+/// Prepare immutable instructions, runtime indexes and artifact bytes in the original State pool.
+///
+/// Funded operations stay outside process-global caches. The prepared shell,
+/// entrypoint index and traversal scratch use that same pool; nested metadata
+/// and analysis storage remain separate allocation obligations.
+///
+/// # Errors
+/// Returns canonical admission errors or the original local allocation refusal.
+pub fn prepare_contract_with_memory_budget(
+    artifact: &[u8],
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified = verify_contract_artifact_with_memory_budget(artifact, budget)?;
+    PreparedContract::prepare_shared_verified(artifact, verified, Some(budget))
+}
+/// A prepared compiler-produced Kotodama test-suite artifact.
+///
+/// This capability is the only value that unlocks the Kotodama test-syscall range: it can only be
+/// obtained from [`prepare_koto_test_contract`], which admits test-harness artifacts exclusively,
+/// and only [`crate::IVM::load_koto_test_harness`] consumes it. Production loaders never enable the
+/// range, and production hosts still reject those syscalls.
+#[derive(Clone)]
+pub struct KotoTestHarnessContract(PreparedContract);
 
-    let code_hash = Hash::new(&artifact[HEADER_SIZE..]);
-    let abi_hash = Hash::prehashed(crate::syscalls::compute_abi_hash(syscall_policy));
-    let entrypoints = contract_interface
-        .entrypoints
-        .iter()
-        .map(|entrypoint| entrypoint.to_manifest_descriptor())
-        .collect::<Vec<_>>();
-    let manifest = ContractManifest {
-        code_hash: Some(code_hash),
-        abi_hash: Some(abi_hash),
-        compiler_fingerprint: Some(contract_interface.compiler_fingerprint.clone()),
-        features_bitmap: Some(contract_interface.features_bitmap),
-        access_set_hints: contract_interface.access_set_hints.clone(),
-        entrypoints: Some(entrypoints),
-        kotoba: (!contract_interface.kotoba.is_empty())
-            .then_some(contract_interface.kotoba.clone()),
-        provenance: None,
+impl KotoTestHarnessContract {
+    /// Borrow the underlying prepared contract (for hashes, entrypoint PCs and artifact bytes).
+    ///
+    /// Loading the borrowed contract through [`crate::IVM::load_prepared`] does not enable the
+    /// Kotodama test-syscall range.
+    #[inline]
+    #[must_use]
+    pub fn prepared(&self) -> &PreparedContract {
+        &self.0
+    }
+}
+
+/// Prepare a compiler-produced Kotodama test-suite artifact for local execution.
+///
+/// # Errors
+///
+/// Returns [`ContractArtifactError`] when the artifact is not an admissible Kotodama test-harness
+/// image for `contract_interface` (production artifacts are rejected) or native preparation fails.
+pub fn prepare_koto_test_contract(
+    artifact: Arc<[u8]>,
+    contract_interface: EmbeddedContractInterfaceV1,
+) -> Result<KotoTestHarnessContract, ContractArtifactError> {
+    PreparedContract::prepare_koto_test_harness(artifact, contract_interface)
+        .map(KotoTestHarnessContract)
+}
+impl PreparedContract {
+    /// Admit through the shared production verifier, then build native runtime indexes.
+    pub fn prepare(artifact: Arc<[u8]>) -> Result<Self, ContractArtifactError> {
+        let verified = ivm_artifact_admission::verify_contract_artifact(artifact.as_ref())?;
+        Self::prepare_shared_verified(artifact.as_ref(), verified, None)
+    }
+    /// Admit under an explicit named policy before constructing any native runtime cache.
+    pub fn prepare_for_policy(
+        artifact: Arc<[u8]>,
+        policy: SyscallPolicy,
+    ) -> Result<Self, ContractArtifactError> {
+        let verified = verify_contract_artifact_for_policy(artifact.as_ref(), policy)?;
+        Self::prepare_shared_verified(artifact.as_ref(), verified, None)
+    }
+    fn prepare_koto_test_harness(
+        artifact: Arc<[u8]>,
+        contract_interface: EmbeddedContractInterfaceV1,
+    ) -> Result<Self, ContractArtifactError> {
+        let verified = ivm_artifact_admission::verify_koto_test_artifact(
+            artifact.as_ref(),
+            contract_interface,
+        )?;
+        Self::prepare_shared_verified(artifact.as_ref(), verified, None)
+    }
+    fn prepare_shared_verified(
+        artifact: &[u8],
+        verified: VerifiedContractArtifact,
+        budget: Option<&iroha_allocation::AllocationBudget>,
+    ) -> Result<Self, ContractArtifactError> {
+        // The verifier just admitted these same borrowed bytes. Carry its exact ranges through
+        // native preparation instead of allocating and decoding the CNTR graph a second time.
+        let decoded = decode_instruction_stream(artifact, verified.code_offset, budget)?;
+        let instruction_region = artifact.get(verified.code_offset..).ok_or_else(|| {
+            ContractArtifactError::invalid("executable stream offset exceeds artifact length")
+        })?;
+        let literal_table = decode_literal_table(
+            artifact,
+            verified.header_len,
+            verified.literal_section(),
+            verified.syscall_policy,
+            budget,
+        )
+        .map_err(|error| {
+            ContractArtifactError::preparation(
+                "literal index preparation after shared admission",
+                error,
+            )
+        })?;
+        validate_indexed_literal_instructions(decoded.as_ref(), literal_table.entries()).map_err(
+            |error| {
+                ContractArtifactError::preparation(
+                    "literal instruction preparation after shared admission",
+                    error,
+                )
+            },
+        )?;
+        let instruction_entry_pc = verified
+            .code_offset
+            .checked_sub(verified.header_len)
+            .and_then(|offset| u64::try_from(offset).ok())
+            .ok_or_else(|| {
+                ContractArtifactError::invalid("executable stream offset does not fit a VM address")
+            })?;
+        let prepared_program = prepare_instruction_stream(
+            instruction_region,
+            decoded.as_ref(),
+            instruction_entry_pc,
+            literal_table.entries(),
+            budget,
+            verified.profile.engine(),
+        )
+        .map_err(|error| ContractArtifactError::preparation("instruction preparation", error))?;
+        let control_flow =
+            PreparedControlFlow::from_decoded(decoded.as_ref(), budget, verified.profile.engine())
+                .map_err(|error| {
+                    ContractArtifactError::preparation("control-flow preparation", error)
+                })?;
+        // All persistent instruction consumers borrow the verified artifact or share
+        // the priced operations. Release the temporary decoder before copying the artifact.
+        drop(decoded);
+        PreparedContract::from_parts(PreparedContractParts {
+            // Take our own byte allocation; an input Arc may have unrelated owners
+            // whose lifetimes cannot be governed by this preparation reservation.
+            artifact: match budget {
+                Some(budget) => {
+                    crate::cache_memory::SharedAllocation::try_copy_from_slice_with_memory_budget(
+                        artifact, budget,
+                    )
+                    .map_err(|error| {
+                        ContractArtifactError::preparation("artifact backing", error)
+                    })?
+                }
+                None => crate::cache_memory::SharedAllocation::try_from_iter(
+                    artifact.iter().copied().map(Ok::<_, crate::VMError>),
+                )
+                .map_err(|error| ContractArtifactError::preparation("artifact backing", error))?,
+            },
+            metadata: verified.metadata,
+            profile: verified.profile,
+            vector_length: verified.vector_length,
+            manifest: verified.manifest,
+            header_len: verified.header_len,
+            code_offset: verified.code_offset,
+            code_hash: verified.code_hash,
+            contract_interface: {
+                let exclusively_owned = verified
+                    .contract_interface
+                    .entrypoints
+                    .iter()
+                    .all(|entry| entry.triggers.is_empty());
+                crate::prepared::shared_metadata(verified.contract_interface, exclusively_owned)
+            },
+            literal_table,
+            prepared_program,
+            control_flow,
+        }, budget)
+        .map_err(|error| ContractArtifactError::preparation("contract indexing", error))
+    }
+}
+fn decode_instruction_stream(
+    artifact: &[u8],
+    code_offset: usize,
+    budget: Option<&iroha_allocation::AllocationBudget>,
+) -> Result<crate::ivm_cache::DecodedStream, ContractArtifactError> {
+    let instruction_region = artifact.get(code_offset..).ok_or_else(|| {
+        ContractArtifactError::invalid("executable stream offset exceeds artifact length")
+    })?;
+    let decoded = match budget {
+        Some(budget) => {
+            crate::ivm_cache::IvmCache::decode_stream_with_memory_budget(instruction_region, budget)
+        }
+        None => global_get(instruction_region),
     };
-
-    Ok(VerifiedContractArtifact {
-        metadata,
-        header_len: parsed.header_len,
-        code_offset: parsed.code_offset,
-        code_hash,
-        abi_hash,
-        contract_interface,
-        manifest,
+    decoded.map_err(|error| {
+        ContractArtifactError::preparation("instruction decode after shared admission", error)
     })
 }
 
-fn validate_contract_interface(
-    metadata: &ProgramMetadata,
-    contract_interface: &EmbeddedContractInterfaceV1,
-    code: &[u8],
-) -> Result<(), ContractArtifactError> {
-    let fingerprint = contract_interface.compiler_fingerprint.trim();
-    if fingerprint.is_empty() {
-        return Err(ContractArtifactError::invalid(
-            "CNTR compiler_fingerprint must not be empty",
-        ));
-    }
-
-    let features_bitmap = contract_interface.features_bitmap;
-    if features_bitmap & !CONTRACT_FEATURE_KNOWN_BITS != 0 {
-        return Err(ContractArtifactError::invalid(format!(
-            "CNTR features_bitmap contains unsupported bits 0x{:x}",
-            features_bitmap & !CONTRACT_FEATURE_KNOWN_BITS
-        )));
-    }
-    let zk_declared = features_bitmap & CONTRACT_FEATURE_BIT_ZK != 0;
-    let vector_declared = features_bitmap & CONTRACT_FEATURE_BIT_VECTOR != 0;
-    let zk_enabled = metadata.mode & mode::ZK != 0;
-    let vector_enabled = metadata.mode & mode::VECTOR != 0;
-    if zk_declared != zk_enabled {
-        return Err(ContractArtifactError::invalid(
-            "CNTR features_bitmap does not match metadata ZK mode",
-        ));
-    }
-    if vector_declared != vector_enabled {
-        return Err(ContractArtifactError::invalid(
-            "CNTR features_bitmap does not match metadata VECTOR mode",
-        ));
-    }
-
-    validate_access_set_hints(contract_interface.access_set_hints.as_ref())?;
-    validate_kotoba_entries(&contract_interface.kotoba)?;
-    validate_state_descriptors(contract_interface)?;
-
-    if contract_interface.entrypoints.is_empty() {
-        return Err(ContractArtifactError::invalid(
-            "CNTR must declare at least one entrypoint",
-        ));
-    }
-
-    let decoded = IvmCache::decode_stream(code).map_err(|err| {
-        ContractArtifactError::invalid(format!(
-            "instruction decode failed for executable stream: {err}"
-        ))
-    })?;
-    let valid_pcs = decoded.iter().map(|op| op.pc).collect::<BTreeSet<_>>();
-    let mut entrypoint_names = BTreeSet::new();
-    let mut hajimari_seen = false;
-    let mut kaizen_seen = false;
-
-    for entrypoint in &contract_interface.entrypoints {
-        validate_entrypoint_name(&entrypoint.name)?;
-        if !entrypoint_names.insert(entrypoint.name.clone()) {
-            return Err(ContractArtifactError::invalid(format!(
-                "duplicate entrypoint `{}`",
-                entrypoint.name
-            )));
-        }
-        if !valid_pcs.contains(&entrypoint.entry_pc) {
-            return Err(ContractArtifactError::invalid(format!(
-                "entrypoint `{}` has invalid entry_pc {}",
-                entrypoint.name, entrypoint.entry_pc
-            )));
-        }
-        if let Some(permission) = entrypoint.permission.as_deref()
-            && permission.trim().is_empty()
-        {
-            return Err(ContractArtifactError::invalid(format!(
-                "entrypoint `{}` has an empty permission hint",
-                entrypoint.name
-            )));
-        }
-        validate_access_keys(&entrypoint.name, "read_keys", &entrypoint.read_keys)?;
-        validate_access_keys(&entrypoint.name, "write_keys", &entrypoint.write_keys)?;
-        for reason in &entrypoint.access_hints_skipped {
-            if reason.trim().is_empty() {
-                return Err(ContractArtifactError::invalid(format!(
-                    "entrypoint `{}` contains an empty access_hints_skipped reason",
-                    entrypoint.name
-                )));
-            }
-        }
-        match entrypoint.kind {
-            EntryPointKind::Hajimari if hajimari_seen => {
-                return Err(ContractArtifactError::invalid(
-                    "CNTR declares more than one hajimari entrypoint",
-                ));
-            }
-            EntryPointKind::Hajimari => hajimari_seen = true,
-            EntryPointKind::Kaizen if kaizen_seen => {
-                return Err(ContractArtifactError::invalid(
-                    "CNTR declares more than one kaizen entrypoint",
-                ));
-            }
-            EntryPointKind::Kaizen => kaizen_seen = true,
-            EntryPointKind::Public | EntryPointKind::View => {}
-        }
-    }
-
-    for entrypoint in &contract_interface.entrypoints {
-        for trigger in &entrypoint.triggers {
-            if let Some(namespace) = trigger.callback.namespace.as_deref()
-                && namespace.trim().is_empty()
-            {
-                return Err(ContractArtifactError::invalid(format!(
-                    "entrypoint `{}` has a trigger with an empty callback namespace",
-                    entrypoint.name
-                )));
-            }
-            validate_entrypoint_name(&trigger.callback.entrypoint)?;
-            if !entrypoint_names.contains(&trigger.callback.entrypoint) {
-                return Err(ContractArtifactError::invalid(format!(
-                    "trigger `{}` callback target `{}` is not a declared entrypoint",
-                    trigger.id, trigger.callback.entrypoint
-                )));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_access_set_hints(
-    access_set_hints: Option<&AccessSetHints>,
-) -> Result<(), ContractArtifactError> {
-    let Some(access_set_hints) = access_set_hints else {
-        return Ok(());
+#[cfg(test)]
+mod preparation_deferral_tests {
+    use super::*;
+    use crate::error::VmDeferral;
+    use crate::{VMError, error::ExecutionDeferral};
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
     };
-    validate_access_keys(
-        "contract",
-        "access_set_hints.read_keys",
-        &access_set_hints.read_keys,
-    )?;
-    validate_access_keys(
-        "contract",
-        "access_set_hints.write_keys",
-        &access_set_hints.write_keys,
-    )?;
-    Ok(())
+
+    #[test]
+    fn cold_native_preparation_defers_allocator_refusal_then_retries_same_artifact() {
+        let artifact: Arc<[u8]> = kotodama_lang::compiler::Compiler::new_c10()
+            .compile_source(r#"seiyaku PreparationRefusal { permission Entry;  kotoage fn main() authorize(Entry) -> int { return 701; } }"#)
+            .expect("compile an admitted first-release artifact")
+            .into();
+        let admitted = verify_contract_artifact(&artifact).expect("valid independent admission");
+        let _limits = crate::ivm_cache::CacheLimitsGuard::new(crate::ivm_cache::CacheLimits {
+            capacity: 0,
+            max_bytes: 0,
+            max_decoded_ops: 0,
+        });
+        let error = crate::cache_memory::with_refused_shared_allocation_for_test(|| {
+            prepare_contract(Arc::clone(&artifact))
+        })
+        .expect_err("cold native decode must expose local allocator refusal");
+        let error = error.into_vm_error();
+        assert!(
+            matches!(error, VMError::Deferred(VmDeferral::ExecutionDeferred(__actual_error_field)) if __actual_error_field == (ExecutionDeferral::AllocationUnavailable))
+        );
+        assert_eq!(error.metered_gas(), None);
+        let retried =
+            prepare_contract(Arc::clone(&artifact)).expect("retry the same valid artifact");
+        assert_eq!(retried.code_hash(), admitted.code_hash);
+        assert_eq!(retried.artifact(), artifact.as_ref());
+    }
+
+    #[test]
+    fn preparation_keeps_exact_pool_release_observation_through_error_conversion() {
+        use iroha_allocation::release::ReleaseRegistration;
+        let registration_bytes = ReleaseRegistration::allocation_layout().size();
+        let budget = iroha_allocation::AllocationBudget::new(8 + registration_bytes);
+        let mut registration = ReleaseRegistration::from_reservation(
+            &mut budget
+                .try_reserve(ReleaseRegistration::allocation_layout())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(registration.belongs_to(&budget));
+        let occupied = budget.try_reserve_bytes(8).unwrap();
+        let original = budget.try_reserve_bytes(1).unwrap_err();
+        let deferred = VMError::metered(
+            31,
+            VMError::Deferred(VmDeferral::AllocationDeferred(original.clone())),
+        );
+        let error =
+            ContractArtifactError::preparation("prepared instructions", deferred).into_vm_error();
+        assert!(
+            matches!(&error, VMError::Deferred(VmDeferral::AllocationDeferred(actual)) if actual == &original)
+        );
+        assert_eq!(
+            error.execution_deferral(),
+            Some(ExecutionDeferral::ActiveMemoryCapacity)
+        );
+        assert_eq!(error.metered_gas(), None);
+        let VMError::Deferred(VmDeferral::AllocationDeferred(
+            iroha_allocation::AllocationRefusal::Capacity { release, .. },
+        )) = error
+        else {
+            panic!("preparation must preserve the capacity owner's observation");
+        };
+        let mut wait = release.wait_for_release(&mut registration);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+        // A refund from another pool cannot make this failed attempt ready.
+        let other = iroha_allocation::AllocationBudget::new(8);
+        drop(other.try_reserve_bytes(8).unwrap());
+        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+        drop(occupied);
+        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
+        drop(wait);
+        assert_eq!(budget.reserved_bytes(), registration_bytes);
+        assert!(budget.try_reserve_bytes(8).is_ok());
+        drop(registration);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 }
 
-fn validate_access_keys(
-    owner: &str,
-    field: &str,
-    keys: &[String],
-) -> Result<(), ContractArtifactError> {
-    for key in keys {
-        if key.trim().is_empty() {
-            return Err(ContractArtifactError::invalid(format!(
-                "{owner} contains an empty {field} entry"
-            )));
+#[cfg(test)]
+mod koto_test_harness_tests {
+    use super::*;
+    use crate::error::VmTrap;
+    use crate::{IVM, IVMHost, VMError};
+    use kotodama_lang::{
+        compiler::{CompilerMode, CompilerOptions},
+        session::{CompilerSession, TestCompileOutput, TestSourceUnit},
+    };
+    use std::any::Any;
+
+    /// Host that accepts every syscall, so only the VM capability gate can refuse one.
+    struct AcceptAllHost;
+    impl IVMHost for AcceptAllHost {
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: crate::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            Ok(0)
+        }
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn crate::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            Ok(0)
+        }
+        fn allows_syscall(&self, _policy: SyscallPolicy, _number: u32) -> bool {
+            true
+        }
+        fn as_any(&mut self) -> &mut dyn Any
+        where
+            Self: 'static,
+        {
+            self
         }
     }
-    Ok(())
-}
 
-fn validate_kotoba_entries(
-    entries: &[KotobaTranslationEntry],
-) -> Result<(), ContractArtifactError> {
-    let mut msg_ids = BTreeSet::new();
-    for entry in entries {
-        if entry.msg_id.trim().is_empty() {
-            return Err(ContractArtifactError::invalid(
-                "CNTR kotoba entries must not contain an empty msg_id",
+    fn compile_suite() -> TestCompileOutput {
+        let options = CompilerOptions {
+            mode: CompilerMode::Test,
+            ..CompilerOptions::c10()
+        };
+        let target = TestSourceUnit {
+            source_name: "harness_demo.ko".to_owned(),
+            source: "seiyaku HarnessDemo { permission Test;  kotoage fn ping() authorize(Test) {} #[test] fn smoke() {} }"
+                .to_owned(),
+        };
+        CompilerSession::new(options)
+            .build_test_sources(&target, &[])
+            .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render_human()))
+    }
+
+    fn koto_test_syscall_result(vm: &mut IVM) -> Result<(), VMError> {
+        vm.execute_syscall(
+            &mut AcceptAllHost,
+            crate::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT,
+        )
+    }
+
+    #[test]
+    fn only_the_harness_capability_unlocks_koto_test_syscalls() {
+        let outputs = compile_suite();
+        let harness = prepare_koto_test_contract(
+            Arc::from(outputs.suite.artifact.as_slice()),
+            outputs.suite.contract_interface().clone(),
+        )
+        .unwrap_or_else(|error| panic!("test-harness artifact must prepare: {error}"));
+        let number = crate::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT;
+
+        let mut vm = IVM::new(u64::MAX);
+        vm.load_koto_test_harness(&harness)
+            .expect("harness contract loads with the test capability");
+        assert!(
+            !matches!(koto_test_syscall_result(&mut vm), Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == number)
+        );
+
+        let mut vm = IVM::new(u64::MAX);
+        vm.load_prepared(harness.prepared())
+            .expect("the borrowed prepared contract loads as an ordinary program");
+        assert!(
+            matches!(koto_test_syscall_result(&mut vm), Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == number)
+        );
+
+        let runtime = outputs
+            .runtime
+            .expect("a target with a kotoage entrypoint has a production projection");
+        prepare_contract(Arc::from(runtime.artifact.as_slice()))
+            .unwrap_or_else(|error| panic!("production artifact must deploy: {error}"));
+        assert!(
+            prepare_koto_test_contract(
+                Arc::from(runtime.artifact.as_slice()),
+                runtime.contract_interface().clone(),
+            )
+            .is_err(),
+            "a production artifact must never become a test-harness capability"
+        );
+    }
+    #[test]
+    fn retired_header_rejects_compiler_harness_and_contract_without_granting_capability() {
+        let outputs = compile_suite();
+        let runtime = outputs.runtime.as_ref().unwrap();
+        let budget = iroha_allocation::AllocationBudget::new(16 * 1024 * 1024);
+        let mut vm = IVM::try_new_with_memory_budget(100_000, &budget).unwrap();
+        vm.set_register(7, 701);
+        let before = (
+            vm.pc(),
+            vm.remaining_gas(),
+            vm.code_hash(),
+            budget.reserved_bytes(),
+        );
+        budget.set_limit_bytes(0);
+        for output in [&outputs.suite, runtime] {
+            assert_eq!(output.artifact[5], 1);
+            let mut retired = output.artifact.clone();
+            retired[5] = 0;
+            assert!(matches!(
+                IVM::validate_program(&retired),
+                Err(VMError::Trap(VmTrap::UnsupportedProgramVersion {
+                    major: 1,
+                    minor: 0
+                }))
             ));
-        }
-        if !msg_ids.insert(entry.msg_id.clone()) {
-            return Err(ContractArtifactError::invalid(format!(
-                "duplicate kotoba msg_id `{}`",
-                entry.msg_id
-            )));
-        }
-        let mut langs = BTreeSet::new();
-        for translation in &entry.translations {
-            if translation.lang.trim().is_empty() {
-                return Err(ContractArtifactError::invalid(format!(
-                    "kotoba entry `{}` contains an empty language tag",
-                    entry.msg_id
-                )));
-            }
-            if !langs.insert(translation.lang.clone()) {
-                return Err(ContractArtifactError::invalid(format!(
-                    "kotoba entry `{}` declares duplicate language `{}`",
-                    entry.msg_id, translation.lang
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_entrypoint_name(name: &str) -> Result<(), ContractArtifactError> {
-    if name.is_empty() {
-        return Err(ContractArtifactError::invalid(
-            "entrypoint names must not be empty",
-        ));
-    }
-    if !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
-        return Err(ContractArtifactError::invalid(format!(
-            "entrypoint `{name}` contains unsupported characters"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_state_descriptors(
-    contract_interface: &EmbeddedContractInterfaceV1,
-) -> Result<(), ContractArtifactError> {
-    let mut names = BTreeSet::new();
-    for state in &contract_interface.states {
-        if state.name.trim().is_empty() {
-            return Err(ContractArtifactError::invalid(
-                "CNTR state descriptors must not use an empty name",
+            assert!(matches!(
+                vm.load_program(&retired),
+                Err(VMError::Trap(VmTrap::UnsupportedProgramVersion {
+                    major: 1,
+                    minor: 0
+                }))
             ));
+            assert_eq!(
+                (
+                    vm.pc(),
+                    vm.remaining_gas(),
+                    vm.code_hash(),
+                    budget.reserved_bytes()
+                ),
+                before
+            );
+            assert_eq!(vm.register(7), 701);
+            let error = prepare_contract_with_memory_budget(&retired, &budget).unwrap_err();
+            assert!(!error.is_local_deferral());
+            assert!(error.to_string().contains("program version 1.0"), "{error}");
+            let error =
+                prepare_koto_test_contract(Arc::from(retired), output.contract_interface().clone())
+                    .err()
+                    .expect("retired harness cannot grant a capability");
+            assert!(!error.is_local_deferral());
+            assert!(error.to_string().contains("program version 1.0"), "{error}");
         }
-        if !names.insert(state.name.clone()) {
-            return Err(ContractArtifactError::invalid(format!(
-                "duplicate state descriptor `{}`",
-                state.name
-            )));
-        }
-        validate_state_type(&state.ty)?;
+        drop(vm);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
-    Ok(())
 }
 
-fn validate_state_type(ty: &EmbeddedStateType) -> Result<(), ContractArtifactError> {
-    match ty {
-        EmbeddedStateType::Tuple(items) => {
-            for item in items {
-                validate_state_type(item)?;
-            }
-        }
-        EmbeddedStateType::Struct { name, fields } => {
-            if name.trim().is_empty() {
-                return Err(ContractArtifactError::invalid(
-                    "CNTR struct state type must not use an empty name",
-                ));
-            }
-            let mut field_names = BTreeSet::new();
-            for field in fields {
-                if field.name.trim().is_empty() {
-                    return Err(ContractArtifactError::invalid(format!(
-                        "CNTR struct `{name}` contains an empty field name"
-                    )));
-                }
-                if !field_names.insert(field.name.clone()) {
-                    return Err(ContractArtifactError::invalid(format!(
-                        "CNTR struct `{name}` contains duplicate field `{}`",
-                        field.name
-                    )));
-                }
-                validate_state_type(&field.ty)?;
-            }
-        }
-        EmbeddedStateType::Map { key, value } => {
-            validate_state_type(key)?;
-            validate_state_type(value)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn header_declares_contract_minor_one(artifact: &[u8]) -> bool {
-    artifact.len() >= HEADER_SIZE && artifact[4] == 1 && artifact[5] == 1
-}
-
-fn cntr_section_missing(artifact: &[u8]) -> bool {
-    artifact.len() < HEADER_SIZE + 4
-        || artifact[HEADER_SIZE..HEADER_SIZE + 4]
-            != crate::metadata::CONTRACT_INTERFACE_SECTION_MAGIC
-}
+#[cfg(test)]
+#[path = "contract_artifact/range_tests.rs"]
+mod range_tests;

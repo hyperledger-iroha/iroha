@@ -13,6 +13,8 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
     case gost2012_512A = 8
     case gost2012_512B = 9
     case sm2 = 10
+    case mlDsa87 = 11
+    case aigisSig2Sm3 = 12
 
     public var noritoDiscriminant: UInt8 { rawValue }
 
@@ -41,6 +43,10 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
             return "bls_small"
         case .mlDsa:
             return "ml-dsa"
+        case .mlDsa87:
+            return "ml-dsa-87"
+        case .aigisSig2Sm3:
+            return "aigis-sig2-sm3"
         case .gost2012_256A:
             return "gost3410-2012-256-paramset-a"
         case .gost2012_256B:
@@ -54,6 +60,361 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
         case .sm2:
             return "sm2"
         }
+    }
+}
+
+/// Aigis-Sig parameter set 2 with SM3 and the empty Iroha signing context.
+public enum AigisSig2Sm3 {
+    /// Size of the raw private key-generation seed.
+    public static let seedLength = 32
+    /// Size of the canonical public-key payload.
+    public static let publicKeyLength = 1_312
+    /// Size of the detached signature.
+    public static let signatureLength = 2_445
+
+    static func isValidPublicKey(_ bytes: Data) -> Bool {
+        let coefficients = bytes.dropFirst(seedLength)
+        return bytes.count == publicKeyLength
+            && coefficients.allSatisfy { $0 <= 236 }
+            && coefficients.contains { $0 != 0 }
+    }
+
+    /// Verify a detached signature with the authenticated native implementation.
+    public static func verify(publicKey: Data, message: Data, signature: Data) throws -> Bool {
+        guard isValidPublicKey(publicKey), signature.count == signatureLength else { return false }
+        guard let valid = NoritoNativeBridge.shared.verifyDetached(
+            algorithm: .aigisSig2Sm3, publicKey: publicKey, message: message, signature: signature
+        ) else {
+            throw SigningKeyError.unsupportedAlgorithm(SigningAlgorithm.aigisSig2Sm3.wireName)
+        }
+        return valid
+    }
+}
+
+private enum Ed25519FieldParameters: PastaFieldParameters {
+    static let modulus: [UInt64] = [
+        0xffff_ffff_ffff_ffed,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+    ]
+    static let montgomeryInv: UInt64 = 0x86bc_a1af_286b_ca1b
+    static let r: [UInt64] = [0x26, 0, 0, 0]
+    static let r2: [UInt64] = [0x5a4, 0, 0, 0]
+    static let r3: [UInt64] = [0xd658, 0, 0, 0]
+    static let rootOfUnity: [UInt64] = [
+        0xc4ee_1b27_4a0e_a0b0,
+        0x2f43_1806_ad2f_e478,
+        0x2b4d_0099_3dfb_d7a7,
+        0x2b83_2480_4fc1_df0b,
+    ]
+    static let rootOfUnityInv: [UInt64] = [
+        0x3b11_e4d8_b5f1_5f3d,
+        0xd0bc_e7f9_52d0_1b87,
+        0xd4b2_ff66_c204_2858,
+        0x547c_db7f_b03e_20f4,
+    ]
+    static let zeta: [UInt64] = [0, 0, 0, 0]
+    static let twoAdicity = 2
+    static let t: [UInt64] = [
+        0xffff_ffff_ffff_fffb,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x1fff_ffff_ffff_ffff,
+    ]
+    static let tPlusOneOverTwo: [UInt64] = [
+        0xffff_ffff_ffff_fffe,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x0fff_ffff_ffff_ffff,
+    ]
+}
+
+enum Ed25519CompressedPointAdmission {
+    private typealias Field = PastaField<Ed25519FieldParameters>
+
+    private struct ExtendedPoint {
+        let x: Field
+        let y: Field
+        let z: Field
+        let t: Field
+
+        static let identity = ExtendedPoint(x: .zero, y: .one, z: .one, t: .zero)
+
+        var isIdentity: Bool {
+            z != .zero && x == .zero && y == z
+        }
+
+        func adding(_ other: ExtendedPoint) -> ExtendedPoint {
+            // Complete extended Edwards addition for a = -1. This remains
+            // deterministic across platforms because PastaField is fixed-width.
+            let a = (y - x) * (other.y - other.x)
+            let b = (y + x) * (other.y + other.x)
+            let c = twiceCurveD * t * other.t
+            let d = Field(2) * z * other.z
+            let e = b - a
+            let f = d - c
+            let g = d + c
+            let h = b + a
+            return ExtendedPoint(x: e * f, y: g * h, z: f * g, t: e * h)
+        }
+    }
+
+    static let compressedPointLength = 32
+    private static let curveD = Field.fromRawLimbs([
+        0x75eb_4dca_1359_78a3,
+        0x0070_0a4d_4141_d8ab,
+        0x8cc7_4079_7779_e898,
+        0x5203_6cee_2b6f_fe73,
+    ])
+    private static let twiceCurveD = Field.fromRawLimbs([
+        0xebd6_9b94_26b2_f159,
+        0x00e0_149a_8283_b156,
+        0x198e_80f2_eef3_d130,
+        0x2406_d9dc_56df_fce7,
+    ])
+    private static let subgroupOrder: [UInt64] = [
+        0x5812_631a_5cf5_d3ed,
+        0x14de_f9de_a2f7_9cd6,
+        0,
+        0x1000_0000_0000_0000,
+    ]
+    private static let fieldPrimeLittleEndian: [UInt8] = [
+        0xED, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+    ]
+    private static let smallOrderCompressedPoints: [[UInt8]] = [
+        [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ],
+        [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+        ],
+        [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ],
+        [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+        ],
+        [
+            0xEC, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+        ],
+        [
+            0xEC, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ],
+        [
+            0x26, 0xE8, 0x95, 0x8F, 0xC2, 0xB2, 0x27, 0xB0,
+            0x45, 0xC3, 0xF4, 0x89, 0xF2, 0xEF, 0x98, 0xF0,
+            0xD5, 0xDF, 0xAC, 0x05, 0xD3, 0xC6, 0x33, 0x39,
+            0xB1, 0x38, 0x02, 0x88, 0x6D, 0x53, 0xFC, 0x05,
+        ],
+        [
+            0xC7, 0x17, 0x6A, 0x70, 0x3D, 0x4D, 0xD8, 0x4F,
+            0xBA, 0x3C, 0x0B, 0x76, 0x0D, 0x10, 0x67, 0x0F,
+            0x2A, 0x20, 0x53, 0xFA, 0x2C, 0x39, 0xCC, 0xC6,
+            0x4E, 0xC7, 0xFD, 0x77, 0x92, 0xAC, 0x03, 0x7A,
+        ],
+        [
+            0x13, 0x88, 0x8E, 0xCB, 0x61, 0xC5, 0xC9, 0x57,
+            0x39, 0xD9, 0x5C, 0x69, 0xCE, 0x51, 0x77, 0xC4,
+            0x50, 0xE9, 0x91, 0x28, 0xE7, 0xA9, 0x0B, 0x3E,
+            0xCB, 0xC5, 0x95, 0xE0, 0x35, 0xC1, 0x55, 0x00,
+        ],
+        [
+            0xB4, 0xDF, 0xC5, 0x3E, 0x58, 0x08, 0x02, 0x46,
+            0x83, 0x9B, 0x2C, 0x4E, 0x6F, 0x3D, 0xB6, 0x3E,
+            0x18, 0x5F, 0x6C, 0x73, 0x0B, 0x31, 0xE9, 0x90,
+            0xB6, 0xF3, 0xF2, 0x51, 0x92, 0x95, 0x55, 0x0F,
+        ],
+    ]
+
+    static func isValidCompressedPoint(_ compressed: Data) -> Bool {
+        let bytes = [UInt8](compressed)
+        guard isCanonicalCompressedEdwardsY(bytes),
+              !isSmallOrderCompressedEdwardsY(bytes),
+              let point = decompress(compressed),
+              !point.isIdentity else {
+            return false
+        }
+        return multiply(point, by: subgroupOrder).isIdentity
+    }
+
+    private static func decompress(_ compressed: Data) -> ExtendedPoint? {
+        guard compressed.count == compressedPointLength else {
+            return nil
+        }
+        // `Data.SubSequence` is also `Data` and can retain a non-zero start index.
+        // Rebase before the field decoder performs zero-based indexing.
+        var yBytes = Data(compressed)
+        let lastIndex = yBytes.index(before: yBytes.endIndex)
+        let xIsOdd = (yBytes[lastIndex] & 0x80) != 0
+        yBytes[lastIndex] &= 0x7f
+        guard let y = Field.fromCanonicalBytes(yBytes) else {
+            return nil
+        }
+
+        let ySquared = y.squared()
+        let numerator = ySquared - .one
+        let denominator = curveD * ySquared + .one
+        guard let ratio = Field.sqrtRatio(numerator: numerator, denominator: denominator),
+              ratio.isSquare else {
+            return nil
+        }
+        var x = ratio.root
+        if x.isOdd != xIsOdd {
+            x = -x
+        }
+        // RFC 8032 requires the sign bit to be zero when x is zero.
+        guard !(x == .zero && xIsOdd) else {
+            return nil
+        }
+
+        var canonical = y.canonicalBytes()
+        let canonicalLastIndex = canonical.index(before: canonical.endIndex)
+        if x.isOdd {
+            canonical[canonicalLastIndex] |= 0x80
+        }
+        guard canonical == compressed else {
+            return nil
+        }
+        return ExtendedPoint(x: x, y: y, z: .one, t: x * y)
+    }
+
+    private static func multiply(_ point: ExtendedPoint, by scalar: [UInt64]) -> ExtendedPoint {
+        precondition(scalar.count == 4)
+        var result = ExtendedPoint.identity
+        for bit in stride(from: 255, through: 0, by: -1) {
+            result = result.adding(result)
+            if ((scalar[bit / 64] >> UInt64(bit % 64)) & 1) == 1 {
+                result = result.adding(point)
+            }
+        }
+        return result
+    }
+
+    private static func isCanonicalCompressedEdwardsY(_ compressed: [UInt8]) -> Bool {
+        guard compressed.count == compressedPointLength else {
+            return false
+        }
+        var y = compressed
+        y[compressedPointLength - 1] &= 0x7F
+        for index in stride(from: compressedPointLength - 1, through: 0, by: -1) {
+            if y[index] < fieldPrimeLittleEndian[index] {
+                return true
+            }
+            if y[index] > fieldPrimeLittleEndian[index] {
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func isSmallOrderCompressedEdwardsY(_ compressed: [UInt8]) -> Bool {
+        smallOrderCompressedPoints.contains { candidate in
+            candidate.elementsEqual(compressed)
+        }
+    }
+}
+
+enum Ed25519PublicKeyAdmission {
+    static let publicKeyLength = Ed25519CompressedPointAdmission.compressedPointLength
+    private static let validatedKeys = ValidatedKeys()
+
+    static func isValidPublicKey(_ publicKey: Data) -> Bool {
+        guard publicKey.count == publicKeyLength else { return false }
+        // Validate and retain the same owned byte snapshot, including for bridged Data.
+        let candidate = Data([UInt8](publicKey))
+        if validatedKeys.contains(candidate) { return true }
+        guard Ed25519CompressedPointAdmission.isValidCompressedPoint(candidate) else {
+            return false
+        }
+        validatedKeys.insert(candidate)
+        return true
+    }
+
+    /// Admission is a pure property of the exact public key bytes. Retain only successful
+    /// complete curve/subgroup checks; this does not cache signatures or account ownership.
+    private final class ValidatedKeys: @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys = Set<Data>()
+        private let capacity = 128
+
+        func contains(_ key: Data) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return keys.contains(key)
+        }
+
+        func insert(_ key: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !keys.contains(key) else { return }
+            // Eviction changes only how often the complete admission check runs.
+            if keys.count == capacity { keys.removeAll(keepingCapacity: true) }
+            keys.insert(key)
+        }
+    }
+}
+
+enum Ed25519SignatureAdmission {
+    static let signatureLength = 64
+    private static let scalarLength = 32
+    private static let subgroupOrderLittleEndian: [UInt8] = [
+        0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58,
+        0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    ]
+
+    static func isValidSignature(_ signature: Data) -> Bool {
+        guard signature.count == signatureLength else {
+            return false
+        }
+        let bytes = [UInt8](signature)
+        guard bytes.contains(where: { $0 != 0 }) else {
+            return false
+        }
+        let r = Data(bytes.prefix(Ed25519CompressedPointAdmission.compressedPointLength))
+        let s = bytes.suffix(scalarLength)
+        return Ed25519CompressedPointAdmission.isValidCompressedPoint(r)
+            && isCanonicalScalar(s)
+    }
+
+    private static func isCanonicalScalar(_ scalar: ArraySlice<UInt8>) -> Bool {
+        guard scalar.count == scalarLength else {
+            return false
+        }
+        let bytes = Array(scalar)
+        for index in stride(from: scalarLength - 1, through: 0, by: -1) {
+            if bytes[index] < subgroupOrderLittleEndian[index] {
+                return true
+            }
+            if bytes[index] > subgroupOrderLittleEndian[index] {
+                return false
+            }
+        }
+        // Equality is non-canonical: RFC 8032 requires 0 <= S < l.
+        return false
     }
 }
 
@@ -251,16 +612,22 @@ public struct SigningKey {
                                     metadata: metadata)
     }
 
+    /// Wrap an ML-DSA-65 or ML-DSA-87 keypair for Iroha protocol signing.
     public static func mldsa(_ keypair: MlDsaKeypair,
-                             metadata: SigningMetadata = SigningMetadata()) -> SigningKey {
-        (try? nativeSigningKey(algorithm: .mlDsa,
-                               privateKey: keypair.secretKey,
-                               metadata: metadata))
-        ?? SigningKey(algorithm: .mlDsa,
-                      metadata: metadata,
-                      signer: { message in try keypair.sign(message: message) },
-                      publicKeyProvider: { keypair.publicKey },
-                      rawPrivateKeyProvider: { keypair.secretKey })
+                             metadata: SigningMetadata = SigningMetadata()) throws -> SigningKey {
+        let algorithm: SigningAlgorithm
+        switch keypair.suite {
+        case .mlDsa65: algorithm = .mlDsa
+        case .mlDsa87: algorithm = .mlDsa87
+        case .mlDsa44: throw MlDsaError.unsupportedProtocolSuite
+        }
+        let signingKey = try nativeSigningKey(algorithm: algorithm,
+                                              privateKey: keypair.secretKey,
+                                              metadata: metadata)
+        guard try signingKey.publicKey() == keypair.publicKey else {
+            throw MlDsaError.inconsistentKeypair
+        }
+        return signingKey
     }
 }
 
@@ -379,6 +746,10 @@ private enum MultihashPrivateKey {
             return .blsSmall
         case 0x130b:
             return .mlDsa
+        case 0x1319:
+            return .mlDsa87
+        case 0x300012:
+            return .aigisSig2Sm3
         case 0x130c:
             return .gost2012_256A
         case 0x130d:
@@ -432,7 +803,7 @@ public struct Keypair {
     /// - Throws: `AccountAddressError` if conversion fails
     @available(macOS 10.15, iOS 13.0, *)
     public func accountId(networkPrefix: UInt16 = AccountId.defaultNetworkPrefix) throws -> String {
-        try AccountId.makeI105(publicKey: publicKey, networkPrefix: networkPrefix)
+        try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519", networkPrefix: networkPrefix)
     }
 }
 
@@ -440,13 +811,14 @@ public enum AccountId {
     /// Default network prefix for i105 encoding (Iroha mainnet).
     public static let defaultNetworkPrefix: UInt16 = 0x02F1
 
-    /// Build an encoded account id literal (i105).
-    public static func make(publicKey: Data) -> String {
-        do {
-            return try makeI105(publicKey: publicKey)
-        } catch {
-            preconditionFailure("Invalid account id inputs: \(error)")
-        }
+    /// Build the I105 account id literal of a single-key `publicKey` on the
+    /// default network prefix.
+    ///
+    /// - Throws: `AccountAddressError` when the key is not a valid
+    ///   public key. Use `makeI105(publicKey:algorithm:distid:networkPrefix:)`
+    ///   for other algorithms or networks.
+    public static func make(publicKey: Data, algorithm: String = SigningAlgorithm.mlDsa.wireName) throws -> String {
+        try makeI105(publicKey: publicKey, algorithm: algorithm)
     }
 
     /// Build i105 format account ID string required by Torii API.
@@ -455,17 +827,19 @@ public enum AccountId {
     /// converts a public key to the correct format.
     ///
     /// - Parameters:
-    ///   - publicKey: Public key bytes (32 bytes for ed25519, 33 for secp256k1)
-    ///   - algorithm: Signing algorithm ("ed25519" or "secp256k1"), defaults to "ed25519"
+    ///   - publicKey: Public key bytes (32 bytes for ed25519, 33 for secp256k1, 65-byte SEC1 for SM2)
+    ///   - algorithm: Signing algorithm, defaults to ML-DSA-65
+    ///   - distid: SM2 distinguishing identifier. Defaults to the bridge's SM2 default when omitted.
     ///   - networkPrefix: Network prefix for i105 encoding (defaults to Iroha mainnet)
     /// - Returns: Account ID in format `<i105>`
     /// - Throws: `AccountAddressError` if conversion fails
     public static func makeI105(
         publicKey: Data,
-        algorithm: String = "ed25519",
+        algorithm: String = SigningAlgorithm.mlDsa.wireName,
+        distid: String? = nil,
         networkPrefix: UInt16 = defaultNetworkPrefix
     ) throws -> String {
-        let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm)
+        let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm, distid: distid)
         return try address.toI105(networkPrefix: networkPrefix)
     }
 
@@ -701,6 +1075,8 @@ public enum MlDsaError: Error, LocalizedError, Sendable {
     case bridgeUnavailable
     case invalidKeyLength
     case invalidSignatureLength
+    case unsupportedProtocolSuite
+    case inconsistentKeypair
     case generateFailed
     case signFailed
     case verifyFailed
@@ -713,6 +1089,10 @@ public enum MlDsaError: Error, LocalizedError, Sendable {
             return "ML-DSA keys do not match the expected length for this suite."
         case .invalidSignatureLength:
             return "ML-DSA signatures must match the suite's signature length."
+        case .unsupportedProtocolSuite:
+            return "Iroha protocol signing requires ML-DSA-65 or ML-DSA-87."
+        case .inconsistentKeypair:
+            return "The ML-DSA public key does not match the supplied secret key."
         case .generateFailed:
             return "Failed to generate an ML-DSA keypair."
         case .signFailed:
@@ -734,13 +1114,21 @@ public enum MlDsaSuite: UInt8, CaseIterable, Sendable {
     case mlDsa65 = 1
     case mlDsa87 = 2
 
-    func parameters() throws -> MlDsaParameters {
-        guard let params = NoritoNativeBridge.shared.mldsaParameters(suiteId: rawValue) else {
-            throw MlDsaError.bridgeUnavailable
+    func parameters() -> MlDsaParameters {
+        switch self {
+        case .mlDsa44:
+            return MlDsaParameters(publicKeyLength: 1_312,
+                                   secretKeyLength: 2_560,
+                                   signatureLength: 2_420)
+        case .mlDsa65:
+            return MlDsaParameters(publicKeyLength: 1_952,
+                                   secretKeyLength: 4_032,
+                                   signatureLength: 3_309)
+        case .mlDsa87:
+            return MlDsaParameters(publicKeyLength: 2_592,
+                                   secretKeyLength: 4_896,
+                                   signatureLength: 4_627)
         }
-        return MlDsaParameters(publicKeyLength: params.publicKeyLength,
-                               secretKeyLength: params.secretKeyLength,
-                               signatureLength: params.signatureLength)
     }
 }
 
@@ -751,7 +1139,7 @@ public struct MlDsaKeypair: Sendable {
     private let params: MlDsaParameters
 
     public init(suite: MlDsaSuite, publicKey: Data, secretKey: Data) throws {
-        let parameters = try suite.parameters()
+        let parameters = suite.parameters()
         guard publicKey.count == parameters.publicKeyLength,
               secretKey.count == parameters.secretKeyLength else {
             throw MlDsaError.invalidKeyLength
@@ -763,7 +1151,10 @@ public struct MlDsaKeypair: Sendable {
     }
 
     public static func generate(suite: MlDsaSuite) throws -> MlDsaKeypair {
-        let parameters = try suite.parameters()
+        let parameters = suite.parameters()
+        guard NoritoNativeBridge.shared.mldsaSupported else {
+            throw MlDsaError.bridgeUnavailable
+        }
         guard let pair = NoritoNativeBridge.shared.mldsaGenerateKeypair(
             suiteId: suite.rawValue,
             publicKeyLength: parameters.publicKeyLength,
@@ -775,6 +1166,9 @@ public struct MlDsaKeypair: Sendable {
     }
 
     public func sign(message: Data) throws -> Data {
+        guard NoritoNativeBridge.shared.mldsaSupported else {
+            throw MlDsaError.bridgeUnavailable
+        }
         guard let signature = NoritoNativeBridge.shared.mldsaSign(
             suiteId: suite.rawValue,
             secretKey: secretKey,
@@ -789,6 +1183,9 @@ public struct MlDsaKeypair: Sendable {
     public func verify(message: Data, signature: Data) throws -> Bool {
         guard signature.count == params.signatureLength else {
             throw MlDsaError.invalidSignatureLength
+        }
+        guard NoritoNativeBridge.shared.mldsaSupported else {
+            throw MlDsaError.bridgeUnavailable
         }
         guard let result = NoritoNativeBridge.shared.mldsaVerify(
             suiteId: suite.rawValue,

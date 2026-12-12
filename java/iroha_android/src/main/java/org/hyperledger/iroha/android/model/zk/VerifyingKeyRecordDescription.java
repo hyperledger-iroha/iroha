@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.android.model.zk;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -14,9 +15,10 @@ import java.util.Objects;
  * {@code UpdateVerifyingKey} instructions.
  *
  * <p>The builder enforces the same invariants as the server-side DTO handling:
- * either inline verifying key bytes must be provided or the commitment + length
+ * either embedded verifying key bytes must be provided or the commitment + length
  * pair must be supplied. Gas schedule identifiers are required, and the builder
- * defaults optional fields to sensible values when omitted.
+ * defaults optional fields to sensible values when omitted. The low-level
+ * proof engine tag is required.
  */
 public final class VerifyingKeyRecordDescription {
 
@@ -143,10 +145,17 @@ public final class VerifyingKeyRecordDescription {
 
   /**
     * Serialises the record into Norito-style arguments using the provided backend identifier for
-    * inline verifying key bytes.
+    * embedded verifying key bytes.
     */
   public Map<String, String> toArguments(final String backend) {
     Objects.requireNonNull(backend, "backend");
+    Builder.requireBackendTagMatchesRegistryLabel(backend, backendTag);
+    if (inlineKeyBytes != null) {
+      final String expectedCommitmentHex = Builder.computeCommitmentHex(backend, inlineKeyBytes);
+      if (!commitmentHex.equalsIgnoreCase(expectedCommitmentHex)) {
+        throw new IllegalArgumentException("backend does not match inline key commitment");
+      }
+    }
     final Map<String, String> args = new LinkedHashMap<>();
     args.put("record.version", Integer.toUnsignedString(version));
     args.put("record.circuit_id", circuitId);
@@ -189,7 +198,7 @@ public final class VerifyingKeyRecordDescription {
   public static final class Builder {
     private Integer version;
     private String circuitId;
-    private VerifyingKeyBackendTag backendTag = VerifyingKeyBackendTag.UNSUPPORTED;
+    private VerifyingKeyBackendTag backendTag;
     private String curve = "unknown";
     private String schemaHashHex;
     private String commitmentHex;
@@ -214,10 +223,7 @@ public final class VerifyingKeyRecordDescription {
     }
 
     public Builder setCircuitId(final String circuitId) {
-      if (circuitId == null || circuitId.trim().isEmpty()) {
-        throw new IllegalArgumentException("circuitId must not be blank");
-      }
-      this.circuitId = circuitId.trim();
+      this.circuitId = requireExactNonBlank(circuitId, "circuitId");
       return this;
     }
 
@@ -227,8 +233,9 @@ public final class VerifyingKeyRecordDescription {
     }
 
     public Builder setCurve(final String curve) {
-      if (curve != null && !curve.trim().isEmpty()) {
-        this.curve = curve.trim();
+      final String normalized = normalizeOptionalExact(curve, "curve");
+      if (normalized != null) {
+        this.curve = normalized;
       }
       return this;
     }
@@ -269,20 +276,17 @@ public final class VerifyingKeyRecordDescription {
     }
 
     public Builder setGasScheduleId(final String gasScheduleId) {
-      if (gasScheduleId == null || gasScheduleId.trim().isEmpty()) {
-        throw new IllegalArgumentException("gasScheduleId must not be blank");
-      }
-      this.gasScheduleId = gasScheduleId.trim();
+      this.gasScheduleId = requireExactNonBlank(gasScheduleId, "gasScheduleId");
       return this;
     }
 
     public Builder setMetadataUriCid(final String metadataUriCid) {
-      this.metadataUriCid = normalizeOptional(metadataUriCid);
+      this.metadataUriCid = normalizeOptionalExact(metadataUriCid, "metadataUriCid");
       return this;
     }
 
     public Builder setVkBytesCid(final String vkBytesCid) {
-      this.vkBytesCid = normalizeOptional(vkBytesCid);
+      this.vkBytesCid = normalizeOptionalExact(vkBytesCid, "vkBytesCid");
       return this;
     }
 
@@ -315,6 +319,10 @@ public final class VerifyingKeyRecordDescription {
       if (circuitId == null) {
         throw new IllegalStateException("circuitId must be provided");
       }
+      if (backendTag == null) {
+        throw new IllegalStateException("backendTag must be provided");
+      }
+      requireBackendTagMatchesRegistryLabel(backend, backendTag);
       if (schemaHashHex == null) {
         throw new IllegalStateException("public_inputs_schema_hash_hex must be provided");
       }
@@ -358,36 +366,54 @@ public final class VerifyingKeyRecordDescription {
       if (value == null) {
         return null;
       }
-      final String normalized = value.trim();
-      if (normalized.isEmpty()) {
+      if (value.isEmpty()) {
         return null;
       }
-      if (normalized.length() != 64) {
+      if (!value.trim().equals(value)) {
+        throw new IllegalArgumentException(field + " must not contain surrounding whitespace");
+      }
+      if (value.length() != 64) {
         throw new IllegalArgumentException(field + " must contain exactly 64 hexadecimal characters");
       }
-      for (int index = 0; index < normalized.length(); index++) {
-        final char c = normalized.charAt(index);
+      for (int index = 0; index < value.length(); index++) {
+        final char c = value.charAt(index);
         if (!((c >= '0' && c <= '9')
             || (c >= 'a' && c <= 'f')
             || (c >= 'A' && c <= 'F'))) {
           throw new IllegalArgumentException(field + " must contain only hexadecimal characters");
         }
       }
-      return normalized.toLowerCase(Locale.ROOT);
+      return value.toLowerCase(Locale.ROOT);
     }
 
-    private static String normalizeOptional(final String value) {
+    private static String normalizeOptionalExact(final String value, final String field) {
       if (value == null) {
         return null;
       }
       final String trimmed = value.trim();
-      return trimmed.isEmpty() ? null : trimmed;
+      if (trimmed.isEmpty()) {
+        return null;
+      }
+      if (!trimmed.equals(value)) {
+        throw new IllegalArgumentException(field + " must not contain surrounding whitespace");
+      }
+      return value;
+    }
+
+    private static String requireExactNonBlank(final String value, final String field) {
+      if (value == null || value.trim().isEmpty()) {
+        throw new IllegalArgumentException(field + " must not be blank");
+      }
+      if (!value.trim().equals(value)) {
+        throw new IllegalArgumentException(field + " must not contain surrounding whitespace");
+      }
+      return value;
     }
 
     private static String computeCommitmentHex(final String backend, final byte[] bytes) {
       try {
         final MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        digest.update(backend.getBytes());
+        digest.update(backend.getBytes(StandardCharsets.UTF_8));
         digest.update(bytes);
         final byte[] hash = digest.digest();
         final StringBuilder builder = new StringBuilder(hash.length * 2);
@@ -397,6 +423,23 @@ public final class VerifyingKeyRecordDescription {
         return builder.toString();
       } catch (final NoSuchAlgorithmException ex) {
         throw new IllegalStateException("SHA-256 algorithm unavailable", ex);
+      }
+    }
+
+    private static void requireBackendTagMatchesRegistryLabel(
+        final String backend, final VerifyingKeyBackendTag backendTag) {
+      final VerifyingKeyBackendTag expected =
+          VerifyingKeyBackendTag.verifierBackendRegistryTagV1(backend);
+      if (expected == null) {
+        throw new IllegalArgumentException(
+            "backend uses unsupported verifier-registry label " + backend);
+      }
+      if (backendTag != expected) {
+        throw new IllegalArgumentException(
+            "backendTag "
+                + backendTag.noritoValue()
+                + " does not match verifier-registry label "
+                + backend);
       }
     }
   }

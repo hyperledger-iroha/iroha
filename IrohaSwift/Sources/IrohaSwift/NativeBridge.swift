@@ -1,7 +1,29 @@
 import Foundation
 import CryptoKit
+#if IROHASWIFT_DEVICE_DEMO_ARTIFACT
+#if !os(iOS) || targetEnvironment(simulator)
+#error("A physical-device demo NoritoBridge is restricted to physical iOS devices.")
+#endif
+#if !IROHASWIFT_DEVICE_DEMO_DEBUG
+#error("A physical-device demo NoritoBridge cannot enter a Release build.")
+#endif
+#endif
+#if IROHASWIFT_LOCAL_UNIT_ARTIFACT
+#if !os(macOS)
+#error("A local-unit NoritoBridge artifact is restricted to macOS Swift tests.")
+#endif
+#if !IROHASWIFT_LOCAL_UNIT_DEBUG
+#error("A local-unit NoritoBridge artifact cannot enter a Release build.")
+#endif
+#endif
 #if canImport(Darwin)
 import Darwin
+#if IROHASWIFT_BRIDGE_PRESENT
+import NoritoBridge
+#endif
+#if SWIFT_PACKAGE
+import NoritoBridgeRetention
+#endif
 
 enum BridgePolicyHint {
     private static let relativeBridgePath = "../dist/NoritoBridge.xcframework"
@@ -20,6 +42,57 @@ struct SorafsLocalFetchOutput {
     let reportJSON: String
 }
 
+struct NativeSorafsOrderbookOrderRequestFields {
+    let orderId: Data
+    let side: UInt32
+    let tier: UInt32
+    let pricePerGib: String
+    let quantityGib: UInt64
+    let remainingGib: UInt64
+    let ownerAccount: Data
+    let providerId: Data
+    let expiryUnix: UInt64
+    let nonce: UInt64
+    let makerFeeBps: UInt32
+    let takerFeeBps: UInt32
+}
+
+struct NativeSorafsOrderbookOrderCancelFields {
+    let orderId: Data
+    let ownerAccount: Data
+    let reason: UInt32
+    let nonce: UInt64
+}
+
+struct NativeSorafsOrderbookSettlementReceiptFields {
+    let receiptId: Data
+    let channelId: Data
+    let tradeId: Data
+    let rangeStart: UInt64
+    let rangeEnd: UInt64
+    let chunkHash: Data
+    let bytesDelivered: UInt64
+    let xorDebited: String
+    let providerCredit: String
+    let feeAmount: String
+    let issuedAtUnix: UInt64
+}
+
+private struct NativeSorafsReferenceInput {
+    let bytesPointer: UnsafePointer<UInt8>?
+    let bytesLength: CUnsignedLong
+    let labelPointer: UnsafePointer<UInt8>?
+    let labelLength: CUnsignedLong
+}
+
+private struct NativeSorafsReferenceBundleInput {
+    let kind: UInt32
+    let bytesPointer: UnsafePointer<UInt8>?
+    let bytesLength: CUnsignedLong
+    let labelPointer: UnsafePointer<UInt8>?
+    let labelLength: CUnsignedLong
+}
+
 enum NoritoBridgeLoader {
     enum ValidationStatus: Equatable {
         case valid(path: String, identifier: String)
@@ -31,23 +104,91 @@ enum NoritoBridgeLoader {
     }
 
     static let expectedVersion = "0.1.0"
-    static let expectedBridgeAbiVersion: UInt32 = 2
+    static var expectedBridgeAbiVersion: UInt32 {
+        expectedBridgeAbiVersion(for: currentIdentifier())
+    }
     private static let expectedHashes: [String: String] = [
-        "macos-arm64": "caade76810c121c7d64a4dd856211976c9eb8a15927de6fbd20a88a05d8df4c4",
-        "ios-arm64": "b821b01b0623648adc5d5297a810b8ef16dbc79076f29fb2369aafb4c5180233",
-        "ios-arm64_x86_64-simulator": "52beecfa8859e721ee76e80ac18c841a480a50b449ae42f33b11c6a87ae79fb3"
+        "macos-arm64_x86_64": "fd62f6ddbe1d1cd687a5173002b5240e75b9f613b04dcb32b04b77b68c652601",
+        "ios-arm64": "f751207eb4ea58f0ce2f8a241f3eaad1d3c54d89bbeafd1db7cd26faf7e4edbf",
+        "ios-arm64_x86_64-simulator": "6241eb03ea8b6553d034f6d12a59c206b9bd77f77c9a6b22b213a3346512ec04"
+    ]
+    static let accelerationRequiredSymbols = [
+        "connect_norito_acceleration_config_set_v1",
+        "connect_norito_acceleration_config_get_v1",
+        "connect_norito_acceleration_state_get_v1"
+    ]
+    // ML-DSA is owned by the mandatory soranet_pq/pqc native dependency.
+    static let mldsaRequiredSymbols = [
+        "soranet_mldsa_parameters",
+        "soranet_mldsa_generate_keypair",
+        "soranet_mldsa_sign",
+        "soranet_mldsa_verify"
+    ]
+    static let chainDiscriminantScopeRequiredSymbols = [
+        "connect_norito_chain_discriminant_scope_enter",
+        "connect_norito_chain_discriminant_scope_exit"
     ]
     private static let requiredSymbols = [
         "connect_norito_bridge_abi_version",
         "connect_norito_free",
-        "connect_norito_encode_transfer_signed_transaction"
-    ]
+        "connect_norito_encode_transfer_signed_transaction",
+        "connect_norito_encode_governance_update_plain_conviction_signed_transaction_alg",
+        "connect_norito_encode_transfer_instruction_box",
+        "connect_norito_detached_transaction_scaffold_inspect_v1",
+        "connect_norito_detached_transaction_scaffold_finalize_ed25519_v1",
+        "connect_norito_canonical_json_blake3_v1",
+        "connect_norito_encode_account_onboarding_plan_body_v1",
+        "connect_norito_alias_instruction_round_trip_v1",
+        "connect_norito_account_read_permission_multisig_payload_hash",
+        "connect_norito_account_read_permission_multisig_finalize",
+        "connect_norito_committed_transaction_query_payload_hash_v1",
+        "connect_norito_committed_transaction_query_finalize_v1",
+        "connect_norito_verify_committed_transaction_inclusion_v1",
+        "connect_norito_verify_exact_successful_committed_transaction_v1",
+        "connect_norito_verify_fi_checkpoint_selection_v1",
+        "connect_norito_advance_fi_checkpoint_v1",
+        "connect_norito_verify_fi_context_assertion_v1",
+        "connect_norito_admit_fi_assertion_original_v1",
+        "connect_norito_verify_fi_context_continuation_v1",
+        "connect_norito_committed_transaction_candidate_block_hash_v1",
+        "iroha_privacy_compiled_profile_catalog_v1",
+        "iroha_privacy_validate_compiled_profile_catalog_v1",
+        "iroha_privacy_validate_exact12_capability_manifest_v1",
+        "iroha_privacy_validate_exact12_submit_proof_construction_v1",
+        "iroha_privacy_exact12_fixture_bundle_v1",
+        "iroha_privacy_validate_exact12_fixture_bundle_v1",
+        "iroha_privacy_free_buffer",
+        "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
+        "connect_norito_sorafs_reference_validate_bundle_json",
+        "connect_norito_sorafs_reference_validate_governance_json",
+        "connect_norito_sorafs_reference_validate_governance_dag_block_json",
+        "connect_norito_sorafs_reference_validate_governance_dag_head_chain_json",
+        "connect_norito_retail_fee_intent_hash_v1",
+        "connect_norito_retail_fee_assessment_marker_v1",
+        "connect_norito_retail_fee_assessment_decode_v1",
+        "connect_norito_private_settlement_committee_proof_response_verify_v1",
+        "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
+        "connect_norito_private_settlement_audit_approval_response_verify_v1",
+        "connect_norito_private_settlement_audit_approval_signature_domain_v1"
+    ] + chainDiscriminantScopeRequiredSymbols + accelerationRequiredSymbols + mldsaRequiredSymbols
 
     private typealias BridgeAbiVersionFn = @convention(c) () -> UInt32
 
     private struct ArtifactManifest {
         let version: String
+        let bridgeAbiVersion: UInt32?
         let hashes: [String: String]
+    }
+
+    static func expectedBridgeAbiVersion(for identifier: String) -> UInt32 {
+        return 33
+    }
+
+    static func isSupportedBridgeAbiVersion(_ actual: UInt32?, for identifier: String = currentIdentifier()) -> Bool {
+        guard let actual else {
+            return false
+        }
+        return actual == expectedBridgeAbiVersion(for: identifier)
     }
 
     private static func packagedBinaryRelativePaths(for identifier: String = currentIdentifier()) -> [String] {
@@ -55,10 +196,15 @@ enum NoritoBridgeLoader {
     }
 
     static func openHandle() -> (UnsafeMutableRawPointer?, ValidationStatus) {
+        #if SWIFT_PACKAGE
+        // The direct C call roots every dynamically resolved native export;
+        // the loader still authenticates the exact symbols and ABI below.
+        _ = iroha_norito_bridge_retain_exports()
+        #endif
         // Xcode 26 debug-dylib: app code lives in <name>.debug.dylib, not the main executable.
-        // dlopen(nil) returns a handle to the 57 KB stub. The stub may re-export a few symbols
+        // dlopen(nil) returns a handle to the 57 KB launcher image. It may re-export a few symbols
         // (e.g. connect_norito_free) so the dlsym probe succeeds, but calling heavier functions
-        // through the stub crashes. Always prefer the debug dylib.
+        // through that image crashes. Always prefer the debug dylib.
         if let execURL = Bundle.main.executableURL {
             let debugDylibURL = execURL.deletingLastPathComponent()
                 .appendingPathComponent(execURL.lastPathComponent + ".debug.dylib")
@@ -97,6 +243,12 @@ enum NoritoBridgeLoader {
             return (executableHandle, .valid(path: executableURL.path, identifier: currentIdentifier()))
         }
 
+        if let defaultHandle = rtldDefaultHandle(),
+           hasRequiredSymbols(in: defaultHandle) {
+            NSLog("[NoritoBridgeLoader] loaded bridge symbols from RTLD_DEFAULT")
+            return (defaultHandle, .valid(path: "RTLD_DEFAULT", identifier: currentIdentifier()))
+        }
+
         var lastFailure: ValidationStatus = .missing(path: defaultBridgeBinaryPath())
         for path in candidateLibraryPaths() {
             let status = validateBridge(at: path, allowUntrustedLocation: false)
@@ -125,19 +277,24 @@ enum NoritoBridgeLoader {
 
         if let defaultHandle = dlopen(nil, RTLD_NOW | RTLD_GLOBAL),
            hasRequiredSymbols(in: defaultHandle) {
-            NSLog("[NoritoBridgeLoader] loaded bridge symbols from RTLD_DEFAULT")
+            NSLog("[NoritoBridgeLoader] loaded bridge symbols from dlopen(nil)")
             return (defaultHandle, .valid(path: "RTLD_DEFAULT", identifier: currentIdentifier()))
         }
 
         return (nil, lastFailure)
     }
 
+    private static func rtldDefaultHandle() -> UnsafeMutableRawPointer? {
+        UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2))
+    }
+
+    static func hasRequiredExports(resolving resolve: (String) -> Bool) -> Bool {
+        requiredSymbols.allSatisfy(resolve)
+    }
+
     private static func hasRequiredSymbols(in handle: UnsafeMutableRawPointer?) -> Bool {
-        guard let handle else { return false }
-        for symbol in requiredSymbols where dlsym(handle, symbol) == nil {
-            return false
-        }
-        return bridgeAbiVersion(in: handle) == expectedBridgeAbiVersion
+        guard let handle, hasRequiredExports(resolving: { dlsym(handle, $0) != nil }) else { return false }
+        return isSupportedBridgeAbiVersion(bridgeAbiVersion(in: handle))
     }
 
     private static func bridgeAbiVersion(in handle: UnsafeMutableRawPointer?) -> UInt32? {
@@ -166,7 +323,23 @@ enum NoritoBridgeLoader {
         validateBridge(at: path, allowUntrustedLocation: allowUntrustedLocation)
     }
 
-    private static func validateBridge(at path: String, allowUntrustedLocation: Bool) -> ValidationStatus {
+    static func validateForTests(
+        at path: String,
+        allowUntrustedLocation: Bool,
+        pinnedHashesForTests: [String: String]
+    ) -> ValidationStatus {
+        validateBridge(
+            at: path,
+            allowUntrustedLocation: allowUntrustedLocation,
+            pinnedHashes: pinnedHashesForTests
+        )
+    }
+
+    private static func validateBridge(
+        at path: String,
+        allowUntrustedLocation: Bool,
+        pinnedHashes: [String: String] = expectedHashes
+    ) -> ValidationStatus {
         let url = URL(fileURLWithPath: path)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .missing(path: path)
@@ -182,7 +355,15 @@ enum NoritoBridgeLoader {
         if let version = manifest?.version, version != expectedVersion {
             return .versionMismatch(path: path, expected: expectedVersion, actual: version)
         }
-        guard let expectedHash = manifest?.hashes[identifier] ?? expectedHashes[identifier] else {
+        if let manifest,
+           manifest.bridgeAbiVersion != expectedBridgeAbiVersion(for: identifier) {
+            return .abiMismatch(
+                path: path,
+                expected: expectedBridgeAbiVersion(for: identifier),
+                actual: manifest.bridgeAbiVersion
+            )
+        }
+        guard let expectedHash = manifest?.hashes[identifier] ?? pinnedHashes[identifier] else {
             return .pathDenied(path: path)
         }
 
@@ -204,12 +385,23 @@ enum NoritoBridgeLoader {
         return nil
     }
 
-    private static func candidateArtifactManifestURLs(near binaryURL: URL) -> [URL] {
+    private static let artifactManifestMaxAscents = 64
+
+    static func candidateArtifactManifestURLsForTests(near binaryURL: URL, maxAscents: Int) -> [URL] {
+        candidateArtifactManifestURLs(near: binaryURL, maxAscents: maxAscents)
+    }
+
+    private static func candidateArtifactManifestURLs(
+        near binaryURL: URL,
+        maxAscents: Int = artifactManifestMaxAscents
+    ) -> [URL] {
         var seen = Set<String>()
         var candidates: [URL] = []
         var cursor = binaryURL.deletingLastPathComponent()
 
-        while true {
+        // Bound the ascent because Foundation URL normalization may not converge
+        // at the filesystem root on every platform.
+        for _ in 0..<max(0, maxAscents) {
             if cursor.pathExtension == "xcframework" {
                 let urls = [
                     cursor.appendingPathComponent("NoritoBridge.artifacts.json"),
@@ -249,7 +441,11 @@ enum NoritoBridgeLoader {
             return nil
         }
         let hashes = json["hashes"] as? [String: String] ?? [:]
-        return ArtifactManifest(version: version, hashes: hashes)
+        return ArtifactManifest(
+            version: version,
+            bridgeAbiVersion: json["native_bridge_abi_version"] as? UInt32,
+            hashes: hashes
+        )
     }
 
     private static func sha256(url: URL) -> String? {
@@ -269,9 +465,9 @@ enum NoritoBridgeLoader {
         return currentIdentifier()
     }
 
-    private static func currentIdentifier() -> String {
+    static func currentIdentifier() -> String {
         #if os(macOS)
-        return "macos-arm64"
+        return "macos-arm64_x86_64"
         #else
         #if targetEnvironment(simulator)
         return "ios-arm64_x86_64-simulator"
@@ -339,7 +535,7 @@ enum NoritoBridgeLoader {
         }
 
         // XCTest and simulator launches often expose the real build-products directory through
-        // dyld environment variables even when the app bundle only embeds a stub framework.
+        // dyld environment variables even when the app bundle only embeds a thin framework shell.
         let processInfo = ProcessInfo.processInfo
         for key in ["BUILT_PRODUCTS_DIR", "DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"] {
             guard let rawValue = processInfo.environment[key]?
@@ -400,39 +596,7 @@ private extension ConnectFrame {
     }
 }
 
-struct ConnectNoritoAccelerationConfig {
-    var enable_simd: UInt8
-    var enable_metal: UInt8
-    var enable_cuda: UInt8
-    var max_gpus: UInt64
-    var max_gpus_present: UInt8
-    var merkle_min_leaves_gpu: UInt64
-    var merkle_min_leaves_gpu_present: UInt8
-    var merkle_min_leaves_metal: UInt64
-    var merkle_min_leaves_metal_present: UInt8
-    var merkle_min_leaves_cuda: UInt64
-    var merkle_min_leaves_cuda_present: UInt8
-    var prefer_cpu_sha2_max_leaves_aarch64: UInt64
-    var prefer_cpu_sha2_max_leaves_aarch64_present: UInt8
-    var prefer_cpu_sha2_max_leaves_x86: UInt64
-    var prefer_cpu_sha2_max_leaves_x86_present: UInt8
-}
 
-struct ConnectNoritoAccelerationBackendStatus {
-    var supported: UInt8
-    var configured: UInt8
-    var available: UInt8
-    var parity_ok: UInt8
-    var last_error_ptr: UnsafeMutablePointer<UInt8>?
-    var last_error_len: UInt
-}
-
-struct ConnectNoritoAccelerationState {
-    var config: ConnectNoritoAccelerationConfig
-    var simd: ConnectNoritoAccelerationBackendStatus
-    var metal: ConnectNoritoAccelerationBackendStatus
-    var cuda: ConnectNoritoAccelerationBackendStatus
-}
 #endif
 
 struct NativeSignedTransaction {
@@ -450,96 +614,16 @@ struct NativeAccountAddressRenderResult {
     let i105: String
 }
 
-enum NativeBridgeError: Error, Equatable {
-    case nullPointer
-    case utf8
-    case chainId
-    case authority
-    case assetDefinition
-    case destination
-    case quantity
-    case invalidTtl
-    case invalidNonce
-    case privateKey
-    case alloc
-    case hashOutBuffer
-    case invalidNoteCommitment
-    case confidentialPayload
-    case proofAttachment
-    case invalidNullifiers
-    case invalidRootHint
-    case offlineReceiver
-    case offlineAsset
-    case offlineNonce
-    case offlineSerialize
-    case offlineCommitment
-    case offlineBlinding
-    case unsupportedAlgorithm
-    case metadataTarget
-    case metadataKey
-    case metadataValue
-    case governance
-    case hex
-    case accountList
-    case multisigSpec
-    case identifierReceipt
-    case verifyingKeyId
-    case zkAssetMode
-    case secpParse
-    case secpSign
-    case secpVerify
-    case unknown(Int32)
-
-    static func fromStatus(_ status: Int32) -> NativeBridgeError? {
-        if status == 0 { return nil }
-        switch status {
-        case -1: return .nullPointer
-        case -2: return .utf8
-        case -3: return .chainId
-        case -4: return .authority
-        case -5: return .assetDefinition
-        case -6: return .destination
-        case -7: return .quantity
-        case -8: return .invalidTtl
-        case -31: return .invalidNonce
-        case -9: return .privateKey
-        case -10: return .alloc
-        case -11: return .hashOutBuffer
-        case -14: return .invalidNoteCommitment
-        case -15: return .confidentialPayload
-        case -18: return .proofAttachment
-        case -19: return .invalidNullifiers
-        case -20: return .invalidRootHint
-        case -21: return .unsupportedAlgorithm
-        case -22: return .secpParse
-        case -23: return .secpSign
-        case -24: return .secpVerify
-        case -25: return .metadataTarget
-        case -26: return .metadataKey
-        case -27: return .metadataValue
-        case -28: return .governance
-        case -29: return .hex
-        case -30: return .accountList
-        case -300: return .offlineReceiver
-        case -301: return .offlineAsset
-        case -303: return .offlineNonce
-        case -304: return .offlineSerialize
-        case -305: return .offlineCommitment
-        case -306: return .offlineBlinding
-        case -402: return .multisigSpec
-        case -406: return .identifierReceipt
-        case -403: return .verifyingKeyId
-        case -404: return .zkAssetMode
-        default: return .unknown(status)
-        }
-    }
+struct NativeAliasInstructionRoundTripResult {
+    let framedPayload: Data
+    let typedJSON: Data
 }
 
 public final class NoritoNativeBridge: @unchecked Sendable {
     public static let shared = NoritoNativeBridge()
-    private let bridgeStatus: NoritoBridgeLoader.ValidationStatus
+    private var bridgeStatus: NoritoBridgeLoader.ValidationStatus
     #if canImport(Darwin)
-    private let chainDiscriminantLock = NSRecursiveLock()
+    private typealias LoadedBridgeAbiVersionFn = @convention(c) () -> UInt32
     #endif
 
     private func throwOnStatus(_ status: Int32) throws {
@@ -547,6 +631,40 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             throw error
         }
     }
+
+    #if canImport(Darwin)
+    private static func loadedBridgeAbiVersion(in handle: UnsafeMutableRawPointer?) -> UInt32? {
+        guard let handle,
+              let symbol = dlsym(handle, "connect_norito_bridge_abi_version") else {
+            return nil
+        }
+        let function = unsafeBitCast(symbol, to: LoadedBridgeAbiVersionFn.self)
+        return function()
+    }
+
+    static func bridgeHandleForStaticFallback(
+        currentHandle: UnsafeMutableRawPointer?,
+        processHandle: UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer? {
+        processHandle ?? currentHandle
+    }
+
+    func resolveNativeSymbol<T>(_ symbol: String, as type: T.Type) -> T? {
+        #if canImport(Darwin)
+        guard let bridgeHandle, let address = dlsym(bridgeHandle, symbol) else { return nil }
+        return unsafeBitCast(address, to: type)
+        #else
+        _ = symbol
+        _ = type
+        return nil
+        #endif
+    }
+
+    #endif
+
+    static let privacyCompiledProfileCatalogArchiveMaxBytes = 256 * 1024
+    static let privacyExact12FixtureBundleMaxBytes = 2 * 1024 * 1024
+    private static let detachedTransactionNativeMaximumBytes = 16 * 1024 * 1024
 
     #if canImport(Darwin)
     private typealias EncodeTransferFn = @convention(c) (
@@ -561,23 +679,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeTransferWithFeeSponsorFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UInt32,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -596,24 +697,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
-        UInt8,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeTransferWithFeeSponsorWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UInt32,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -621,7 +704,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafeMutablePointer<UInt8>?,
         UInt
     ) -> Int32
-
+    private typealias EncodeTransferInstructionBoxFn = @convention(c) (
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<CChar>?, UInt,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+        UnsafeMutablePointer<UInt>?
+    ) -> Int32
     private typealias EncodeMintFn = @convention(c) (
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
@@ -633,6 +723,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -651,6 +742,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -658,63 +750,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt
     ) -> Int32
 
-    private typealias EncodeShieldFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeShieldWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UInt8,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeUnshieldFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
     private typealias EncodeRegisterZkAssetFn = @convention(c) (
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
@@ -722,15 +757,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UInt8,
         UnsafePointer<CChar>?, UInt,
-        UInt8,
-        UInt8,
-        UInt8,
         UnsafePointer<CChar>?, UInt,
         UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UInt8,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -744,33 +773,8 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UInt8,
         UnsafePointer<CChar>?, UInt,
-        UInt8,
-        UInt8,
-        UInt8,
         UnsafePointer<CChar>?, UInt,
         UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UInt8,
-        UnsafePointer<UInt8>?, UInt,
-        UInt8,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeUnshieldWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
@@ -779,42 +783,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafeMutablePointer<UInt8>?,
         UInt
     ) -> Int32
-    private typealias EncodeZkTransferFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeZkTransferWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UInt8,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-
     private typealias EncodeMultisigRegisterFn = @convention(c) (
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
@@ -823,6 +791,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt8,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -838,6 +807,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt8,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -855,6 +825,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
         UnsafeMutablePointer<UInt8>?,
@@ -869,6 +840,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt8,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -890,6 +862,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
         UnsafeMutablePointer<UInt8>?,
@@ -904,6 +877,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt8,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
@@ -922,6 +896,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
         UnsafeMutablePointer<UInt8>?,
@@ -937,6 +912,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -950,11 +926,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UInt8,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UInt16,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64, UInt64, UInt8,
-        UInt8, UInt8,
+        UInt8,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -968,11 +946,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UInt8,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UInt16,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64, UInt64, UInt8,
-        UInt8, UInt8,
+        UInt8,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -992,6 +972,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UInt8,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
         UnsafeMutablePointer<UInt8>?,
@@ -1009,6 +990,25 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UInt8,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UInt8,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+        UnsafeMutablePointer<UInt>?,
+        UnsafeMutablePointer<UInt8>?,
+        UInt
+    ) -> Int32
+    private typealias EncodeGovernanceUpdatePlainConvictionFn = @convention(c) (
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<CChar>?, UInt,
+        UInt64,
+        UInt64,
+        UInt8,
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<CChar>?, UInt,
+        UInt64,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?,
@@ -1023,6 +1023,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt8,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -1040,99 +1041,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeGovernanceEnactReferendumFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeGovernanceEnactReferendumWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UnsafePointer<UInt8>?, UInt,
-        UInt8,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeGovernanceFinalizeReferendumFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeGovernanceFinalizeReferendumWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UInt8,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeGovernancePersistCouncilFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UInt64,
-        UInt32,
-        UInt8,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?,
-        UnsafeMutablePointer<UInt8>?,
-        UInt
-    ) -> Int32
-    private typealias EncodeGovernancePersistCouncilWithAlgFn = @convention(c) (
-        UnsafePointer<CChar>?, UInt,
-        UnsafePointer<CChar>?, UInt,
-        UInt64,
-        UInt64,
-        UInt8,
-        UInt64,
-        UInt32,
-        UInt8,
-        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -1142,6 +1050,16 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     ) -> Int32
     private typealias DecodeSignedFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt,
+        UInt8,
+        UInt8,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+        UnsafeMutablePointer<UInt>?
+    ) -> Int32
+    private typealias TranscodeInstructionFn = @convention(c) (
+        UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UInt8,
+        UInt8,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?
     ) -> Int32
@@ -1156,11 +1074,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafeMutablePointer<UInt>?
     ) -> Int32
 
-    private typealias FreeFn = @convention(c) (UnsafeMutablePointer<UInt8>?) -> Void
-    private typealias SetChainDiscriminantFn = @convention(c) (UInt16) -> UInt16
-    private typealias SetAccelerationConfigFn = @convention(c) (UnsafeRawPointer?) -> Void
-    private typealias GetAccelerationConfigFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
-    private typealias GetAccelerationStateFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+    typealias FreeFn = @convention(c) (UnsafeMutablePointer<UInt8>?) -> Void
+    private typealias ChainDiscriminantScopeEnterFn = @convention(c) (UInt16) -> UInt64
+    private typealias ChainDiscriminantScopeExitFn = @convention(c) (UInt64) -> Int32
+    private typealias SetAccelerationConfigFn = @convention(c) (UnsafeRawPointer?, UInt) -> Int32
+    private typealias GetAccelerationConfigFn = @convention(c) (UnsafeMutableRawPointer?, UInt) -> Int32
+    private typealias GetAccelerationStateFn = @convention(c) (UnsafeMutableRawPointer?, UInt) -> Int32
 
     private typealias EncodeCiphertextFrameFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt8, UInt64,
@@ -1173,16 +1092,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafePointer<UInt8>?, UInt8, UInt64,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<CChar>?,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?
-    ) -> Int32
-
-    private typealias EncodeControlApproveFn = @convention(c) (
-        UnsafePointer<UInt8>?, UInt8, UInt64,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<CChar>?,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
@@ -1192,7 +1101,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private typealias EncodeControlApproveWithAlgFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt8, UInt64,
-        UnsafePointer<UInt8>?,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
@@ -1229,14 +1138,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     ) -> Int32
 
     private typealias EncodeControlPongFn = EncodeControlPingFn
-
-    private typealias EncodeConfidentialPayloadFn = @convention(c) (
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?
-    ) -> Int32
 
     private typealias AccountAddressParseFn = @convention(c) (
         UnsafePointer<CChar>?, UInt,
@@ -1320,41 +1221,48 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private typealias MldsaGenerateKeypairFn = @convention(c) (
         UInt32,
-        UnsafeMutablePointer<UInt8>?, CUnsignedLong,
-        UnsafeMutablePointer<UInt8>?, CUnsignedLong
+        UnsafeMutablePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
     private typealias MldsaSignFn = @convention(c) (
         UInt32,
-        UnsafePointer<UInt8>?, CUnsignedLong,
-        UnsafePointer<UInt8>?, CUnsignedLong,
-        UnsafeMutablePointer<UInt8>?, CUnsignedLong
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
     private typealias MldsaVerifyFn = @convention(c) (
         UInt32,
-        UnsafePointer<UInt8>?, CUnsignedLong,
-        UnsafePointer<UInt8>?, CUnsignedLong,
-        UnsafePointer<UInt8>?, CUnsignedLong
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt
     ) -> Int32
 
-
     private typealias ConnectGenerateKeypairFn = @convention(c) (
-        UnsafeMutablePointer<UInt8>?,
-        UnsafeMutablePointer<UInt8>?
+        UnsafeMutablePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
     private typealias ConnectPublicFromPrivateFn = @convention(c) (
-        UnsafePointer<UInt8>?,
-        UnsafeMutablePointer<UInt8>?
+        UnsafePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
-    private typealias ConnectDeriveKeysFn = @convention(c) (
-        UnsafePointer<UInt8>?,
-        UnsafePointer<UInt8>?,
-        UnsafePointer<UInt8>?,
-        UnsafeMutablePointer<UInt8>?,
-        UnsafeMutablePointer<UInt8>?
+    private typealias ConnectDecapsulateFn = @convention(c) (
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt
+    ) -> Int32
+
+    private typealias ConnectEncapsulateFn = @convention(c) (
+        UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
     private typealias ConnectEncryptEnvelopeFn = @convention(c) (
@@ -1387,14 +1295,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UInt64,
         UnsafePointer<UInt8>?,
         UInt,
-        UnsafePointer<UInt8>?,
-        UInt,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-        UnsafeMutablePointer<UInt>?
-    ) -> Int32
-
-    private typealias EncodeEnvelopeSignResultOkFn = @convention(c) (
-        UInt64,
         UnsafePointer<UInt8>?,
         UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
@@ -1476,10 +1376,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private typealias DecodeControlOpenPubFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UInt8>?
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
-    private typealias DecodeControlOpenChainIdFn = @convention(c) (
+    private typealias DecodeControlOpenNetworkIdFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?
@@ -1499,7 +1399,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private typealias DecodeControlApprovePubFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UInt8>?
+        UnsafeMutablePointer<UInt8>?, UInt
     ) -> Int32
 
     private typealias DecodeControlApproveAccountFn = @convention(c) (
@@ -1522,7 +1422,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private typealias DecodeControlApproveSigFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt,
-        UnsafeMutablePointer<UInt8>?
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<UInt>?
     ) -> Int32
 
     private typealias DecodeControlApproveSigAlgFn = @convention(c) (
@@ -1556,14 +1456,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private typealias DecodeControlPongFn = DecodeControlPingFn
 
-    private typealias DaProofSummaryFn = @convention(c) (
-        UnsafePointer<UInt8>?, CUnsignedLong,
-        UnsafePointer<UInt8>?, CUnsignedLong,
-        CUnsignedLong, UInt64,
-        UnsafePointer<CUnsignedLong>?, CUnsignedLong,
-        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
-    ) -> Int32
-
     private typealias SorafsLocalFetchFn = @convention(c) (
         UnsafePointer<CChar>?, CUnsignedLong,
         UnsafePointer<CChar>?, CUnsignedLong,
@@ -1571,9 +1463,153 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
     ) -> Int32
+    private typealias SorafsReferencePayloadFn = @convention(c) (
+        UInt32,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceSinglePayloadFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceFixtureBundleFn = @convention(c) (
+        UnsafeRawPointer?, CUnsignedLong,
+        UInt64, UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceGovernanceLogNodeFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceGovernanceDagBlockFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceGovernanceDagHeadChainFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeRawPointer?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceOrderbookSignFn = @convention(c) (
+        UInt32,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceOrderbookOrderIdDeriveFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UInt8>?, CUnsignedLong
+    ) -> Int32
+    private typealias SorafsReferenceOrderbookOrderRequestBuilderFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt32, UInt32,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64, UInt64,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64, UInt64,
+        UInt32, UInt32,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceOrderbookCancelBuilderFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt32, UInt64,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferenceOrderbookSettlementReceiptBuilderFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64, UInt64,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferencePdpPairFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias SorafsReferencePdpBundleFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UInt64,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
     private typealias Blake3HashFn = @convention(c) (
         UnsafePointer<UInt8>?, CUnsignedLong,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias DetachedTransactionInspectFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias DetachedTransactionFinalizeEd25519Fn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias EncodeAccountOnboardingPlanBodyFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias AliasInstructionRoundTripFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias CanonicalJSONBlake3Fn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?,
+        UnsafeMutablePointer<UInt8>?, CUnsignedLong
+    ) -> Int32
+    private typealias PrivacyCompiledProfileCatalogFn = @convention(c) (
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias PrivacyValidateCompiledProfileCatalogFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong
+    ) -> Int32
+    private typealias PrivacyValidateExact12SubmitProofConstructionFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong, UInt32,
+        UnsafePointer<UInt8>?, CUnsignedLong,
+        UnsafePointer<UInt8>?, CUnsignedLong
+    ) -> Int32
+    private typealias PrivacyExact12FixtureBundleFn = @convention(c) (
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<CUnsignedLong>?
+    ) -> Int32
+    private typealias PrivacyValidateExact12FixtureBundleFn = @convention(c) (
+        UnsafePointer<UInt8>?, CUnsignedLong
     ) -> Int32
     private typealias PublicKeyFromPrivateFn = @convention(c) (
         UInt8,
@@ -1601,18 +1637,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     ) -> Int32
 
     private var bridgeHandle: UnsafeMutableRawPointer? = nil
+    private var loadedBridgeAbiVersion: UInt32? = nil
     private var encodeTransferFn: EncodeTransferFn? = nil
-    private var encodeTransferWithFeeSponsorFn: EncodeTransferWithFeeSponsorFn? = nil
     private var encodeTransferWithAlgFn: EncodeTransferWithAlgFn? = nil
-    private var encodeTransferWithFeeSponsorWithAlgFn: EncodeTransferWithFeeSponsorWithAlgFn? = nil
+    private var encodeTransferInstructionBoxFn: EncodeTransferInstructionBoxFn? = nil
+    private var encodeTransferInstructionFrameFn: EncodeTransferInstructionBoxFn? = nil
     private var encodeMintFn: EncodeMintFn? = nil
     private var encodeMintWithAlgFn: EncodeMintWithAlgFn? = nil
-    private var encodeShieldFn: EncodeShieldFn? = nil
-    private var encodeShieldWithAlgFn: EncodeShieldWithAlgFn? = nil
-    private var encodeUnshieldFn: EncodeUnshieldFn? = nil
-    private var encodeUnshieldWithAlgFn: EncodeUnshieldWithAlgFn? = nil
-    private var encodeZkTransferFn: EncodeZkTransferFn? = nil
-    private var encodeZkTransferWithAlgFn: EncodeZkTransferWithAlgFn? = nil
     private var encodeRegisterZkAssetFn: EncodeRegisterZkAssetFn? = nil
     private var encodeRegisterZkAssetWithAlgFn: EncodeRegisterZkAssetWithAlgFn? = nil
     private var encodeMultisigRegisterFn: EncodeMultisigRegisterFn? = nil
@@ -1629,31 +1660,28 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private var encodeGovernanceProposeDeployWithAlgFn: EncodeGovernanceProposeDeployWithAlgFn? = nil
     private var encodeGovernanceCastPlainBallotFn: EncodeGovernanceCastPlainBallotFn? = nil
     private var encodeGovernanceCastPlainBallotWithAlgFn: EncodeGovernanceCastPlainBallotWithAlgFn? = nil
+    private var encodeGovernanceUpdatePlainConvictionFn: EncodeGovernanceUpdatePlainConvictionFn? = nil
     private var encodeGovernanceCastZkBallotFn: EncodeGovernanceCastZkBallotFn? = nil
     private var encodeGovernanceCastZkBallotWithAlgFn: EncodeGovernanceCastZkBallotWithAlgFn? = nil
-    private var encodeGovernanceEnactReferendumFn: EncodeGovernanceEnactReferendumFn? = nil
-    private var encodeGovernanceEnactReferendumWithAlgFn: EncodeGovernanceEnactReferendumWithAlgFn? = nil
-    private var encodeGovernanceFinalizeReferendumFn: EncodeGovernanceFinalizeReferendumFn? = nil
-    private var encodeGovernanceFinalizeReferendumWithAlgFn: EncodeGovernanceFinalizeReferendumWithAlgFn? = nil
-    private var encodeGovernancePersistCouncilFn: EncodeGovernancePersistCouncilFn? = nil
-    private var encodeGovernancePersistCouncilWithAlgFn: EncodeGovernancePersistCouncilWithAlgFn? = nil
     private var decodeSignedFn: DecodeSignedFn? = nil
+    private var transcodeInstructionFn: TranscodeInstructionFn? = nil
     private var decodeReceiptFn: DecodeReceiptFn? = nil
     private var decodeAssetIdFn: DecodeAssetIdFn? = nil
-    private var freeFn: FreeFn? = nil
-    private var setChainDiscriminantFn: SetChainDiscriminantFn? = nil
+    var freeFn: FreeFn? = nil
+    private var chainDiscriminantScopeFns: (
+        enter: ChainDiscriminantScopeEnterFn,
+        exit: ChainDiscriminantScopeExitFn
+    )? = nil
     private var setAccelerationConfigFn: SetAccelerationConfigFn? = nil
     private var getAccelerationConfigFn: GetAccelerationConfigFn? = nil
     private var getAccelerationStateFn: GetAccelerationStateFn? = nil
     private var encodeCiphertextFrameFn: EncodeCiphertextFrameFn? = nil
     private var encodeControlOpenFn: EncodeControlOpenFn? = nil
-    private var encodeControlApproveFn: EncodeControlApproveFn? = nil
     private var encodeControlApproveWithAlgFn: EncodeControlApproveWithAlgFn? = nil
     private var encodeControlRejectFn: EncodeControlRejectFn? = nil
     private var encodeControlCloseFn: EncodeControlCloseFn? = nil
     private var encodeControlPingFn: EncodeControlPingFn? = nil
     private var encodeControlPongFn: EncodeControlPongFn? = nil
-    private var encodeConfidentialPayloadFn: EncodeConfidentialPayloadFn? = nil
     private var accountAddressParseFn: AccountAddressParseFn? = nil
     private var accountAddressRenderFn: AccountAddressRenderFn? = nil
     private var publicKeyFromPrivateFn: PublicKeyFromPrivateFn? = nil
@@ -1676,12 +1704,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private var mldsaVerifyFn: MldsaVerifyFn? = nil
     private var connectGenerateKeypairFn: ConnectGenerateKeypairFn? = nil
     private var connectPublicFromPrivateFn: ConnectPublicFromPrivateFn? = nil
-    private var connectDeriveKeysFn: ConnectDeriveKeysFn? = nil
+    private var connectDecapsulateFn: ConnectDecapsulateFn? = nil
+    private var connectEncapsulateFn: ConnectEncapsulateFn? = nil
     private var connectEncryptEnvelopeFn: ConnectEncryptEnvelopeFn? = nil
     private var connectDecryptCiphertextFn: ConnectDecryptCiphertextFn? = nil
     private var encodeEnvelopeSignRequestTxFn: EncodeEnvelopeSignRequestTxFn? = nil
     private var encodeEnvelopeSignRequestRawFn: EncodeEnvelopeSignRequestRawFn? = nil
-    private var encodeEnvelopeSignResultOkFn: EncodeEnvelopeSignResultOkFn? = nil
     private var encodeEnvelopeSignResultOkWithAlgFn: EncodeEnvelopeSignResultOkWithAlgFn? = nil
     private var encodeEnvelopeSignResultErrFn: EncodeEnvelopeSignResultErrFn? = nil
     private var encodeEnvelopeControlCloseFn: EncodeEnvelopeControlCloseFn? = nil
@@ -1691,7 +1719,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private var decodeControlKindFn: DecodeControlKindFn? = nil
     private var decodeCiphertextFrameFn: DecodeCiphertextFrameFn? = nil
     private var decodeControlOpenPubFn: DecodeControlOpenPubFn? = nil
-    private var decodeControlOpenChainIdFn: DecodeControlOpenChainIdFn? = nil
+    private var decodeControlOpenNetworkIdFn: DecodeControlOpenNetworkIdFn? = nil
     private var decodeControlOpenAppMetadataFn: DecodeControlOpenAppMetadataFn? = nil
     private var decodeControlOpenPermissionsFn: DecodeControlOpenPermissionsFn? = nil
     private var decodeControlApprovePubFn: DecodeControlApprovePubFn? = nil
@@ -1705,20 +1733,47 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private var decodeControlPingFn: DecodeControlPingFn? = nil
     private var decodeControlPongFn: DecodeControlPongFn? = nil
     private var sorafsLocalFetchFn: SorafsLocalFetchFn? = nil
-    private var daProofSummaryFn: DaProofSummaryFn? = nil
+    private var sorafsReferenceValidateOrderbookFn: SorafsReferencePayloadFn? = nil
+    private var sorafsReferenceSignOrderbookFn: SorafsReferenceOrderbookSignFn? = nil
+    private var sorafsReferenceDeriveOrderbookOrderIdFn: SorafsReferenceOrderbookOrderIdDeriveFn? = nil
+    private var sorafsReferenceBuildOrderbookOrderRequestFn: SorafsReferenceOrderbookOrderRequestBuilderFn? = nil
+    private var sorafsReferenceBuildOrderbookOrderCancelFn: SorafsReferenceOrderbookCancelBuilderFn? = nil
+    private var sorafsReferenceBuildOrderbookSettlementReceiptFn: SorafsReferenceOrderbookSettlementReceiptBuilderFn? = nil
+    private var sorafsReferenceValidatePopPayloadFn: SorafsReferencePayloadFn? = nil
+    private var sorafsReferenceValidateHedgingPayloadFn: SorafsReferencePayloadFn? = nil
+    private var sorafsReferenceValidateAppealFinanceCancelAssetLockFn: SorafsReferenceSinglePayloadFn? = nil
+    private var sorafsReferenceValidateFixtureBundleFn: SorafsReferenceFixtureBundleFn? = nil
+    private var sorafsReferenceValidateGovernanceLogNodeFn: SorafsReferenceGovernanceLogNodeFn? = nil
+    private var sorafsReferenceValidateGovernanceDagBlockFn: SorafsReferenceGovernanceDagBlockFn? = nil
+    private var sorafsReferenceValidateGovernanceDagHeadChainFn: SorafsReferenceGovernanceDagHeadChainFn? = nil
+    private var sorafsReferenceValidatePdpPayloadFn: SorafsReferencePayloadFn? = nil
+    private var sorafsReferenceValidatePdpCommitmentChallengeFn: SorafsReferencePdpPairFn? = nil
+    private var sorafsReferenceValidatePdpChallengeProofFn: SorafsReferencePdpPairFn? = nil
+    private var sorafsReferenceValidatePdpBundleFn: SorafsReferencePdpBundleFn? = nil
+    var daProofSummaryFn: DaProofSummaryFn? = nil
     private var blake3HashFn: Blake3HashFn? = nil
+    private var detachedTransactionInspectFn: DetachedTransactionInspectFn? = nil
+    private var detachedTransactionFinalizeEd25519Fn: DetachedTransactionFinalizeEd25519Fn? = nil
+    private var encodeAccountOnboardingPlanBodyFn: EncodeAccountOnboardingPlanBodyFn? = nil
+    private var aliasInstructionRoundTripFn: AliasInstructionRoundTripFn? = nil
+    private var canonicalJSONBlake3Fn: CanonicalJSONBlake3Fn? = nil
+    private var privacyCompiledProfileCatalogFn: PrivacyCompiledProfileCatalogFn? = nil
+    private var privacyValidateCompiledProfileCatalogFn: PrivacyValidateCompiledProfileCatalogFn? = nil
+    private var privacyValidateExact12CapabilityManifestFn: PrivacyValidateCompiledProfileCatalogFn? = nil
+    private var privacyValidateExact12SubmitProofConstructionFn: PrivacyValidateExact12SubmitProofConstructionFn? = nil
+    private var privacyExact12FixtureBundleFn: PrivacyExact12FixtureBundleFn? = nil
+    private var privacyValidateExact12FixtureBundleFn: PrivacyValidateExact12FixtureBundleFn? = nil
+    // Privacy outputs point past a private allocation header. Only the dedicated
+    // privacy free function can recover and zeroize that allocation safely.
+    private var privacyFreeFn: FreeFn? = nil
+    private var privacyNativeProbeOk = false
 #else
     private let bridgeHandle: Any? = nil
+    private let loadedBridgeAbiVersion: UInt32? = nil
     private let encodeTransferFn: Any? = nil
     private let encodeTransferWithAlgFn: Any? = nil
     private let encodeMintFn: Any? = nil
     private let encodeMintWithAlgFn: Any? = nil
-    private let encodeShieldFn: Any? = nil
-    private let encodeShieldWithAlgFn: Any? = nil
-    private let encodeUnshieldFn: Any? = nil
-    private let encodeUnshieldWithAlgFn: Any? = nil
-    private let encodeZkTransferFn: Any? = nil
-    private let encodeZkTransferWithAlgFn: Any? = nil
     private let encodeRegisterZkAssetFn: Any? = nil
     private let encodeRegisterZkAssetWithAlgFn: Any? = nil
     private let encodeMultisigRegisterFn: Any? = nil
@@ -1735,28 +1790,22 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private let encodeGovernanceProposeDeployWithAlgFn: Any? = nil
     private let encodeGovernanceCastPlainBallotFn: Any? = nil
     private let encodeGovernanceCastPlainBallotWithAlgFn: Any? = nil
+    private let encodeGovernanceUpdatePlainConvictionFn: Any? = nil
     private let encodeGovernanceCastZkBallotFn: Any? = nil
     private let encodeGovernanceCastZkBallotWithAlgFn: Any? = nil
-    private let encodeGovernanceEnactReferendumFn: Any? = nil
-    private let encodeGovernanceEnactReferendumWithAlgFn: Any? = nil
-    private let encodeGovernanceFinalizeReferendumFn: Any? = nil
-    private let encodeGovernanceFinalizeReferendumWithAlgFn: Any? = nil
-    private let encodeGovernancePersistCouncilFn: Any? = nil
-    private let encodeGovernancePersistCouncilWithAlgFn: Any? = nil
     private let decodeSignedFn: Any? = nil
+    private let transcodeInstructionFn: Any? = nil
     private let decodeAssetIdFn: Any? = nil
     private let freeFn: Any? = nil
-    private let setChainDiscriminantFn: Any? = nil
+    private let chainDiscriminantScopeFns: Any? = nil
     private let setAccelerationConfigFn: Any? = nil
     private let encodeCiphertextFrameFn: Any? = nil
     private let encodeControlOpenFn: Any? = nil
-    private let encodeControlApproveFn: Any? = nil
     private let encodeControlApproveWithAlgFn: Any? = nil
     private let encodeControlRejectFn: Any? = nil
     private let encodeControlCloseFn: Any? = nil
     private let encodeControlPingFn: Any? = nil
     private let encodeControlPongFn: Any? = nil
-    private let encodeConfidentialPayloadFn: Any? = nil
     private let accountAddressParseFn: Any? = nil
     private let accountAddressRenderFn: Any? = nil
     private let publicKeyFromPrivateFn: Any? = nil
@@ -1779,12 +1828,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private let mldsaVerifyFn: Any? = nil
     private let connectGenerateKeypairFn: Any? = nil
     private let connectPublicFromPrivateFn: Any? = nil
-    private let connectDeriveKeysFn: Any? = nil
+    private let connectDecapsulateFn: Any? = nil
+    private let connectEncapsulateFn: Any? = nil
     private let connectEncryptEnvelopeFn: Any? = nil
     private let connectDecryptCiphertextFn: Any? = nil
     private let encodeEnvelopeSignRequestTxFn: Any? = nil
     private let encodeEnvelopeSignRequestRawFn: Any? = nil
-    private let encodeEnvelopeSignResultOkFn: Any? = nil
     private let encodeEnvelopeSignResultOkWithAlgFn: Any? = nil
     private let encodeEnvelopeSignResultErrFn: Any? = nil
     private let encodeEnvelopeControlCloseFn: Any? = nil
@@ -1794,7 +1843,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private let decodeControlKindFn: Any? = nil
     private let decodeCiphertextFrameFn: Any? = nil
     private let decodeControlOpenPubFn: Any? = nil
-    private let decodeControlOpenChainIdFn: Any? = nil
+    private let decodeControlOpenNetworkIdFn: Any? = nil
     private let decodeControlOpenAppMetadataFn: Any? = nil
     private let decodeControlOpenPermissionsFn: Any? = nil
     private let decodeControlApprovePubFn: Any? = nil
@@ -1808,14 +1857,277 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private let decodeControlPingFn: Any? = nil
     private let decodeControlPongFn: Any? = nil
     private let sorafsLocalFetchFn: Any? = nil
+    private let sorafsReferenceValidateOrderbookFn: Any? = nil
+    private let sorafsReferenceSignOrderbookFn: Any? = nil
+    private let sorafsReferenceDeriveOrderbookOrderIdFn: Any? = nil
+    private let sorafsReferenceBuildOrderbookOrderRequestFn: Any? = nil
+    private let sorafsReferenceBuildOrderbookOrderCancelFn: Any? = nil
+    private let sorafsReferenceBuildOrderbookSettlementReceiptFn: Any? = nil
+    private let sorafsReferenceValidatePopPayloadFn: Any? = nil
+    private let sorafsReferenceValidateHedgingPayloadFn: Any? = nil
+    private let sorafsReferenceValidateAppealFinanceCancelAssetLockFn: Any? = nil
+    private let sorafsReferenceValidateFixtureBundleFn: Any? = nil
+    private let sorafsReferenceValidateGovernanceLogNodeFn: Any? = nil
+    private let sorafsReferenceValidatePdpPayloadFn: Any? = nil
+    private let sorafsReferenceValidatePdpCommitmentChallengeFn: Any? = nil
+    private let sorafsReferenceValidatePdpChallengeProofFn: Any? = nil
+    private let sorafsReferenceValidatePdpBundleFn: Any? = nil
     private let daProofSummaryFn: Any? = nil
     private let blake3HashFn: Any? = nil
+    private let detachedTransactionInspectFn: Any? = nil
+    private let detachedTransactionFinalizeEd25519Fn: Any? = nil
+    private let encodeAccountOnboardingPlanBodyFn: Any? = nil
+    private let aliasInstructionRoundTripFn: Any? = nil
+    private let canonicalJSONBlake3Fn: Any? = nil
+    private let privacyCompiledProfileCatalogFn: Any? = nil
+    private let privacyValidateCompiledProfileCatalogFn: Any? = nil
+    private let privacyValidateExact12CapabilityManifestFn: Any? = nil
+    private let privacyValidateExact12SubmitProofConstructionFn: Any? = nil
+    private let privacyExact12FixtureBundleFn: Any? = nil
+    private let privacyValidateExact12FixtureBundleFn: Any? = nil
+    private let privacyFreeFn: Any? = nil
+    private let privacyNativeProbeOk = false
 #endif
 
 #if canImport(Darwin)
 #endif
 
     #if canImport(Darwin)
+    private func loadPrivacySymbols(from handle: UnsafeMutableRawPointer?) {
+        guard let handle else {
+            self.privacyCompiledProfileCatalogFn = nil
+            self.privacyValidateCompiledProfileCatalogFn = nil
+            self.privacyValidateExact12CapabilityManifestFn = nil
+            self.privacyValidateExact12SubmitProofConstructionFn = nil
+            self.privacyExact12FixtureBundleFn = nil
+            self.privacyValidateExact12FixtureBundleFn = nil
+            self.privacyFreeFn = nil
+            return
+        }
+        if let catalogSymbol = dlsym(handle, "iroha_privacy_compiled_profile_catalog_v1") {
+            self.privacyCompiledProfileCatalogFn = unsafeBitCast(
+                catalogSymbol,
+                to: PrivacyCompiledProfileCatalogFn.self
+            )
+        } else {
+            self.privacyCompiledProfileCatalogFn = nil
+        }
+        if let validateSymbol = dlsym(
+            handle,
+            "iroha_privacy_validate_compiled_profile_catalog_v1"
+        ) {
+            self.privacyValidateCompiledProfileCatalogFn = unsafeBitCast(
+                validateSymbol,
+                to: PrivacyValidateCompiledProfileCatalogFn.self
+            )
+        } else {
+            self.privacyValidateCompiledProfileCatalogFn = nil
+        }
+        if let validateCapabilitySymbol = dlsym(
+            handle,
+            "iroha_privacy_validate_exact12_capability_manifest_v1"
+        ) {
+            self.privacyValidateExact12CapabilityManifestFn = unsafeBitCast(
+                validateCapabilitySymbol,
+                to: PrivacyValidateCompiledProfileCatalogFn.self
+            )
+        } else {
+            self.privacyValidateExact12CapabilityManifestFn = nil
+            self.privacyValidateExact12SubmitProofConstructionFn = nil
+        }
+        if let constructionSymbol = dlsym(
+            handle,
+            "iroha_privacy_validate_exact12_submit_proof_construction_v1"
+        ) {
+            self.privacyValidateExact12SubmitProofConstructionFn = unsafeBitCast(
+                constructionSymbol,
+                to: PrivacyValidateExact12SubmitProofConstructionFn.self
+            )
+        } else {
+            self.privacyValidateExact12SubmitProofConstructionFn = nil
+        }
+        if let fixtureSymbol = dlsym(handle, "iroha_privacy_exact12_fixture_bundle_v1") {
+            self.privacyExact12FixtureBundleFn = unsafeBitCast(
+                fixtureSymbol,
+                to: PrivacyExact12FixtureBundleFn.self
+            )
+        } else {
+            self.privacyExact12FixtureBundleFn = nil
+        }
+        if let validateFixtureSymbol = dlsym(
+            handle,
+            "iroha_privacy_validate_exact12_fixture_bundle_v1"
+        ) {
+            self.privacyValidateExact12FixtureBundleFn = unsafeBitCast(
+                validateFixtureSymbol,
+                to: PrivacyValidateExact12FixtureBundleFn.self
+            )
+        } else {
+            self.privacyValidateExact12FixtureBundleFn = nil
+        }
+        if let freeSymbol = dlsym(handle, "iroha_privacy_free_buffer") {
+            self.privacyFreeFn = unsafeBitCast(freeSymbol, to: FreeFn.self)
+        } else {
+            self.privacyFreeFn = nil
+        }
+    }
+
+    private func installStaticallyLinkedBridgeIfAvailable() {
+        #if IROHASWIFT_BRIDGE_PRESENT
+        let abiVersion = connect_norito_bridge_abi_version()
+        guard NoritoBridgeLoader.isSupportedBridgeAbiVersion(abiVersion) else {
+            self.loadedBridgeAbiVersion = nil
+            NSLog(
+                "[NoritoNativeBridge] statically linked transfer bridge ABI mismatch expected=%u actual=%u",
+                NoritoBridgeLoader.expectedBridgeAbiVersion,
+                abiVersion
+            )
+            return
+        }
+        self.loadedBridgeAbiVersion = abiVersion
+
+        let staticHandle = dlopen(nil, RTLD_NOW | RTLD_GLOBAL)
+        guard let mldsaParameters = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_parameters") }),
+              let mldsaGenerateKeypair = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_generate_keypair") }),
+              let mldsaSign = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_sign") }),
+              let mldsaVerify = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_verify") }) else {
+            self.loadedBridgeAbiVersion = nil
+            NSLog("[NoritoNativeBridge] missing canonical ML-DSA exports")
+            return
+        }
+        guard let accelerationSet = staticHandle.flatMap({ dlsym($0, "connect_norito_acceleration_config_set_v1") }),
+              let accelerationGet = staticHandle.flatMap({ dlsym($0, "connect_norito_acceleration_config_get_v1") }),
+              let accelerationState = staticHandle.flatMap({ dlsym($0, "connect_norito_acceleration_state_get_v1") }) else {
+            self.loadedBridgeAbiVersion = nil
+            NSLog("[NoritoNativeBridge] missing canonical acceleration exports")
+            return
+        }
+        self.setAccelerationConfigFn = unsafeBitCast(accelerationSet, to: SetAccelerationConfigFn.self)
+        self.getAccelerationConfigFn = unsafeBitCast(accelerationGet, to: GetAccelerationConfigFn.self)
+        self.getAccelerationStateFn = unsafeBitCast(accelerationState, to: GetAccelerationStateFn.self)
+        self.bridgeHandle = Self.bridgeHandleForStaticFallback(
+            currentHandle: self.bridgeHandle,
+            processHandle: staticHandle
+        )
+        guard let castZkSymbol = staticHandle.flatMap({
+            dlsym($0, "connect_norito_encode_governance_cast_zk_ballot_signed_transaction")
+        }), let castZkAlgSymbol = staticHandle.flatMap({
+            dlsym($0, "connect_norito_encode_governance_cast_zk_ballot_signed_transaction_alg")
+        }) else {
+            self.loadedBridgeAbiVersion = nil
+            NSLog(
+                "[NoritoNativeBridge] statically linked bridge is missing mandatory ABI-33 exports"
+            )
+            return
+        }
+        // Swift 6.2 can fail to produce a diagnostic while coercing these large
+        // imported C signatures directly to @convention(c) optionals. Resolve
+        // the statically linked symbols through the process handle instead;
+        // this is the same typed binding path used for a dynamically loaded
+        // bridge and keeps the ABI contract identical.
+        self.encodeTransferFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_encode_transfer_signed_transaction") }
+            .map { unsafeBitCast($0, to: EncodeTransferFn.self) }
+        self.encodeTransferWithAlgFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_encode_transfer_signed_transaction_alg") }
+            .map { unsafeBitCast($0, to: EncodeTransferWithAlgFn.self) }
+        self.encodeMintFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_encode_mint_signed_transaction") }
+            .map { unsafeBitCast($0, to: EncodeMintFn.self) }
+        self.encodeMintWithAlgFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_encode_mint_signed_transaction_alg") }
+            .map { unsafeBitCast($0, to: EncodeMintWithAlgFn.self) }
+        self.encodeGovernanceCastZkBallotFn = unsafeBitCast(
+            castZkSymbol,
+            to: EncodeGovernanceCastZkBallotFn.self
+        )
+        self.encodeGovernanceCastZkBallotWithAlgFn = unsafeBitCast(
+            castZkAlgSymbol,
+            to: EncodeGovernanceCastZkBallotWithAlgFn.self
+        )
+        if let instructionBoxSymbol = staticHandle.flatMap({
+            dlsym($0, "connect_norito_encode_transfer_instruction_box")
+        }) {
+            self.encodeTransferInstructionBoxFn = unsafeBitCast(
+                instructionBoxSymbol,
+                to: EncodeTransferInstructionBoxFn.self
+            )
+        } else {
+            self.encodeTransferInstructionBoxFn = nil
+        }
+        self.encodeTransferInstructionFrameFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_encode_transfer_instruction_frame_v1") }
+            .map { unsafeBitCast($0, to: EncodeTransferInstructionBoxFn.self) }
+        self.decodeSignedFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_decode_signed_transaction_json_v1") }
+            .map { unsafeBitCast($0, to: DecodeSignedFn.self) }
+        self.transcodeInstructionFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_transcode_instruction_v1") }
+            .map { unsafeBitCast($0, to: TranscodeInstructionFn.self) }
+        loadPrivacySymbols(from: staticHandle)
+        self.detachedTransactionInspectFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_detached_transaction_scaffold_inspect_v1") }
+            .map { unsafeBitCast($0, to: DetachedTransactionInspectFn.self) }
+        self.detachedTransactionFinalizeEd25519Fn = staticHandle
+            .flatMap {
+                dlsym($0, "connect_norito_detached_transaction_scaffold_finalize_ed25519_v1")
+            }
+            .map { unsafeBitCast($0, to: DetachedTransactionFinalizeEd25519Fn.self) }
+        self.encodeAccountOnboardingPlanBodyFn = staticHandle
+            .flatMap {
+                dlsym($0, "connect_norito_encode_account_onboarding_plan_body_v1")
+            }
+            .map { unsafeBitCast($0, to: EncodeAccountOnboardingPlanBodyFn.self) }
+        self.aliasInstructionRoundTripFn = staticHandle
+            .flatMap {
+                dlsym($0, "connect_norito_alias_instruction_round_trip_v1")
+            }
+            .map { unsafeBitCast($0, to: AliasInstructionRoundTripFn.self) }
+        self.canonicalJSONBlake3Fn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_canonical_json_blake3_v1") }
+            .map { unsafeBitCast($0, to: CanonicalJSONBlake3Fn.self) }
+        guard let accountParse = staticHandle.flatMap({ dlsym($0, "connect_norito_account_address_parse") }),
+              let accountRender = staticHandle.flatMap({ dlsym($0, "connect_norito_account_address_render") }) else {
+            self.loadedBridgeAbiVersion = nil
+            NSLog("[NoritoNativeBridge] missing canonical account address exports")
+            return
+        }
+        self.accountAddressParseFn = unsafeBitCast(accountParse, to: AccountAddressParseFn.self)
+        self.accountAddressRenderFn = unsafeBitCast(accountRender, to: AccountAddressRenderFn.self)
+        self.publicKeyFromPrivateFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_public_key_from_private") }
+            .map { unsafeBitCast($0, to: PublicKeyFromPrivateFn.self) }
+        self.keypairFromSeedFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_keypair_from_seed") }
+            .map { unsafeBitCast($0, to: KeypairFromSeedFn.self) }
+        self.signDetachedFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_sign_detached") }
+            .map { unsafeBitCast($0, to: SignDetachedFn.self) }
+        self.verifyDetachedFn = staticHandle
+            .flatMap { dlsym($0, "connect_norito_verify_detached") }
+            .map { unsafeBitCast($0, to: VerifyDetachedFn.self) }
+        self.mldsaParametersFn = unsafeBitCast(mldsaParameters, to: MldsaParametersFn.self)
+        self.mldsaGenerateKeypairFn = unsafeBitCast(mldsaGenerateKeypair, to: MldsaGenerateKeypairFn.self)
+        self.mldsaSignFn = unsafeBitCast(mldsaSign, to: MldsaSignFn.self)
+        self.mldsaVerifyFn = unsafeBitCast(mldsaVerify, to: MldsaVerifyFn.self)
+        self.freeFn = connect_norito_free
+        if let enterSymbol = staticHandle.flatMap({
+            dlsym($0, "connect_norito_chain_discriminant_scope_enter")
+        }), let exitSymbol = staticHandle.flatMap({
+            dlsym($0, "connect_norito_chain_discriminant_scope_exit")
+        }) {
+            self.chainDiscriminantScopeFns = (
+                enter: unsafeBitCast(enterSymbol, to: ChainDiscriminantScopeEnterFn.self),
+                exit: unsafeBitCast(exitSymbol, to: ChainDiscriminantScopeExitFn.self)
+            )
+        } else {
+            self.chainDiscriminantScopeFns = nil
+        }
+        self.bridgeStatus = .valid(path: "static", identifier: NoritoBridgeLoader.currentIdentifier())
+        NSLog("[NoritoNativeBridge] using statically linked Norito bridge")
+        #endif
+    }
+
     private func withSignedOutputs<R>(
         signedPtr: inout UnsafeMutablePointer<UInt8>?,
         signedLen: inout UInt,
@@ -1842,76 +2154,153 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 #endif
 
-    func withChainDiscriminant<R>(_ discriminant: UInt16?, _ body: () throws -> R) rethrows -> R {
+    static func validateChainDiscriminantContext(
+        _ discriminant: UInt16?,
+        scopeAvailable: Bool
+    ) throws {
+        guard discriminant == nil || scopeAvailable else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+    }
+
+    func withChainDiscriminant<R>(
+        _ discriminant: UInt16?,
+        _ body: () throws -> R
+    ) throws -> R {
         #if canImport(Darwin)
-        guard let discriminant, let setChainDiscriminantFn else {
+        try Self.validateChainDiscriminantContext(
+            discriminant,
+            scopeAvailable: chainDiscriminantScopeFns != nil
+        )
+        guard let discriminant else {
             return try body()
         }
-        chainDiscriminantLock.lock()
-        let previous = setChainDiscriminantFn(discriminant)
-        defer {
-            _ = setChainDiscriminantFn(previous)
-            chainDiscriminantLock.unlock()
+        guard let chainDiscriminantScopeFns else {
+            throw NativeBridgeError.bridgeUnavailable
         }
-        return try body()
+        let token = chainDiscriminantScopeFns.enter(discriminant)
+        guard token != 0 else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        var exitStatus: Int32?
+        let result: Result<R, Error> = {
+            defer {
+                exitStatus = chainDiscriminantScopeFns.exit(token)
+            }
+            return Result {
+                try body()
+            }
+        }()
+        guard exitStatus == 0 else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        return try result.get()
         #else
         return try body()
         #endif
     }
 
-    private func inferredAuthorityDiscriminant(_ authority: String) -> UInt16? {
-        inferredAccountAddressDiscriminant(authority)
+    func validatedAuthorityChainDiscriminant(authority: String) throws -> UInt16 {
+        guard !authority.isEmpty,
+              authority.trimmingCharacters(in: .whitespacesAndNewlines) == authority,
+              authority.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !authority.contains("@"),
+              !authority.contains("#"),
+              !authority.contains("$") else {
+            throw NativeBridgeError.authority
+        }
+        do {
+            let prefix = try AccountAddress.inspectI105NetworkPrefix(authority, expectedPrefix: nil).chainDiscriminant
+            let address = try AccountAddress.parseCanonicalI105(authority, expectedPrefix: prefix)
+            guard try address.toI105(networkPrefix: prefix) == authority else {
+                throw NativeBridgeError.authority
+            }
+            return prefix
+        } catch let error as NativeBridgeError {
+            throw error
+        } catch {
+            throw NativeBridgeError.authority
+        }
     }
 
     private func withAuthorityChainDiscriminant<R>(
         authority: String,
         _ body: () throws -> R
     ) throws -> R {
-        try withChainDiscriminant(inferredAuthorityDiscriminant(authority), body)
+        try withChainDiscriminant(validatedAuthorityChainDiscriminant(authority: authority), body)
     }
 
     private init() {
         #if canImport(Darwin)
-        if Self.shouldDisableBridgeForHostedXCTestApp {
-            self.bridgeStatus = .missing(path: "disabled for hosted XCTest app")
-            NSLog("[NoritoNativeBridge] native bridge disabled for hosted XCTest app")
-            return
-        }
         let loadResult = NoritoBridgeLoader.openHandle()
         let handle = loadResult.0
         self.bridgeStatus = loadResult.1
         self.bridgeHandle = handle
+        self.loadedBridgeAbiVersion = Self.loadedBridgeAbiVersion(in: handle)
         if let handle,
            let encodeSymbol = dlsym(handle, "connect_norito_encode_transfer_signed_transaction"),
-           let freeSymbol = dlsym(handle, "connect_norito_free") {
+           let freeSymbol = dlsym(handle, "connect_norito_free"),
+           let detachedInspectSymbol = dlsym(
+               handle,
+               "connect_norito_detached_transaction_scaffold_inspect_v1"
+           ),
+           let detachedFinalizeSymbol = dlsym(
+               handle,
+               "connect_norito_detached_transaction_scaffold_finalize_ed25519_v1"
+           ),
+           let canonicalJSONSymbol = dlsym(handle, "connect_norito_canonical_json_blake3_v1") {
             self.encodeTransferFn = unsafeBitCast(encodeSymbol, to: EncodeTransferFn.self)
             self.freeFn = unsafeBitCast(freeSymbol, to: FreeFn.self)
-            if let encodeFeeSponsorSymbol = dlsym(handle, "connect_norito_encode_transfer_signed_transaction_with_fee_sponsor") {
-                self.encodeTransferWithFeeSponsorFn = unsafeBitCast(
-                    encodeFeeSponsorSymbol,
-                    to: EncodeTransferWithFeeSponsorFn.self
+            self.detachedTransactionInspectFn = unsafeBitCast(
+                detachedInspectSymbol,
+                to: DetachedTransactionInspectFn.self
+            )
+            self.detachedTransactionFinalizeEd25519Fn = unsafeBitCast(
+                detachedFinalizeSymbol,
+                to: DetachedTransactionFinalizeEd25519Fn.self
+            )
+            self.canonicalJSONBlake3Fn = unsafeBitCast(
+                canonicalJSONSymbol,
+                to: CanonicalJSONBlake3Fn.self
+            )
+            self.encodeAccountOnboardingPlanBodyFn = dlsym(
+                handle,
+                "connect_norito_encode_account_onboarding_plan_body_v1"
+            ).map { unsafeBitCast($0, to: EncodeAccountOnboardingPlanBodyFn.self) }
+            self.aliasInstructionRoundTripFn = dlsym(
+                handle,
+                "connect_norito_alias_instruction_round_trip_v1"
+            ).map { unsafeBitCast($0, to: AliasInstructionRoundTripFn.self) }
+            loadPrivacySymbols(from: handle)
+            if let enterSymbol = dlsym(
+                handle,
+                "connect_norito_chain_discriminant_scope_enter"
+            ), let exitSymbol = dlsym(
+                handle,
+                "connect_norito_chain_discriminant_scope_exit"
+            ) {
+                self.chainDiscriminantScopeFns = (
+                    enter: unsafeBitCast(enterSymbol, to: ChainDiscriminantScopeEnterFn.self),
+                    exit: unsafeBitCast(exitSymbol, to: ChainDiscriminantScopeExitFn.self)
                 )
             } else {
-                self.encodeTransferWithFeeSponsorFn = nil
-            }
-            if let chainSymbol = dlsym(handle, "connect_norito_set_chain_discriminant") {
-                self.setChainDiscriminantFn = unsafeBitCast(chainSymbol, to: SetChainDiscriminantFn.self)
-            } else {
-                self.setChainDiscriminantFn = nil
+                self.chainDiscriminantScopeFns = nil
             }
             if let encodeAlgSymbol = dlsym(handle, "connect_norito_encode_transfer_signed_transaction_alg") {
                 self.encodeTransferWithAlgFn = unsafeBitCast(encodeAlgSymbol, to: EncodeTransferWithAlgFn.self)
             } else {
                 self.encodeTransferWithAlgFn = nil
             }
-            if let encodeFeeSponsorAlgSymbol = dlsym(handle, "connect_norito_encode_transfer_signed_transaction_with_fee_sponsor_alg") {
-                self.encodeTransferWithFeeSponsorWithAlgFn = unsafeBitCast(
-                    encodeFeeSponsorAlgSymbol,
-                    to: EncodeTransferWithFeeSponsorWithAlgFn.self
+            if let encodeInstructionBoxSymbol = dlsym(handle, "connect_norito_encode_transfer_instruction_box") {
+                self.encodeTransferInstructionBoxFn = unsafeBitCast(
+                    encodeInstructionBoxSymbol,
+                    to: EncodeTransferInstructionBoxFn.self
                 )
             } else {
-                self.encodeTransferWithFeeSponsorWithAlgFn = nil
+                self.encodeTransferInstructionBoxFn = nil
             }
+            self.encodeTransferInstructionFrameFn = dlsym(handle, "connect_norito_encode_transfer_instruction_frame_v1")
+                .map { unsafeBitCast($0, to: EncodeTransferInstructionBoxFn.self) }
             if let mintSymbol = dlsym(handle, "connect_norito_encode_mint_signed_transaction") {
                 self.encodeMintFn = unsafeBitCast(mintSymbol, to: EncodeMintFn.self)
             } else {
@@ -1921,36 +2310,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                 self.encodeMintWithAlgFn = unsafeBitCast(mintAlgSymbol, to: EncodeMintWithAlgFn.self)
             } else {
                 self.encodeMintWithAlgFn = nil
-            }
-            if let shieldSymbol = dlsym(handle, "connect_norito_encode_shield_signed_transaction") {
-                self.encodeShieldFn = unsafeBitCast(shieldSymbol, to: EncodeShieldFn.self)
-            } else {
-                self.encodeShieldFn = nil
-            }
-            if let shieldAlgSymbol = dlsym(handle, "connect_norito_encode_shield_signed_transaction_alg") {
-                self.encodeShieldWithAlgFn = unsafeBitCast(shieldAlgSymbol, to: EncodeShieldWithAlgFn.self)
-            } else {
-                self.encodeShieldWithAlgFn = nil
-            }
-            if let unshieldSymbol = dlsym(handle, "connect_norito_encode_unshield_signed_transaction") {
-                self.encodeUnshieldFn = unsafeBitCast(unshieldSymbol, to: EncodeUnshieldFn.self)
-            } else {
-                self.encodeUnshieldFn = nil
-            }
-            if let unshieldAlgSymbol = dlsym(handle, "connect_norito_encode_unshield_signed_transaction_alg") {
-                self.encodeUnshieldWithAlgFn = unsafeBitCast(unshieldAlgSymbol, to: EncodeUnshieldWithAlgFn.self)
-            } else {
-                self.encodeUnshieldWithAlgFn = nil
-            }
-            if let zkTransferSymbol = dlsym(handle, "connect_norito_encode_zk_transfer_signed_transaction") {
-                self.encodeZkTransferFn = unsafeBitCast(zkTransferSymbol, to: EncodeZkTransferFn.self)
-            } else {
-                self.encodeZkTransferFn = nil
-            }
-            if let zkTransferAlgSymbol = dlsym(handle, "connect_norito_encode_zk_transfer_signed_transaction_alg") {
-                self.encodeZkTransferWithAlgFn = unsafeBitCast(zkTransferAlgSymbol, to: EncodeZkTransferWithAlgFn.self)
-            } else {
-                self.encodeZkTransferWithAlgFn = nil
             }
             if let registerZkSymbol = dlsym(handle, "connect_norito_encode_register_zk_asset_signed_transaction") {
                 self.encodeRegisterZkAssetFn = unsafeBitCast(registerZkSymbol, to: EncodeRegisterZkAssetFn.self)
@@ -2012,12 +2371,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.encodeRemoveKeyValueWithAlgFn = nil
             }
-            if let proposeDeploySymbol = dlsym(handle, "connect_norito_encode_governance_propose_deploy_signed_transaction") {
+            if let proposeDeploySymbol = dlsym(handle, "connect_norito_encode_governance_propose_deploy_v1_signed_transaction") {
                 self.encodeGovernanceProposeDeployFn = unsafeBitCast(proposeDeploySymbol, to: EncodeGovernanceProposeDeployFn.self)
             } else {
                 self.encodeGovernanceProposeDeployFn = nil
             }
-            if let proposeDeployAlgSymbol = dlsym(handle, "connect_norito_encode_governance_propose_deploy_signed_transaction_alg") {
+            if let proposeDeployAlgSymbol = dlsym(handle, "connect_norito_encode_governance_propose_deploy_v1_signed_transaction_alg") {
                 self.encodeGovernanceProposeDeployWithAlgFn = unsafeBitCast(proposeDeployAlgSymbol, to: EncodeGovernanceProposeDeployWithAlgFn.self)
             } else {
                 self.encodeGovernanceProposeDeployWithAlgFn = nil
@@ -2032,6 +2391,11 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.encodeGovernanceCastPlainBallotWithAlgFn = nil
             }
+            if let updatePlainSymbol = dlsym(handle, "connect_norito_encode_governance_update_plain_conviction_signed_transaction_alg") {
+                self.encodeGovernanceUpdatePlainConvictionFn = unsafeBitCast(updatePlainSymbol, to: EncodeGovernanceUpdatePlainConvictionFn.self)
+            } else {
+                self.encodeGovernanceUpdatePlainConvictionFn = nil
+            }
             if let castZkSymbol = dlsym(handle, "connect_norito_encode_governance_cast_zk_ballot_signed_transaction") {
                 self.encodeGovernanceCastZkBallotFn = unsafeBitCast(castZkSymbol, to: EncodeGovernanceCastZkBallotFn.self)
             } else {
@@ -2042,41 +2406,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.encodeGovernanceCastZkBallotWithAlgFn = nil
             }
-            if let enactSymbol = dlsym(handle, "connect_norito_encode_governance_enact_referendum_signed_transaction") {
-                self.encodeGovernanceEnactReferendumFn = unsafeBitCast(enactSymbol, to: EncodeGovernanceEnactReferendumFn.self)
-            } else {
-                self.encodeGovernanceEnactReferendumFn = nil
-            }
-            if let enactAlgSymbol = dlsym(handle, "connect_norito_encode_governance_enact_referendum_signed_transaction_alg") {
-                self.encodeGovernanceEnactReferendumWithAlgFn = unsafeBitCast(enactAlgSymbol, to: EncodeGovernanceEnactReferendumWithAlgFn.self)
-            } else {
-                self.encodeGovernanceEnactReferendumWithAlgFn = nil
-            }
-            if let finalizeSymbol = dlsym(handle, "connect_norito_encode_governance_finalize_referendum_signed_transaction") {
-                self.encodeGovernanceFinalizeReferendumFn = unsafeBitCast(finalizeSymbol, to: EncodeGovernanceFinalizeReferendumFn.self)
-            } else {
-                self.encodeGovernanceFinalizeReferendumFn = nil
-            }
-            if let finalizeAlgSymbol = dlsym(handle, "connect_norito_encode_governance_finalize_referendum_signed_transaction_alg") {
-                self.encodeGovernanceFinalizeReferendumWithAlgFn = unsafeBitCast(finalizeAlgSymbol, to: EncodeGovernanceFinalizeReferendumWithAlgFn.self)
-            } else {
-                self.encodeGovernanceFinalizeReferendumWithAlgFn = nil
-            }
-            if let persistSymbol = dlsym(handle, "connect_norito_encode_governance_persist_council_signed_transaction") {
-                self.encodeGovernancePersistCouncilFn = unsafeBitCast(persistSymbol, to: EncodeGovernancePersistCouncilFn.self)
-            } else {
-                self.encodeGovernancePersistCouncilFn = nil
-            }
-            if let persistAlgSymbol = dlsym(handle, "connect_norito_encode_governance_persist_council_signed_transaction_alg") {
-                self.encodeGovernancePersistCouncilWithAlgFn = unsafeBitCast(persistAlgSymbol, to: EncodeGovernancePersistCouncilWithAlgFn.self)
-            } else {
-                self.encodeGovernancePersistCouncilWithAlgFn = nil
-            }
-            if let decodeSymbol = dlsym(handle, "connect_norito_decode_signed_transaction_json") {
+            if let decodeSymbol = dlsym(handle, "connect_norito_decode_signed_transaction_json_v1") {
                 self.decodeSignedFn = unsafeBitCast(decodeSymbol, to: DecodeSignedFn.self)
             } else {
                 self.decodeSignedFn = nil
             }
+            self.transcodeInstructionFn = dlsym(handle, "connect_norito_transcode_instruction_v1")
+                .map { unsafeBitCast($0, to: TranscodeInstructionFn.self) }
             if let decodeReceiptSymbol = dlsym(handle, "connect_norito_decode_transaction_receipt_json") {
                 self.decodeReceiptFn = unsafeBitCast(decodeReceiptSymbol, to: DecodeReceiptFn.self)
             } else {
@@ -2107,17 +2443,17 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.verifyDetachedFn = nil
             }
-            if let accelSymbol = dlsym(handle, "connect_norito_set_acceleration_config") {
+            if let accelSymbol = dlsym(handle, "connect_norito_acceleration_config_set_v1") {
                 self.setAccelerationConfigFn = unsafeBitCast(accelSymbol, to: SetAccelerationConfigFn.self)
             } else {
                 self.setAccelerationConfigFn = nil
             }
-            if let accelGetSymbol = dlsym(handle, "connect_norito_get_acceleration_config") {
+            if let accelGetSymbol = dlsym(handle, "connect_norito_acceleration_config_get_v1") {
                 self.getAccelerationConfigFn = unsafeBitCast(accelGetSymbol, to: GetAccelerationConfigFn.self)
             } else {
                 self.getAccelerationConfigFn = nil
             }
-            if let accelStateSymbol = dlsym(handle, "connect_norito_get_acceleration_state") {
+            if let accelStateSymbol = dlsym(handle, "connect_norito_acceleration_state_get_v1") {
                 self.getAccelerationStateFn = unsafeBitCast(accelStateSymbol, to: GetAccelerationStateFn.self)
             } else {
                 self.getAccelerationStateFn = nil
@@ -2132,12 +2468,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.encodeControlOpenFn = nil
             }
-            if let encodeControlApproveSymbol = dlsym(handle, "connect_norito_encode_control_approve_ext") {
-                self.encodeControlApproveFn = unsafeBitCast(encodeControlApproveSymbol, to: EncodeControlApproveFn.self)
-            } else {
-                self.encodeControlApproveFn = nil
-            }
-            if let encodeControlApproveAlgSymbol = dlsym(handle, "connect_norito_encode_control_approve_ext_with_alg") {
+            if let encodeControlApproveAlgSymbol = dlsym(handle, "connect_norito_encode_control_mlkem768_approve_with_alg") {
                 self.encodeControlApproveWithAlgFn = unsafeBitCast(encodeControlApproveAlgSymbol, to: EncodeControlApproveWithAlgFn.self)
             } else {
                 self.encodeControlApproveWithAlgFn = nil
@@ -2162,11 +2493,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.encodeControlPongFn = nil
             }
-            if let encodeConfidentialSymbol = dlsym(handle, "connect_norito_encode_confidential_encrypted_payload") {
-                self.encodeConfidentialPayloadFn = unsafeBitCast(encodeConfidentialSymbol, to: EncodeConfidentialPayloadFn.self)
-            } else {
-                self.encodeConfidentialPayloadFn = nil
-            }
             if let accountAddressParseSymbol = dlsym(handle, "connect_norito_account_address_parse") {
                 self.accountAddressParseFn = unsafeBitCast(accountAddressParseSymbol, to: AccountAddressParseFn.self)
             } else {
@@ -2177,20 +2503,25 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.accountAddressRenderFn = nil
             }
-            if let connectGenerateKeypairSymbol = dlsym(handle, "connect_norito_connect_generate_keypair") {
+            if let connectGenerateKeypairSymbol = dlsym(handle, "connect_norito_connect_mlkem768_keypair") {
                 self.connectGenerateKeypairFn = unsafeBitCast(connectGenerateKeypairSymbol, to: ConnectGenerateKeypairFn.self)
             } else {
                 self.connectGenerateKeypairFn = nil
             }
-            if let connectPublicFromPrivateSymbol = dlsym(handle, "connect_norito_connect_public_from_private") {
+            if let connectPublicFromPrivateSymbol = dlsym(handle, "connect_norito_connect_mlkem768_public_from_private") {
                 self.connectPublicFromPrivateFn = unsafeBitCast(connectPublicFromPrivateSymbol, to: ConnectPublicFromPrivateFn.self)
             } else {
                 self.connectPublicFromPrivateFn = nil
             }
-            if let connectDeriveKeysSymbol = dlsym(handle, "connect_norito_connect_derive_keys") {
-                self.connectDeriveKeysFn = unsafeBitCast(connectDeriveKeysSymbol, to: ConnectDeriveKeysFn.self)
+            if let connectDecapsulateSymbol = dlsym(handle, "connect_norito_connect_mlkem768_decapsulate") {
+                self.connectDecapsulateFn = unsafeBitCast(connectDecapsulateSymbol, to: ConnectDecapsulateFn.self)
             } else {
-                self.connectDeriveKeysFn = nil
+                self.connectDecapsulateFn = nil
+            }
+            if let connectEncapsulateSymbol = dlsym(handle, "connect_norito_connect_mlkem768_encapsulate") {
+                self.connectEncapsulateFn = unsafeBitCast(connectEncapsulateSymbol, to: ConnectEncapsulateFn.self)
+            } else {
+                self.connectEncapsulateFn = nil
             }
             if let connectEncryptEnvelopeSymbol = dlsym(handle, "connect_norito_connect_encrypt_envelope") {
                 self.connectEncryptEnvelopeFn = unsafeBitCast(connectEncryptEnvelopeSymbol, to: ConnectEncryptEnvelopeFn.self)
@@ -2211,11 +2542,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                 self.encodeEnvelopeSignRequestRawFn = unsafeBitCast(encodeEnvelopeSignRequestRawSymbol, to: EncodeEnvelopeSignRequestRawFn.self)
             } else {
                 self.encodeEnvelopeSignRequestRawFn = nil
-            }
-            if let encodeEnvelopeSignResultOkSymbol = dlsym(handle, "connect_norito_encode_envelope_sign_result_ok") {
-                self.encodeEnvelopeSignResultOkFn = unsafeBitCast(encodeEnvelopeSignResultOkSymbol, to: EncodeEnvelopeSignResultOkFn.self)
-            } else {
-                self.encodeEnvelopeSignResultOkFn = nil
             }
             if let encodeEnvelopeSignResultOkWithAlgSymbol = dlsym(handle, "connect_norito_encode_envelope_sign_result_ok_with_alg") {
                 self.encodeEnvelopeSignResultOkWithAlgFn = unsafeBitCast(encodeEnvelopeSignResultOkWithAlgSymbol, to: EncodeEnvelopeSignResultOkWithAlgFn.self)
@@ -2257,15 +2583,15 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.decodeCiphertextFrameFn = nil
             }
-            if let decodeControlOpenPubSymbol = dlsym(handle, "connect_norito_decode_control_open_pub") {
+            if let decodeControlOpenPubSymbol = dlsym(handle, "connect_norito_decode_control_mlkem768_open_key") {
                 self.decodeControlOpenPubFn = unsafeBitCast(decodeControlOpenPubSymbol, to: DecodeControlOpenPubFn.self)
             } else {
                 self.decodeControlOpenPubFn = nil
             }
-            if let decodeControlOpenChainSymbol = dlsym(handle, "connect_norito_decode_control_open_chain_id") {
-                self.decodeControlOpenChainIdFn = unsafeBitCast(decodeControlOpenChainSymbol, to: DecodeControlOpenChainIdFn.self)
+            if let decodeControlOpenNetworkSymbol = dlsym(handle, "connect_norito_decode_control_open_network_id") {
+                self.decodeControlOpenNetworkIdFn = unsafeBitCast(decodeControlOpenNetworkSymbol, to: DecodeControlOpenNetworkIdFn.self)
             } else {
-                self.decodeControlOpenChainIdFn = nil
+                self.decodeControlOpenNetworkIdFn = nil
             }
             if let decodeControlOpenMetadataSymbol = dlsym(handle, "connect_norito_decode_control_open_app_metadata_json") {
                 self.decodeControlOpenAppMetadataFn = unsafeBitCast(decodeControlOpenMetadataSymbol, to: DecodeControlOpenAppMetadataFn.self)
@@ -2277,7 +2603,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.decodeControlOpenPermissionsFn = nil
             }
-            if let decodeControlApprovePubSymbol = dlsym(handle, "connect_norito_decode_control_approve_pub") {
+            if let decodeControlApprovePubSymbol = dlsym(handle, "connect_norito_decode_control_mlkem768_wallet_ciphertext") {
                 self.decodeControlApprovePubFn = unsafeBitCast(decodeControlApprovePubSymbol, to: DecodeControlApprovePubFn.self)
             } else {
                 self.decodeControlApprovePubFn = nil
@@ -2297,7 +2623,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.decodeControlApproveProofFn = nil
             }
-            if let decodeControlApproveSigSymbol = dlsym(handle, "connect_norito_decode_control_approve_sig") {
+            if let decodeControlApproveSigSymbol = dlsym(handle, "connect_norito_decode_control_approve_signature_bytes") {
                 self.decodeControlApproveSigFn = unsafeBitCast(decodeControlApproveSigSymbol, to: DecodeControlApproveSigFn.self)
             } else {
                 self.decodeControlApproveSigFn = nil
@@ -2331,6 +2657,130 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                 self.sorafsLocalFetchFn = unsafeBitCast(sorafsLocalFetchSymbol, to: SorafsLocalFetchFn.self)
             } else {
                 self.sorafsLocalFetchFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_orderbook_json") {
+                self.sorafsReferenceValidateOrderbookFn = unsafeBitCast(symbol, to: SorafsReferencePayloadFn.self)
+            } else {
+                self.sorafsReferenceValidateOrderbookFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_pop_json") {
+                self.sorafsReferenceValidatePopPayloadFn = unsafeBitCast(symbol, to: SorafsReferencePayloadFn.self)
+            } else {
+                self.sorafsReferenceValidatePopPayloadFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_hedging_json") {
+                self.sorafsReferenceValidateHedgingPayloadFn = unsafeBitCast(symbol, to: SorafsReferencePayloadFn.self)
+            } else {
+                self.sorafsReferenceValidateHedgingPayloadFn = nil
+            }
+            if let symbol = dlsym(
+                handle,
+                "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json"
+            ) {
+                self.sorafsReferenceValidateAppealFinanceCancelAssetLockFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceSinglePayloadFn.self
+                )
+            } else {
+                self.sorafsReferenceValidateAppealFinanceCancelAssetLockFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_bundle_json") {
+                self.sorafsReferenceValidateFixtureBundleFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceFixtureBundleFn.self
+                )
+            } else {
+                self.sorafsReferenceValidateFixtureBundleFn = nil
+            }
+            if let symbol = dlsym(
+                handle,
+                "connect_norito_sorafs_reference_validate_governance_json"
+            ) {
+                self.sorafsReferenceValidateGovernanceLogNodeFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceGovernanceLogNodeFn.self
+                )
+            } else {
+                self.sorafsReferenceValidateGovernanceLogNodeFn = nil
+            }
+            if let symbol = dlsym(
+                handle,
+                "connect_norito_sorafs_reference_validate_governance_dag_block_json"
+            ) {
+                self.sorafsReferenceValidateGovernanceDagBlockFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceGovernanceDagBlockFn.self
+                )
+            } else {
+                self.sorafsReferenceValidateGovernanceDagBlockFn = nil
+            }
+            if let symbol = dlsym(
+                handle,
+                "connect_norito_sorafs_reference_validate_governance_dag_head_chain_json"
+            ) {
+                self.sorafsReferenceValidateGovernanceDagHeadChainFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceGovernanceDagHeadChainFn.self
+                )
+            } else {
+                self.sorafsReferenceValidateGovernanceDagHeadChainFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_sign_orderbook_payload") {
+                self.sorafsReferenceSignOrderbookFn = unsafeBitCast(symbol, to: SorafsReferenceOrderbookSignFn.self)
+            } else {
+                self.sorafsReferenceSignOrderbookFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_derive_orderbook_order_id") {
+                self.sorafsReferenceDeriveOrderbookOrderIdFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceOrderbookOrderIdDeriveFn.self
+                )
+            } else {
+                self.sorafsReferenceDeriveOrderbookOrderIdFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_build_signed_orderbook_order_request") {
+                self.sorafsReferenceBuildOrderbookOrderRequestFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceOrderbookOrderRequestBuilderFn.self
+                )
+            } else {
+                self.sorafsReferenceBuildOrderbookOrderRequestFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_build_signed_orderbook_order_cancel") {
+                self.sorafsReferenceBuildOrderbookOrderCancelFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceOrderbookCancelBuilderFn.self
+                )
+            } else {
+                self.sorafsReferenceBuildOrderbookOrderCancelFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_build_signed_orderbook_settlement_receipt") {
+                self.sorafsReferenceBuildOrderbookSettlementReceiptFn = unsafeBitCast(
+                    symbol,
+                    to: SorafsReferenceOrderbookSettlementReceiptBuilderFn.self
+                )
+            } else {
+                self.sorafsReferenceBuildOrderbookSettlementReceiptFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_pdp_payload_json") {
+                self.sorafsReferenceValidatePdpPayloadFn = unsafeBitCast(symbol, to: SorafsReferencePayloadFn.self)
+            } else {
+                self.sorafsReferenceValidatePdpPayloadFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_pdp_commitment_challenge_json") {
+                self.sorafsReferenceValidatePdpCommitmentChallengeFn = unsafeBitCast(symbol, to: SorafsReferencePdpPairFn.self)
+            } else {
+                self.sorafsReferenceValidatePdpCommitmentChallengeFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_pdp_challenge_proof_json") {
+                self.sorafsReferenceValidatePdpChallengeProofFn = unsafeBitCast(symbol, to: SorafsReferencePdpPairFn.self)
+            } else {
+                self.sorafsReferenceValidatePdpChallengeProofFn = nil
+            }
+            if let symbol = dlsym(handle, "connect_norito_sorafs_reference_validate_pdp_bundle_json") {
+                self.sorafsReferenceValidatePdpBundleFn = unsafeBitCast(symbol, to: SorafsReferencePdpBundleFn.self)
+            } else {
+                self.sorafsReferenceValidatePdpBundleFn = nil
             }
             if let daProofSummarySymbol = dlsym(handle, "connect_norito_da_proof_summary") {
                 self.daProofSummaryFn = unsafeBitCast(daProofSummarySymbol, to: DaProofSummaryFn.self)
@@ -2392,39 +2842,33 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.secp256k1VerifyFn = nil
             }
-            if let mldsaParamsSymbol = dlsym(handle, "connect_norito_mldsa_parameters") ?? dlsym(handle, "soranet_mldsa_parameters") {
+            if let mldsaParamsSymbol = dlsym(handle, "soranet_mldsa_parameters") {
                 self.mldsaParametersFn = unsafeBitCast(mldsaParamsSymbol, to: MldsaParametersFn.self)
             } else {
                 self.mldsaParametersFn = nil
             }
-            if let mldsaGenerateSymbol = dlsym(handle, "connect_norito_mldsa_generate_keypair") ?? dlsym(handle, "soranet_mldsa_generate_keypair") {
+            if let mldsaGenerateSymbol = dlsym(handle, "soranet_mldsa_generate_keypair") {
                 self.mldsaGenerateKeypairFn = unsafeBitCast(mldsaGenerateSymbol, to: MldsaGenerateKeypairFn.self)
             } else {
                 self.mldsaGenerateKeypairFn = nil
             }
-            if let mldsaSignSymbol = dlsym(handle, "connect_norito_mldsa_sign") ?? dlsym(handle, "soranet_mldsa_sign") {
+            if let mldsaSignSymbol = dlsym(handle, "soranet_mldsa_sign") {
                 self.mldsaSignFn = unsafeBitCast(mldsaSignSymbol, to: MldsaSignFn.self)
             } else {
                 self.mldsaSignFn = nil
             }
-            if let mldsaVerifySymbol = dlsym(handle, "connect_norito_mldsa_verify") ?? dlsym(handle, "soranet_mldsa_verify") {
+            if let mldsaVerifySymbol = dlsym(handle, "soranet_mldsa_verify") {
                 self.mldsaVerifyFn = unsafeBitCast(mldsaVerifySymbol, to: MldsaVerifyFn.self)
             } else {
                 self.mldsaVerifyFn = nil
             }
         } else {
             self.encodeTransferFn = nil
-            self.encodeTransferWithFeeSponsorFn = nil
             self.encodeTransferWithAlgFn = nil
-            self.encodeTransferWithFeeSponsorWithAlgFn = nil
+            self.encodeTransferInstructionBoxFn = nil
+            self.encodeTransferInstructionFrameFn = nil
             self.encodeMintFn = nil
             self.encodeMintWithAlgFn = nil
-            self.encodeShieldFn = nil
-            self.encodeShieldWithAlgFn = nil
-            self.encodeUnshieldFn = nil
-            self.encodeUnshieldWithAlgFn = nil
-            self.encodeZkTransferFn = nil
-            self.encodeZkTransferWithAlgFn = nil
             self.encodeRegisterZkAssetFn = nil
             self.encodeRegisterZkAssetWithAlgFn = nil
             self.encodeMultisigRegisterFn = nil
@@ -2441,34 +2885,55 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             self.encodeGovernanceProposeDeployWithAlgFn = nil
             self.encodeGovernanceCastPlainBallotFn = nil
             self.encodeGovernanceCastPlainBallotWithAlgFn = nil
+            self.encodeGovernanceUpdatePlainConvictionFn = nil
             self.encodeGovernanceCastZkBallotFn = nil
             self.encodeGovernanceCastZkBallotWithAlgFn = nil
-            self.encodeGovernanceEnactReferendumFn = nil
-            self.encodeGovernanceEnactReferendumWithAlgFn = nil
-            self.encodeGovernanceFinalizeReferendumFn = nil
-            self.encodeGovernanceFinalizeReferendumWithAlgFn = nil
-            self.encodeGovernancePersistCouncilFn = nil
-            self.encodeGovernancePersistCouncilWithAlgFn = nil
             self.decodeSignedFn = nil
+            self.transcodeInstructionFn = nil
             self.decodeReceiptFn = nil
             self.decodeAssetIdFn = nil
             self.freeFn = nil
-            self.setChainDiscriminantFn = nil
+            self.chainDiscriminantScopeFns = nil
             self.setAccelerationConfigFn = nil
             self.getAccelerationConfigFn = nil
             self.getAccelerationStateFn = nil
             self.encodeCiphertextFrameFn = nil
             self.encodeControlOpenFn = nil
-            self.encodeControlApproveFn = nil
             self.encodeControlApproveWithAlgFn = nil
             self.encodeControlRejectFn = nil
             self.encodeControlCloseFn = nil
             self.encodeControlPingFn = nil
             self.encodeControlPongFn = nil
             self.sorafsLocalFetchFn = nil
+            self.sorafsReferenceValidateOrderbookFn = nil
+            self.sorafsReferenceSignOrderbookFn = nil
+            self.sorafsReferenceDeriveOrderbookOrderIdFn = nil
+            self.sorafsReferenceBuildOrderbookOrderRequestFn = nil
+            self.sorafsReferenceBuildOrderbookOrderCancelFn = nil
+            self.sorafsReferenceBuildOrderbookSettlementReceiptFn = nil
+            self.sorafsReferenceValidatePopPayloadFn = nil
+            self.sorafsReferenceValidateHedgingPayloadFn = nil
+            self.sorafsReferenceValidateAppealFinanceCancelAssetLockFn = nil
+            self.sorafsReferenceValidateFixtureBundleFn = nil
+            self.sorafsReferenceValidateGovernanceLogNodeFn = nil
+            self.sorafsReferenceValidatePdpPayloadFn = nil
+            self.sorafsReferenceValidatePdpCommitmentChallengeFn = nil
+            self.sorafsReferenceValidatePdpChallengeProofFn = nil
+            self.sorafsReferenceValidatePdpBundleFn = nil
             self.daProofSummaryFn = nil
             self.blake3HashFn = nil
-            self.encodeConfidentialPayloadFn = nil
+            self.detachedTransactionInspectFn = nil
+            self.detachedTransactionFinalizeEd25519Fn = nil
+            self.encodeAccountOnboardingPlanBodyFn = nil
+            self.aliasInstructionRoundTripFn = nil
+            self.canonicalJSONBlake3Fn = nil
+            self.privacyCompiledProfileCatalogFn = nil
+            self.privacyValidateCompiledProfileCatalogFn = nil
+            self.privacyValidateExact12CapabilityManifestFn = nil
+            self.privacyValidateExact12SubmitProofConstructionFn = nil
+            self.privacyExact12FixtureBundleFn = nil
+            self.privacyValidateExact12FixtureBundleFn = nil
+            self.privacyFreeFn = nil
             self.accountAddressParseFn = nil
             self.accountAddressRenderFn = nil
             self.sm2DefaultDistidFn = nil
@@ -2487,12 +2952,11 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             self.mldsaVerifyFn = nil
             self.connectGenerateKeypairFn = nil
             self.connectPublicFromPrivateFn = nil
-            self.connectDeriveKeysFn = nil
+            self.connectDecapsulateFn = nil
             self.connectEncryptEnvelopeFn = nil
             self.connectDecryptCiphertextFn = nil
             self.encodeEnvelopeSignRequestTxFn = nil
             self.encodeEnvelopeSignRequestRawFn = nil
-            self.encodeEnvelopeSignResultOkFn = nil
             self.encodeEnvelopeSignResultOkWithAlgFn = nil
             self.encodeEnvelopeSignResultErrFn = nil
             self.encodeEnvelopeControlCloseFn = nil
@@ -2502,7 +2966,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             self.decodeControlKindFn = nil
             self.decodeCiphertextFrameFn = nil
             self.decodeControlOpenPubFn = nil
-            self.decodeControlOpenChainIdFn = nil
+            self.decodeControlOpenNetworkIdFn = nil
             self.decodeControlOpenAppMetadataFn = nil
             self.decodeControlOpenPermissionsFn = nil
             self.decodeControlApprovePubFn = nil
@@ -2517,28 +2981,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             self.decodeControlPongFn = nil
         }
 
-        if let setAccelerationConfigFn {
-            var defaults = ConnectNoritoAccelerationConfig(
-                enable_simd: 1,
-                enable_metal: 1,
-                enable_cuda: 0,
-                max_gpus: 0,
-                max_gpus_present: 0,
-                merkle_min_leaves_gpu: 0,
-                merkle_min_leaves_gpu_present: 0,
-                merkle_min_leaves_metal: 0,
-                merkle_min_leaves_metal_present: 0,
-                merkle_min_leaves_cuda: 0,
-                merkle_min_leaves_cuda_present: 0,
-                prefer_cpu_sha2_max_leaves_aarch64: 0,
-                prefer_cpu_sha2_max_leaves_aarch64_present: 0,
-                prefer_cpu_sha2_max_leaves_x86: 0,
-                prefer_cpu_sha2_max_leaves_x86_present: 0
-            )
-            withUnsafePointer(to: &defaults) { ptr in
-                setAccelerationConfigFn(UnsafeRawPointer(ptr))
-            }
+        if self.encodeTransferFn == nil || self.freeFn == nil {
+            installStaticallyLinkedBridgeIfAvailable()
         }
+        probePrivacyNativeAvailability()
+
+        // The process-owned native configuration supplies enabled defaults.
+        // Loading this facade must preserve an existing file-configured policy.
         NSLog("[NoritoNativeBridge] init done — status=%@, handle=%@, free=%@",
               "\(self.bridgeStatus)",
               self.bridgeHandle == nil ? "nil" : "ok",
@@ -2548,10 +2997,223 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
+    #if canImport(Darwin)
+    private static func isValidPrivacyNativeProbeResult(
+        status: Int32,
+        outPtr: UnsafeMutablePointer<UInt8>?,
+        outLen: CUnsignedLong,
+        validate: PrivacyValidateCompiledProfileCatalogFn?,
+        maximumBytes: Int
+    ) -> Bool {
+        guard status == 0,
+              let outPtr,
+              outLen > 0,
+              outLen <= CUnsignedLong(maximumBytes),
+              let validate else {
+            return false
+        }
+        return validate(UnsafePointer(outPtr), outLen) == 0
+    }
+
+    private func probePrivacyNativeAvailability() {
+        privacyNativeProbeOk =
+            probePrivacyArchiveFunction(
+                privacyCompiledProfileCatalogFn,
+                validate: privacyValidateCompiledProfileCatalogFn,
+                maximumBytes: Self.privacyCompiledProfileCatalogArchiveMaxBytes
+            )
+            && probePrivacyArchiveFunction(
+                privacyExact12FixtureBundleFn,
+                validate: privacyValidateExact12FixtureBundleFn,
+                maximumBytes: Self.privacyExact12FixtureBundleMaxBytes
+            )
+    }
+
+    private func probePrivacyArchiveFunction(
+        _ function: PrivacyCompiledProfileCatalogFn?,
+        validate: PrivacyValidateCompiledProfileCatalogFn?,
+        maximumBytes: Int
+    ) -> Bool {
+        guard let function,
+              let validate,
+              let privacyFreeFn else {
+            return false
+        }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = function(&outPtr, &outLen)
+        return consumePrivacyNativeProbeResult(
+            status: status,
+            outPtr: outPtr,
+            outLen: outLen,
+            validate: validate,
+            maximumBytes: maximumBytes,
+            free: privacyFreeFn
+        )
+    }
+
+    private func consumePrivacyNativeProbeResult(
+        status: Int32,
+        outPtr: UnsafeMutablePointer<UInt8>?,
+        outLen: CUnsignedLong,
+        validate: PrivacyValidateCompiledProfileCatalogFn?,
+        maximumBytes: Int,
+        free: FreeFn
+    ) -> Bool {
+        let expected = Self.isValidPrivacyNativeProbeResult(
+            status: status,
+            outPtr: outPtr,
+            outLen: outLen,
+            validate: validate,
+            maximumBytes: maximumBytes
+        )
+        if let outPtr {
+            Self.clearPrivacyNativeBuffer(
+                outPtr,
+                length: outLen,
+                maximumBytes: maximumBytes
+            )
+            free(outPtr)
+        }
+        return expected
+    }
+    #endif
+
     public var isAvailable: Bool {
         #if canImport(Darwin)
         guard bridgeEnabledForRuntime else { return false }
-        return encodeTransferFn != nil && freeFn != nil
+        return encodeTransferFn != nil
+            && detachedTransactionInspectFn != nil
+            && detachedTransactionFinalizeEd25519Fn != nil
+            && canonicalJSONBlake3Fn != nil
+            && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isDetachedTransactionVerificationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return loadedBridgeAbiVersion == NoritoBridgeLoader.expectedBridgeAbiVersion
+            && detachedTransactionInspectFn != nil
+            && detachedTransactionFinalizeEd25519Fn != nil
+            && canonicalJSONBlake3Fn != nil
+            && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidateOrderbookFn != nil
+            && sorafsReferenceValidatePopPayloadFn != nil
+            && sorafsReferenceValidateHedgingPayloadFn != nil
+            && sorafsReferenceValidateAppealFinanceCancelAssetLockFn != nil
+            && sorafsReferenceValidateFixtureBundleFn != nil
+            && sorafsReferenceValidateGovernanceLogNodeFn != nil
+            && sorafsReferenceValidatePdpPayloadFn != nil
+            && sorafsReferenceValidatePdpCommitmentChallengeFn != nil
+            && sorafsReferenceValidatePdpChallengeProofFn != nil
+            && sorafsReferenceValidatePdpBundleFn != nil
+            && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferencePopValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidatePopPayloadFn != nil && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceHedgingValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidateHedgingPayloadFn != nil && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceAppealFinanceValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidateAppealFinanceCancelAssetLockFn != nil && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceFixtureBundleValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidateFixtureBundleFn != nil && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceGovernanceLogNodeValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidateGovernanceLogNodeFn != nil && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceGovernanceDagValidationAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceValidateGovernanceDagBlockFn != nil
+            && sorafsReferenceValidateGovernanceDagHeadChainFn != nil
+            && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceOrderbookSigningAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceSignOrderbookFn != nil && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isSorafsReferenceOrderbookFieldBuilderAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return sorafsReferenceBuildOrderbookOrderRequestFn != nil
+            && sorafsReferenceBuildOrderbookOrderCancelFn != nil
+            && sorafsReferenceBuildOrderbookSettlementReceiptFn != nil
+            && sorafsReferenceDeriveOrderbookOrderIdFn != nil
+            && freeFn != nil
+        #else
+        return false
+        #endif
+    }
+
+    public var isPrivacyNativeAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return loadedBridgeAbiVersion == PrivacyNativeBridge.requiredBridgeABIVersion
+            && privacyCompiledProfileCatalogFn != nil
+            && privacyValidateCompiledProfileCatalogFn != nil
+            && privacyValidateExact12CapabilityManifestFn != nil
+            && privacyValidateExact12SubmitProofConstructionFn != nil
+            && privacyExact12FixtureBundleFn != nil
+            && privacyValidateExact12FixtureBundleFn != nil
+            && privacyFreeFn != nil
+            && privacyNativeProbeOk
         #else
         return false
         #endif
@@ -2624,9 +3286,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             self.encodeTransferWithAlgFn != nil
                 && self.encodeMintWithAlgFn != nil
                 && self.encodeBurnWithAlgFn != nil
-                && self.encodeShieldWithAlgFn != nil
-                && self.encodeUnshieldWithAlgFn != nil
-                && self.encodeZkTransferWithAlgFn != nil
                 && self.encodeRegisterZkAssetWithAlgFn != nil
 
         switch algorithm {
@@ -2634,16 +3293,20 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return encodeTransferFn != nil
                 && encodeMintFn != nil
                 && encodeBurnFn != nil
-                && encodeShieldFn != nil
-                && encodeUnshieldFn != nil
-                && encodeZkTransferFn != nil
                 && encodeRegisterZkAssetFn != nil
         case .sm2:
-            return isSm2Available && hasAlgorithmEncoders
+            return isSm2Available && hasAlgorithmEncoders && canParseSm2TransactionAuthority()
         case .secp256k1:
             return secp256k1Supported && hasAlgorithmEncoders
-        case .mlDsa:
+        case .mlDsa, .mlDsa87:
             return mldsaSupported && hasAlgorithmEncoders
+        case .aigisSig2Sm3:
+            // The generic detached entry points also exist in bridge builds without PQC.
+            guard hasAlgorithmEncoders, signDetachedFn != nil, verifyDetachedFn != nil,
+                  let key = publicKeyFromPrivate(algorithm: .aigisSig2Sm3,
+                                                 privateKey: Data(repeating: 0xA5, count: AigisSig2Sm3.seedLength))
+            else { return false }
+            return AigisSig2Sm3.isValidPublicKey(key)
         case .blsNormal, .blsSmall,
              .gost2012_256A, .gost2012_256B, .gost2012_256C,
              .gost2012_512A, .gost2012_512B:
@@ -2652,6 +3315,38 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                 && verifyDetachedFn != nil
                 && hasAlgorithmEncoders
         }
+        #else
+        return false
+        #endif
+    }
+
+    private func canParseSm2TransactionAuthority() -> Bool {
+        #if canImport(Darwin) && IROHASWIFT_ENABLE_SM
+        guard isAccountAddressCodecAvailable else { return false }
+        let distid = Sm2Keypair.defaultDistid()
+        let seed = Data(repeating: 0xA5, count: Sm2Keypair.privateKeyLength)
+        guard let pair = sm2KeypairFromSeed(distid: distid, seed: seed),
+              let authority = try? AccountId.makeI105(
+                publicKey: pair.publicKey,
+                algorithm: "sm2",
+                distid: distid
+              ) else {
+            return false
+        }
+        return (try? parseAccountAddress(
+            literal: authority,
+            expectedPrefix: AccountId.defaultNetworkPrefix
+        )) != nil
+        #else
+        return false
+        #endif
+    }
+
+    /// Whether the native instruction layout transcoder is loaded.
+    var isInstructionTranscoderAvailable: Bool {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime else { return false }
+        return transcodeInstructionFn != nil && freeFn != nil
         #else
         return false
         #endif
@@ -2693,16 +3388,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     #if canImport(Darwin)
-    private static var shouldDisableBridgeForHostedXCTestApp: Bool {
-        if ProcessInfo.processInfo.environment["IROHA_SWIFT_ENABLE_BRIDGE_IN_HOSTED_XCTEST"] == "1" {
-            return false
-        }
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil else {
-            return false
-        }
-        return (Bundle.main.object(forInfoDictionaryKey: "CFBundlePackageType") as? String) == "APPL"
-    }
-
     private var bridgeEnabledForRuntime: Bool {
         if let override = bridgeAvailabilityOverride {
             return override
@@ -2719,7 +3404,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let hasEncode =
             encodeCiphertextFrameFn != nil
             && encodeControlOpenFn != nil
-            && (encodeControlApproveFn != nil || encodeControlApproveWithAlgFn != nil)
+            && encodeControlApproveWithAlgFn != nil
             && encodeControlRejectFn != nil
             && encodeControlCloseFn != nil
             && encodeControlPingFn != nil
@@ -2728,7 +3413,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             decodeControlKindFn != nil
             && decodeCiphertextFrameFn != nil
             && decodeControlOpenPubFn != nil
-            && decodeControlOpenChainIdFn != nil
+            && decodeControlOpenNetworkIdFn != nil
             && decodeControlOpenAppMetadataFn != nil
             && decodeControlOpenPermissionsFn != nil
             && decodeControlApprovePubFn != nil
@@ -2780,6 +3465,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         }
     }
 
+    private func withDataPointer<R>(_ data: Data, _ body: (UnsafePointer<UInt8>?, CUnsignedLong) -> R) -> R {
+        data.withUnsafeBytes { buffer in
+            body(buffer.bindMemory(to: UInt8.self).baseAddress, CUnsignedLong(buffer.count))
+        }
+    }
+
     private func takeData(pointer: UnsafeMutablePointer<UInt8>?, length: UInt) -> Data? {
         guard let pointer else { return nil }
         let data = Data(bytes: pointer, count: Int(length))
@@ -2809,27 +3500,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         return AccountAddressError.fromBridgePayload(payload)
     }
     #endif
-
-    private func inferredAccountAddressDiscriminant(_ literal: String) -> UInt16? {
-        let trimmed = literal.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("sora") {
-            return 753
-        }
-        if trimmed.hasPrefix("test") {
-            return 0x0171
-        }
-        if trimmed.hasPrefix("dev") {
-            return 0
-        }
-        guard trimmed.hasPrefix("n") else {
-            return nil
-        }
-        let digits = trimmed.dropFirst().prefix { $0.isASCII && $0.isNumber }
-        guard !digits.isEmpty else {
-            return nil
-        }
-        return UInt16(String(digits))
-    }
 
     func parseAccountAddress(
         literal: String,
@@ -2966,8 +3636,278 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
+    /// Inspect one exact canonical versioned detached transaction scaffold.
+    public func inspectDetachedTransactionScaffold(
+        _ scaffold: Data
+    ) throws -> DetachedTransactionScaffoldInspection {
+        #if canImport(Darwin)
+        guard isDetachedTransactionVerificationAvailable,
+              let detachedTransactionInspectFn,
+              let freeFn else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        guard !scaffold.isEmpty,
+              scaffold.count <= Self.detachedTransactionNativeMaximumBytes else {
+            throw NativeBridgeError.detachedTransactionScaffold
+        }
+        var jsonPointer: UnsafeMutablePointer<UInt8>? = nil
+        var jsonLength: CUnsignedLong = 0
+        let status = scaffold.withUnsafeBytes { buffer -> Int32 in
+            detachedTransactionInspectFn(
+                buffer.bindMemory(to: UInt8.self).baseAddress,
+                CUnsignedLong(buffer.count),
+                &jsonPointer,
+                &jsonLength
+            )
+        }
+        defer {
+            if let jsonPointer {
+                freeFn(jsonPointer)
+            }
+        }
+        try throwOnStatus(status)
+        guard let jsonPointer,
+              jsonLength > 0,
+              jsonLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes) else {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        let json = Data(bytes: jsonPointer, count: Int(jsonLength))
+        do {
+            return try DetachedTransactionBridgeJSONCodec.decodeInspection(json)
+        } catch let error as NativeBridgeError {
+            throw error
+        } catch {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        #else
+        throw NativeBridgeError.bridgeUnavailable
+        #endif
+    }
+
+    /// Finalize a detached scaffold with an exact raw Ed25519 key and signature.
+    public func finalizeDetachedTransactionScaffold(
+        _ scaffold: Data,
+        publicKey: Data,
+        signature: Data
+    ) throws -> DetachedTransactionFinalizationResult {
+        #if canImport(Darwin)
+        guard isDetachedTransactionVerificationAvailable,
+              let detachedTransactionFinalizeEd25519Fn,
+              let freeFn else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        guard !scaffold.isEmpty,
+              scaffold.count <= Self.detachedTransactionNativeMaximumBytes else {
+            throw NativeBridgeError.detachedTransactionScaffold
+        }
+        guard publicKey.count == 32, signature.count == 64 else {
+            throw NativeBridgeError.detachedTransactionSignature
+        }
+
+        var signedPointer: UnsafeMutablePointer<UInt8>? = nil
+        var signedLength: CUnsignedLong = 0
+        var jsonPointer: UnsafeMutablePointer<UInt8>? = nil
+        var jsonLength: CUnsignedLong = 0
+        let status = scaffold.withUnsafeBytes { scaffoldBuffer -> Int32 in
+            publicKey.withUnsafeBytes { publicKeyBuffer -> Int32 in
+                signature.withUnsafeBytes { signatureBuffer -> Int32 in
+                    detachedTransactionFinalizeEd25519Fn(
+                        scaffoldBuffer.bindMemory(to: UInt8.self).baseAddress,
+                        CUnsignedLong(scaffoldBuffer.count),
+                        publicKeyBuffer.bindMemory(to: UInt8.self).baseAddress,
+                        CUnsignedLong(publicKeyBuffer.count),
+                        signatureBuffer.bindMemory(to: UInt8.self).baseAddress,
+                        CUnsignedLong(signatureBuffer.count),
+                        &signedPointer,
+                        &signedLength,
+                        &jsonPointer,
+                        &jsonLength
+                    )
+                }
+            }
+        }
+        defer {
+            if let signedPointer {
+                freeFn(signedPointer)
+            }
+            if let jsonPointer {
+                freeFn(jsonPointer)
+            }
+        }
+        try throwOnStatus(status)
+        guard let signedPointer,
+              signedLength > 0,
+              signedLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes),
+              let jsonPointer,
+              jsonLength > 0,
+              jsonLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes) else {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        let signedTransaction = Data(bytes: signedPointer, count: Int(signedLength))
+        let json = Data(bytes: jsonPointer, count: Int(jsonLength))
+        let finalization: DetachedTransactionFinalization
+        do {
+            finalization = try DetachedTransactionBridgeJSONCodec.decodeFinalization(json)
+        } catch let error as NativeBridgeError {
+            throw error
+        } catch {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        let signedInspection = try inspectDetachedTransactionScaffold(signedTransaction)
+        guard signedInspection.payloadSigningHash == finalization.payloadSigningHash,
+              signedInspection.entrypointHash == finalization.entrypointHash,
+              finalization.transactionHash == finalization.entrypointHash else {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        return DetachedTransactionFinalizationResult(
+            signedTransaction: signedTransaction,
+            finalization: finalization
+        )
+        #else
+        throw NativeBridgeError.bridgeUnavailable
+        #endif
+    }
+
+    /// Encode the exact sponsored-onboarding plan body as bare canonical Norito.
+    func encodeAccountOnboardingPlanBody(
+        _ body: ToriiAccountOnboardingPlanBody
+    ) throws -> Data {
+        #if canImport(Darwin)
+        guard let encodeAccountOnboardingPlanBodyFn, let freeFn else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        let encoder = JSONEncoder()
+        let json = try encoder.encode(body)
+        guard !json.isEmpty, json.count <= Self.detachedTransactionNativeMaximumBytes else {
+            throw NativeBridgeError.accountOnboardingBody
+        }
+        var outputPointer: UnsafeMutablePointer<UInt8>? = nil
+        var outputLength: CUnsignedLong = 0
+        let status = json.withUnsafeBytes { buffer -> Int32 in
+            encodeAccountOnboardingPlanBodyFn(
+                buffer.bindMemory(to: UInt8.self).baseAddress,
+                CUnsignedLong(buffer.count),
+                &outputPointer,
+                &outputLength
+            )
+        }
+        defer {
+            if let outputPointer { freeFn(outputPointer) }
+        }
+        try throwOnStatus(status)
+        guard outputLength > 0,
+              outputLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes),
+              outputPointer != nil else {
+            throw NativeBridgeError.accountOnboardingBody
+        }
+        return Data(bytes: outputPointer!, count: Int(outputLength))
+        #else
+        throw NativeBridgeError.bridgeUnavailable
+        #endif
+    }
+
+    /// Registry-decode and canonically re-encode one exact alias instruction frame.
+    func roundTripAliasInstruction(
+        wireId: String,
+        framedPayload: Data
+    ) throws -> NativeAliasInstructionRoundTripResult {
+        #if canImport(Darwin)
+        guard let aliasInstructionRoundTripFn, let freeFn else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        let wireIdBytes = Data(wireId.utf8)
+        guard !wireIdBytes.isEmpty,
+              wireIdBytes.count <= 256,
+              !framedPayload.isEmpty,
+              framedPayload.count <= Self.detachedTransactionNativeMaximumBytes else {
+            throw NativeBridgeError.aliasInstruction
+        }
+        var outputFramePointer: UnsafeMutablePointer<UInt8>? = nil
+        var outputFrameLength: CUnsignedLong = 0
+        var outputJSONPointer: UnsafeMutablePointer<UInt8>? = nil
+        var outputJSONLength: CUnsignedLong = 0
+        let status = wireIdBytes.withUnsafeBytes { wireIdBuffer -> Int32 in
+            framedPayload.withUnsafeBytes { framedPayloadBuffer -> Int32 in
+                aliasInstructionRoundTripFn(
+                    wireIdBuffer.bindMemory(to: UInt8.self).baseAddress,
+                    CUnsignedLong(wireIdBuffer.count),
+                    framedPayloadBuffer.bindMemory(to: UInt8.self).baseAddress,
+                    CUnsignedLong(framedPayloadBuffer.count),
+                    &outputFramePointer,
+                    &outputFrameLength,
+                    &outputJSONPointer,
+                    &outputJSONLength
+                )
+            }
+        }
+        defer {
+            if let outputFramePointer { freeFn(outputFramePointer) }
+            if let outputJSONPointer { freeFn(outputJSONPointer) }
+        }
+        try throwOnStatus(status)
+        guard outputFrameLength > 0,
+              outputFrameLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes),
+              let outputFramePointer,
+              outputJSONLength > 0,
+              outputJSONLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes),
+              let outputJSONPointer else {
+            throw NativeBridgeError.aliasInstruction
+        }
+        return NativeAliasInstructionRoundTripResult(
+            framedPayload: Data(bytes: outputFramePointer, count: Int(outputFrameLength)),
+            typedJSON: Data(bytes: outputJSONPointer, count: Int(outputJSONLength))
+        )
+        #else
+        throw NativeBridgeError.bridgeUnavailable
+        #endif
+    }
+
+    /// Strictly canonicalize JSON and compute BLAKE3 over those exact bytes.
+    public func canonicalizeJSONBlake3(_ json: Data) throws -> CanonicalJSONBlake3Result {
+        #if canImport(Darwin)
+        guard isDetachedTransactionVerificationAvailable,
+              let canonicalJSONBlake3Fn,
+              let freeFn else {
+            throw NativeBridgeError.bridgeUnavailable
+        }
+        guard json.count <= Self.detachedTransactionNativeMaximumBytes else {
+            throw NativeBridgeError.canonicalJSON
+        }
+        var canonicalPointer: UnsafeMutablePointer<UInt8>? = nil
+        var canonicalLength: CUnsignedLong = 0
+        var hash = [UInt8](repeating: 0, count: 32)
+        let status = json.withUnsafeBytes { buffer -> Int32 in
+            canonicalJSONBlake3Fn(
+                buffer.bindMemory(to: UInt8.self).baseAddress,
+                CUnsignedLong(buffer.count),
+                &canonicalPointer,
+                &canonicalLength,
+                &hash,
+                CUnsignedLong(hash.count)
+            )
+        }
+        defer {
+            if let canonicalPointer {
+                freeFn(canonicalPointer)
+            }
+        }
+        try throwOnStatus(status)
+        guard canonicalLength <= CUnsignedLong(Self.detachedTransactionNativeMaximumBytes),
+              (canonicalLength == 0) == json.isEmpty,
+              canonicalLength == 0 || canonicalPointer != nil else {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        let canonicalJSON = canonicalPointer.map {
+            Data(bytes: $0, count: Int(canonicalLength))
+        } ?? Data()
+        return CanonicalJSONBlake3Result(canonicalJSON: canonicalJSON, hash: Data(hash))
+        #else
+        throw NativeBridgeError.bridgeUnavailable
+        #endif
+    }
+
     func encodeTransfer(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
@@ -2975,40 +3915,24 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         assetDefinitionId: String,
         quantity: String,
         destination: String,
-        feeSponsor: String? = nil,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        let canonicalQuantity = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(quantity).canonicalString
+        guard !feePaymentJSON.isEmpty else {
+            throw NativeBridgeError.feePayment
+        }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let nonceValue = nonce ?? 0
         let nonceFlag: UInt8 = nonce == nil ? 0 : 1
-        let normalizedFeeSponsor: String?
-        if let rawFeeSponsor = feeSponsor?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawFeeSponsor.isEmpty
-        {
-            normalizedFeeSponsor = rawFeeSponsor
-        } else {
-            normalizedFeeSponsor = nil
-        }
-        let requiresFeeSponsorBridge = normalizedFeeSponsor != nil
         let useAlg = algorithm != .ed25519
-        if useAlg {
-            guard requiresFeeSponsorBridge
-                ? encodeTransferWithFeeSponsorWithAlgFn != nil
-                : encodeTransferWithAlgFn != nil
-            else {
-                return nil
-            }
-        } else {
-            guard requiresFeeSponsorBridge
-                ? encodeTransferWithFeeSponsorFn != nil
-                : encodeTransferFn != nil
-            else {
-                return nil
-            }
+        guard useAlg ? encodeTransferWithAlgFn != nil : encodeTransferFn != nil else {
+            return nil
         }
 
         var signedPtr: UnsafeMutablePointer<UInt8>? = nil
@@ -3018,44 +3942,23 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 assetDefinitionId.withCString { assetPtr in
-                    quantity.withCString { quantityPtr in
+                    canonicalQuantity.withCString { quantityPtr in
                         destination.withCString { destinationPtr in
-                            let encodeTransferCall: (UnsafePointer<CChar>?, UInt) -> Int32 = { [self] feeSponsorPtr, feeSponsorLen in
+                            let encodeTransferCall: (UnsafePointer<UInt8>?, UInt) -> Int32 = { [self] feePaymentPtr, feePaymentLen in
                                 privateKey.withUnsafeBytes { keyBuffer -> Int32 in
                                     hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                        guard let hashPtr = hashBuffer.baseAddress else {
-                                            return -1
+                                        guard let feePaymentPtr,
+                                              feePaymentLen > 0,
+                                              let hashPtr = hashBuffer.baseAddress else {
+                                            return -34
                                         }
                                         return self.withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                            if useAlg,
-                                               let feeSponsorPtr,
-                                               let encodeTransferWithFeeSponsorWithAlgFn = self.encodeTransferWithFeeSponsorWithAlgFn
-                                            {
-                                                return encodeTransferWithFeeSponsorWithAlgFn(
-                                                    chainPtr, UInt(chainId.utf8.count),
-                                                    authorityPtr, UInt(authority.utf8.count),
-                                                    creationTimeMs,
-                                                    ttlValue,
-                                                    ttlFlag,
-                                                    nonceValue,
-                                                    nonceFlag,
-                                                    assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                    quantityPtr, UInt(quantity.utf8.count),
-                                                    destinationPtr, UInt(destination.utf8.count),
-                                                    feeSponsorPtr, feeSponsorLen,
-                                                    keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
-                                                    algorithmRaw,
-                                                    signedPtrPtr,
-                                                    signedLenPtr,
-                                                    hashPtr,
-                                                    hashLength
-                                                )
-                                            } else if useAlg, let encodeTransferWithAlgFn = self.encodeTransferWithAlgFn {
+                                            if useAlg, let encodeTransferWithAlgFn = self.encodeTransferWithAlgFn {
                                                 return encodeTransferWithAlgFn(
-                                                    chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                     authorityPtr, UInt(authority.utf8.count),
                                                     creationTimeMs,
                                                     ttlValue,
@@ -3063,31 +3966,11 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                     nonceValue,
                                                     nonceFlag,
                                                     assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                    quantityPtr, UInt(quantity.utf8.count),
+                                                    quantityPtr, UInt(canonicalQuantity.utf8.count),
                                                     destinationPtr, UInt(destination.utf8.count),
+                                                    feePaymentPtr, feePaymentLen,
                                                     keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                     algorithmRaw,
-                                                    signedPtrPtr,
-                                                    signedLenPtr,
-                                                    hashPtr,
-                                                    hashLength
-                                                )
-                                            } else if let feeSponsorPtr,
-                                                      let encodeTransferWithFeeSponsorFn = self.encodeTransferWithFeeSponsorFn
-                                            {
-                                                return encodeTransferWithFeeSponsorFn(
-                                                    chainPtr, UInt(chainId.utf8.count),
-                                                    authorityPtr, UInt(authority.utf8.count),
-                                                    creationTimeMs,
-                                                    ttlValue,
-                                                    ttlFlag,
-                                                    nonceValue,
-                                                    nonceFlag,
-                                                    assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                    quantityPtr, UInt(quantity.utf8.count),
-                                                    destinationPtr, UInt(destination.utf8.count),
-                                                    feeSponsorPtr, feeSponsorLen,
-                                                    keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                     signedPtrPtr,
                                                     signedLenPtr,
                                                     hashPtr,
@@ -3095,7 +3978,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 )
                                             } else if let encodeTransferFn = self.encodeTransferFn {
                                                 return encodeTransferFn(
-                                                    chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                     authorityPtr, UInt(authority.utf8.count),
                                                     creationTimeMs,
                                                     ttlValue,
@@ -3103,8 +3986,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                     nonceValue,
                                                     nonceFlag,
                                                     assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                    quantityPtr, UInt(quantity.utf8.count),
+                                                    quantityPtr, UInt(canonicalQuantity.utf8.count),
                                                     destinationPtr, UInt(destination.utf8.count),
+                                                    feePaymentPtr, feePaymentLen,
                                                     keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                     signedPtrPtr,
                                                     signedLenPtr,
@@ -3118,12 +4002,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     }
                                 }
                             }
-                            if let normalizedFeeSponsor {
-                                return normalizedFeeSponsor.withCString { feeSponsorPtr in
-                                    encodeTransferCall(feeSponsorPtr, UInt(normalizedFeeSponsor.utf8.count))
-                                }
+                            return feePaymentJSON.withUnsafeBytes { feePaymentBuffer in
+                                encodeTransferCall(
+                                    feePaymentBuffer.bindMemory(to: UInt8.self).baseAddress,
+                                    UInt(feePaymentJSON.count)
+                                )
                             }
-                            return encodeTransferCall(nil, 0)
                         }
                     }
                 }
@@ -3147,27 +4031,148 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
+    public func encodeTransferInstructionBox(
+        authority: String,
+        assetDefinitionId: String,
+        quantity: String,
+        destination: String
+    ) throws -> Data? {
+        let canonicalQuantity = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(quantity).canonicalString
+        #if canImport(Darwin)
+        guard let freeFn, let encodeTransferInstructionBoxFn else { return nil }
+
+        var instructionPtr: UnsafeMutablePointer<UInt8>? = nil
+        var instructionLen: UInt = 0
+        let status = try withAuthorityChainDiscriminant(authority: authority) {
+            authority.withCString { authorityPtr in
+                assetDefinitionId.withCString { assetPtr in
+                    canonicalQuantity.withCString { quantityPtr in
+                        destination.withCString { destinationPtr in
+                            self.withSignedOutputs(
+                                signedPtr: &instructionPtr,
+                                signedLen: &instructionLen
+                            ) { instructionPtrPtr, instructionLenPtr in
+                                encodeTransferInstructionBoxFn(
+                                    authorityPtr,
+                                    UInt(authority.utf8.count),
+                                    assetPtr,
+                                    UInt(assetDefinitionId.utf8.count),
+                                    quantityPtr,
+                                    UInt(canonicalQuantity.utf8.count),
+                                    destinationPtr,
+                                    UInt(destination.utf8.count),
+                                    instructionPtrPtr,
+                                    instructionLenPtr
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if status != 0 {
+            if let instructionPtr { freeFn(instructionPtr) }
+            try throwOnStatus(status)
+            return nil
+        }
+        guard let instructionPtr else { return nil }
+
+        let data = Data(bytes: instructionPtr, count: Int(instructionLen))
+        freeFn(instructionPtr)
+        return data
+        #else
+        return nil
+        #endif
+    }
+
+    public func encodeTransferInstructionFrame(
+        authority: String,
+        assetDefinitionId: String,
+        quantity: String,
+        destination: String
+    ) throws -> TransactionInstructionFrame {
+        let canonicalQuantity = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(quantity).canonicalString
+        #if canImport(Darwin)
+        guard let freeFn, let encodeTransferInstructionFrameFn else { throw NativeBridgeError.bridgeUnavailable }
+
+        var instructionPtr: UnsafeMutablePointer<UInt8>? = nil
+        var instructionLen: UInt = 0
+        let status = try withAuthorityChainDiscriminant(authority: authority) {
+            authority.withCString { authorityPtr in
+                assetDefinitionId.withCString { assetPtr in
+                    canonicalQuantity.withCString { quantityPtr in
+                        destination.withCString { destinationPtr in
+                            self.withSignedOutputs(
+                                signedPtr: &instructionPtr,
+                                signedLen: &instructionLen
+                            ) { instructionPtrPtr, instructionLenPtr in
+                                encodeTransferInstructionFrameFn(
+                                    authorityPtr,
+                                    UInt(authority.utf8.count),
+                                    assetPtr,
+                                    UInt(assetDefinitionId.utf8.count),
+                                    quantityPtr,
+                                    UInt(canonicalQuantity.utf8.count),
+                                    destinationPtr,
+                                    UInt(destination.utf8.count),
+                                    instructionPtrPtr,
+                                    instructionLenPtr
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if status != 0 {
+            if let instructionPtr { freeFn(instructionPtr) }
+            try throwOnStatus(status)
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        guard let instructionPtr else { throw NativeBridgeError.bridgeUnavailable }
+
+        defer { freeFn(instructionPtr) }
+        guard instructionLen > 0, instructionLen <= 1024 * 1024 else {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        let data = Data(bytes: instructionPtr, count: Int(instructionLen))
+        try StrictJSONDuplicateKeyRejector.rejectDuplicateObjectKeys(in: data)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(json.keys) == ["schema", "wire_name", "framed_payload_b64"],
+              json["schema"] as? String == "iroha.transfer_instruction_frame.v1",
+              let wireName = json["wire_name"] as? String,
+              let encoded = json["framed_payload_b64"] as? String,
+              let frame = Data(base64Encoded: encoded), frame.base64EncodedString() == encoded else {
+            throw NativeBridgeError.invalidDetachedTransactionOutput
+        }
+        return try TransactionInstructionFrame(wireName: wireName, framedPayload: frame)
+        #else
+        throw NativeBridgeError.bridgeUnavailable
+        #endif
+    }
+
     func encodeRegisterZkAsset(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
         assetDefinitionId: String,
-        modeCode: UInt8,
-        allowShield: Bool,
-        allowUnshield: Bool,
-        transferVerifyingKey: String?,
         unshieldVerifyingKey: String?,
-        shieldVerifyingKey: String?,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-        let allowShieldFlag: UInt8 = allowShield ? 1 : 0
-        let allowUnshieldFlag: UInt8 = allowUnshield ? 1 : 0
         let useAlg = algorithm != .ed25519 && encodeRegisterZkAssetWithAlgFn != nil
         guard useAlg || encodeRegisterZkAssetFn != nil else { return nil }
 
@@ -3178,7 +4183,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 assetDefinitionId.withCString { assetPtr in
                     privateKey.withUnsafeBytes { keyBuffer -> Int32 in
@@ -3190,60 +4195,44 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                 return -1
                             }
                             return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                withOptionalCString(transferVerifyingKey) { transferPtr, transferLen, transferFlag in
-                                    withOptionalCString(unshieldVerifyingKey) { unshieldPtr, unshieldLen, unshieldFlag in
-                                        withOptionalCString(shieldVerifyingKey) { shieldPtr, shieldLen, shieldFlag in
-                                            if useAlg, let encodeRegisterZkAssetWithAlgFn {
-                                                return encodeRegisterZkAssetWithAlgFn(
-                                                    chainPtr, UInt(chainId.utf8.count),
-                                                    authorityPtr, UInt(authority.utf8.count),
-                                                    creationTimeMs,
-                                                    ttlValue,
-                                                    ttlFlag,
-                                                    assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                    modeCode,
-                                                    allowShieldFlag,
-                                                    allowUnshieldFlag,
-                                                    transferPtr, transferLen,
-                                                    transferFlag,
-                                                    unshieldPtr, unshieldLen,
-                                                    unshieldFlag,
-                                                    shieldPtr, shieldLen,
-                                                    shieldFlag,
-                                                    keyBase, UInt(privateKey.count),
-                                                    algorithmRaw,
-                                                    signedPtrPtr,
-                                                    signedLenPtr,
-                                                    hashPtr,
-                                                    hashLength
-                                                )
-                                            } else if let encodeRegisterZkAssetFn {
-                                                return encodeRegisterZkAssetFn(
-                                                    chainPtr, UInt(chainId.utf8.count),
-                                                    authorityPtr, UInt(authority.utf8.count),
-                                                    creationTimeMs,
-                                                    ttlValue,
-                                                    ttlFlag,
-                                                    assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                    modeCode,
-                                                    allowShieldFlag,
-                                                    allowUnshieldFlag,
-                                                    transferPtr, transferLen,
-                                                    transferFlag,
-                                                    unshieldPtr, unshieldLen,
-                                                    unshieldFlag,
-                                                    shieldPtr, shieldLen,
-                                                    shieldFlag,
-                                                    keyBase, UInt(privateKey.count),
-                                                    signedPtrPtr,
-                                                    signedLenPtr,
-                                                    hashPtr,
-                                                    hashLength
-                                                )
-                                            } else {
-                                                return -1
-                                            }
-                                        }
+                                withOptionalCString(unshieldVerifyingKey) { unshieldPtr, unshieldLen, unshieldFlag in
+                                    if useAlg, let encodeRegisterZkAssetWithAlgFn {
+                                        return encodeRegisterZkAssetWithAlgFn(
+                                            networkIdPtr, UInt(networkId.literal.utf8.count),
+                                            authorityPtr, UInt(authority.utf8.count),
+                                            creationTimeMs,
+                                            ttlValue,
+                                            ttlFlag,
+                                            assetPtr, UInt(assetDefinitionId.utf8.count),
+                                            unshieldPtr, unshieldLen,
+                                            unshieldFlag,
+                                            feePaymentPtr, UInt(feePaymentJSON.count),
+                                            keyBase, UInt(privateKey.count),
+                                            algorithmRaw,
+                                            signedPtrPtr,
+                                            signedLenPtr,
+                                            hashPtr,
+                                            hashLength
+                                        )
+                                    } else if let encodeRegisterZkAssetFn {
+                                        return encodeRegisterZkAssetFn(
+                                            networkIdPtr, UInt(networkId.literal.utf8.count),
+                                            authorityPtr, UInt(authority.utf8.count),
+                                            creationTimeMs,
+                                            ttlValue,
+                                            ttlFlag,
+                                            assetPtr, UInt(assetDefinitionId.utf8.count),
+                                            unshieldPtr, unshieldLen,
+                                            unshieldFlag,
+                                            feePaymentPtr, UInt(feePaymentJSON.count),
+                                            keyBase, UInt(privateKey.count),
+                                            signedPtrPtr,
+                                            signedLenPtr,
+                                            hashPtr,
+                                            hashLength
+                                        )
+                                    } else {
+                                        return -1
                                     }
                                 }
                             }
@@ -3273,7 +4262,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeMint(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
@@ -3281,11 +4270,17 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         assetDefinitionId: String,
         quantity: String,
         destination: String,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
+        let canonicalQuantity = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(quantity).canonicalString
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let nonceValue = nonce ?? 0
@@ -3300,10 +4295,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 assetDefinitionId.withCString { assetPtr in
-                    quantity.withCString { quantityPtr in
+                    canonicalQuantity.withCString { quantityPtr in
                         destination.withCString { destinationPtr in
                             privateKey.withUnsafeBytes { keyBuffer -> Int32 in
                                 hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
@@ -3313,7 +4308,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                         if useAlg, let encodeMintWithAlgFn {
                                             return encodeMintWithAlgFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -3321,8 +4316,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 nonceValue,
                                                 nonceFlag,
                                                 assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                quantityPtr, UInt(quantity.utf8.count),
+                                                quantityPtr, UInt(canonicalQuantity.utf8.count),
                                                 destinationPtr, UInt(destination.utf8.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                 algorithmRaw,
                                                 signedPtrPtr,
@@ -3332,7 +4328,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             )
                                         } else if let encodeMintFn {
                                             return encodeMintFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -3340,8 +4336,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 nonceValue,
                                                 nonceFlag,
                                                 assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                quantityPtr, UInt(quantity.utf8.count),
+                                                quantityPtr, UInt(canonicalQuantity.utf8.count),
                                                 destinationPtr, UInt(destination.utf8.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                 signedPtrPtr,
                                                 signedLenPtr,
@@ -3377,388 +4374,22 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func encodeShield(
-        chainId: String,
-        authority: String,
-        creationTimeMs: UInt64,
-        ttlMs: UInt64?,
-        assetDefinitionId: String,
-        fromAccountId: String,
-        amount: String,
-        noteCommitment: Data,
-        payloadEphemeral: Data,
-        payloadNonce: Data,
-        payloadCiphertext: Data,
-        privateKey: Data,
-        algorithm: SigningAlgorithm = .ed25519
-    ) throws -> NativeSignedTransaction? {
-        #if canImport(Darwin)
-        guard let freeFn else { return nil }
-        guard noteCommitment.count == 32,
-              payloadEphemeral.count == 32,
-              payloadNonce.count == 24 else {
-            return nil
-        }
-        if payloadCiphertext.count > UInt32.max {
-            return nil
-        }
-        let useAlg = algorithm != .ed25519 && encodeShieldWithAlgFn != nil
-        guard useAlg || encodeShieldFn != nil else { return nil }
-
-        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
-        var signedLen: UInt = 0
-        var hashBytes = [UInt8](repeating: 0, count: 32)
-        let hashLength = UInt(hashBytes.count)
-        let algorithmRaw = algorithm.noritoDiscriminant
-
-        let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                assetDefinitionId.withCString { assetPtr in
-                    fromAccountId.withCString { fromPtr in
-                        amount.withCString { amountPtr in
-                            noteCommitment.withUnsafeBytes { noteBuffer in
-                                payloadEphemeral.withUnsafeBytes { ephBuffer in
-                                    payloadNonce.withUnsafeBytes { nonceBuffer in
-                                        payloadCiphertext.withUnsafeBytes { cipherBuffer in
-                                            privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                                                hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                                    guard let hashPtr = hashBuffer.baseAddress else {
-                                                        return -1
-                                                    }
-                                                    return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                                        let ttlValue = ttlMs ?? 0
-                                                        let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-                                                        if useAlg, let encodeShieldWithAlgFn {
-                                                            return encodeShieldWithAlgFn(
-                                                                chainPtr, UInt(chainId.utf8.count),
-                                                                authorityPtr, UInt(authority.utf8.count),
-                                                                creationTimeMs,
-                                                                ttlValue,
-                                                                ttlFlag,
-                                                                assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                                fromPtr, UInt(fromAccountId.utf8.count),
-                                                                amountPtr, UInt(amount.utf8.count),
-                                                                noteBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(noteCommitment.count),
-                                                                ephBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(payloadEphemeral.count),
-                                                                nonceBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(payloadNonce.count),
-                                                                cipherBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(payloadCiphertext.count),
-                                                                keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
-                                                                algorithmRaw,
-                                                                signedPtrPtr,
-                                                                signedLenPtr,
-                                                                hashPtr,
-                                                                hashLength
-                                                            )
-                                                        } else if let encodeShieldFn {
-                                                            return encodeShieldFn(
-                                                                chainPtr, UInt(chainId.utf8.count),
-                                                                authorityPtr, UInt(authority.utf8.count),
-                                                                creationTimeMs,
-                                                                ttlValue,
-                                                                ttlFlag,
-                                                                assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                                fromPtr, UInt(fromAccountId.utf8.count),
-                                                                amountPtr, UInt(amount.utf8.count),
-                                                                noteBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(noteCommitment.count),
-                                                                ephBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(payloadEphemeral.count),
-                                                                nonceBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(payloadNonce.count),
-                                                                cipherBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(payloadCiphertext.count),
-                                                                keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
-                                                                signedPtrPtr,
-                                                                signedLenPtr,
-                                                                hashPtr,
-                                                                hashLength
-                                                            )
-                                                        } else {
-                                                            return -1
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        }
-
-        if status != 0 {
-            if let signedPtr { freeFn(signedPtr) }
-            try throwOnStatus(status)
-            return nil
-        }
-        guard let signedPtr else { return nil }
-
-        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
-        freeFn(signedPtr)
-        let hashData = Data(hashBytes)
-        return NativeSignedTransaction(signedBytes: signedData, hash: hashData)
-        #else
-        return nil
-        #endif
-    }
-
-    func encodeUnshield(
-        chainId: String,
-        authority: String,
-        creationTimeMs: UInt64,
-        ttlMs: UInt64?,
-        assetDefinitionId: String,
-        destinationAccountId: String,
-        amount: String,
-        inputs: Data,
-        proofJSON: Data,
-        rootHint: Data?,
-        privateKey: Data,
-        algorithm: SigningAlgorithm = .ed25519
-    ) throws -> NativeSignedTransaction? {
-        #if canImport(Darwin)
-        guard let freeFn else { return nil }
-        guard !inputs.isEmpty, !proofJSON.isEmpty else { return nil }
-        let useAlg = algorithm != .ed25519 && encodeUnshieldWithAlgFn != nil
-        guard useAlg || encodeUnshieldFn != nil else { return nil }
-
-        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
-        var signedLen: UInt = 0
-        var hashBytes = [UInt8](repeating: 0, count: 32)
-        let hashLength = UInt(hashBytes.count)
-        let algorithmRaw = algorithm.noritoDiscriminant
-
-        let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                assetDefinitionId.withCString { assetPtr in
-                    destinationAccountId.withCString { destinationPtr in
-                        amount.withCString { amountPtr in
-                            inputs.withUnsafeBytes { inputBuffer -> Int32 in
-                                guard let inputBase = inputBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                                    return -1
-                                }
-                                return proofJSON.withUnsafeBytes { proofBuffer -> Int32 in
-                                    guard let proofBase = proofBuffer.bindMemory(to: CChar.self).baseAddress else {
-                                        return -1
-                                    }
-                                    return withOptionalBytes(rootHint) { rootPtr, rootLen in
-                                        privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                                            guard let keyBase = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                                                return -1
-                                            }
-                                            return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                                guard let hashPtr = hashBuffer.baseAddress else {
-                                                    return -1
-                                                }
-                                                return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                                    let ttlValue = ttlMs ?? 0
-                                                    let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-                                                    if useAlg, let encodeUnshieldWithAlgFn {
-                                                        return encodeUnshieldWithAlgFn(
-                                                            chainPtr, UInt(chainId.utf8.count),
-                                                            authorityPtr, UInt(authority.utf8.count),
-                                                            creationTimeMs,
-                                                            ttlValue,
-                                                            ttlFlag,
-                                                            assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                            destinationPtr, UInt(destinationAccountId.utf8.count),
-                                                            amountPtr, UInt(amount.utf8.count),
-                                                            inputBase, UInt(inputs.count),
-                                                            proofBase, UInt(proofJSON.count),
-                                                            rootPtr, rootLen,
-                                                            keyBase, UInt(privateKey.count),
-                                                            algorithmRaw,
-                                                            signedPtrPtr,
-                                                            signedLenPtr,
-                                                            hashPtr,
-                                                            hashLength
-                                                        )
-                                                    } else if let encodeUnshieldFn {
-                                                        return encodeUnshieldFn(
-                                                            chainPtr, UInt(chainId.utf8.count),
-                                                            authorityPtr, UInt(authority.utf8.count),
-                                                            creationTimeMs,
-                                                            ttlValue,
-                                                            ttlFlag,
-                                                            assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                            destinationPtr, UInt(destinationAccountId.utf8.count),
-                                                            amountPtr, UInt(amount.utf8.count),
-                                                            inputBase, UInt(inputs.count),
-                                                            proofBase, UInt(proofJSON.count),
-                                                            rootPtr, rootLen,
-                                                            keyBase, UInt(privateKey.count),
-                                                            signedPtrPtr,
-                                                            signedLenPtr,
-                                                            hashPtr,
-                                                            hashLength
-                                                        )
-                                                    } else {
-                                                        return -1
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        }
-
-        if status != 0 {
-            if let signedPtr { freeFn(signedPtr) }
-            try throwOnStatus(status)
-            return nil
-        }
-        guard let signedPtr else { return nil }
-
-        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
-        freeFn(signedPtr)
-        let hashData = Data(hashBytes)
-        return NativeSignedTransaction(signedBytes: signedData, hash: hashData)
-        #else
-        return nil
-        #endif
-    }
-
-    func encodeZkTransfer(
-        chainId: String,
-        authority: String,
-        creationTimeMs: UInt64,
-        ttlMs: UInt64?,
-        assetDefinitionId: String,
-        inputs: Data,
-        outputs: Data,
-        proofJSON: Data,
-        rootHint: Data?,
-        privateKey: Data,
-        algorithm: SigningAlgorithm = .ed25519
-    ) throws -> NativeSignedTransaction? {
-        #if canImport(Darwin)
-        guard let freeFn else { return nil }
-        guard !inputs.isEmpty, !outputs.isEmpty, !proofJSON.isEmpty else { return nil }
-        let useAlg = algorithm != .ed25519 && encodeZkTransferWithAlgFn != nil
-        guard useAlg || encodeZkTransferFn != nil else { return nil }
-
-        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
-        var signedLen: UInt = 0
-        var hashBytes = [UInt8](repeating: 0, count: 32)
-        let hashLength = UInt(hashBytes.count)
-        let algorithmRaw = algorithm.noritoDiscriminant
-
-        let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                assetDefinitionId.withCString { assetPtr in
-                    inputs.withUnsafeBytes { inputBuffer -> Int32 in
-                        guard let inputBase = inputBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                            return -1
-                        }
-                        return outputs.withUnsafeBytes { outputBuffer -> Int32 in
-                            guard let outputBase = outputBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                                return -1
-                            }
-                            return proofJSON.withUnsafeBytes { proofBuffer -> Int32 in
-                                guard let proofBase = proofBuffer.bindMemory(to: CChar.self).baseAddress else {
-                                    return -1
-                                }
-                                return withOptionalBytes(rootHint) { rootPtr, rootLen in
-                                    privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                                        guard let keyBase = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                                            return -1
-                                        }
-                                        return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                            guard let hashPtr = hashBuffer.baseAddress else {
-                                                return -1
-                                            }
-                                            return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                                let ttlValue = ttlMs ?? 0
-                                                let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-                                                if useAlg, let encodeZkTransferWithAlgFn {
-                                                    return encodeZkTransferWithAlgFn(
-                                                        chainPtr, UInt(chainId.utf8.count),
-                                                        authorityPtr, UInt(authority.utf8.count),
-                                                        creationTimeMs,
-                                                        ttlValue,
-                                                        ttlFlag,
-                                                        assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                        inputBase, UInt(inputs.count),
-                                                        outputBase, UInt(outputs.count),
-                                                        proofBase, UInt(proofJSON.count),
-                                                        rootPtr, rootLen,
-                                                        keyBase, UInt(privateKey.count),
-                                                        algorithmRaw,
-                                                        signedPtrPtr,
-                                                        signedLenPtr,
-                                                        hashPtr,
-                                                        hashLength
-                                                    )
-                                                } else if let encodeZkTransferFn {
-                                                    return encodeZkTransferFn(
-                                                        chainPtr, UInt(chainId.utf8.count),
-                                                        authorityPtr, UInt(authority.utf8.count),
-                                                        creationTimeMs,
-                                                        ttlValue,
-                                                        ttlFlag,
-                                                        assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                        inputBase, UInt(inputs.count),
-                                                        outputBase, UInt(outputs.count),
-                                                        proofBase, UInt(proofJSON.count),
-                                                        rootPtr, rootLen,
-                                                        keyBase, UInt(privateKey.count),
-                                                        signedPtrPtr,
-                                                        signedLenPtr,
-                                                        hashPtr,
-                                                        hashLength
-                                                    )
-                                                } else {
-                                                    return -1
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        }
-
-        if status != 0 {
-            if let signedPtr { freeFn(signedPtr) }
-            try throwOnStatus(status)
-            return nil
-        }
-        guard let signedPtr else { return nil }
-
-        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
-        freeFn(signedPtr)
-        let hashData = Data(hashBytes)
-        return NativeSignedTransaction(signedBytes: signedData, hash: hashData)
-        #else
-        return nil
-        #endif
-    }
-
     func encodeMultisigRegister(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
         accountId: String,
         specJSON: Data,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let useAlg = algorithm != .ed25519 && encodeMultisigRegisterWithAlgFn != nil
         guard useAlg || encodeMultisigRegisterFn != nil else { return nil }
 
@@ -3771,7 +4402,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr -> Int32 in
+            networkId.literal.withCString { networkIdPtr -> Int32 in
                 return authority.withCString { authorityPtr -> Int32 in
                 return accountId.withCString { accountPtr -> Int32 in
                     return specJSON.withUnsafeBytes { specBuffer -> Int32 in
@@ -3792,13 +4423,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     let accountLen = UInt(accountId.utf8.count)
                                     if useAlg, let encodeMultisigRegisterWithAlgFn {
                                         return encodeMultisigRegisterWithAlgFn(
-                                            chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                             authorityPtr, UInt(authority.utf8.count),
                                             creationTimeMs,
                                             ttlValue,
                                             ttlFlag,
                                             specPtr, specLen,
                                             accountPtr, accountLen,
+                                            feePaymentPtr, UInt(feePaymentJSON.count),
                                             keyPtr, keyLen,
                                             algorithmRaw,
                                             signedPtrPtr,
@@ -3808,13 +4440,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                         )
                                     } else if let encodeMultisigRegisterFn {
                                         return encodeMultisigRegisterFn(
-                                            chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                             authorityPtr, UInt(authority.utf8.count),
                                             creationTimeMs,
                                             ttlValue,
                                             ttlFlag,
                                             specPtr, specLen,
                                             accountPtr, accountLen,
+                                            feePaymentPtr, UInt(feePaymentJSON.count),
                                             keyPtr, keyLen,
                                             signedPtrPtr,
                                             signedLenPtr,
@@ -3850,17 +4483,21 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeClaimIdentifier(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
         accountId: String,
         receiptJSON: Data,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let useAlg = algorithm != .ed25519 && encodeClaimIdentifierWithAlgFn != nil
         guard useAlg || encodeClaimIdentifierFn != nil else { return nil }
 
@@ -3873,7 +4510,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr -> Int32 in
+            networkId.literal.withCString { networkIdPtr -> Int32 in
                 authority.withCString { authorityPtr -> Int32 in
                     accountId.withCString { accountPtr -> Int32 in
                         receiptJSON.withUnsafeBytes { receiptBuffer -> Int32 in
@@ -3891,13 +4528,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                         if useAlg, let encodeClaimIdentifierWithAlgFn {
                                             return encodeClaimIdentifierWithAlgFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
                                                 ttlFlag,
                                                 accountPtr, UInt(accountId.utf8.count),
                                                 receiptPtr, UInt(receiptJSON.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyPtr, UInt(privateKey.count),
                                                 algorithmRaw,
                                                 signedPtrPtr,
@@ -3907,13 +4545,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             )
                                         } else if let encodeClaimIdentifierFn {
                                             return encodeClaimIdentifierFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
                                                 ttlFlag,
                                                 accountPtr, UInt(accountId.utf8.count),
                                                 receiptPtr, UInt(receiptJSON.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyPtr, UInt(privateKey.count),
                                                 signedPtrPtr,
                                                 signedLenPtr,
@@ -3949,7 +4588,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeBurn(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
@@ -3957,11 +4596,17 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         assetDefinitionId: String,
         quantity: String,
         destination: String,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
+        let canonicalQuantity = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(quantity).canonicalString
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let nonceValue = nonce ?? 0
@@ -3976,10 +4621,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 assetDefinitionId.withCString { assetPtr in
-                    quantity.withCString { quantityPtr in
+                    canonicalQuantity.withCString { quantityPtr in
                         destination.withCString { destinationPtr in
                             privateKey.withUnsafeBytes { keyBuffer -> Int32 in
                                 hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
@@ -3989,7 +4634,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                         if useAlg, let encodeBurnWithAlgFn {
                                             return encodeBurnWithAlgFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -3997,8 +4642,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 nonceValue,
                                                 nonceFlag,
                                                 assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                quantityPtr, UInt(quantity.utf8.count),
+                                                quantityPtr, UInt(canonicalQuantity.utf8.count),
                                                 destinationPtr, UInt(destination.utf8.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                 algorithmRaw,
                                                 signedPtrPtr,
@@ -4008,7 +4654,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             )
                                         } else if let encodeBurnFn {
                                             return encodeBurnFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4016,8 +4662,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 nonceValue,
                                                 nonceFlag,
                                                 assetPtr, UInt(assetDefinitionId.utf8.count),
-                                                quantityPtr, UInt(quantity.utf8.count),
+                                                quantityPtr, UInt(canonicalQuantity.utf8.count),
                                                 destinationPtr, UInt(destination.utf8.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(privateKey.count),
                                                 signedPtrPtr,
                                                 signedLenPtr,
@@ -4054,7 +4701,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeSetKeyValue(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
@@ -4062,11 +4709,15 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         objectId: String,
         key: String,
         valueJson: Data,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let useAlg = algorithm != .ed25519 && encodeSetKeyValueWithAlgFn != nil
@@ -4079,7 +4730,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 objectId.withCString { objectPtr in
                     key.withCString { keyCStrPtr in
@@ -4098,7 +4749,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                         if useAlg, let encodeSetKeyValueWithAlgFn {
                                             return encodeSetKeyValueWithAlgFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4107,6 +4758,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 objectPtr, UInt(objectId.utf8.count),
                                                 keyCStrPtr, UInt(key.utf8.count),
                                                 valuePtr, UInt(valueJson.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 privateKeyPtr, UInt(privateKey.count),
                                                 algorithmRaw,
                                                 signedPtrPtr,
@@ -4116,7 +4768,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             )
                                         } else if let encodeSetKeyValueFn {
                                             return encodeSetKeyValueFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4125,6 +4777,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 objectPtr, UInt(objectId.utf8.count),
                                                 keyCStrPtr, UInt(key.utf8.count),
                                                 valuePtr, UInt(valueJson.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 privateKeyPtr, UInt(privateKey.count),
                                                 signedPtrPtr,
                                                 signedLenPtr,
@@ -4161,18 +4814,22 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeRemoveKeyValue(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
         targetKind: UInt8,
         objectId: String,
         key: String,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let useAlg = algorithm != .ed25519 && encodeRemoveKeyValueWithAlgFn != nil
@@ -4185,7 +4842,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 objectId.withCString { objectPtr in
                     key.withCString { keyPtr in
@@ -4200,7 +4857,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                 return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                     if useAlg, let encodeRemoveKeyValueWithAlgFn {
                                         return encodeRemoveKeyValueWithAlgFn(
-                                            chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                             authorityPtr, UInt(authority.utf8.count),
                                             creationTimeMs,
                                             ttlValue,
@@ -4208,6 +4865,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             targetKind,
                                             objectPtr, UInt(objectId.utf8.count),
                                             keyPtr, UInt(key.utf8.count),
+                                            feePaymentPtr, UInt(feePaymentJSON.count),
                                             keyPtrBytes, UInt(privateKey.count),
                                             algorithmRaw,
                                             signedPtrPtr,
@@ -4217,7 +4875,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                         )
                                     } else if let encodeRemoveKeyValueFn {
                                         return encodeRemoveKeyValueFn(
-                                            chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                             authorityPtr, UInt(authority.utf8.count),
                                             creationTimeMs,
                                             ttlValue,
@@ -4225,6 +4883,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             targetKind,
                                             objectPtr, UInt(objectId.utf8.count),
                                             keyPtr, UInt(key.utf8.count),
+                                            feePaymentPtr, UInt(feePaymentJSON.count),
                                             keyPtrBytes, UInt(privateKey.count),
                                             signedPtrPtr,
                                             signedLenPtr,
@@ -4260,21 +4919,33 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeGovernanceProposeDeploy(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
         contractAddress: String,
-        codeHashHex: String,
-        abiHashHex: String,
-        abiVersion: String,
-        window: (UInt64, UInt64)?,
-        modeCode: UInt8?,
+        codeHash: Data,
+        abiHash: Data,
+        abiVersion: UInt16,
+        manifestProvenance: ToriiContractManifestProvenance?,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
+        guard codeHash.count == 32, abiHash.count == 32, abiVersion == 1 else {
+            throw NativeBridgeError.governance
+        }
+        if let manifestProvenance {
+            guard isExactContractManifestString(manifestProvenance.signer),
+                  isExactContractManifestString(manifestProvenance.signature) else {
+                throw NativeBridgeError.governance
+            }
+        }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let useAlg = algorithm != .ed25519 && encodeGovernanceProposeDeployWithAlgFn != nil
@@ -4285,73 +4956,77 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         var hashBytes = [UInt8](repeating: 0, count: 32)
         let hashLength = UInt(hashBytes.count)
         let algorithmRaw = algorithm.noritoDiscriminant
+        let provenanceSigner = manifestProvenance?.signer ?? ""
+        let provenanceSignature = manifestProvenance?.signature ?? ""
+        let provenanceFlag: UInt8 = manifestProvenance == nil ? 0 : 1
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                contractAddress.withCString { contractAddressPtr in
-                        codeHashHex.withCString { codeHashPtr in
-                            abiHashHex.withCString { abiHashPtr in
-                                abiVersion.withCString { abiVersionPtr in
-                                    privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                                        guard let keyPtr = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
+            networkId.literal.withCString { networkIdPtr in
+                authority.withCString { authorityPtr in
+                    contractAddress.withCString { contractAddressPtr in
+                        provenanceSigner.withCString { provenanceSignerPtr in
+                            provenanceSignature.withCString { provenanceSignaturePtr in
+                                codeHash.withUnsafeBytes { codeHashBuffer -> Int32 in
+                                    guard let codeHashPtr = codeHashBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                                        return -1
+                                    }
+                                    return abiHash.withUnsafeBytes { abiHashBuffer -> Int32 in
+                                        guard let abiHashPtr = abiHashBuffer.bindMemory(to: UInt8.self).baseAddress else {
                                             return -1
                                         }
-                                        return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                            guard let hashPtr = hashBuffer.baseAddress else {
+                                        return privateKey.withUnsafeBytes { keyBuffer -> Int32 in
+                                            guard let keyPtr = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
                                                 return -1
                                             }
-                                            return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                                let windowLower = window?.0 ?? 0
-                                                let windowUpper = window?.1 ?? 0
-                                                let windowFlag: UInt8 = window == nil ? 0 : 1
-                                                let modeFlag: UInt8 = modeCode == nil ? 0 : 1
-                                                if useAlg, let encodeGovernanceProposeDeployWithAlgFn {
-                                                    return encodeGovernanceProposeDeployWithAlgFn(
-                                                        chainPtr, UInt(chainId.utf8.count),
-                                                        authorityPtr, UInt(authority.utf8.count),
-                                                        creationTimeMs,
-                                                        ttlValue,
-                                                        ttlFlag,
-                                                        contractAddressPtr, UInt(contractAddress.utf8.count),
-                                                        codeHashPtr, UInt(codeHashHex.utf8.count),
-                                                        abiHashPtr, UInt(abiHashHex.utf8.count),
-                                                        abiVersionPtr, UInt(abiVersion.utf8.count),
-                                                        windowLower,
-                                                        windowUpper,
-                                                        windowFlag,
-                                                        modeCode ?? 0,
-                                                        modeFlag,
-                                                        keyPtr, UInt(privateKey.count),
-                                                        algorithmRaw,
-                                                        signedPtrPtr,
-                                                        signedLenPtr,
-                                                        hashPtr,
-                                                        hashLength
-                                                    )
-                                                } else if let encodeGovernanceProposeDeployFn {
-                                                    return encodeGovernanceProposeDeployFn(
-                                                        chainPtr, UInt(chainId.utf8.count),
-                                                        authorityPtr, UInt(authority.utf8.count),
-                                                        creationTimeMs,
-                                                        ttlValue,
-                                                        ttlFlag,
-                                                        contractAddressPtr, UInt(contractAddress.utf8.count),
-                                                        codeHashPtr, UInt(codeHashHex.utf8.count),
-                                                        abiHashPtr, UInt(abiHashHex.utf8.count),
-                                                        abiVersionPtr, UInt(abiVersion.utf8.count),
-                                                        windowLower,
-                                                        windowUpper,
-                                                        windowFlag,
-                                                        modeCode ?? 0,
-                                                        modeFlag,
-                                                        keyPtr, UInt(privateKey.count),
-                                                        signedPtrPtr,
-                                                        signedLenPtr,
-                                                        hashPtr,
-                                                        hashLength
-                                                    )
-                                                } else {
+                                            return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
+                                                guard let hashPtr = hashBuffer.baseAddress else {
+                                                    return -1
+                                                }
+                                                return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
+                                                    if useAlg, let encodeGovernanceProposeDeployWithAlgFn {
+                                                        return encodeGovernanceProposeDeployWithAlgFn(
+                                                            networkIdPtr, UInt(networkId.literal.utf8.count),
+                                                            authorityPtr, UInt(authority.utf8.count),
+                                                            creationTimeMs,
+                                                            ttlValue,
+                                                            ttlFlag,
+                                                            contractAddressPtr, UInt(contractAddress.utf8.count),
+                                                            codeHashPtr, UInt(codeHash.count),
+                                                            abiHashPtr, UInt(abiHash.count),
+                                                            abiVersion,
+                                                            provenanceSignerPtr, UInt(provenanceSigner.utf8.count),
+                                                            provenanceSignaturePtr, UInt(provenanceSignature.utf8.count),
+                                                            provenanceFlag,
+                                                            feePaymentPtr, UInt(feePaymentJSON.count),
+                                                            keyPtr, UInt(privateKey.count),
+                                                            algorithmRaw,
+                                                            signedPtrPtr,
+                                                            signedLenPtr,
+                                                            hashPtr,
+                                                            hashLength
+                                                        )
+                                                    } else if let encodeGovernanceProposeDeployFn {
+                                                        return encodeGovernanceProposeDeployFn(
+                                                            networkIdPtr, UInt(networkId.literal.utf8.count),
+                                                            authorityPtr, UInt(authority.utf8.count),
+                                                            creationTimeMs,
+                                                            ttlValue,
+                                                            ttlFlag,
+                                                            contractAddressPtr, UInt(contractAddress.utf8.count),
+                                                            codeHashPtr, UInt(codeHash.count),
+                                                            abiHashPtr, UInt(abiHash.count),
+                                                            abiVersion,
+                                                            provenanceSignerPtr, UInt(provenanceSigner.utf8.count),
+                                                            provenanceSignaturePtr, UInt(provenanceSignature.utf8.count),
+                                                            provenanceFlag,
+                                                            feePaymentPtr, UInt(feePaymentJSON.count),
+                                                            keyPtr, UInt(privateKey.count),
+                                                            signedPtrPtr,
+                                                            signedLenPtr,
+                                                            hashPtr,
+                                                            hashLength
+                                                        )
+                                                    }
                                                     return -1
                                                 }
                                             }
@@ -4360,9 +5035,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                 }
                             }
                         }
+                    }
                 }
             }
-        }
         }
 
         if status != 0 {
@@ -4382,7 +5057,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     func encodeGovernanceCastPlainBallot(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
@@ -4391,11 +5066,15 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         amount: String,
         durationBlocks: UInt64,
         direction: UInt8,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let useAlg = algorithm != .ed25519 && encodeGovernanceCastPlainBallotWithAlgFn != nil
@@ -4408,7 +5087,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 referendumId.withCString { referendumPtr in
                     owner.withCString { ownerPtr in
@@ -4424,7 +5103,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                         if useAlg, let encodeGovernanceCastPlainBallotWithAlgFn {
                                             return encodeGovernanceCastPlainBallotWithAlgFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4434,6 +5113,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 amountPtr, UInt(amount.utf8.count),
                                                 durationBlocks,
                                                 direction,
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyPtr, UInt(privateKey.count),
                                                 algorithmRaw,
                                                 signedPtrPtr,
@@ -4443,7 +5123,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             )
                                         } else if let encodeGovernanceCastPlainBallotFn {
                                             return encodeGovernanceCastPlainBallotFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4453,6 +5133,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 amountPtr, UInt(amount.utf8.count),
                                                 durationBlocks,
                                                 direction,
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyPtr, UInt(privateKey.count),
                                                 signedPtrPtr,
                                                 signedLenPtr,
@@ -4488,19 +5169,105 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
+    func encodeGovernanceUpdatePlainConviction(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        referendumId: String,
+        owner: String,
+        amount: String,
+        durationBlocks: UInt64,
+        feePaymentJSON: Data,
+        privateKey: Data,
+        algorithm: SigningAlgorithm
+    ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
+        #if canImport(Darwin)
+        guard let freeFn, let encodeGovernanceUpdatePlainConvictionFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
+        let ttlValue = ttlMs ?? 0
+        let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
+        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
+        var signedLen: UInt = 0
+        var hashBytes = [UInt8](repeating: 0, count: 32)
+        let hashLength = UInt(hashBytes.count)
+
+        let status = try withAuthorityChainDiscriminant(authority: authority) {
+            networkId.literal.withCString { networkIdPtr in
+                authority.withCString { authorityPtr in
+                    referendumId.withCString { referendumPtr in
+                        owner.withCString { ownerPtr in
+                            amount.withCString { amountPtr in
+                                privateKey.withUnsafeBytes { keyBuffer -> Int32 in
+                                    guard let keyPtr = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                                        return -1
+                                    }
+                                    return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
+                                        guard let hashPtr = hashBuffer.baseAddress else {
+                                            return -1
+                                        }
+                                        return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
+                                            encodeGovernanceUpdatePlainConvictionFn(
+                                                networkIdPtr, UInt(networkId.literal.utf8.count),
+                                                authorityPtr, UInt(authority.utf8.count),
+                                                creationTimeMs,
+                                                ttlValue,
+                                                ttlFlag,
+                                                referendumPtr, UInt(referendumId.utf8.count),
+                                                ownerPtr, UInt(owner.utf8.count),
+                                                amountPtr, UInt(amount.utf8.count),
+                                                durationBlocks,
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
+                                                keyPtr, UInt(privateKey.count),
+                                                algorithm.noritoDiscriminant,
+                                                signedPtrPtr,
+                                                signedLenPtr,
+                                                hashPtr,
+                                                hashLength
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if status != 0 {
+            if let signedPtr { freeFn(signedPtr) }
+            try throwOnStatus(status)
+            return nil
+        }
+        guard let signedPtr else { return nil }
+        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
+        freeFn(signedPtr)
+        return NativeSignedTransaction(signedBytes: signedData, hash: Data(hashBytes))
+        #else
+        return nil
+        #endif
+    }
+
     func encodeGovernanceCastZkBallot(
-        chainId: String,
+        networkId: NetworkId,
         authority: String,
         creationTimeMs: UInt64,
         ttlMs: UInt64?,
         electionId: String,
         proofB64: String,
         publicInputs: Data,
+        feePaymentJSON: Data,
         privateKey: Data,
         algorithm: SigningAlgorithm = .ed25519
     ) throws -> NativeSignedTransaction? {
+        guard !feePaymentJSON.isEmpty else { throw NativeBridgeError.feePayment }
         #if canImport(Darwin)
         guard let freeFn else { return nil }
+        let feePaymentBytes = feePaymentJSON as NSData
+        let feePaymentPtr = feePaymentBytes.bytes.assumingMemoryBound(to: UInt8.self)
         let ttlValue = ttlMs ?? 0
         let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
         let useAlg = algorithm != .ed25519 && encodeGovernanceCastZkBallotWithAlgFn != nil
@@ -4510,9 +5277,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         var signedLen: UInt = 0
         var hashBytes = [UInt8](repeating: 0, count: 32)
         let hashLength = UInt(hashBytes.count)
+        let algorithmRaw = algorithm.noritoDiscriminant
 
         let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
+            networkId.literal.withCString { networkIdPtr in
             authority.withCString { authorityPtr in
                 electionId.withCString { electionPtr in
                     proofB64.withCString { proofPtr in
@@ -4531,7 +5299,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
                                         if useAlg, let encodeGovernanceCastZkBallotWithAlgFn {
                                             return encodeGovernanceCastZkBallotWithAlgFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4539,7 +5307,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 electionPtr, UInt(electionId.utf8.count),
                                                 proofPtr, UInt(proofB64.utf8.count),
                                                 inputsPtr, UInt(publicInputs.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyPtr, UInt(privateKey.count),
+                                                algorithmRaw,
                                                 signedPtrPtr,
                                                 signedLenPtr,
                                                 hashPtr,
@@ -4547,7 +5317,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             )
                                         } else if let encodeGovernanceCastZkBallotFn {
                                             return encodeGovernanceCastZkBallotFn(
-                                                chainPtr, UInt(chainId.utf8.count),
+                                                    networkIdPtr, UInt(networkId.literal.utf8.count),
                                                 authorityPtr, UInt(authority.utf8.count),
                                                 creationTimeMs,
                                                 ttlValue,
@@ -4555,6 +5325,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                                 electionPtr, UInt(electionId.utf8.count),
                                                 proofPtr, UInt(proofB64.utf8.count),
                                                 inputsPtr, UInt(publicInputs.count),
+                                                feePaymentPtr, UInt(feePaymentJSON.count),
                                                 keyPtr, UInt(privateKey.count),
                                                 signedPtrPtr,
                                                 signedLenPtr,
@@ -4590,351 +5361,17 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func encodeGovernanceEnactReferendum(
-        chainId: String,
-        authority: String,
-        creationTimeMs: UInt64,
-        ttlMs: UInt64?,
-        referendumIdHex: String,
-        preimageHashHex: String,
-        windowLower: UInt64,
-        windowUpper: UInt64,
-        privateKey: Data,
-        algorithm: SigningAlgorithm = .ed25519
-    ) throws -> NativeSignedTransaction? {
+    @discardableResult
+    func applyAccelerationSettings(_ settings: AccelerationSettings) -> Bool {
         #if canImport(Darwin)
-        guard let freeFn else { return nil }
-        let ttlValue = ttlMs ?? 0
-        let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-        let useAlg = algorithm != .ed25519 && encodeGovernanceEnactReferendumWithAlgFn != nil
-        guard useAlg || encodeGovernanceEnactReferendumFn != nil else { return nil }
-
-        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
-        var signedLen: UInt = 0
-        var hashBytes = [UInt8](repeating: 0, count: 32)
-        let hashLength = UInt(hashBytes.count)
-        let algorithmRaw = algorithm.noritoDiscriminant
-
-        let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                referendumIdHex.withCString { referendumPtr in
-                    preimageHashHex.withCString { preimagePtr in
-                        privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                            guard let keyPtr = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                                return -1
-                            }
-                            return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                guard let hashPtr = hashBuffer.baseAddress else {
-                                    return -1
-                                }
-                                return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                    if useAlg, let encodeGovernanceEnactReferendumWithAlgFn {
-                                        return encodeGovernanceEnactReferendumWithAlgFn(
-                                            chainPtr, UInt(chainId.utf8.count),
-                                            authorityPtr, UInt(authority.utf8.count),
-                                            creationTimeMs,
-                                            ttlValue,
-                                            ttlFlag,
-                                            referendumPtr, UInt(referendumIdHex.utf8.count),
-                                            preimagePtr, UInt(preimageHashHex.utf8.count),
-                                            windowLower,
-                                            windowUpper,
-                                            keyPtr, UInt(privateKey.count),
-                                            algorithmRaw,
-                                            signedPtrPtr,
-                                            signedLenPtr,
-                                            hashPtr,
-                                            hashLength
-                                        )
-                                    } else if let encodeGovernanceEnactReferendumFn {
-                                        return encodeGovernanceEnactReferendumFn(
-                                            chainPtr, UInt(chainId.utf8.count),
-                                            authorityPtr, UInt(authority.utf8.count),
-                                            creationTimeMs,
-                                            ttlValue,
-                                            ttlFlag,
-                                            referendumPtr, UInt(referendumIdHex.utf8.count),
-                                            preimagePtr, UInt(preimageHashHex.utf8.count),
-                                            windowLower,
-                                            windowUpper,
-                                            keyPtr, UInt(privateKey.count),
-                                            signedPtrPtr,
-                                            signedLenPtr,
-                                            hashPtr,
-                                            hashLength
-                                        )
-                                    } else {
-                                        return -1
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        guard isAvailable, let setAccelerationConfigFn else { return false }
+        var config = settings.nativeConfig
+        let status = withUnsafePointer(to: &config) { pointer in
+            setAccelerationConfigFn(UnsafeRawPointer(pointer), UInt(MemoryLayout<ConnectNoritoAccelerationConfig>.size))
         }
-        }
-
-        if status != 0 {
-            if let signedPtr { freeFn(signedPtr) }
-            try throwOnStatus(status)
-            return nil
-        }
-        guard let signedPtr else { return nil }
-
-        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
-        freeFn(signedPtr)
-        let hashData = Data(hashBytes)
-        return NativeSignedTransaction(signedBytes: signedData, hash: hashData)
+        return status == 0
         #else
-        return nil
-        #endif
-    }
-
-    func encodeGovernanceFinalizeReferendum(
-        chainId: String,
-        authority: String,
-        creationTimeMs: UInt64,
-        ttlMs: UInt64?,
-        referendumId: String,
-        proposalIdHex: String,
-        privateKey: Data,
-        algorithm: SigningAlgorithm = .ed25519
-    ) throws -> NativeSignedTransaction? {
-        #if canImport(Darwin)
-        guard let freeFn else { return nil }
-        let ttlValue = ttlMs ?? 0
-        let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-        let useAlg = algorithm != .ed25519 && encodeGovernanceFinalizeReferendumWithAlgFn != nil
-        guard useAlg || encodeGovernanceFinalizeReferendumFn != nil else { return nil }
-
-        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
-        var signedLen: UInt = 0
-        var hashBytes = [UInt8](repeating: 0, count: 32)
-        let hashLength = UInt(hashBytes.count)
-        let algorithmRaw = algorithm.noritoDiscriminant
-
-        let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                referendumId.withCString { referendumPtr in
-                    proposalIdHex.withCString { proposalPtr in
-                        privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                            guard let keyPtr = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                                return -1
-                            }
-                            return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                                guard let hashPtr = hashBuffer.baseAddress else {
-                                    return -1
-                                }
-                                return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                    if useAlg, let encodeGovernanceFinalizeReferendumWithAlgFn {
-                                        return encodeGovernanceFinalizeReferendumWithAlgFn(
-                                            chainPtr, UInt(chainId.utf8.count),
-                                            authorityPtr, UInt(authority.utf8.count),
-                                            creationTimeMs,
-                                            ttlValue,
-                                            ttlFlag,
-                                            referendumPtr, UInt(referendumId.utf8.count),
-                                            proposalPtr, UInt(proposalIdHex.utf8.count),
-                                            keyPtr, UInt(privateKey.count),
-                                            algorithmRaw,
-                                            signedPtrPtr,
-                                            signedLenPtr,
-                                            hashPtr,
-                                            hashLength
-                                        )
-                                    } else if let encodeGovernanceFinalizeReferendumFn {
-                                        return encodeGovernanceFinalizeReferendumFn(
-                                            chainPtr, UInt(chainId.utf8.count),
-                                            authorityPtr, UInt(authority.utf8.count),
-                                            creationTimeMs,
-                                            ttlValue,
-                                            ttlFlag,
-                                            referendumPtr, UInt(referendumId.utf8.count),
-                                            proposalPtr, UInt(proposalIdHex.utf8.count),
-                                            keyPtr, UInt(privateKey.count),
-                                            signedPtrPtr,
-                                            signedLenPtr,
-                                            hashPtr,
-                                            hashLength
-                                        )
-                                    } else {
-                                        return -1
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        }
-
-        if status != 0 {
-            if let signedPtr { freeFn(signedPtr) }
-            try throwOnStatus(status)
-            return nil
-        }
-        guard let signedPtr else { return nil }
-
-        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
-        freeFn(signedPtr)
-        let hashData = Data(hashBytes)
-        return NativeSignedTransaction(signedBytes: signedData, hash: hashData)
-        #else
-        return nil
-        #endif
-    }
-
-    func encodeGovernancePersistCouncil(
-        chainId: String,
-        authority: String,
-        creationTimeMs: UInt64,
-        ttlMs: UInt64?,
-        epoch: UInt64,
-        candidatesCount: UInt32,
-        derivedBy: UInt8,
-        membersJson: Data,
-        privateKey: Data,
-        algorithm: SigningAlgorithm = .ed25519
-    ) throws -> NativeSignedTransaction? {
-        #if canImport(Darwin)
-        guard let freeFn else { return nil }
-        let ttlValue = ttlMs ?? 0
-        let ttlFlag: UInt8 = ttlMs == nil ? 0 : 1
-        let useAlg = algorithm != .ed25519 && encodeGovernancePersistCouncilWithAlgFn != nil
-        guard useAlg || encodeGovernancePersistCouncilFn != nil else { return nil }
-
-        var signedPtr: UnsafeMutablePointer<UInt8>? = nil
-        var signedLen: UInt = 0
-        var hashBytes = [UInt8](repeating: 0, count: 32)
-        let hashLength = UInt(hashBytes.count)
-        let algorithmRaw = algorithm.noritoDiscriminant
-
-        let status = try withAuthorityChainDiscriminant(authority: authority) {
-            chainId.withCString { chainPtr in
-            authority.withCString { authorityPtr in
-                membersJson.withUnsafeBytes { membersBuffer -> Int32 in
-                    guard let membersPtr = membersBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                        return -1
-                    }
-                    return privateKey.withUnsafeBytes { keyBuffer -> Int32 in
-                        guard let keyPtr = keyBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                            return -1
-                        }
-                        return hashBytes.withUnsafeMutableBufferPointer { hashBuffer -> Int32 in
-                            guard let hashPtr = hashBuffer.baseAddress else {
-                                return -1
-                            }
-                            return withSignedOutputs(signedPtr: &signedPtr, signedLen: &signedLen) { signedPtrPtr, signedLenPtr in
-                                if useAlg, let encodeGovernancePersistCouncilWithAlgFn {
-                                    return encodeGovernancePersistCouncilWithAlgFn(
-                                        chainPtr, UInt(chainId.utf8.count),
-                                        authorityPtr, UInt(authority.utf8.count),
-                                        creationTimeMs,
-                                        ttlValue,
-                                        ttlFlag,
-                                        epoch,
-                                        candidatesCount,
-                                        derivedBy,
-                                        membersPtr, UInt(membersJson.count),
-                                        keyPtr, UInt(privateKey.count),
-                                        algorithmRaw,
-                                        signedPtrPtr,
-                                        signedLenPtr,
-                                        hashPtr,
-                                        hashLength
-                                    )
-                                } else if let encodeGovernancePersistCouncilFn {
-                                    return encodeGovernancePersistCouncilFn(
-                                        chainPtr, UInt(chainId.utf8.count),
-                                        authorityPtr, UInt(authority.utf8.count),
-                                        creationTimeMs,
-                                        ttlValue,
-                                        ttlFlag,
-                                        epoch,
-                                        candidatesCount,
-                                        derivedBy,
-                                        membersPtr, UInt(membersJson.count),
-                                        keyPtr, UInt(privateKey.count),
-                                        signedPtrPtr,
-                                        signedLenPtr,
-                                        hashPtr,
-                                        hashLength
-                                    )
-                                } else {
-                                    return -1
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        }
-
-        if status != 0 {
-            if let signedPtr { freeFn(signedPtr) }
-            try throwOnStatus(status)
-            return nil
-        }
-        guard let signedPtr else { return nil }
-
-        let signedData = Data(bytes: signedPtr, count: Int(signedLen))
-        freeFn(signedPtr)
-        let hashData = Data(hashBytes)
-        return NativeSignedTransaction(signedBytes: signedData, hash: hashData)
-        #else
-        return nil
-        #endif
-    }
-
-    func applyAccelerationSettings(_ settings: AccelerationSettings) {
-        #if canImport(Darwin)
-        guard isAvailable else {
-            return
-        }
-        guard let setAccelerationConfigFn else {
-            preconditionFailure("Required native symbol missing: connect_norito_set_acceleration_config")
-        }
-
-        func encodeOptional(_ value: Int?) -> (UInt64, UInt8) {
-            if let value, value >= 0 {
-                return (UInt64(value), 1)
-            }
-            return (0, 0)
-        }
-
-        let (maxGPUsValue, maxGPUsPresent) = encodeOptional(settings.maxGPUs)
-        let (gpuLeavesValue, gpuLeavesPresent) = encodeOptional(settings.merkleMinLeavesGPU)
-        let (metalLeavesValue, metalLeavesPresent) = encodeOptional(settings.merkleMinLeavesMetal)
-        let (cudaLeavesValue, cudaLeavesPresent) = encodeOptional(settings.merkleMinLeavesCUDA)
-        let (preferAarch64Value, preferAarch64Present) = encodeOptional(settings.preferCpuSha2MaxLeavesAarch64)
-        let (preferX86Value, preferX86Present) = encodeOptional(settings.preferCpuSha2MaxLeavesX86)
-
-        var config = ConnectNoritoAccelerationConfig(
-            enable_simd: settings.enableSIMD ? 1 : 0,
-            enable_metal: settings.enableMetal ? 1 : 0,
-            enable_cuda: settings.enableCUDA ? 1 : 0,
-            max_gpus: maxGPUsValue,
-            max_gpus_present: maxGPUsPresent,
-            merkle_min_leaves_gpu: gpuLeavesValue,
-            merkle_min_leaves_gpu_present: gpuLeavesPresent,
-            merkle_min_leaves_metal: metalLeavesValue,
-            merkle_min_leaves_metal_present: metalLeavesPresent,
-            merkle_min_leaves_cuda: cudaLeavesValue,
-            merkle_min_leaves_cuda_present: cudaLeavesPresent,
-            prefer_cpu_sha2_max_leaves_aarch64: preferAarch64Value,
-            prefer_cpu_sha2_max_leaves_aarch64_present: preferAarch64Present,
-            prefer_cpu_sha2_max_leaves_x86: preferX86Value,
-            prefer_cpu_sha2_max_leaves_x86_present: preferX86Present
-        )
-
-        withUnsafePointer(to: &config) { ptr in
-            setAccelerationConfigFn(UnsafeRawPointer(ptr))
-        }
+        return false
         #endif
     }
 
@@ -4944,29 +5381,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return nil
         }
         guard let getAccelerationConfigFn else {
-            preconditionFailure("Required native symbol missing: connect_norito_get_acceleration_config")
+            return nil
         }
 
-        var native = ConnectNoritoAccelerationConfig(
-            enable_simd: 0,
-            enable_metal: 0,
-            enable_cuda: 0,
-            max_gpus: 0,
-            max_gpus_present: 0,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_gpu_present: 0,
-            merkle_min_leaves_metal: 0,
-            merkle_min_leaves_metal_present: 0,
-            merkle_min_leaves_cuda: 0,
-            merkle_min_leaves_cuda_present: 0,
-            prefer_cpu_sha2_max_leaves_aarch64: 0,
-            prefer_cpu_sha2_max_leaves_aarch64_present: 0,
-            prefer_cpu_sha2_max_leaves_x86: 0,
-            prefer_cpu_sha2_max_leaves_x86_present: 0
-        )
+        var native = ConnectNoritoAccelerationConfig.empty
 
         let status = withUnsafeMutablePointer(to: &native) { pointer in
-            getAccelerationConfigFn(UnsafeMutableRawPointer(pointer))
+            getAccelerationConfigFn(UnsafeMutableRawPointer(pointer), UInt(MemoryLayout<ConnectNoritoAccelerationConfig>.size))
         }
         guard status == 0 else { return nil }
         return AccelerationSettings(nativeConfig: native)
@@ -4981,34 +5402,18 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return nil
         }
         guard let getAccelerationStateFn else {
-            preconditionFailure("Required native symbol missing: connect_norito_get_acceleration_state")
+            return nil
         }
 
         var native = ConnectNoritoAccelerationState(
-            config: ConnectNoritoAccelerationConfig(
-                enable_simd: 0,
-                enable_metal: 0,
-                enable_cuda: 0,
-                max_gpus: 0,
-                max_gpus_present: 0,
-                merkle_min_leaves_gpu: 0,
-                merkle_min_leaves_gpu_present: 0,
-                merkle_min_leaves_metal: 0,
-                merkle_min_leaves_metal_present: 0,
-                merkle_min_leaves_cuda: 0,
-                merkle_min_leaves_cuda_present: 0,
-                prefer_cpu_sha2_max_leaves_aarch64: 0,
-                prefer_cpu_sha2_max_leaves_aarch64_present: 0,
-                prefer_cpu_sha2_max_leaves_x86: 0,
-                prefer_cpu_sha2_max_leaves_x86_present: 0
-            ),
+            config: .empty,
             simd: ConnectNoritoAccelerationBackendStatus(supported: 0, configured: 0, available: 0, parity_ok: 0, last_error_ptr: nil, last_error_len: 0),
             metal: ConnectNoritoAccelerationBackendStatus(supported: 0, configured: 0, available: 0, parity_ok: 0, last_error_ptr: nil, last_error_len: 0),
             cuda: ConnectNoritoAccelerationBackendStatus(supported: 0, configured: 0, available: 0, parity_ok: 0, last_error_ptr: nil, last_error_len: 0)
         )
 
         let status = withUnsafeMutablePointer(to: &native) { pointer in
-            getAccelerationStateFn(UnsafeMutableRawPointer(pointer))
+            getAccelerationStateFn(UnsafeMutableRawPointer(pointer), UInt(MemoryLayout<ConnectNoritoAccelerationState>.size))
         }
         guard status == 0 else { return nil }
         let decoded = AccelerationState(nativeState: native)
@@ -5023,15 +5428,33 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func decodeSignedTransaction(_ data: Data) -> String? {
+    /// Typed JSON of one canonical signed transaction in an explicit layout and
+    /// framing (`connect_norito_decode_signed_transaction_json_v1`).
+    ///
+    /// `.versioned` is the governed submission wire and exists for the current
+    /// layout only; `.bare` and `.framed` name an offline archive. The layout is
+    /// the caller's selection and is never inferred from the bytes.
+    func decodeSignedTransaction(
+        _ data: Data,
+        layout: NoritoWireLayout = .compact,
+        archive: NativeTransactionArchive = .versioned
+    ) -> String? {
         #if canImport(Darwin)
-        guard let decodeSignedFn, let freeFn else { return nil }
+        guard let decodeSignedFn, let freeFn,
+              let layoutSelector = Self.layoutSelector(layout) else { return nil }
 
         var jsonPtr: UnsafeMutablePointer<UInt8>? = nil
         var jsonLen: UInt = 0
 
         let status = data.withUnsafeBytes { buffer -> Int32 in
-            decodeSignedFn(buffer.bindMemory(to: UInt8.self).baseAddress, UInt(data.count), &jsonPtr, &jsonLen)
+            decodeSignedFn(
+                buffer.bindMemory(to: UInt8.self).baseAddress,
+                UInt(data.count),
+                layoutSelector,
+                archive.rawValue,
+                &jsonPtr,
+                &jsonLen
+            )
         }
 
         guard status == 0, let jsonPtr else {
@@ -5044,6 +5467,77 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         return String(data: jsonData, encoding: .utf8)
         #else
         return nil
+        #endif
+    }
+
+    /// Native selector of an instruction or transaction layout; the fixed
+    /// layout has none.
+    private static func layoutSelector(_ layout: NoritoWireLayout) -> UInt8? {
+        switch layout {
+        case .compact: return 0
+        case .dense: return 1
+        case .fixed: return nil
+        }
+    }
+
+    /// Transcode one instruction envelope payload between layouts by wire ID
+    /// (`connect_norito_transcode_instruction_v1`).
+    ///
+    /// The current layout carries the instruction's Norito frame; the dense
+    /// layout carries its bare dense payload. Returns `nil` when the bridge
+    /// registers no instruction under `wireName`, so the caller keeps that
+    /// envelope opaque in its own layout.
+    func transcodeInstruction(
+        wireName: String,
+        payload: Data,
+        from: NoritoWireLayout,
+        to: NoritoWireLayout
+    ) throws -> Data? {
+        guard let fromSelector = Self.layoutSelector(from),
+              let toSelector = Self.layoutSelector(to) else {
+            throw NativeInstructionLayoutError.invalidLayout
+        }
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime, let transcodeInstructionFn, let freeFn else {
+            throw NativeInstructionLayoutError.bridgeUnavailable
+        }
+        var outputPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outputLen: UInt = 0
+        let wireBytes = Array(wireName.utf8)
+        // A fieldless instruction's dense payload is empty; keep a valid base
+        // address so the bridge never receives a dangling pointer.
+        let payloadBytes = payload.isEmpty ? [UInt8(0)] : [UInt8](payload)
+        let status = wireBytes.withUnsafeBufferPointer { wireBuffer -> Int32 in
+            payloadBytes.withUnsafeBufferPointer { payloadBuffer -> Int32 in
+                wireBuffer.withMemoryRebound(to: CChar.self) { wireChars -> Int32 in
+                    transcodeInstructionFn(
+                        wireChars.baseAddress,
+                        UInt(wireBytes.count),
+                        payloadBuffer.baseAddress,
+                        UInt(payload.count),
+                        fromSelector,
+                        toSelector,
+                        &outputPtr,
+                        &outputLen
+                    )
+                }
+            }
+        }
+        defer { if let outputPtr { freeFn(outputPtr) } }
+        switch status {
+        case 0:
+            guard outputLen > 0 else { return Data() }
+            guard let outputPtr else { throw NativeInstructionLayoutError.bridgeUnavailable }
+            return Data(bytes: outputPtr, count: Int(outputLen))
+        case NativeInstructionLayoutError.unregisteredStatus:
+            return nil
+        case NativeInstructionLayoutError.payloadStatus:
+            throw NativeInstructionLayoutError.noncanonicalPayload(wireName: wireName, layout: from)
+        default:
+            throw NativeInstructionLayoutError.bridgeStatus(status)
+        }
+        #else
+        throw NativeInstructionLayoutError.bridgeUnavailable
         #endif
     }
 
@@ -5097,10 +5591,206 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
+    func privacyCompiledProfileCatalogV1() throws -> Data? {
+        #if canImport(Darwin)
+        guard let privacyCompiledProfileCatalogFn,
+              let privacyValidateCompiledProfileCatalogFn,
+              let privacyFreeFn else {
+            return nil
+        }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = privacyCompiledProfileCatalogFn(&outPtr, &outLen)
+        if let error = NativeBridgeError.fromStatus(status) {
+            if let outPtr {
+                privacyFreeFn(outPtr)
+            }
+            throw error
+        }
+        guard let outPtr else {
+            throw NativeBridgeError.nullPointer
+        }
+        return try Self.readPrivacyNativeOutput(
+            pointer: outPtr,
+            length: outLen,
+            validate: privacyValidateCompiledProfileCatalogFn,
+            maximumBytes: Self.privacyCompiledProfileCatalogArchiveMaxBytes
+        ) { pointer in
+            privacyFreeFn(pointer)
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    func privacyExact12FixtureBundleV1() throws -> Data? {
+        #if canImport(Darwin)
+        guard let privacyExact12FixtureBundleFn,
+              let privacyValidateExact12FixtureBundleFn,
+              let privacyFreeFn else {
+            return nil
+        }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = privacyExact12FixtureBundleFn(&outPtr, &outLen)
+        if let error = NativeBridgeError.fromStatus(status) {
+            if let outPtr {
+                privacyFreeFn(outPtr)
+            }
+            throw error
+        }
+        guard let outPtr else {
+            throw NativeBridgeError.nullPointer
+        }
+        return try Self.readPrivacyNativeOutput(
+            pointer: outPtr,
+            length: outLen,
+            validate: privacyValidateExact12FixtureBundleFn,
+            maximumBytes: Self.privacyExact12FixtureBundleMaxBytes
+        ) { pointer in
+            privacyFreeFn(pointer)
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    private static func readPrivacyNativeOutput(
+        pointer: UnsafeMutablePointer<UInt8>?,
+        length: CUnsignedLong,
+        validate: PrivacyValidateCompiledProfileCatalogFn,
+        maximumBytes: Int,
+        free: (UnsafeMutablePointer<UInt8>?) -> Void
+    ) throws -> Data {
+        guard let pointer else {
+            throw NativeBridgeError.nullPointer
+        }
+        defer {
+            Self.clearPrivacyNativeBuffer(
+                pointer,
+                length: length,
+                maximumBytes: maximumBytes
+            )
+            free(pointer)
+        }
+        guard length > 0, length <= CUnsignedLong(maximumBytes) else {
+            throw NativeBridgeError.invalidPrivacyOutput
+        }
+        guard validate(UnsafePointer(pointer), length) == 0 else {
+            throw NativeBridgeError.invalidPrivacyOutput
+        }
+        return Data(bytes: pointer, count: Int(length))
+    }
+
+    func privacyCompiledProfileCatalogValidationStatusV1(_ archive: Data) -> Int32? {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime,
+              let privacyValidateCompiledProfileCatalogFn,
+              archive.count <= Self.privacyCompiledProfileCatalogArchiveMaxBytes else {
+            return nil
+        }
+        return archive.withUnsafeBytes { bytes in
+            privacyValidateCompiledProfileCatalogFn(
+                bytes.bindMemory(to: UInt8.self).baseAddress,
+                CUnsignedLong(archive.count)
+            )
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    func privacyExact12CapabilityManifestValidationStatusV1(_ archive: Data) -> Int32? {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime,
+              let privacyValidateExact12CapabilityManifestFn,
+              archive.count <= PrivacyNativeBridge.exact12CapabilityManifestArchiveMaximumBytes else {
+            return nil
+        }
+        return archive.withUnsafeBytes { bytes in
+            privacyValidateExact12CapabilityManifestFn(
+                bytes.bindMemory(to: UInt8.self).baseAddress,
+                CUnsignedLong(archive.count)
+            )
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    /// Shared Rust validation of the selected profile, network and committed resource policy.
+    /// The caller authenticates the Torii origin; this does not verify a transaction or proof.
+    func privacyExact12SubmitProofConstructionValidationStatusV1(
+        manifestArchive: Data,
+        protocolIndex: UInt32,
+        instructionArchive: Data,
+        expectedNetwork: Data
+    ) -> Int32? {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime,
+              let privacyValidateExact12SubmitProofConstructionFn,
+              !manifestArchive.isEmpty,
+              manifestArchive.count <= PrivacyNativeBridge.exact12CapabilityManifestArchiveMaximumBytes,
+              !instructionArchive.isEmpty, instructionArchive.count <= 10 * 1024 * 1024,
+              expectedNetwork.count == 32 else {
+            return nil
+        }
+        return manifestArchive.withUnsafeBytes { manifest in
+            instructionArchive.withUnsafeBytes { instruction in
+                expectedNetwork.withUnsafeBytes { network in
+                    privacyValidateExact12SubmitProofConstructionFn(
+                        manifest.bindMemory(to: UInt8.self).baseAddress, CUnsignedLong(manifestArchive.count),
+                        protocolIndex,
+                        instruction.bindMemory(to: UInt8.self).baseAddress, CUnsignedLong(instructionArchive.count),
+                        network.bindMemory(to: UInt8.self).baseAddress, CUnsignedLong(expectedNetwork.count)
+                    )
+                }
+            }
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    func privacyExact12FixtureValidationStatusV1(_ archive: Data) -> Int32? {
+        #if canImport(Darwin)
+        guard bridgeEnabledForRuntime,
+              let privacyValidateExact12FixtureBundleFn,
+              archive.count <= Self.privacyExact12FixtureBundleMaxBytes else {
+            return nil
+        }
+        return archive.withUnsafeBytes { bytes in
+            privacyValidateExact12FixtureBundleFn(
+                bytes.bindMemory(to: UInt8.self).baseAddress,
+                CUnsignedLong(archive.count)
+            )
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    private static func clearPrivacyNativeBuffer(
+        _ pointer: UnsafeMutablePointer<UInt8>,
+        length: CUnsignedLong,
+        maximumBytes: Int
+    ) {
+        guard
+            length > 0,
+            length <= CUnsignedLong(maximumBytes),
+            let count = Int(exactly: length)
+        else {
+            return
+        }
+        pointer.update(repeating: 0, count: count)
+    }
+
     var canUseConnectCrypto: Bool {
         #if canImport(Darwin)
         return connectGenerateKeypairFn != nil
-            && connectDeriveKeysFn != nil
+            && connectDecapsulateFn != nil
+            && connectEncapsulateFn != nil
+            && connectPublicFromPrivateFn != nil
             && connectEncryptEnvelopeFn != nil
             && connectDecryptCiphertextFn != nil
         #else
@@ -5601,9 +6291,9 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                 return mldsaGenerateKeypairFn(
                     UInt32(suiteId),
                     pubBase,
-                    CUnsignedLong(publicKeyLength),
+                    UInt(publicKeyLength),
                     secBase,
-                    CUnsignedLong(secretKeyLength)
+                    UInt(secretKeyLength)
                 )
             }
         }
@@ -5627,11 +6317,11 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                     return mldsaSignFn(
                         UInt32(suiteId),
                         skBase,
-                        CUnsignedLong(secretKey.count),
+                        UInt(secretKey.count),
                         msgBase,
-                        CUnsignedLong(message.count),
+                        UInt(message.count),
                         sigBase,
-                        CUnsignedLong(signatureLength)
+                        UInt(signatureLength)
                     )
                 }
             }
@@ -5645,6 +6335,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     func mldsaVerify(suiteId: UInt8, publicKey: Data, message: Data, signature: Data) -> Bool? {
         #if canImport(Darwin)
+        if let detachedResult = verifyDetached(
+            algorithm: .mlDsa,
+            publicKey: publicKey,
+            message: message,
+            signature: signature
+        ) {
+            return detachedResult
+        }
         guard let mldsaVerifyFn else { return nil }
         let status = publicKey.withUnsafeBytes { pkBuffer -> Int32 in
             guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
@@ -5655,11 +6353,11 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                     return mldsaVerifyFn(
                         UInt32(suiteId),
                         pkBase,
-                        CUnsignedLong(publicKey.count),
+                        UInt(publicKey.count),
                         msgBase,
-                        CUnsignedLong(message.count),
+                        UInt(message.count),
                         sigBase,
-                        CUnsignedLong(signature.count)
+                        UInt(signature.count)
                     )
                 }
             }
@@ -5676,13 +6374,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     func connectGenerateKeypair() -> (publicKey: Data, privateKey: Data)? {
         #if canImport(Darwin)
         guard let connectGenerateKeypairFn else { return nil }
-        var publicKey = [UInt8](repeating: 0, count: 32)
-        var privateKey = [UInt8](repeating: 0, count: 32)
+        var publicKey = [UInt8](repeating: 0, count: 1184)
+        var privateKey = [UInt8](repeating: 0, count: 2400)
         let status = publicKey.withUnsafeMutableBytes { pkBuffer -> Int32 in
             guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return privateKey.withUnsafeMutableBytes { skBuffer -> Int32 in
                 guard let skBase = skBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                return connectGenerateKeypairFn(pkBase, skBase)
+                return connectGenerateKeypairFn(pkBase, 1184, skBase, 2400)
             }
         }
         guard status == 0 else { return nil }
@@ -5695,13 +6393,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     func connectPublicFromPrivate(_ privateKey: Data) -> Data? {
         #if canImport(Darwin)
         guard let connectPublicFromPrivateFn,
-              privateKey.count == 32 else { return nil }
-        var publicKey = [UInt8](repeating: 0, count: 32)
+              privateKey.count == 2400 else { return nil }
+        var publicKey = [UInt8](repeating: 0, count: 1184)
         let status = publicKey.withUnsafeMutableBytes { pkBuffer -> Int32 in
             guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return privateKey.withUnsafeBytes { skBuffer -> Int32 in
                 guard let skBase = skBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                return connectPublicFromPrivateFn(skBase, pkBase)
+                return connectPublicFromPrivateFn(skBase, 2400, pkBase, 1184)
             }
         }
         guard status == 0 else { return nil }
@@ -5711,17 +6409,17 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func connectDeriveKeys(privateKey: Data, peerPublicKey: Data, sessionID: Data) -> (appKey: Data, walletKey: Data)? {
+    func connectDecapsulate(privateKey: Data, walletCiphertext: Data, sessionID: Data) -> (appKey: Data, walletKey: Data)? {
         #if canImport(Darwin)
-        guard let connectDeriveKeysFn,
-              privateKey.count == 32,
-              peerPublicKey.count == 32,
+        guard let connectDecapsulateFn,
+              privateKey.count == 2400,
+              walletCiphertext.count == 1088,
               sessionID.count == 32 else { return nil }
         var appKey = [UInt8](repeating: 0, count: 32)
         var walletKey = [UInt8](repeating: 0, count: 32)
         let status = privateKey.withUnsafeBytes { skBuffer -> Int32 in
             guard let skBase = skBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return peerPublicKey.withUnsafeBytes { pkBuffer -> Int32 in
+            return walletCiphertext.withUnsafeBytes { pkBuffer -> Int32 in
                 guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 return sessionID.withUnsafeBytes { sidBuffer -> Int32 in
                     guard let sidBase = sidBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
@@ -5729,7 +6427,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                         guard let appBase = appBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                         return walletKey.withUnsafeMutableBytes { walBuffer -> Int32 in
                             guard let walBase = walBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                            return connectDeriveKeysFn(skBase, pkBase, sidBase, appBase, walBase)
+                            return connectDecapsulateFn(skBase, 2400, pkBase, 1088, sidBase, 32, appBase, 32, walBase, 32)
                         }
                     }
                 }
@@ -5737,6 +6435,26 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         }
         guard status == 0 else { return nil }
         return (Data(appKey), Data(walletKey))
+        #else
+        return nil
+        #endif
+    }
+
+    func connectEncapsulate(publicKey: Data, sessionID: Data) -> (Data, ConnectDirectionKeys)? {
+        #if canImport(Darwin)
+        guard let connectEncapsulateFn, publicKey.count == 1184, sessionID.count == 32 else { return nil }
+        var ciphertext = [UInt8](repeating: 0, count: 1088)
+        var appKey = [UInt8](repeating: 0, count: 32)
+        var walletKey = [UInt8](repeating: 0, count: 32)
+        let status = publicKey.withUnsafeBytes { pk in
+            sessionID.withUnsafeBytes { sid in
+                connectEncapsulateFn(pk.bindMemory(to: UInt8.self).baseAddress, 1184,
+                                     sid.bindMemory(to: UInt8.self).baseAddress, 32,
+                                     &ciphertext, 1088, &appKey, 32, &walletKey, 32)
+            }
+        }
+        guard status == 0 else { return nil }
+        return (Data(ciphertext), ConnectDirectionKeys(appToWallet: Data(appKey), walletToApp: Data(walletKey)))
         #else
         return nil
         #endif
@@ -5809,7 +6527,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-
     func encodeEnvelopeSignRequestTx(sequence: UInt64, txBytes: Data) -> Data? {
         #if canImport(Darwin)
         guard let encodeEnvelopeSignRequestTxFn,
@@ -5868,47 +6585,21 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func encodeEnvelopeSignResultOk(sequence: UInt64, algorithm: String?, signature: Data) -> Data? {
+    func encodeEnvelopeSignResultOk(sequence: UInt64, algorithm: String, signature: Data) -> Data? {
         #if canImport(Darwin)
-        guard signature.count > 0 else { return nil }
-        guard let freeFn else { return nil }
+        guard !signature.isEmpty, freeFn != nil, let encodeEnvelopeSignResultOkWithAlgFn else { return nil }
         var outPtr: UnsafeMutablePointer<UInt8>? = nil
         var outLen: UInt = 0
-        let status: Int32
-        if let algorithm,
-           let encodeEnvelopeSignResultOkWithAlgFn {
-            status = algorithm.withCString { algPtr in
-                signature.withUnsafeBytes { sigBuffer -> Int32 in
-                    guard let sigBase = sigBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                    return encodeEnvelopeSignResultOkWithAlgFn(
-                        sequence,
-                        algPtr,
-                        UInt(algorithm.utf8.count),
-                        sigBase,
-                        UInt(signature.count),
-                        &outPtr,
-                        &outLen
-                    )
-                }
-            }
-        } else if let encodeEnvelopeSignResultOkFn {
-            status = signature.withUnsafeBytes { sigBuffer -> Int32 in
+        let status = algorithm.withCString { algPtr in
+            signature.withUnsafeBytes { sigBuffer -> Int32 in
                 guard let sigBase = sigBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                return encodeEnvelopeSignResultOkFn(
-                    sequence,
-                    sigBase,
-                    UInt(signature.count),
-                    &outPtr,
-                    &outLen
+                return encodeEnvelopeSignResultOkWithAlgFn(
+                    sequence, algPtr, UInt(algorithm.utf8.count), sigBase, UInt(signature.count),
+                    &outPtr, &outLen
                 )
             }
-        } else {
-            return nil
         }
-        guard status == 0, let outPtr else {
-            if status == 0, let outPtr { freeFn(outPtr) }
-            return nil
-        }
+        guard status == 0 else { return nil }
         return takeData(pointer: outPtr, length: outLen)
         #else
         return nil
@@ -6035,36 +6726,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func encodeConfidentialPayload(ephemeralPublicKey: Data,
-                                   nonce: Data,
-                                   ciphertext: Data) -> Data? {
-        #if canImport(Darwin)
-        guard let encodeConfidentialPayloadFn, let freeFn else { return nil }
-        var outPtr: UnsafeMutablePointer<UInt8>? = nil
-        var outLen: UInt = 0
-        let status = ephemeralPublicKey.withUnsafeBytes { ep in
-            nonce.withUnsafeBytes { np in
-                ciphertext.withUnsafeBytes { cp in
-                    encodeConfidentialPayloadFn(
-                        ep.bindMemory(to: UInt8.self).baseAddress, UInt(ep.count),
-                        np.bindMemory(to: UInt8.self).baseAddress, UInt(nonce.count),
-                        cp.bindMemory(to: UInt8.self).baseAddress, UInt(ciphertext.count),
-                        &outPtr,
-                        &outLen
-                    )
-                }
-            }
-        }
-        guard status == 0, let outPtr else {
-            if status == 0, let outPtr { freeFn(outPtr) }
-            return nil
-        }
-        return takeData(pointer: outPtr, length: outLen)
-        #else
-        return nil
-        #endif
-    }
-
     func decodeEnvelopeKind(_ data: Data) -> (sequence: UInt64, kind: UInt16)? {
         #if canImport(Darwin)
         guard let decodeEnvelopeKindFn else { return nil }
@@ -6167,14 +6828,778 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
-    func encodeConnectFrame(_ frame: ConnectFrame) -> Data? {
+    func sorafsReferenceValidateOrderbook(kind: UInt32,
+                                          payload: Data,
+                                          label: String,
+                                          generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateOrderbookFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                function(kind, payloadPtr, payloadLen, labelPtr, labelLen, generatedAtUnix, &outPtr, &outLen)
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidatePopPayload(kind: UInt32,
+                                           payload: Data,
+                                           label: String,
+                                           generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidatePopPayloadFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                function(kind, payloadPtr, payloadLen, labelPtr, labelLen, generatedAtUnix, &outPtr, &outLen)
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidateHedgingPayload(kind: UInt32,
+                                               payload: Data,
+                                               label: String,
+                                               generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateHedgingPayloadFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                function(kind, payloadPtr, payloadLen, labelPtr, labelLen, generatedAtUnix, &outPtr, &outLen)
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidateAppealFinanceCancelAssetLock(
+        payload: Data,
+        label: String,
+        generatedAtUnix: UInt64
+    ) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateAppealFinanceCancelAssetLockFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                function(
+                    payloadPtr,
+                    payloadLen,
+                    labelPtr,
+                    labelLen,
+                    generatedAtUnix,
+                    &outPtr,
+                    &outLen
+                )
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidateFixtureBundle(
+        payloads: [(kind: UInt32, payload: Data, label: String)],
+        nowUnix: UInt64,
+        generatedAtUnix: UInt64
+    ) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateFixtureBundleFn else { return nil }
+        let payloadBytes = payloads.map(\.payload)
+        let labels = payloads.map { Data($0.label.utf8) }
+        let kinds = payloads.map(\.kind)
+        var descriptors: [NativeSorafsReferenceBundleInput] = []
+        descriptors.reserveCapacity(payloads.count)
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withSorafsReferenceBundleInputs(
+            kinds: kinds,
+            payloads: payloadBytes,
+            labels: labels,
+            index: 0,
+            descriptors: &descriptors
+        ) { descriptorsPtr, descriptorsLen in
+            function(
+                descriptorsPtr,
+                descriptorsLen,
+                nowUnix,
+                generatedAtUnix,
+                &outPtr,
+                &outLen
+            )
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidateGovernanceLogNode(
+        payload: Data,
+        label: String,
+        expectedNodeCid: Data,
+        generatedAtUnix: UInt64
+    ) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateGovernanceLogNodeFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                withDataPointer(expectedNodeCid) { expectedCidPtr, expectedCidLen in
+                    function(
+                        payloadPtr,
+                        payloadLen,
+                        labelPtr,
+                        labelLen,
+                        expectedCidPtr,
+                        expectedCidLen,
+                        generatedAtUnix,
+                        &outPtr,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidateGovernanceDagBlock(
+        payload: Data,
+        label: String,
+        expectedBlockCid: Data?,
+        generatedAtUnix: UInt64
+    ) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateGovernanceDagBlockFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        let expectedCid = expectedBlockCid ?? Data()
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                withDataPointer(expectedCid) { expectedCidPtr, expectedCidLen in
+                    function(
+                        payloadPtr,
+                        payloadLen,
+                        labelPtr,
+                        labelLen,
+                        expectedCidPtr,
+                        expectedCidLen,
+                        generatedAtUnix,
+                        &outPtr,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidateGovernanceDagHeadChain(
+        head: Data,
+        headLabel: String,
+        blocks: [(payload: Data, label: String)],
+        generatedAtUnix: UInt64
+    ) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidateGovernanceDagHeadChainFn,
+              let headLabelData = headLabel.data(using: .utf8) else { return nil }
+        let blockPayloads = blocks.map(\.payload)
+        let blockLabels = blocks.map { Data($0.label.utf8) }
+        var descriptors: [NativeSorafsReferenceInput] = []
+        descriptors.reserveCapacity(blocks.count)
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(head) { headPtr, headLen in
+            withDataPointer(headLabelData) { headLabelPtr, headLabelLen in
+                withSorafsReferenceInputs(
+                    payloads: blockPayloads,
+                    labels: blockLabels,
+                    index: 0,
+                    descriptors: &descriptors
+                ) { descriptorsPtr, descriptorsLen in
+                    function(
+                        headPtr,
+                        headLen,
+                        headLabelPtr,
+                        headLabelLen,
+                        descriptorsPtr,
+                        descriptorsLen,
+                        generatedAtUnix,
+                        &outPtr,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    #if canImport(Darwin)
+    private func withSorafsReferenceInputs<Result>(
+        payloads: [Data],
+        labels: [Data],
+        index: Int,
+        descriptors: inout [NativeSorafsReferenceInput],
+        body: (UnsafeRawPointer?, CUnsignedLong) -> Result
+    ) -> Result {
+        precondition(payloads.count == labels.count)
+        guard index < payloads.count else {
+            guard !descriptors.isEmpty else {
+                return body(nil, 0)
+            }
+            let wordSize = MemoryLayout<UInt>.size
+            let descriptorSize = wordSize * 4
+            let rawDescriptors = UnsafeMutableRawPointer.allocate(
+                byteCount: descriptorSize * descriptors.count,
+                alignment: MemoryLayout<UInt>.alignment
+            )
+            defer { rawDescriptors.deallocate() }
+            for (descriptorIndex, descriptor) in descriptors.enumerated() {
+                let base = rawDescriptors.advanced(by: descriptorIndex * descriptorSize)
+                base.storeBytes(
+                    of: descriptor.bytesPointer.map { UInt(bitPattern: $0) } ?? 0,
+                    as: UInt.self
+                )
+                base.advanced(by: wordSize).storeBytes(
+                    of: UInt(descriptor.bytesLength),
+                    as: UInt.self
+                )
+                base.advanced(by: wordSize * 2).storeBytes(
+                    of: descriptor.labelPointer.map { UInt(bitPattern: $0) } ?? 0,
+                    as: UInt.self
+                )
+                base.advanced(by: wordSize * 3).storeBytes(
+                    of: UInt(descriptor.labelLength),
+                    as: UInt.self
+                )
+            }
+            return body(UnsafeRawPointer(rawDescriptors), CUnsignedLong(descriptors.count))
+        }
+        return withDataPointer(payloads[index]) { payloadPtr, payloadLen in
+            withDataPointer(labels[index]) { labelPtr, labelLen in
+                descriptors.append(
+                    NativeSorafsReferenceInput(
+                        bytesPointer: payloadPtr,
+                        bytesLength: payloadLen,
+                        labelPointer: labelPtr,
+                        labelLength: labelLen
+                    )
+                )
+                defer { descriptors.removeLast() }
+                return withSorafsReferenceInputs(
+                    payloads: payloads,
+                    labels: labels,
+                    index: index + 1,
+                    descriptors: &descriptors,
+                    body: body
+                )
+            }
+        }
+    }
+
+    private func withSorafsReferenceBundleInputs<Result>(
+        kinds: [UInt32],
+        payloads: [Data],
+        labels: [Data],
+        index: Int,
+        descriptors: inout [NativeSorafsReferenceBundleInput],
+        body: (UnsafeRawPointer?, CUnsignedLong) -> Result
+    ) -> Result {
+        precondition(kinds.count == payloads.count && payloads.count == labels.count)
+        guard index < payloads.count else {
+            guard !descriptors.isEmpty else {
+                return body(nil, 0)
+            }
+            let wordSize = MemoryLayout<UInt>.size
+            let pointerOffset = (MemoryLayout<UInt32>.size + wordSize - 1) & ~(wordSize - 1)
+            let descriptorSize = pointerOffset + wordSize * 4
+            let rawDescriptors = UnsafeMutableRawPointer.allocate(
+                byteCount: descriptorSize * descriptors.count,
+                alignment: MemoryLayout<UInt>.alignment
+            )
+            defer { rawDescriptors.deallocate() }
+            for (descriptorIndex, descriptor) in descriptors.enumerated() {
+                let base = rawDescriptors.advanced(by: descriptorIndex * descriptorSize)
+                base.storeBytes(of: descriptor.kind, as: UInt32.self)
+                base.advanced(by: pointerOffset).storeBytes(
+                    of: descriptor.bytesPointer.map { UInt(bitPattern: $0) } ?? 0,
+                    as: UInt.self
+                )
+                base.advanced(by: pointerOffset + wordSize).storeBytes(
+                    of: UInt(descriptor.bytesLength),
+                    as: UInt.self
+                )
+                base.advanced(by: pointerOffset + wordSize * 2).storeBytes(
+                    of: descriptor.labelPointer.map { UInt(bitPattern: $0) } ?? 0,
+                    as: UInt.self
+                )
+                base.advanced(by: pointerOffset + wordSize * 3).storeBytes(
+                    of: UInt(descriptor.labelLength),
+                    as: UInt.self
+                )
+            }
+            return body(UnsafeRawPointer(rawDescriptors), CUnsignedLong(descriptors.count))
+        }
+        return withDataPointer(payloads[index]) { payloadPtr, payloadLen in
+            withDataPointer(labels[index]) { labelPtr, labelLen in
+                descriptors.append(
+                    NativeSorafsReferenceBundleInput(
+                        kind: kinds[index],
+                        bytesPointer: payloadPtr,
+                        bytesLength: payloadLen,
+                        labelPointer: labelPtr,
+                        labelLength: labelLen
+                    )
+                )
+                defer { descriptors.removeLast() }
+                return withSorafsReferenceBundleInputs(
+                    kinds: kinds,
+                    payloads: payloads,
+                    labels: labels,
+                    index: index + 1,
+                    descriptors: &descriptors,
+                    body: body
+                )
+            }
+        }
+    }
+    #endif
+
+    func sorafsReferenceSignOrderbook(kind: UInt32,
+                                      payload: Data,
+                                      privateKey: Data) -> Data? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceSignOrderbookFn else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(privateKey) { keyPtr, keyLen in
+                function(kind, payloadPtr, payloadLen, keyPtr, keyLen, &outPtr, &outLen)
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeData(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceDeriveOrderbookOrderId(ownerAccount: Data, nonce: UInt64) -> Data? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceDeriveOrderbookOrderIdFn else { return nil }
+        var output = Data(count: 32)
+        let status = output.withUnsafeMutableBytes { outputBytes in
+            let outputPtr = outputBytes.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return withDataPointer(ownerAccount) { ownerPtr, ownerLen in
+                function(ownerPtr, ownerLen, nonce, outputPtr, CUnsignedLong(outputBytes.count))
+            }
+        }
+        guard status == 0 else { return nil }
+        return output
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceBuildSignedOrderbookOrderRequest(
+        fields: NativeSorafsOrderbookOrderRequestFields,
+        privateKey: Data
+    ) -> Data? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceBuildOrderbookOrderRequestFn else { return nil }
+        guard let priceData = fields.pricePerGib.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(fields.orderId) { orderIdPtr, orderIdLen in
+            withDataPointer(priceData) { pricePtr, priceLen in
+                withDataPointer(fields.ownerAccount) { ownerPtr, ownerLen in
+                    withDataPointer(fields.providerId) { providerPtr, providerLen in
+                        withDataPointer(privateKey) { keyPtr, keyLen in
+                            function(
+                                orderIdPtr,
+                                orderIdLen,
+                                fields.side,
+                                fields.tier,
+                                pricePtr,
+                                priceLen,
+                                fields.quantityGib,
+                                fields.remainingGib,
+                                ownerPtr,
+                                ownerLen,
+                                providerPtr,
+                                providerLen,
+                                fields.expiryUnix,
+                                fields.nonce,
+                                fields.makerFeeBps,
+                                fields.takerFeeBps,
+                                keyPtr,
+                                keyLen,
+                                &outPtr,
+                                &outLen
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeData(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceBuildSignedOrderbookOrderCancel(
+        fields: NativeSorafsOrderbookOrderCancelFields,
+        privateKey: Data
+    ) -> Data? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceBuildOrderbookOrderCancelFn else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(fields.orderId) { orderIdPtr, orderIdLen in
+            withDataPointer(fields.ownerAccount) { ownerPtr, ownerLen in
+                withDataPointer(privateKey) { keyPtr, keyLen in
+                    function(
+                        orderIdPtr,
+                        orderIdLen,
+                        ownerPtr,
+                        ownerLen,
+                        fields.reason,
+                        fields.nonce,
+                        keyPtr,
+                        keyLen,
+                        &outPtr,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeData(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceBuildSignedOrderbookSettlementReceipt(
+        fields: NativeSorafsOrderbookSettlementReceiptFields,
+        privateKey: Data
+    ) -> Data? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceBuildOrderbookSettlementReceiptFn else { return nil }
+        guard let debitData = fields.xorDebited.data(using: .utf8),
+              let creditData = fields.providerCredit.data(using: .utf8),
+              let feeData = fields.feeAmount.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(fields.receiptId) { receiptPtr, receiptLen in
+            withDataPointer(fields.channelId) { channelPtr, channelLen in
+                withDataPointer(fields.tradeId) { tradePtr, tradeLen in
+                    withDataPointer(fields.chunkHash) { chunkPtr, chunkLen in
+                        withDataPointer(debitData) { debitPtr, debitLen in
+                            withDataPointer(creditData) { creditPtr, creditLen in
+                                withDataPointer(feeData) { feePtr, feeLen in
+                                    withDataPointer(privateKey) { keyPtr, keyLen in
+                                        function(
+                                            receiptPtr,
+                                            receiptLen,
+                                            channelPtr,
+                                            channelLen,
+                                            tradePtr,
+                                            tradeLen,
+                                            fields.rangeStart,
+                                            fields.rangeEnd,
+                                            chunkPtr,
+                                            chunkLen,
+                                            fields.bytesDelivered,
+                                            debitPtr,
+                                            debitLen,
+                                            creditPtr,
+                                            creditLen,
+                                            feePtr,
+                                            feeLen,
+                                            fields.issuedAtUnix,
+                                            keyPtr,
+                                            keyLen,
+                                            &outPtr,
+                                            &outLen
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeData(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidatePdpPayload(kind: UInt32,
+                                           payload: Data,
+                                           label: String,
+                                           generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidatePdpPayloadFn,
+              let labelData = label.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(payload) { payloadPtr, payloadLen in
+            withDataPointer(labelData) { labelPtr, labelLen in
+                function(kind, payloadPtr, payloadLen, labelPtr, labelLen, generatedAtUnix, &outPtr, &outLen)
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidatePdpCommitmentChallenge(commitment: Data,
+                                                       commitmentLabel: String,
+                                                       challenge: Data,
+                                                       challengeLabel: String,
+                                                       generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidatePdpCommitmentChallengeFn,
+              let commitmentLabelData = commitmentLabel.data(using: .utf8),
+              let challengeLabelData = challengeLabel.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(commitment) { commitmentPtr, commitmentLen in
+            withDataPointer(commitmentLabelData) { commitmentLabelPtr, commitmentLabelLen in
+                withDataPointer(challenge) { challengePtr, challengeLen in
+                    withDataPointer(challengeLabelData) { challengeLabelPtr, challengeLabelLen in
+                        function(
+                            commitmentPtr, commitmentLen,
+                            commitmentLabelPtr, commitmentLabelLen,
+                            challengePtr, challengeLen,
+                            challengeLabelPtr, challengeLabelLen,
+                            generatedAtUnix,
+                            &outPtr, &outLen
+                        )
+                    }
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidatePdpChallengeProof(challenge: Data,
+                                                  challengeLabel: String,
+                                                  proof: Data,
+                                                  proofLabel: String,
+                                                  generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidatePdpChallengeProofFn,
+              let challengeLabelData = challengeLabel.data(using: .utf8),
+              let proofLabelData = proofLabel.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(challenge) { challengePtr, challengeLen in
+            withDataPointer(challengeLabelData) { challengeLabelPtr, challengeLabelLen in
+                withDataPointer(proof) { proofPtr, proofLen in
+                    withDataPointer(proofLabelData) { proofLabelPtr, proofLabelLen in
+                        function(
+                            challengePtr, challengeLen,
+                            challengeLabelPtr, challengeLabelLen,
+                            proofPtr, proofLen,
+                            proofLabelPtr, proofLabelLen,
+                            generatedAtUnix,
+                            &outPtr, &outLen
+                        )
+                    }
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func sorafsReferenceValidatePdpBundle(commitment: Data,
+                                          commitmentLabel: String,
+                                          challenge: Data,
+                                          challengeLabel: String,
+                                          proof: Data,
+                                          proofLabel: String,
+                                          generatedAtUnix: UInt64) -> String? {
+        #if canImport(Darwin)
+        guard let function = sorafsReferenceValidatePdpBundleFn,
+              let commitmentLabelData = commitmentLabel.data(using: .utf8),
+              let challengeLabelData = challengeLabel.data(using: .utf8),
+              let proofLabelData = proofLabel.data(using: .utf8) else { return nil }
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: CUnsignedLong = 0
+        let status = withDataPointer(commitment) { commitmentPtr, commitmentLen in
+            withDataPointer(commitmentLabelData) { commitmentLabelPtr, commitmentLabelLen in
+                withDataPointer(challenge) { challengePtr, challengeLen in
+                    withDataPointer(challengeLabelData) { challengeLabelPtr, challengeLabelLen in
+                        withDataPointer(proof) { proofPtr, proofLen in
+                            withDataPointer(proofLabelData) { proofLabelPtr, proofLabelLen in
+                                function(
+                                    commitmentPtr, commitmentLen,
+                                    commitmentLabelPtr, commitmentLabelLen,
+                                    challengePtr, challengeLen,
+                                    challengeLabelPtr, challengeLabelLen,
+                                    proofPtr, proofLen,
+                                    proofLabelPtr, proofLabelLen,
+                                    generatedAtUnix,
+                                    &outPtr, &outLen
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard status == 0 else {
+            if let outPtr {
+                if let freeFn { freeFn(outPtr) } else { Darwin.free(outPtr) }
+            }
+            return nil
+        }
+        return takeString(pointer: outPtr, length: UInt(outLen))
+        #else
+        return nil
+        #endif
+    }
+
+    func encodeConnectFrame(_ frame: ConnectFrame, launchNonce: Data?) -> Data? {
         #if canImport(Darwin)
         guard isConnectCodecAvailable else { return nil }
         switch frame.kind {
         case .control(let control):
             switch control {
             case .open(let open):
-                return encodeControlOpenFrame(frame: frame, open: open)
+                guard let launchNonce else { return nil }
+                return encodeControlOpenFrame(frame: frame, open: open, launchNonce: launchNonce)
             case .approve(let approve):
                 return encodeControlApproveFrame(frame: frame, approve: approve)
             case .reject(let reject):
@@ -6235,13 +7660,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     }
 
     #if canImport(Darwin)
-    private func encodeControlOpenFrame(frame: ConnectFrame, open: ConnectOpen) -> Data? {
+    private func encodeControlOpenFrame(frame: ConnectFrame, open: ConnectOpen, launchNonce: Data) -> Data? {
         guard let encodeControlOpenFn,
               let freeFn,
               frame.sessionID.count == 32,
-              open.appPublicKey.count == 32
+              open.appPublicKey.count == 1184,
+              launchNonce.count == 16
         else { return nil }
-
         let permissionsData = ConnectCodec.encodePermissionsJSON(open.permissions)
         let appMetadataData = ConnectCodec.encodeAppMetadataJSON(open.appMetadata)
         var result: Data?
@@ -6249,31 +7674,31 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             guard let sidBase = sidBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return open.appPublicKey.withUnsafeBytes { pkBuffer -> Int32 in
                 guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -2 }
-                return withOptionalBytes(appMetadataData) { metaPtr, metaLen in
-                    withOptionalBytes(permissionsData) { permsPtr, permsLen in
-                        open.constraints.chainID.withCString { chainPtr in
-                            var outPtr: UnsafeMutablePointer<UInt8>? = nil
-                            var outLen: UInt = 0
-                            let dirRaw: UInt8 = frame.direction == .appToWallet ? 0 : 1
-                            let status = encodeControlOpenFn(
-                                sidBase,
-                                dirRaw,
-                                frame.sequence,
-                                pkBase,
-                                UInt(open.appPublicKey.count),
-                                metaPtr,
-                                metaLen,
-                                chainPtr,
-                                permsPtr,
-                                permsLen,
-                                &outPtr,
-                                &outLen
-                            )
-                            if status == 0, let outPtr {
-                                result = Data(bytes: outPtr, count: Int(outLen))
-                                freeFn(outPtr)
+                return launchNonce.withUnsafeBytes { nonceBuffer -> Int32 in
+                    guard let nonceBase = nonceBuffer.bindMemory(to: UInt8.self).baseAddress else { return -3 }
+                    return withOptionalBytes(appMetadataData) { metaPtr, metaLen in
+                        withOptionalBytes(permissionsData) { permsPtr, permsLen in
+                            open.constraints.networkID.bytes.withUnsafeBytes { networkBuffer in
+                                guard let networkPtr = networkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -4 }
+                                var outPtr: UnsafeMutablePointer<UInt8>? = nil
+                                var outLen: UInt = 0
+                                let dirRaw: UInt8 = frame.direction == .appToWallet ? 0 : 1
+                                let status = encodeControlOpenFn(
+                                    sidBase, dirRaw, frame.sequence,
+                                    pkBase, UInt(open.appPublicKey.count),
+                                    nonceBase, UInt(launchNonce.count),
+                                    metaPtr, metaLen,
+                                    networkPtr, UInt(open.constraints.networkID.bytes.count),
+                                    permsPtr, permsLen,
+                                    &outPtr,
+                                    &outLen
+                                )
+                                if status == 0, let outPtr {
+                                    result = Data(bytes: outPtr, count: Int(outLen))
+                                    freeFn(outPtr)
+                                }
+                                return status
                             }
-                            return status
                         }
                     }
                 }
@@ -6288,22 +7713,24 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private func encodeControlApproveFrame(frame: ConnectFrame, approve: ConnectApprove) -> Data? {
         guard let freeFn,
               frame.sessionID.count == 32,
-              approve.walletPublicKey.count == 32 else { return nil }
+              approve.walletCiphertext.count == 1088 else { return nil }
         let permissionsData = ConnectCodec.encodePermissionsJSON(approve.permissions)
         let proofData = ConnectCodec.encodeProofJSON(approve.proof)
         let signature = approve.walletSignature.signature
+        let normalizedAlgorithm = ConnectWalletSignatureAlgorithm.normalize(approve.walletSignature.algorithm)
         guard !signature.isEmpty else { return nil }
 
         var result: Data?
         let dirRaw: UInt8 = frame.direction == .appToWallet ? 0 : 1
         let signatureStatus = frame.sessionID.withUnsafeBytes { sidBuffer -> Int32 in
             guard let sidBase = sidBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return approve.walletPublicKey.withUnsafeBytes { pkBuffer -> Int32 in
+            return approve.walletCiphertext.withUnsafeBytes { pkBuffer -> Int32 in
                 guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -2 }
                 return signature.withUnsafeBytes { sigBuffer -> Int32 in
                     guard let sigBase = sigBuffer.bindMemory(to: UInt8.self).baseAddress else { return -3 }
                     if let encodeControlApproveWithAlgFn,
-                       let algorithmData = approve.walletSignature.algorithm.data(using: .utf8) {
+                       let normalizedAlgorithm,
+                       let algorithmData = normalizedAlgorithm.data(using: .utf8) {
                         let status = withOptionalBytes(permissionsData) { permsRaw, permsLen in
                             withOptionalBytes(proofData) { proofRaw, proofLen in
                                 algorithmData.withUnsafeBytes { algBuffer -> Int32 in
@@ -6318,7 +7745,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             sidBase,
                                             dirRaw,
                                             frame.sequence,
-                                            pkBase,
+                                            pkBase, UInt(approve.walletCiphertext.count),
                                             accountPtr,
                                             UInt(approve.accountID.utf8.count),
                                             permsPtr,
@@ -6343,39 +7770,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                         }
                         return status
                     } else {
-                        guard let encodeControlApproveFn,
-                              approve.walletSignature.algorithm.lowercased() == "ed25519",
-                              signature.count == 64 else { return -4 }
-                        let status = withOptionalBytes(permissionsData) { permsPtr, permsLen in
-                            withOptionalBytes(proofData) { proofPtr, proofLen in
-                                var outPtr: UnsafeMutablePointer<UInt8>? = nil
-                                var outLen: UInt = 0
-                                let status = approve.accountID.withCString { accountPtr in
-                                    encodeControlApproveFn(
-                                        sidBase,
-                                        dirRaw,
-                                        frame.sequence,
-                                        pkBase,
-                                        UInt(approve.walletPublicKey.count),
-                                        accountPtr,
-                                        permsPtr,
-                                        permsLen,
-                                        proofPtr,
-                                        proofLen,
-                                        sigBase,
-                                        UInt(signature.count),
-                                        &outPtr,
-                                        &outLen
-                                    )
-                                }
-                                if status == 0, let outPtr {
-                                    result = Data(bytes: outPtr, count: Int(outLen))
-                                    freeFn(outPtr)
-                                }
-                                return status
-                            }
-                        }
-                        return status
+                        return -4
                     }
                 }
             }
@@ -6537,22 +7932,24 @@ public final class NoritoNativeBridge: @unchecked Sendable {
 
     private func decodeControlOpenFrame(data: Data, sessionID: Data, direction: ConnectDirection, sequence: UInt64) -> ConnectFrame? {
         guard let decodeControlOpenPubFn,
-              let decodeControlOpenChainIdFn,
+              let decodeControlOpenNetworkIdFn,
               let decodeControlOpenPermissionsFn else { return nil }
-        var publicKeyBytes = [UInt8](repeating: 0, count: 32)
+        var publicKeyBytes = [UInt8](repeating: 0, count: 1184)
         let pubStatus = data.withUnsafeBytes { buffer -> Int32 in
             guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return decodeControlOpenPubFn(base, UInt(data.count), &publicKeyBytes)
+            return decodeControlOpenPubFn(base, UInt(data.count), &publicKeyBytes, 1184)
         }
         guard pubStatus == 0 else { return nil }
 
-        var chainPtr: UnsafeMutablePointer<UInt8>? = nil
-        var chainLen: UInt = 0
-        let chainStatus = data.withUnsafeBytes { buffer -> Int32 in
+        var networkPtr: UnsafeMutablePointer<UInt8>? = nil
+        var networkLen: UInt = 0
+        let networkStatus = data.withUnsafeBytes { buffer -> Int32 in
             guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return decodeControlOpenChainIdFn(base, UInt(data.count), &chainPtr, &chainLen)
+            return decodeControlOpenNetworkIdFn(base, UInt(data.count), &networkPtr, &networkLen)
         }
-        guard chainStatus == 0, let chainID = takeString(pointer: chainPtr, length: chainLen) else { return nil }
+        guard networkStatus == 0,
+              let networkData = takeData(pointer: networkPtr, length: networkLen),
+              let networkID = try? NetworkId(bytes: networkData) else { return nil }
 
         var permissionsPtr: UnsafeMutablePointer<UInt8>? = nil
         var permissionsLen: UInt = 0
@@ -6598,7 +7995,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let open = ConnectOpen(
             appPublicKey: Data(publicKeyBytes),
             appMetadata: appMetadata,
-            constraints: ConnectConstraints(chainID: chainID),
+            constraints: ConnectConstraints(networkID: networkID),
             permissions: permissions
         )
         return ConnectFrame(sessionID: sessionID, direction: direction, sequence: sequence, kind: .control(.open(open)))
@@ -6612,10 +8009,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
               let decodeControlApproveSigFn,
               let decodeControlApproveSigAlgFn else { return nil }
 
-        var walletPkBytes = [UInt8](repeating: 0, count: 32)
+        var walletPkBytes = [UInt8](repeating: 0, count: 1088)
         let pubStatus = data.withUnsafeBytes { buffer -> Int32 in
             guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return decodeControlApprovePubFn(base, UInt(data.count), &walletPkBytes)
+            return decodeControlApprovePubFn(base, UInt(data.count), &walletPkBytes, 1088)
         }
         guard pubStatus == 0 else { return nil }
 
@@ -6665,12 +8062,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             proof = nil
         }
 
-        var signatureBytes = [UInt8](repeating: 0, count: 64)
+        var signaturePtr: UnsafeMutablePointer<UInt8>?
+        var signatureLen: UInt = 0
         let sigStatus = data.withUnsafeBytes { buffer -> Int32 in
             guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return decodeControlApproveSigFn(base, UInt(data.count), &signatureBytes)
+            return decodeControlApproveSigFn(base, UInt(data.count), &signaturePtr, &signatureLen)
         }
-        guard sigStatus == 0 else { return nil }
+        guard sigStatus == 0, let signatureBytes = takeData(pointer: signaturePtr, length: signatureLen) else { return nil }
 
         var algPtr: UnsafeMutablePointer<CChar>? = nil
         var algLen: UInt = 0
@@ -6681,7 +8079,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         guard algStatus == 0, let algorithm = takeCString(pointer: algPtr, length: algLen) else { return nil }
 
         let signature = ConnectWalletSignature(algorithm: algorithm, signature: Data(signatureBytes))
-        let approve = ConnectApprove(walletPublicKey: Data(walletPkBytes),
+        let approve = ConnectApprove(walletCiphertext: Data(walletPkBytes),
                                      accountID: accountID,
                                      permissions: permissions,
                                      proof: proof,
@@ -6781,73 +8179,6 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         }
     }
     #endif
-}
-
-extension NoritoNativeBridge {
-    func daProofSummary(
-        manifest: Data,
-        payload: Data,
-        options: ToriiDaProofSummaryOptions
-    ) -> Data? {
-        #if canImport(Darwin)
-        guard let daProofSummaryFn = daProofSummaryFn,
-              let freeFn = freeFn else {
-            return nil
-        }
-        guard !manifest.isEmpty, !payload.isEmpty else {
-            return nil
-        }
-
-        var normalizedLeafIndexes = [CUnsignedLong]()
-        normalizedLeafIndexes.reserveCapacity(options.leafIndexes.count)
-        for index in options.leafIndexes {
-            guard index >= 0 else { return nil }
-            normalizedLeafIndexes.append(CUnsignedLong(index))
-        }
-
-        var outputPtr: UnsafeMutablePointer<UInt8>? = nil
-        var outputLen: CUnsignedLong = 0
-        let status = manifest.withUnsafeBytes { manifestBuffer -> Int32 in
-            guard let manifestPtr = manifestBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return -1
-            }
-            return payload.withUnsafeBytes { payloadBuffer -> Int32 in
-                guard let payloadPtr = payloadBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                    return -1
-                }
-                return normalizedLeafIndexes.withUnsafeBufferPointer { indexesBuffer -> Int32 in
-                    let indexesPtr = indexesBuffer.baseAddress
-                    let indexesLen = CUnsignedLong(indexesBuffer.count)
-                    return daProofSummaryFn(
-                        manifestPtr,
-                        CUnsignedLong(manifest.count),
-                        payloadPtr,
-                        CUnsignedLong(payload.count),
-                        CUnsignedLong(max(options.sampleCount, 0)),
-                        options.sampleSeed,
-                        indexesPtr,
-                        indexesLen,
-                        &outputPtr,
-                        &outputLen
-                    )
-                }
-            }
-        }
-
-        guard status == 0, let summaryPtr = outputPtr else {
-            if let outputPtr {
-                freeFn(outputPtr)
-            }
-            return nil
-        }
-        let data = Data(bytes: summaryPtr, count: Int(outputLen))
-        freeFn(summaryPtr)
-        return data
-        #else
-        return nil
-        #endif
-    }
-
 }
 
 extension NoritoNativeBridge {

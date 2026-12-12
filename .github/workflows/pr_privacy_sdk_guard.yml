@@ -1,0 +1,936 @@
+name: Privacy SDK Guard
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".gitignore"
+      - ".cargo/config"
+      - ".cargo/config.toml"
+      - "**/.cargo/config"
+      - "**/.cargo/config.toml"
+      - "Cargo.toml"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.lock"
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
+      - "**/rust-toolchain"
+      - "**/rust-toolchain.toml"
+      - "crates/**"
+      - "vendor/**"
+      - ".github/workflows/pr_privacy_sdk_guard.yml"
+      - ".github/workflows/mobile_sdk_artifacts.yml"
+      - "ci/check_connect_norito_bridge_header.sh"
+      - "ci/check_no_tracked_python_bytecode.sh"
+      - "ci/check_privacy_csharp_sdk.sh"
+      - "ci/check_privacy_js_sdk.sh"
+      - "ci/check_privacy_jvm_sdk.sh"
+      - "ci/check_privacy_python_sdk.sh"
+      - "ci/check_privacy_sdk_guard.sh"
+      - "ci/check_privacy_swift_sdk.sh"
+      - "ci/README.md"
+      - "ci/privacy_sdk_cargo_lockfile.sh"
+      - "ci/privacy_sdk_cargo_lockfile_test_cleanup.sh"
+      - "ci/privacy_sdk_cargo_lockfile_test.sh"
+      - "ci/privacy_sdk_cargo_wrapper.sh"
+      - "ci/verify_privacy_python_wheel.py"
+      - "ci/python_native_source_delivery.py"
+      - "crates/iroha_fs/**"
+      - "tools/iroha_native_source_delivery/**"
+      - "scripts/tests/sorafs_python_native_platform_test.py"
+      - "scripts/tests/native_bash_fixture.py"
+      - "scripts/tests/python_native_source_delivery_test.py"
+      - "scripts/tests/python_source_owner_admission_test.py"
+      - "scripts/tests/python_native_delivery_gate_contract_test.py"
+      - "scripts/check_native_sdk_artifact.py"
+      - "scripts/archive_norito_xcframework.py"
+      - "scripts/build_norito_xcframework.sh"
+      - "scripts/check_mobile_sdk_artifact_pin_commit.py"
+      - "scripts/check_privacy_python_witness_boundary.py"
+      - "scripts/check_privacy_retired_witness_boundary.py"
+      - "scripts/tests/check_privacy_retired_witness_boundary_test.py"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/fixtures/RetiredPrivacyConfidentialWitnessFixture.kt"
+      - "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/PrivacyRetiredWitnessBoundaryJavaConsumerTest.java"
+      - "IrohaSwift/Tests/IrohaSwiftTests/RetiredPrivacyConfidentialWitnessFixture.swift"
+      - "scripts/compute_workspace_source_manifest.py"
+      - "scripts/check_mobile_sdk_artifacts.sh"
+      - "scripts/check_mobile_sdk_artifacts_test.sh"
+      - "scripts/check_privacy_exact12_sdk_manifest_parity.py"
+      - "scripts/tests/check_privacy_exact12_sdk_manifest_parity_test.py"
+      - "scripts/tests/check_privacy_cargo_materialization_test.py"
+      - "scripts/tests/check_privacy_jvm_native_gate_test.py"
+      - "tools/kotlin-fixture-gen/**"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/FixtureGeneratorRunner.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/TransferWirePayloadEncoderParityTest.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/RegisterAccountWirePayloadEncoderParityTest.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/ClaimIdentifierWirePayloadEncoderParityTest.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/ContractLifecycleWirePayloadEncoderParityTest.kt"
+      - "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/ConfidentialNoteJavaConsumerTest.java"
+      - "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/ZkAssetMerklePathJavaConsumerTest.java"
+      - "scripts/check_privacy_jvm_class_contract.py"
+      - "scripts/check_kotlin_jni.py"
+      - "scripts/jvm_classfile.py"
+      - "scripts/tests/check_kotlin_jni_test.py"
+      - "scripts/tests/check_privacy_python_witness_boundary_test.py"
+      - "scripts/exec_with_file_lock.py"
+      - "scripts/norito_bridge_source_seal.py"
+      - "scripts/norito_bridge_apple_slice_handoff.py"
+      - "scripts/package_mobile_sdk_artifacts.sh"
+      - "scripts/run_mobile_hermetic_command.py"
+      - "scripts/validate_norito_bridge_archive.py"
+      - "scripts/tests/check_privacy_csharp_native_contract_test.py"
+      - "scripts/tests/check_privacy_jvm_native_contract_test.py"
+      - "scripts/tests/check_privacy_swift_native_contract_test.py"
+      - "scripts/tests/package_mobile_sdk_artifacts_test.py"
+      - "scripts/tests/validate_norito_bridge_archive_test.py"
+      - "scripts/tests/norito_bridge_source_seal_test.py"
+      - "scripts/tests/norito_bridge_apple_slice_handoff_test.py"
+      - "scripts/update_norito_bridge_swift_pins.py"
+      - "scripts/validate_norito_bridge_xcframework.py"
+      - "scripts/tests/mobile_sdk_python312_contract.sh"
+      - "docs/norito_bridge_release.md"
+      - "specs/sdk/swift/index.md"
+      - "specs/sorafs_reference_sdk_plan.md"
+      - "crates/connect_norito_bridge/RELEASE_NOTES.md"
+      - "crates/connect_norito_bridge/Cargo.toml"
+      - "crates/connect_norito_bridge/include/connect_norito_bridge.h"
+      - "crates/connect_norito_bridge/include/NoritoBridge.h"
+      - "crates/connect_norito_bridge/src/lib.rs"
+      - "crates/iroha_js_host/Cargo.toml"
+      - "crates/iroha_js_host/src/lib.rs"
+      - "crates/iroha_data_model/src/zk.rs"
+      - "crates/iroha_crypto/**"
+      - "crates/iroha_data_model/**"
+      - "crates/iroha_primitives/**"
+      - "crates/iroha_schema/**"
+      - "crates/iroha_version/**"
+      - "crates/iroha_torii_shared/**"
+      - "crates/norito/**"
+      - "crates/ivm/**"
+      - "crates/sorafs_manifest/**"
+      - "crates/iroha_config/**"
+      - "crates/iroha_core/**"
+      - "crates/iroha_zkp_halo2/**"
+      - "crates/zk_ace_prover/**"
+      - "crates/sorafs_car/**"
+      - "crates/sorafs_chunker/**"
+      - "crates/sorafs_orchestrator/**"
+      - "python/iroha_python/pyproject.toml"
+      - "python/iroha_native/pyproject.toml"
+      - "python/iroha_native/src/**"
+      - "python/iroha_native/src/**/*.py"
+      - "python/iroha_native/src/**/*.so"
+      - "python/iroha_native/src/**/*.dylib"
+      - "python/iroha_native/src/**/*.pyd"
+      - "python/iroha_python/pytest.ini"
+      - "python/iroha_python/iroha_python_rs/Cargo.toml"
+      - "python/iroha_python/iroha_python_rs/build.rs"
+      - "python/iroha_python/iroha_python_rs/src/**"
+      - "python/iroha_python/requirements-ci.in"
+      - "python/iroha_python/requirements-ci.lock"
+      - "python/iroha_python/src/**"
+      - "python/iroha_python/src/**/*.py"
+      - "python/iroha_python/src/**/*.so"
+      - "python/iroha_python/src/**/*.dylib"
+      - "python/iroha_python/src/**/*.pyd"
+      - "python/iroha_python/tests/conftest.py"
+      - "python/norito_py/**"
+      - "python/norito_py/pyproject.toml"
+      - "python/norito_py/setup.cfg"
+      - "python/norito_py/src/**/*.py"
+      - "python/iroha_torii_client/**"
+      - "python/iroha_torii_client/pyproject.toml"
+      - "python/iroha_torii_client/**/*.py"
+      - "javascript/iroha_js/package.json"
+      - "javascript/iroha_js/package-lock.json"
+      - "javascript/iroha_js/scripts/check-node-engine.mjs"
+      - "javascript/iroha_js/scripts/node-engine-contract.mjs"
+      - "javascript/iroha_js/test/nodeEngineContract.test.js"
+      - "javascript/iroha_js/src/crypto.js"
+      - "javascript/iroha_js/src/crypto.browser.js"
+      - "javascript/iroha_js/src/index.js"
+      - "javascript/iroha_js/src/instructionBuilders.js"
+      - "javascript/iroha_js/src/norito.js"
+      - "javascript/iroha_js/src/proofAttachment.js"
+      - "javascript/iroha_js/src/privacyCapabilities.js"
+      - "javascript/iroha_js/src/privacyCapabilityTransport.js"
+      - "javascript/iroha_js/src/boundedByteSnapshot.js"
+      - "javascript/iroha_js/src/validationFeeTrust.js"
+      - "javascript/iroha_js/src/sorafsOrderbookPreflight.js"
+      - "javascript/iroha_js/src/sorafsOrderbookSubmission.js"
+      - "javascript/iroha_js/src/sorafsOrderbookSubmissionBytes.js"
+      - "javascript/iroha_js/src/sorafsOrderbookSubmission.d.ts"
+      - "javascript/iroha_js/src/strictLosslessJson.js"
+      - "javascript/iroha_js/src/toriiBrowserClient.js"
+      - "javascript/iroha_js/src/toriiClient.js"
+      - "javascript/iroha_js/index.d.ts"
+      - "javascript/iroha_js/privacy-capabilities.d.ts"
+      - "javascript/iroha_js/README.md"
+      - "javascript/iroha_js/test/privacyFfiContractParity.test.js"
+      - "javascript/iroha_js/test/privacyCatalogParity.test.js"
+      - "javascript/iroha_js/test/privacyNative.test.js"
+      - "javascript/iroha_js/test/privacyNative.integration.test.js"
+      - "javascript/iroha_js/test/privacyCapabilities.test.js"
+      - "javascript/iroha_js/test/instructionBuilders.test.js"
+      - "javascript/iroha_js/test/proofAttachmentParity.test.js"
+      - "javascript/iroha_js/test/sorafsOrderbookPreflight.test.js"
+      - "javascript/iroha_js/test/validationFeeTrustCapture.test.js"
+      - "javascript/iroha_js/test/sorafsOrderbookSubmission.test.js"
+      - "javascript/iroha_js/test/sorafsOrderbookSubmissionBytes.test.js"
+      - "javascript/iroha_js/test/sorafsNativeSuites/**"
+      - "javascript/iroha_js/test/helpers/nativeRequirements.js"
+      - "javascript/iroha_js/test/helpers/native.js"
+      - "scripts/sorafs_javascript_native_cache.mjs"
+      - "javascript/iroha_js/test/sorafsNativeCache.test.js"
+      - "javascript/iroha_js/test/sorafsNativeSuiteStructure.test.js"
+      - "javascript/iroha_js/test/helpers/sorafsNativeSuiteContract.js"
+      - "javascript/iroha_js/test/fixtures/sorafs_native_suite_contract_v1.json"
+      - "javascript/iroha_js/test/privacyExact12FixtureBundle.test.js"
+      - "javascript/iroha_js/test/transactionBuilder.test.js"
+      - "fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64"
+      - "fixtures/privacy/exact12_compiled_profile_catalog_v1.norito.b64"
+      - "fixtures/privacy/exact12_capability_manifest_v1.norito.b64"
+      - "fixtures/privacy/exact12_capability_manifest_v1.json"
+      - "javascript/iroha_js/test/package_dist.test.js"
+      - "javascript/iroha_js/test/packageTypes.test.js"
+      - "javascript/iroha_js/test/crypto.browser.test.js"
+      - "python/iroha_python/src/iroha_python/__init__.py"
+      - "python/iroha_python/src/iroha_python/crypto.py"
+      - "python/iroha_python/src/iroha_python/privacy_catalog.py"
+      - "python/iroha_python/src/iroha_python/privacy_exact12.py"
+      - "python/iroha_python/src/iroha_python/anonymous_pgc.py"
+      - "python/iroha_python/src/iroha_python/jindo.py"
+      - "python/iroha_python/src/iroha_python/silent_threshold.py"
+      - "python/iroha_python/src/iroha_python/sis_hints.py"
+      - "python/iroha_python/src/iroha_python/vega.py"
+      - "python/iroha_python/src/iroha_python/verange.py"
+      - "python/iroha_python/src/iroha_python/zk_ams.py"
+      - "python/iroha_python/src/iroha_python/zk_x509.py"
+      - "python/iroha_python/src/iroha_python/zkat.py"
+      - "python/iroha_python/tests/privacy_catalog_test.py"
+      - "python/iroha_python/tests/privacy_exact12_fixture_test.py"
+      - "python/iroha_python/tests/package_import_fallback_test.py"
+      - "python/iroha_python/tests/privacy_native_registry_test.py"
+      - "python/iroha_python/tests/privacy_native_integration_test.py"
+      - "python/iroha_python/tests/privacy_wallet_worker_controller_test.py"
+      - "python/iroha_python/tests/crypto_algorithms_test.py"
+      - "python/iroha_python/tests/dependency_lock_test.py"
+      - "python/iroha_python/tests/anonymous_pgc_test.py"
+      - "python/iroha_python/tests/jindo_test.py"
+      - "python/iroha_python/tests/silent_threshold_test.py"
+      - "python/iroha_python/tests/sis_hints_test.py"
+      - "python/iroha_python/tests/vega_test.py"
+      - "python/iroha_python/tests/verange_test.py"
+      - "python/iroha_python/tests/zk_ams_test.py"
+      - "python/iroha_python/tests/zk_x509_test.py"
+      - "python/iroha_python/tests/zkat_test.py"
+      - "python/iroha_python/README.md"
+      - "IrohaSwift/Package.swift"
+      - "IrohaSwift/README.md"
+      - "IrohaSwift/VERSION"
+      - "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift"
+      - "IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift"
+      - "IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift"
+      - "IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift"
+      - "IrohaSwift/Sources/IrohaSwift/ProofAttachment.swift"
+      - "IrohaSwift/Sources/IrohaSwift/MusubiInstructionsV1.swift"
+      - "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift"
+      - "IrohaSwift/Sources/IrohaSwift/TransactionEncoder.swift"
+      - "IrohaSwift/Sources/IrohaSwift/TxBuilder.swift"
+      - "IrohaSwift/Sources/IrohaSwift/VerifyingKeyBackendTag.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/NativeBridgeLoaderTests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/PrivacyNativeBridgeTests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/PrivacyExact12CapabilityManifestV1Tests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/PrivacyExact12FixtureBundleTests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/ProofAttachmentNoritoTests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/MusubiInstructionsV1Tests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/TxBuilderTests.swift"
+      - "IrohaSwift/Tests/IrohaSwiftTests/VerifyingKeyBackendTagTests.swift"
+      - "java/iroha_android/README.md"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/privacy/**"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/RegisterPinManifestInstruction.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/LanePrivacyMerkleWitness.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/LanePrivacyProof.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/LanePrivacyWitness.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/ProofAttachment.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/ProofVerifierKeyRef.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/ZkInstructionUtils.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/VerifyingKeyInstructionUtils.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/zk/VerifyingKeyBackendTag.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/zk/VerifyingKeyRecordDescription.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/zk/VerifyingKeyStatus.java"
+      - "java/iroha_android/src/main/java/org/hyperledger/iroha/android/norito/TransactionPayloadAdapter.java"
+      - "java/iroha_android/src/test/java/org/hyperledger/iroha/android/model/instructions/ProofAttachmentModelTests.java"
+      - "java/iroha_android/src/test/java/org/hyperledger/iroha/android/model/instructions/VerifyingKeyInstructionUtilsTests.java"
+      - "java/iroha_android/src/test/java/org/hyperledger/iroha/android/norito/ProofAttachmentNoritoTests.java"
+      - "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridgeJavaConsumerTest.java"
+      - "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/PrivacyExact12FixtureJavaConsumerTest.java"
+      - "kotlin/README.md"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/instructions/RegisterPinManifestInstruction.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/instructions/ZkAssetInstructions.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/zk/VerifyingKeyBackendTag.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridge.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ConfidentialNote.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ZkAssetMerklePath.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyExact12FixtureCodecV1.kt"
+      - "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/TransactionPayloadAdapter.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/ZkAssetInstructionsTest.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/zk/VerifyingKeyBackendTagTest.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridgeTest.kt"
+      - "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyExact12FixtureCodecV1Test.kt"
+      - "csharp/README.md"
+      - "csharp/src/Hyperledger.Iroha.Sdk/Hyperledger.Iroha.Sdk.csproj"
+      - "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12FixtureCodecV1.cs"
+      - "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12FixtureModelsV1.cs"
+      - "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyNative.cs"
+      - "csharp/src/Hyperledger.Iroha.Sdk/Zk/VerifyingKeyBackendTag.cs"
+      - "csharp/tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj"
+      - "csharp/tests/Hyperledger.Iroha.Sdk.Tests/PrivacyNativeTests.cs"
+      - "csharp/tests/Hyperledger.Iroha.Sdk.Tests/PrivacyExact12FixtureCodecV1Tests.cs"
+      - "csharp/tests/Hyperledger.Iroha.Sdk.Tests/VerifyingKeyBackendTagTests.cs"
+      - "roadmap.md"
+      - "status.md"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  privacy_native_bridge_tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install host-qualified privacy SDK Rust toolchain
+        shell: bash
+        run: |
+          env -i \
+            HOME="${HOME}" \
+            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
+            "${HOME}/.cargo/bin/rustup" toolchain install \
+              "1.99.1-x86_64-unknown-linux-gnu" \
+              --profile minimal \
+              --no-self-update
+      - name: Provision private privacy SDK Cargo lock
+        shell: bash
+        run: |
+          env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH \
+            ci/privacy_sdk_cargo_lockfile.sh provision-ci \
+            "${GITHUB_WORKSPACE}" \
+            "${RUNNER_TEMP}/iroha-privacy-sdk-cargo" \
+            "${GITHUB_ENV}" \
+            "${GITHUB_PATH}" \
+            "${HOME}/.cargo/bin/rustup" \
+            "1.99.1-x86_64-unknown-linux-gnu"
+      - name: Verify privacy SDK Cargo lock isolation
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}"
+      - name: Prime privacy native Cargo dependencies
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: cargo fetch --locked
+      - name: Privacy native bridge tests
+        run: cargo test -p connect_norito_bridge privacy_ --lib -- --test-threads=1
+      - name: Verify final privacy SDK Cargo lock isolation
+        if: always()
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}"
+  privacy_swift_sdk_parse:
+    needs: privacy_jvm_sdk_tests
+    runs-on: macos-14
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: privacy-swift-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Bind the canonical privacy Swift Python
+        env:
+          SETUP_PYTHON_PATH: ${{ steps.privacy-swift-python.outputs.python-path }}
+        run: |
+          mobile_python="$("$SETUP_PYTHON_PATH" -I -S -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
+          [[ "$("$mobile_python" -I -S -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" == "3.12" ]]
+          echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"
+          echo "PRIVACY_SWIFT_SDK_PYTHON_BIN=$mobile_python" >> "$GITHUB_ENV"
+      - name: Install host-qualified privacy Swift Rust toolchain
+        shell: bash
+        run: |
+          env -i \
+            HOME="${HOME}" \
+            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
+            "${HOME}/.cargo/bin/rustup" toolchain install \
+              "1.99.1-aarch64-apple-darwin" \
+              --profile minimal \
+              --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin" >> "$GITHUB_ENV"
+      - name: Download frozen source-bound privacy lock input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: privacy-jvm-native-abi-${{ github.sha }}
+          path: ${{ runner.temp }}/privacy-jvm-native-abi
+      - name: Authenticate canonical privacy graph snapshot
+        run: |
+          source ci/privacy_sdk_cargo_lockfile.sh
+          release_lock="$RUNNER_TEMP/privacy-jvm-native-abi/Cargo.lock"
+          [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$release_lock")" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          cmp -s "$release_lock" Cargo.lock
+          source_date_epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
+          [[ "$source_date_epoch" =~ ^[1-9][0-9]*$ ]]
+          echo "SOURCE_DATE_EPOCH=$source_date_epoch" >> "$GITHUB_ENV"
+          echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
+      - name: Prepare external privacy Swift build and artifact roots
+        run: |
+          artifact_dir="$RUNNER_TEMP/iroha-privacy-swift-artifacts"
+          build_dir="$RUNNER_TEMP/iroha-privacy-swift-build"
+          scratch_dir="$RUNNER_TEMP/iroha-privacy-swift-tests"
+          mkdir -p "$artifact_dir" "$build_dir" "$scratch_dir"
+          echo "MOBILE_SDK_APPLE_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
+          echo "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT=1" >> "$GITHUB_ENV"
+          echo "MOBILE_SDK_SWIFT_SCRATCH_DIR=$scratch_dir" >> "$GITHUB_ENV"
+          echo "NORITO_BRIDGE_OUT_DIR=$artifact_dir" >> "$GITHUB_ENV"
+          echo "NORITO_BRIDGE_BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+      - name: Install Apple Rust targets and prime frozen dependencies
+        run: |
+          rustup target add --toolchain 1.99.1-aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          cargo_path="$(rustup which --toolchain 1.99.1-aarch64-apple-darwin cargo)"
+          env -u RUSTC_BOOTSTRAP "$cargo_path" fetch --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml"
+      - name: Bind the external privacy Swift Cargo envelope
+        run: |
+          cargo_target="$RUNNER_TEMP/iroha-privacy-swift-cargo"
+          mkdir -p "$cargo_target"
+          cargo_target="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$cargo_target")"
+          echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$cargo_target" >> "$GITHUB_ENV"
+          echo "RUSTC=$(rustup which --toolchain 1.99.1-aarch64-apple-darwin rustc)" >> "$GITHUB_ENV"
+          echo "RUSTDOC=$(rustup which --toolchain 1.99.1-aarch64-apple-darwin rustdoc)" >> "$GITHUB_ENV"
+      - name: Make reviewed privacy Swift source read-only
+        run: chmod -R a-w "$GITHUB_WORKSPACE"
+      - name: Swift privacy native fail-closed contract
+        run: python3 -I -B scripts/tests/check_privacy_swift_native_contract_test.py
+      - name: Rebuild exact-ABI XCFramework under full Xcode
+        run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+      - name: Privacy Swift SDK parse and native ABI tests
+        run: ci/check_privacy_swift_sdk.sh
+      - name: Revalidate frozen Swift inputs and native ABI artifacts
+        if: always()
+        run: |
+          source ci/privacy_sdk_cargo_lockfile.sh
+          [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH")" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+
+  privacy_jvm_sdk_tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        with:
+          distribution: "temurin"
+          java-version: "21"
+      - id: privacy-jvm-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Install host-qualified privacy JVM Rust toolchain
+        shell: bash
+        run: |
+          env -i \
+            HOME="${HOME}" \
+            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
+            "${HOME}/.cargo/bin/rustup" toolchain install \
+              "1.99.1-x86_64-unknown-linux-gnu" \
+              --profile minimal \
+              --no-self-update
+      - name: Provision private privacy JVM Cargo lock
+        shell: bash
+        run: |
+          env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH \
+            ci/privacy_sdk_cargo_lockfile.sh provision-ci \
+            "${GITHUB_WORKSPACE}" \
+            "${RUNNER_TEMP}/iroha-privacy-jvm-cargo" \
+            "${GITHUB_ENV}" \
+            "${GITHUB_PATH}" \
+            "${HOME}/.cargo/bin/rustup" \
+            "1.99.1-x86_64-unknown-linux-gnu" \
+            "${{ steps.privacy-jvm-python.outputs.python-path }}"
+      - name: Verify privacy JVM Cargo lock isolation
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" "${{ steps.privacy-jvm-python.outputs.python-path }}"
+      - name: Prime privacy JVM native dependencies
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: cargo fetch --locked
+      - name: Privacy JVM and Java SDK native ABI tests
+        env:
+          PRIVACY_JVM_SDK_PYTHON_BIN: ${{ steps.privacy-jvm-python.outputs.python-path }}
+          PRIVACY_JVM_NATIVE_EXPORT_DIR: ${{ runner.temp }}/privacy-jvm-native-abi
+        run: ci/check_privacy_jvm_sdk.sh
+      - name: Upload source-bound privacy JVM native ABI input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: privacy-jvm-native-abi-${{ github.sha }}
+          path: ${{ runner.temp }}/privacy-jvm-native-abi
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify final privacy JVM Cargo lock isolation
+        if: always()
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" "${{ steps.privacy-jvm-python.outputs.python-path }}"
+
+  privacy_csharp_sdk_tests:
+    needs: privacy_jvm_sdk_tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IROHA_REQUIRE_PRIVACY_EXACT12_NATIVE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: 10.0.403
+      - id: privacy-csharp-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Download source-bound privacy native ABI input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: privacy-jvm-native-abi-${{ github.sha }}
+          path: ${{ runner.temp }}/privacy-jvm-native-abi
+      - name: Authenticate exact-ABI C# privacy input
+        env:
+          PRIVACY_CSHARP_PYTHON: ${{ steps.privacy-csharp-python.outputs.python-path }}
+        run: |
+          input="$RUNNER_TEMP/privacy-jvm-native-abi"
+          source ci/privacy_sdk_cargo_lockfile.sh
+          [[ "$("$PRIVACY_CSHARP_PYTHON" -I -S -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$input/Cargo.lock")" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          [[ "$("$PRIVACY_CSHARP_PYTHON" -I -S -c 'import hashlib,pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          "$PRIVACY_CSHARP_PYTHON" -I -S scripts/check_native_sdk_artifact.py verify \
+            --artifact "$input/libconnect_norito_bridge.so" \
+            --manifest "$input/native-sdk-abi-csharp.json" \
+            --source-root "$GITHUB_WORKSPACE"
+      - name: Privacy C# SDK tests through authenticated native ABI
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/privacy-jvm-native-abi
+          PRIVACY_CSHARP_NATIVE_ARTIFACT: ${{ runner.temp }}/privacy-jvm-native-abi/libconnect_norito_bridge.so
+          PRIVACY_CSHARP_NATIVE_MANIFEST: ${{ runner.temp }}/privacy-jvm-native-abi/native-sdk-abi-csharp.json
+          PRIVACY_CSHARP_PYTHON_BIN: ${{ steps.privacy-csharp-python.outputs.python-path }}
+        run: ci/check_privacy_csharp_sdk.sh
+      - name: Revalidate native ABI C# privacy input after execution
+        if: always()
+        env:
+          PRIVACY_CSHARP_PYTHON: ${{ steps.privacy-csharp-python.outputs.python-path }}
+        run: |
+          input="$RUNNER_TEMP/privacy-jvm-native-abi"
+          "$PRIVACY_CSHARP_PYTHON" -I -S scripts/check_native_sdk_artifact.py verify \
+            --artifact "$input/libconnect_norito_bridge.so" \
+            --manifest "$input/native-sdk-abi-csharp.json" \
+            --source-root "$GITHUB_WORKSPACE"
+
+  privacy_javascript_sdk_tests:
+    needs: privacy_jvm_sdk_tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: javascript/iroha_js/package-lock.json
+      - id: privacy-js-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Install host-qualified privacy N-API Rust toolchain
+        shell: bash
+        run: |
+          env -i \
+            HOME="${HOME}" \
+            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
+            "${HOME}/.cargo/bin/rustup" toolchain install \
+              "1.99.1-x86_64-unknown-linux-gnu" \
+              --profile minimal \
+              --no-self-update
+      - name: Download frozen source-bound privacy lock input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: privacy-jvm-native-abi-${{ github.sha }}
+          path: ${{ runner.temp }}/privacy-jvm-native-abi
+      - name: Authenticate canonical privacy graph snapshot
+        env:
+          PRIVACY_JS_PYTHON: ${{ steps.privacy-js-python.outputs.python-path }}
+        run: |
+          release_lock="$RUNNER_TEMP/privacy-jvm-native-abi/Cargo.lock"
+          source ci/privacy_sdk_cargo_lockfile.sh
+          [[ "$("$PRIVACY_JS_PYTHON" -I -S -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$release_lock")" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          [[ "$("$PRIVACY_JS_PYTHON" -I -S -c 'import hashlib,pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
+          cmp -s "$release_lock" Cargo.lock
+          echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
+      - name: Prime privacy N-API dependencies from the authenticated root lock
+        run: env -u RUSTC_BOOTSTRAP "$(rustup which --toolchain 1.99.1 cargo)" fetch --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml"
+      - name: Install JavaScript SDK dependencies
+        run: npm ci --prefix javascript/iroha_js
+      - name: Privacy JavaScript SDK tests through authenticated N-API ABI
+        env:
+          PRIVACY_JS_SDK_PYTHON_BIN: ${{ steps.privacy-js-python.outputs.python-path }}
+        run: ci/check_privacy_js_sdk.sh
+
+  privacy_python_sdk_tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install host-qualified privacy SDK Rust toolchain
+        shell: bash
+        run: |
+          env -i \
+            HOME="${HOME}" \
+            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
+            "${HOME}/.cargo/bin/rustup" toolchain install \
+              "1.99.1-x86_64-unknown-linux-gnu" \
+              --profile minimal \
+              --no-self-update
+      - id: privacy-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Provision private privacy SDK Cargo lock
+        shell: bash
+        run: |
+          env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH \
+            ci/privacy_sdk_cargo_lockfile.sh provision-ci \
+            "${GITHUB_WORKSPACE}" \
+            "${RUNNER_TEMP}/iroha-privacy-sdk-cargo" \
+            "${GITHUB_ENV}" \
+            "${GITHUB_PATH}" \
+            "${HOME}/.cargo/bin/rustup" \
+            "1.99.1-x86_64-unknown-linux-gnu" \
+            "${{ steps.privacy-python.outputs.python-path }}"
+      - name: Verify privacy SDK Cargo lock isolation
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" "${{ steps.privacy-python.outputs.python-path }}"
+      - name: Prime privacy Python SDK Cargo dependencies
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: cargo fetch --locked
+      - name: Privacy Python SDK tests
+        run: env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH ci/check_privacy_python_sdk.sh
+      - name: Verify final privacy SDK Cargo lock isolation
+        if: always()
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" "${{ steps.privacy-python.outputs.python-path }}"
+
+  privacy-sdk-guard:
+    needs: [privacy_native_bridge_tests, privacy_swift_sdk_parse, privacy_jvm_sdk_tests, privacy_csharp_sdk_tests, privacy_javascript_sdk_tests, privacy_python_sdk_tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install host-qualified privacy SDK Rust toolchain
+        shell: bash
+        run: |
+          env -i \
+            HOME="${HOME}" \
+            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
+            "${HOME}/.cargo/bin/rustup" toolchain install \
+              "1.99.1-x86_64-unknown-linux-gnu" \
+              --profile minimal \
+              --no-self-update
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: javascript/iroha_js/package-lock.json
+      - id: privacy-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Bind the canonical mobile Python
+        env:
+          SETUP_PYTHON_PATH: ${{ steps.privacy-python.outputs.python-path }}
+        run: |
+          mobile_python="$("$SETUP_PYTHON_PATH" -I -S -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
+          [[ "$("$mobile_python" -I -S -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" == "3.12" ]]
+          echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"
+      - name: Provision private privacy SDK Cargo lock
+        shell: bash
+        run: |
+          env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH \
+            ci/privacy_sdk_cargo_lockfile.sh provision-ci \
+            "${GITHUB_WORKSPACE}" \
+            "${RUNNER_TEMP}/iroha-privacy-sdk-cargo" \
+            "${GITHUB_ENV}" \
+            "${GITHUB_PATH}" \
+            "${HOME}/.cargo/bin/rustup" \
+            "1.99.1-x86_64-unknown-linux-gnu" \
+            "${{ steps.privacy-python.outputs.python-path }}"
+      - name: Verify privacy SDK Cargo lock isolation
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" "${{ steps.privacy-python.outputs.python-path }}"
+      - name: Prime privacy Python SDK Cargo dependencies
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: cargo fetch --locked
+      - name: Install JavaScript SDK dependencies
+        run: npm ci --prefix javascript/iroha_js
+      - name: NoritoBridge privacy header parity
+        run: ci/check_connect_norito_bridge_header.sh
+      - name: NoritoBridge privacy header negative controls
+        run: |
+          ci/check_connect_norito_bridge_header.sh --self-test-missing-privacy-header-symbol
+          ci/check_connect_norito_bridge_header.sh --self-test-bad-privacy-signature
+          ci/check_connect_norito_bridge_header.sh --self-test-missing-privacy-rust-symbol
+      - name: Reject tracked Python bytecode
+        run: bash ci/check_no_tracked_python_bytecode.sh
+      - name: Mobile SDK artifact readiness checker self-test
+        # This fixture generator writes only its own temporary Cargo.lock. Keep
+        # the job-wide wrapper reserved for commands against the real workspace.
+        run: PATH="$(dirname "${IROHA_PRIVACY_REAL_CARGO}"):${PATH}" bash scripts/check_mobile_sdk_artifacts_test.sh
+      - name: Privacy SDK authenticated Cargo lock self-test
+        run: env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH PRIVACY_SDK_LOCK_TEST_PYTHON_BIN="${{ steps.privacy-python.outputs.python-path }}" bash ci/privacy_sdk_cargo_lockfile_test.sh
+      - name: Privacy SDK guard negative controls
+        run: |
+          ci/check_privacy_sdk_guard.sh --negative-control-js-privacy-abi-drift
+          ci/check_privacy_sdk_guard.sh --negative-control-python-privacy-abi-drift
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-lock-native-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-lock-python-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-lock-guard-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-lock-helper-compatibility
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-config-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-native-crates-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-rust-toolchain-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-lock-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-manifest-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-exact12-bridge-test-fixtures
+          ci/check_privacy_sdk_guard.sh --negative-control-exact12-conformance-rand-edge
+          ci/check_privacy_sdk_guard.sh --negative-control-exact12-release-evidence-test-fixtures
+          ci/check_privacy_sdk_guard.sh --negative-control-vendor-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-rust-toolchain-install-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-cargo-fetch-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-setup-cache-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-path-threading-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-bridge-header-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-bridge-header-command-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-bridge-header-negative-controls-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-bytecode-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-mobile-sdk-artifacts-selftest-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-workflow-command
+          ci/check_privacy_sdk_guard.sh --negative-control-backend-tag-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-browser-test-workflow-path
+          ci/check_privacy_sdk_guard.sh --negative-control-negative-controls-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-negative-controls-comment-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-negative-controls-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-negative-controls-inventory-parity
+          ci/check_privacy_sdk_guard.sh --negative-control-readme-boundary
+          ci/check_privacy_sdk_guard.sh --negative-control-readme-api
+          ci/check_privacy_sdk_guard.sh --negative-control-zk-ace-proof-builder-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-zk-ace-production-gate-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-python-zk-ace-production-gate-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-python-direct-zk-ace-production-gate-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-python-zk-ace-capability-production-gate-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-js-zk-ace-capability-production-gate-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-rows-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-exact-row-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-row-order-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-display-text-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-category-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-maturity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-recommended-for-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-covered-criteria-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-proof-family-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-public-input-schema-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-verifier-key-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-state-token-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-failure-mode-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-failure-modes-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-security-notes-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-source-reference-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-source-reference-exact-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-sdk-entrypoint-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-planned-sdk-entrypoint-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-pq-layer-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-chain-requirement-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-required-state-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-setup-step-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-required-production-plan-execution-step-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-python-catalog-bytecode-guard
+          ci/check_privacy_sdk_guard.sh --negative-control-python-ffi-catalog-bytecode-guard
+          ci/check_privacy_sdk_guard.sh --negative-control-source-reference-obfuscated-ipv4-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-source-reference-audit-readiness-url-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-source-reference-encoded-host-url-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-dev-fixture-entrypoint-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-catalog-defensive-copy-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-planned-entrypoint-quarantine-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-catalog-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-planned-entrypoint-dispatch-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-planned-entrypoint-rejection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-catalog-structure-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-required-production-plan-rows-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-required-production-plan-row-completeness-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-required-production-plan-duplicate-row-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-required-production-plan-public-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-required-production-allowlist-profile-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-verifier-key-registration-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-public-catalog-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-component-proof-only-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-planned-ledger-mutation-proof-builder-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-ledger-mutation-proof-pairing-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-capability-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-zk-ace-capability-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-capability-claim-quarantine-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-capability-archive-invariant-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-adversarial-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-verify-empty-public-inputs-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-operation-confusion-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-operation-required-material-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-non-proof-entrypoint-rejection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-vk-ref-backend-binding-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-vk-ref-shape-hardening-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-vk-ref-name-binding-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-production-disabled-gate-message-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-production-disabled-verify-gate-message-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-production-disabled-message-constant-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-zk-ace-production-disabled-request-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-failure-result-invariant-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-witness-helper-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-witness-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-proof-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-request-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-request-text-field-enumerator-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-oversized-request-field-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-oversized-request-payload-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-oversized-public-inputs-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-oversized-proof-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-control-request-field-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-control-vk-ref-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-non-ascii-request-field-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-non-ascii-vk-ref-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-unportable-request-field-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-unportable-vk-ref-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-required-request-fields-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-required-vk-ref-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-request-catalog-shape-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-request-entrypoint-catalog-shape-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-request-production-claim-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-request-vk-ref-production-claim-nonreflection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-public-operation-schema-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-cross-sdk-operation-schema-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-availability-output-hardening-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-availability-probe-gating-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-cross-sdk-request-boundary-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-cross-sdk-sliced-view-boundary-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-cross-sdk-native-output-boundary-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-norito-request-schema-hardening-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-norito-request-field-bitset-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-norito-wrong-schema-request-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-request-decoder-bounds-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-c-bridge-output-buffer-precedence-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-adversarial-request-frame-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-request-copy-isolation-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-request-copy-zeroization-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-python-native-method-surface-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-privacy-abi-probe-bounds-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-zk-ace-public-proof-builder-native-error-sanitizer-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-malformed-request-no-dispatch-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-wrapper-isolation-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-public-archive-wrapper-norito-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-backend-alias-fail-closed-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-canonical-backend-alias-rejection-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-chain-backend-allowlist-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-required-production-allowlist-backend-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-required-production-allowlist-rust-backend-mapping
+          ci/check_privacy_sdk_guard.sh --negative-control-required-production-allowlist-public-backends
+          ci/check_privacy_sdk_guard.sh --negative-control-required-production-allowlist-row-scope
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-abi-surface-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-binding-loader-surface-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-ffi-error-contract-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-archive-max-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-sdk-bridge-method-surface-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-binary-only-norito-ffi-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-host-norito-only-ffi-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-production-gate-missing-reason-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-native-production-gate-missing-reason-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-norito-schema-operation-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-norito-operation-variant-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-capability-metadata-parity-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-mobile-zk-ace-capability-quarantine-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-capability-fail-closed-metadata-coverage
+          ci/check_privacy_sdk_guard.sh --negative-control-readme-error-code
+          ci/check_privacy_sdk_guard.sh --negative-control-browser-error-code
+          ci/check_privacy_sdk_guard.sh --negative-control-browser-dist-error-code
+          ci/check_privacy_sdk_guard.sh --negative-control-workflow-cancel-in-progress
+          ci/check_privacy_sdk_guard.sh --negative-control-native-bridge-job-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-native-bridge-runner-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-native-bridge-test-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-native-bridge-needs-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-swift-sdk-job-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-swift-sdk-runner-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-swift-sdk-parse-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-swift-sdk-version-script
+          ci/check_privacy_sdk_guard.sh --negative-control-swift-sdk-override-script
+          ci/check_privacy_sdk_guard.sh --negative-control-swift-sdk-needs-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-job-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-setup-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-distribution-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-java-version-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-setup-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-test-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-jdk21-script
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-java-home-override-script
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-java-home-reject-script
+          ci/check_privacy_sdk_guard.sh --negative-control-jvm-sdk-needs-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-job-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-setup-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-dotnet-version-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-setup-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-dotnet-version-script
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-dotnet-override-script
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-dotnet-major-script
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-test-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-csharp-sdk-needs-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-job-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-runner-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-setup-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-version-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-version-script
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-override-script
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-resolver-script
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-major-script
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-python-bytecode-script
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-cache-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-node-setup-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-install-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-test-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-install-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-test-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-js-sdk-needs-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-job-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-runner-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-setup-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-version-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-setup-order-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-timeout-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-version-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-override-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-resolver-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-major-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-venv-rebuild-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-native-build-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-venv-activation-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-bytecode-script
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-test-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-python-sdk-needs-workflow
+          ci/check_privacy_sdk_guard.sh --negative-control-main-timeout-workflow
+      - name: Privacy SDK parity and fail-closed guard
+        run: env -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH ci/check_privacy_sdk_guard.sh
+      - name: Verify final privacy SDK Cargo lock isolation
+        if: always()
+        run: ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" "${{ steps.privacy-python.outputs.python-path }}"

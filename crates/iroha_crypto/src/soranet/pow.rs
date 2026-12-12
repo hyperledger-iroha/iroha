@@ -1,39 +1,124 @@
 //! `PoW` ticket helpers for the `SoraNet` admission protocol.
-
+//!
+//! Persistent ticket-consumption snapshots are hard-bounded, decoded under
+//! explicit Norito limits, and loaded only from stable direct regular files.
+use super::{
+    replay_lock::ExclusiveLedgerLock,
+    snapshot_file::{
+        BoundedWriter, create_temporary_direct_regular_file, persist_temporary_snapshot,
+        read_optional_bounded_regular_file,
+    },
+};
+use blake3::Hasher;
+#[cfg(test)]
+use norito::to_bytes;
+use norito::{
+    DecodeLimits,
+    codec::{decode_exact_from_slice_with_limits, encode_adaptive},
+    decode_canonical_with_limits,
+    derive::{NoritoDeserialize, NoritoSerialize},
+};
+use soranet_pq::{MlDsaError, MlDsaSuite, sign_mldsa_from_os, verify_mldsa};
 use std::{
     collections::HashMap,
-    fmt, fs, io,
+    fmt,
+    ops::Deref,
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-use blake3::hash;
-use norito::{
-    codec::{decode_adaptive, encode_adaptive},
-    decode_from_bytes,
-    derive::{NoritoDeserialize, NoritoSerialize},
-    to_bytes,
-};
-use rand::{CryptoRng, RngCore};
-use soranet_pq::{MlDsaError, MlDsaSuite, sign_mldsa_from_os, verify_mldsa};
 use thiserror::Error;
-
-/// Domain separator used when deriving `PoW` challenges.
-pub const CHALLENGE_DOMAIN: &[u8] = b"soranet.pow.challenge.v1";
-/// Domain separator used when hashing `PoW` solutions.
-pub const SOLUTION_DOMAIN: &[u8] = b"soranet.pow.solution.v1";
+use zeroize::{Zeroize as _, Zeroizing};
+/// Domain separator used when deriving Argon2 admission challenges.
+pub(super) const CHALLENGE_DOMAIN: &[u8] = b"soranet.pow.challenge.v1";
+/// Domain separator used when hashing Argon2 admission solutions.
+pub(super) const SOLUTION_DOMAIN: &[u8] = b"soranet.pow.solution.v1";
 /// Domain separator used when signing `SignedTicket` payloads.
-pub const SIGNING_DOMAIN: &[u8] = b"soranet.pow.signed_ticket.v1";
+pub const SIGNING_DOMAIN: &[u8; 28] = b"soranet.pow.signed_ticket.v1";
 /// Domain separator used when hashing revocation fingerprints.
 pub const REVOCATION_DOMAIN: &[u8] = b"soranet.pow.revocation.v1";
-
+/// Domain separator used to bind admission credentials to an exact client hello.
+pub const ADMISSION_TRANSCRIPT_DOMAIN: &[u8] = b"soranet.pow.admission_transcript.v1";
+/// Domain separator for the exact relay/transcript commitment carried by a ticket.
+pub const TICKET_BINDING_DOMAIN: &[u8] = b"soranet.pow.ticket_binding.v1";
 /// Length of the serialized `PoW` ticket payload.
 pub const TICKET_LEN: usize = 74;
-/// Slack tolerated when validating the remaining TTL to account for second-level truncation.
-const TTL_GRACE: Duration = Duration::from_secs(1);
 
-/// Hashcash-style ticket attached to `SoraNet` circuit establishment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+fn clear_sensitive_vec(value: &mut Vec<u8>) {
+    value.resize(value.capacity(), 0);
+    value.as_mut_slice().zeroize();
+    value.clear();
+}
+
+/// Fixed-width ticket serialization whose bearer bytes are redacted and
+/// scrubbed on drop.
+pub struct TicketBytes([u8; TICKET_LEN]);
+impl TicketBytes {
+    fn clear(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl AsRef<[u8]> for TicketBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Deref for TicketBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl fmt::Debug for TicketBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TicketBytes(<redacted>)")
+    }
+}
+impl Drop for TicketBytes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+const SIGNED_TICKET_PAYLOAD_LEN: usize = SIGNING_DOMAIN.len() + TICKET_LEN + 32 + 32;
+/// Maximum accepted bare Norito encoding for one signed ticket.
+pub const SIGNED_TICKET_MAX_ENCODED_BYTES_V1: usize = 8 * 1024;
+const SIGNED_TICKET_DECODE_MAX_NESTING_DEPTH_V1: usize = 8;
+const REVOCATION_SNAPSHOT_BASE_LIMIT_BYTES: usize = 4 * 1024;
+const REVOCATION_SNAPSHOT_ENTRY_LIMIT_BYTES: usize = 128;
+const REVOCATION_SNAPSHOT_DECODE_MAX_NESTING_DEPTH_V1: usize = 8;
+const REVOCATION_SNAPSHOT_VERSION_V1: u8 = 1;
+/// First-release hard ceiling for persistent ticket-revocation entries.
+pub const TICKET_REVOCATION_STORE_MAX_ENTRIES_V1: usize = 65_536;
+/// Derive the mandatory admission transcript commitment for a serialized client hello.
+///
+/// The exact length and bytes are committed so an admission credential cannot
+/// be moved to a different handshake, even when optional hello fields differ.
+#[must_use]
+pub fn derive_admission_transcript(client_hello: &[u8]) -> [u8; 32] {
+    let mut hasher = Hasher::new();
+    hasher.update(ADMISSION_TRANSCRIPT_DOMAIN);
+    let length = u64::try_from(client_hello.len()).unwrap_or(u64::MAX);
+    hasher.update(&length.to_be_bytes());
+    hasher.update(client_hello);
+    *hasher.finalize().as_bytes()
+}
+pub(super) fn ticket_binding_commitment(
+    descriptor_commit: &[u8],
+    relay_id: &[u8],
+    transcript_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Hasher::new();
+    hasher.update(TICKET_BINDING_DOMAIN);
+    for field in [descriptor_commit, relay_id, transcript_hash.as_slice()] {
+        let length = u64::try_from(field.len()).unwrap_or(u64::MAX);
+        hasher.update(&length.to_be_bytes());
+        hasher.update(field);
+    }
+    *hasher.finalize().as_bytes()
+}
+/// Fixed-width Argon2 admission ticket attached to `SoraNet` circuit establishment.
+#[derive(PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_crypto::soranet::pow::Ticket")]
 pub struct Ticket {
     /// Ticket format version (currently `1`).
     pub version: u8,
@@ -41,34 +126,50 @@ pub struct Ticket {
     pub difficulty: u8,
     /// UNIX timestamp (seconds) when the ticket expires.
     pub expires_at: u64,
-    /// Client-provided nonce mixed into the challenge hash.
+    /// Domain-separated commitment to the descriptor, relay, and admission transcript.
+    ///
+    /// Verifiers compare this field before performing proof work so a ticket
+    /// cannot be moved to another admission attempt by chance.
     pub client_nonce: [u8; 32],
     /// Solution nonce satisfying the difficulty predicate.
     pub solution: [u8; 32],
 }
-
+impl fmt::Debug for Ticket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Ticket")
+            .field("version", &self.version)
+            .field("difficulty", &self.difficulty)
+            .field("expires_at", &self.expires_at)
+            .field("client_nonce", &"[REDACTED]")
+            .field("solution", &"[REDACTED]")
+            .finish()
+    }
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
 impl Ticket {
     /// Current ticket format version.
     pub const VERSION: u8 = 1;
-
-    /// Serialize the ticket to a fixed-length byte array.
+    /// Serialize the ticket to a fixed-length zeroizing owner.
     #[must_use]
-    pub fn to_bytes(self) -> [u8; TICKET_LEN] {
-        let mut out = [0u8; TICKET_LEN];
-        out[0] = self.version;
-        out[1] = self.difficulty;
-        out[2..10].copy_from_slice(&self.expires_at.to_be_bytes());
-        out[10..42].copy_from_slice(&self.client_nonce);
-        out[42..74].copy_from_slice(&self.solution);
+    pub fn to_bytes(&self) -> TicketBytes {
+        let mut out = TicketBytes([0u8; TICKET_LEN]);
+        out.0[0] = self.version;
+        out.0[1] = self.difficulty;
+        out.0[2..10].copy_from_slice(&self.expires_at.to_be_bytes());
+        out.0[10..42].copy_from_slice(&self.client_nonce);
+        out.0[42..74].copy_from_slice(&self.solution);
         out
     }
-
     /// Serialize the ticket to a `Vec<u8>`.
     #[must_use]
-    pub fn to_vec(self) -> Vec<u8> {
-        self.to_bytes().to_vec()
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.to_bytes().as_ref().to_vec()
     }
-
     /// Parse a ticket from raw bytes.
     ///
     /// # Errors
@@ -81,59 +182,134 @@ impl Ticket {
                 bytes.len()
             )));
         }
-        let version = bytes[0];
+        let mut cursor = 0usize;
+        let version = read_ticket_byte(bytes, &mut cursor)?;
         if version != Self::VERSION {
             return Err(Error::UnsupportedVersion(version));
         }
-        let difficulty = bytes[1];
-        let mut expires_at_bytes = [0u8; 8];
-        expires_at_bytes.copy_from_slice(&bytes[2..10]);
+        let difficulty = read_ticket_byte(bytes, &mut cursor)?;
+        let expires_at_bytes = read_ticket_field::<8>(bytes, &mut cursor)?;
         let expires_at = u64::from_be_bytes(expires_at_bytes);
-        let mut client_nonce = [0u8; 32];
-        client_nonce.copy_from_slice(&bytes[10..42]);
-        let mut solution = [0u8; 32];
-        solution.copy_from_slice(&bytes[42..74]);
-
+        unix_time_from_secs(expires_at).ok_or(Error::ExpiryTimestampOverflow(expires_at))?;
+        let client_nonce = Zeroizing::new(read_ticket_field::<32>(bytes, &mut cursor)?);
+        let solution = Zeroizing::new(read_ticket_field::<32>(bytes, &mut cursor)?);
+        if cursor != bytes.len() {
+            return Err(Error::Malformed(format!(
+                "expected {TICKET_LEN} bytes, got {}",
+                bytes.len()
+            )));
+        }
         Ok(Self {
             version,
             difficulty,
             expires_at,
-            client_nonce,
-            solution,
+            client_nonce: *client_nonce,
+            solution: *solution,
         })
     }
-
-    /// Returns the ticket expiration timestamp as a `SystemTime`.
+    /// Returns the ticket expiration timestamp if it is representable by `SystemTime`.
     #[must_use]
-    pub fn expires_at_time(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(self.expires_at)
+    pub fn checked_expires_at_time(&self) -> Option<SystemTime> {
+        unix_time_from_secs(self.expires_at)
     }
-
-    /// Compute the revocation fingerprint for the ticket payload.
+    /// Compute the canonical revocation fingerprint for this ticket payload.
     #[must_use]
     pub fn revocation_fingerprint(&self) -> [u8; 32] {
-        compute_revocation_fingerprint(&self.to_bytes())
+        compute_ticket_revocation_fingerprint(&self.to_bytes())
+    }
+
+    fn zeroize_sensitive_fields(&mut self) {
+        self.version.zeroize();
+        self.difficulty.zeroize();
+        self.expires_at.zeroize();
+        self.client_nonce.zeroize();
+        self.solution.zeroize();
     }
 }
-
-/// A `PoW` ticket signed by a relay using ML-DSA-44 (Dilithium2).
+fn read_ticket_byte(bytes: &[u8], cursor: &mut usize) -> Result<u8, Error> {
+    let end = (*cursor).checked_add(1).ok_or_else(|| {
+        Error::Malformed(format!("expected {TICKET_LEN} bytes, got {}", bytes.len()))
+    })?;
+    let value = *bytes.get(*cursor).ok_or_else(|| {
+        Error::Malformed(format!("expected {TICKET_LEN} bytes, got {}", bytes.len()))
+    })?;
+    *cursor = end;
+    Ok(value)
+}
+fn read_ticket_field<const N: usize>(bytes: &[u8], cursor: &mut usize) -> Result<[u8; N], Error> {
+    let start = *cursor;
+    let end = start.checked_add(N).ok_or_else(|| {
+        Error::Malformed(format!("expected {TICKET_LEN} bytes, got {}", bytes.len()))
+    })?;
+    let slice = bytes.get(start..end).ok_or_else(|| {
+        Error::Malformed(format!("expected {TICKET_LEN} bytes, got {}", bytes.len()))
+    })?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    *cursor = end;
+    Ok(out)
+}
+/// A canonical Argon2 admission ticket envelope signed using ML-DSA-44.
 ///
-/// Signed tickets act as reusable tokens or "fast passes" for clients, binding
-/// the proof-of-work (or a difficulty-0 grant) to a specific relay and session
-/// context. The signature covers the ticket bytes, the relay ID, and an optional
-/// transcript hash to prevent replay across different sessions or relays.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+/// The signature covers the ticket bytes, relay ID, and mandatory transcript
+/// hash. Production consumers must verify the enclosed ticket with
+/// `soranet::puzzle`; a signature authenticates the envelope but does not
+/// replace verification of the enclosed proof.
+#[derive(PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[norito(decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_crypto::soranet::pow::SignedTicket")]
 pub struct SignedTicket {
-    /// The underlying `PoW` ticket.
+    /// The underlying Argon2 ticket wire structure.
     pub ticket: Ticket,
     /// The relay identifier (32 bytes) that signed this ticket.
     pub relay_id: [u8; 32],
-    /// Optional transcript hash binding the ticket to a specific session.
-    pub transcript_hash: Option<[u8; 32]>,
+    /// Transcript hash binding the ticket to a specific session.
+    pub transcript_hash: [u8; 32],
     /// ML-DSA-44 signature over `(ticket || relay_id || transcript_hash)`.
     pub signature: Vec<u8>,
 }
+impl fmt::Debug for SignedTicket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SignedTicket")
+            .field("ticket", &self.ticket)
+            .field("relay_id", &"[REDACTED]")
+            .field("transcript_hash", &"[REDACTED]")
+            .field("signature", &"[REDACTED]")
+            .finish()
+    }
+}
+impl SignedTicket {
+    fn zeroize_sensitive_fields(&mut self) {
+        self.ticket.zeroize_sensitive_fields();
+        self.relay_id.zeroize();
+        self.transcript_hash.zeroize();
+        clear_sensitive_vec(&mut self.signature);
+    }
+}
+impl Drop for SignedTicket {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
+struct SignedTicketPayload {
+    bytes: [u8; SIGNED_TICKET_PAYLOAD_LEN],
+}
+impl SignedTicketPayload {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
 
+    fn zeroize_sensitive_fields(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+impl Drop for SignedTicketPayload {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
 impl SignedTicket {
     /// Create a new `SignedTicket` by signing the provided `ticket` and bindings.
     ///
@@ -142,108 +318,137 @@ impl SignedTicket {
     pub fn sign(
         ticket: Ticket,
         relay_id: &[u8; 32],
-        transcript_hash: Option<&[u8; 32]>,
+        transcript_hash: &[u8; 32],
         secret_key: &[u8],
     ) -> Result<Self, Error> {
+        Self::validate_ticket_format(&ticket)?;
+        MlDsaSuite::MlDsa44
+            .validate_secret_key(secret_key)
+            .map_err(|err| Error::Signing(format!("ML-DSA secret key is invalid: {err}")))?;
         let payload = Self::build_payload(&ticket, relay_id, transcript_hash);
-        let signature = sign_mldsa_from_os(MlDsaSuite::MlDsa44, secret_key, &[], &payload)
-            .map_err(|e| Error::Signing(e.to_string()))?;
-
+        let signature =
+            sign_mldsa_from_os(MlDsaSuite::MlDsa44, secret_key, &[], payload.as_slice())
+                .map_err(|e| Error::Signing(e.to_string()))?;
         Ok(Self {
             ticket,
             relay_id: *relay_id,
-            transcript_hash: transcript_hash.copied(),
-            signature: signature.as_bytes().to_vec(),
+            transcript_hash: *transcript_hash,
+            signature: signature.into_bytes(),
         })
     }
-
     /// Decode a signed ticket from a Norito payload.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Malformed`] when the payload fails to parse.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let decoded: Self = decode_adaptive(bytes)
-            .map_err(|err| Error::Malformed(format!("signed ticket decode failed: {err}")))?;
-        if decoded.ticket.version != Ticket::VERSION {
-            return Err(Error::UnsupportedVersion(decoded.ticket.version));
+        if bytes.len() > SIGNED_TICKET_MAX_ENCODED_BYTES_V1 {
+            return Err(Error::Malformed(format!(
+                "signed ticket length {} exceeds first-release maximum {SIGNED_TICKET_MAX_ENCODED_BYTES_V1}",
+                bytes.len()
+            )));
         }
+        let decoded: Self =
+            decode_exact_from_slice_with_limits(bytes, signed_ticket_decode_limits_v1())
+                .map_err(|err| Error::Malformed(format!("signed ticket decode failed: {err}")))?;
+        Self::validate_ticket_format(&decoded.ticket)?;
+        Self::validate_signature_material(&decoded.signature)?;
         Ok(decoded)
     }
-
     /// Encode the signed ticket using the adaptive Norito codec.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         encode_adaptive(self)
     }
-
     /// Verify the signature on this ticket against the provided public key.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidSignature`] if verification fails or [`Error::PostQuantum`]
-    /// if the key/signature format is invalid.
+    /// Returns [`Error::Malformed`] if the signature length is invalid, [`Error::InvalidSignature`]
+    /// if verification fails, or [`Error::PostQuantum`] if the key format is invalid.
     pub fn verify(&self, public_key: &[u8]) -> Result<(), Error> {
-        let payload =
-            Self::build_payload(&self.ticket, &self.relay_id, self.transcript_hash.as_ref());
+        Self::validate_ticket_format(&self.ticket)?;
+        Self::validate_signature_material(&self.signature)?;
+        MlDsaSuite::MlDsa44
+            .validate_public_key(public_key)
+            .map_err(|err| Error::PostQuantum(err.to_string()))?;
+        let payload = Self::build_payload(&self.ticket, &self.relay_id, &self.transcript_hash);
         verify_mldsa(
             MlDsaSuite::MlDsa44,
             public_key,
             &[],
-            &payload,
+            payload.as_slice(),
             &self.signature,
         )
         .map_err(|e| match e {
-            MlDsaError::VerificationFailed(_) => Error::InvalidSignature,
+            MlDsaError::VerificationFailed => Error::InvalidSignature,
             other => Error::PostQuantum(other.to_string()),
         })
     }
-
+    fn validate_signature_material(signature: &[u8]) -> Result<(), Error> {
+        validate_signed_ticket_signature_material(signature).map_err(Error::Malformed)
+    }
+    fn validate_ticket_format(ticket: &Ticket) -> Result<(), Error> {
+        if ticket.version != Ticket::VERSION {
+            return Err(Error::UnsupportedVersion(ticket.version));
+        }
+        ticket
+            .checked_expires_at_time()
+            .ok_or(Error::ExpiryTimestampOverflow(ticket.expires_at))?;
+        Ok(())
+    }
     fn build_payload(
         ticket: &Ticket,
         relay_id: &[u8; 32],
-        transcript_hash: Option<&[u8; 32]>,
-    ) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(SIGNING_DOMAIN.len() + TICKET_LEN + 32 + 32);
-        payload.extend_from_slice(SIGNING_DOMAIN);
-        payload.extend_from_slice(&ticket.to_bytes());
-        payload.extend_from_slice(relay_id);
-        if let Some(hash) = transcript_hash {
-            payload.extend_from_slice(hash);
-        }
+        transcript_hash: &[u8; 32],
+    ) -> SignedTicketPayload {
+        let mut payload = SignedTicketPayload {
+            bytes: [0u8; SIGNED_TICKET_PAYLOAD_LEN],
+        };
+        let mut offset = 0;
+        payload.bytes[offset..offset + SIGNING_DOMAIN.len()].copy_from_slice(SIGNING_DOMAIN);
+        offset += SIGNING_DOMAIN.len();
+        payload.bytes[offset..offset + TICKET_LEN].copy_from_slice(&ticket.to_bytes());
+        offset += TICKET_LEN;
+        payload.bytes[offset..offset + relay_id.len()].copy_from_slice(relay_id);
+        offset += relay_id.len();
+        payload.bytes[offset..offset + transcript_hash.len()].copy_from_slice(transcript_hash);
+        debug_assert_eq!(offset + transcript_hash.len(), SIGNED_TICKET_PAYLOAD_LEN);
         payload
     }
-
-    /// Returns the ticket expiration timestamp as a `SystemTime`.
-    #[must_use]
-    pub fn expires_at(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(self.ticket.expires_at)
-    }
-
-    /// Compute the revocation fingerprint for the embedded signature.
-    #[must_use]
-    pub fn revocation_fingerprint(&self) -> [u8; 32] {
-        compute_revocation_fingerprint(&self.signature)
-    }
 }
-
+fn signed_ticket_decode_limits_v1() -> DecodeLimits {
+    DecodeLimits::new(
+        SIGNED_TICKET_MAX_ENCODED_BYTES_V1,
+        SIGNED_TICKET_MAX_ENCODED_BYTES_V1,
+        SIGNED_TICKET_MAX_ENCODED_BYTES_V1,
+        SIGNED_TICKET_MAX_ENCODED_BYTES_V1.saturating_mul(2),
+        SIGNED_TICKET_DECODE_MAX_NESTING_DEPTH_V1,
+    )
+}
 /// Limits applied to the revocation store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TicketRevocationStoreLimits {
-    /// Maximum number of fingerprints to retain.
+    /// Maximum number of active fingerprints to retain before failing closed.
     pub max_entries: usize,
     /// Maximum TTL allowed for a revoked ticket relative to insertion time.
     pub max_ttl: Duration,
 }
-
 impl TicketRevocationStoreLimits {
     /// Create limits, rejecting zero capacity or zero TTL.
     ///
     /// # Errors
     ///
-    /// Returns [`TicketRevocationStoreError`] when `max_entries` is zero or `max_ttl` is zero.
+    /// Returns [`TicketRevocationStoreError`] when `max_entries` is zero or above
+    /// the first-release ceiling, or when `max_ttl` is zero.
     pub fn new(max_entries: usize, max_ttl: Duration) -> Result<Self, TicketRevocationStoreError> {
         if max_entries == 0 {
             return Err(TicketRevocationStoreError::CapacityZero);
+        }
+        if max_entries > TICKET_REVOCATION_STORE_MAX_ENTRIES_V1 {
+            return Err(TicketRevocationStoreError::CapacityTooLarge {
+                requested: max_entries,
+                limit: TICKET_REVOCATION_STORE_MAX_ENTRIES_V1,
+            });
         }
         if max_ttl.is_zero() {
             return Err(TicketRevocationStoreError::TtlZero);
@@ -253,8 +458,23 @@ impl TicketRevocationStoreLimits {
             max_ttl,
         })
     }
+    fn max_snapshot_bytes(self) -> usize {
+        self.max_entries
+            .checked_mul(REVOCATION_SNAPSHOT_ENTRY_LIMIT_BYTES)
+            .and_then(|bytes| bytes.checked_add(REVOCATION_SNAPSHOT_BASE_LIMIT_BYTES))
+            .expect("hard-bounded revocation capacity fits snapshot envelope")
+    }
+    fn decode_limits(self) -> DecodeLimits {
+        let max_snapshot_bytes = self.max_snapshot_bytes();
+        DecodeLimits::new(
+            TICKET_REVOCATION_STORE_MAX_ENTRIES_V1,
+            max_snapshot_bytes,
+            TICKET_REVOCATION_STORE_MAX_ENTRIES_V1.saturating_add(4),
+            max_snapshot_bytes.saturating_mul(2),
+            REVOCATION_SNAPSHOT_DECODE_MAX_NESTING_DEPTH_V1,
+        )
+    }
 }
-
 /// Status returned when inserting a revoked fingerprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketRevocationInsertStatus {
@@ -266,77 +486,99 @@ pub enum TicketRevocationInsertStatus {
     Expired,
     /// Ticket TTL exceeded configured maximum.
     TtlExceeded,
-    /// Store could not make room for a new entry.
+    /// Store is full of active entries and rejected the new entry.
     Capacity,
 }
-
-/// Outcome of an insertion attempt, including any evicted entry.
+/// Outcome of an insertion attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TicketRevocationInsertOutcome {
     /// Final status.
     pub status: TicketRevocationInsertStatus,
-    /// Optional fingerprint evicted to make space.
-    pub evicted: Option<[u8; 32]>,
 }
-
 impl TicketRevocationInsertOutcome {
-    const fn accepted(evicted: Option<[u8; 32]>) -> Self {
+    const fn accepted() -> Self {
         Self {
             status: TicketRevocationInsertStatus::Accepted,
-            evicted,
         }
     }
-
     const fn rejected(status: TicketRevocationInsertStatus) -> Self {
-        Self {
-            status,
-            evicted: None,
-        }
+        Self { status }
     }
 }
-
 /// Errors surfaced by the revocation store.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TicketRevocationStoreError {
     /// Store capacity cannot be zero.
     #[error("revocation store capacity must be greater than zero")]
     CapacityZero,
+    /// Store capacity exceeds the first-release hard ceiling.
+    #[error("revocation store capacity {requested} exceeds first-release limit {limit}")]
+    CapacityTooLarge {
+        /// Requested entry count.
+        requested: usize,
+        /// First-release entry ceiling.
+        limit: usize,
+    },
     /// TTL bound must be non-zero.
     #[error("revocation store max_ttl must be greater than zero")]
     TtlZero,
+    /// A bounded collection could not reserve its configured capacity.
+    #[error("revocation store allocation failed while reserving {entries} entries")]
+    Allocation {
+        /// Number of entries requested from the allocator.
+        entries: usize,
+    },
+    /// Persistent revocation paths must identify a concrete file.
+    #[error("revocation store path must not be empty")]
+    PathEmpty,
     /// Filesystem error while reading or writing the store.
     #[error("revocation store io error: {0}")]
     Io(String),
     /// Persisted snapshot failed to parse.
     #[error("revocation store parse error: {0}")]
     Parse(String),
+    /// Ticket expiry timestamp cannot be represented by `SystemTime`.
+    #[error("revocation expiry timestamp {0} overflows system time")]
+    ExpiryTimestampOverflow(u64),
 }
-
 #[derive(Debug, Clone, Copy)]
 struct RevokedTicketRecord {
     expires_at: SystemTime,
 }
-
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
 #[norito(decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_crypto::soranet::pow::TicketRevocationSnapshot")]
 struct TicketRevocationSnapshot {
+    version: u8,
+    high_watermark_secs: u64,
+    high_watermark_nanos: u32,
     entries: Vec<TicketRevocationSnapshotEntry>,
 }
-
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_crypto::soranet::pow::TicketRevocationSnapshotEntry")]
 struct TicketRevocationSnapshotEntry {
     fingerprint: [u8; 32],
     expires_at_secs: u64,
+    expires_at_nanos: u32,
 }
-
-/// Persistent store for revoked ticket signatures.
+/// Persistent store for revoked or consumed ticket fingerprints.
+///
+/// Active entries are never evicted to admit newer entries: once the store is
+/// full, insertion fails closed until an entry expires. Persistent instances
+/// hold an exclusive sidecar lock so two processes cannot fork replay history.
+/// Mutating operations and rejected insertion decisions durably advance a
+/// monotonic clock high-water mark. Read-only queries retain expired records
+/// and do not write merely because wall time advanced; after clock rollback, a
+/// retained record becomes active again and therefore fails closed.
 #[derive(Debug)]
 pub struct TicketRevocationStore {
     limits: TicketRevocationStoreLimits,
+    high_watermark: SystemTime,
     records: HashMap<[u8; 32], RevokedTicketRecord>,
-    path: Option<PathBuf>,
+    dirty: bool,
+    ledger_lock: Option<ExclusiveLedgerLock>,
 }
-
 impl TicketRevocationStore {
     /// Create an in-memory store with the provided limits.
     ///
@@ -347,76 +589,45 @@ impl TicketRevocationStore {
     ) -> Result<Self, TicketRevocationStoreError> {
         Ok(Self {
             limits: TicketRevocationStoreLimits::new(limits.max_entries, limits.max_ttl)?,
+            high_watermark: UNIX_EPOCH,
             records: HashMap::new(),
-            path: None,
+            dirty: false,
+            ledger_lock: None,
         })
     }
-
     /// Load or create a persistent store at `path`.
+    ///
+    /// The path must be absolute and its parent chain must be custodied by the
+    /// process owner or root; snapshots and sidecar locks are owner-private.
+    /// Persistent custody is currently supported only on Unix; [`Self::in_memory`]
+    /// remains available on other targets.
     ///
     /// # Errors
     /// Returns [`TicketRevocationStoreError`] if the limits are invalid or the on-disk
-    /// snapshot cannot be read or parsed.
+    /// snapshot cannot be safely custodied, read, or parsed.
     pub fn load(
         path: impl Into<PathBuf>,
         limits: TicketRevocationStoreLimits,
         now: SystemTime,
     ) -> Result<Self, TicketRevocationStoreError> {
+        let limits = TicketRevocationStoreLimits::new(limits.max_entries, limits.max_ttl)?;
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err(TicketRevocationStoreError::PathEmpty);
+        }
+        let ledger_lock = ExclusiveLedgerLock::acquire(&path)
+            .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
         let mut store = Self {
-            limits: TicketRevocationStoreLimits::new(limits.max_entries, limits.max_ttl)?,
+            limits,
+            high_watermark: now.max(UNIX_EPOCH),
             records: HashMap::new(),
-            path: Some(path.into()),
+            dirty: true,
+            ledger_lock: Some(ledger_lock),
         };
         store.load_from_disk(now)?;
         Ok(store)
     }
-
-    /// Insert a `SignedTicket` into the store using its signature and expiry.
-    ///
-    /// # Errors
-    /// Propagates [`TicketRevocationStoreError`] when persistence fails while
-    /// recording the revocation.
-    pub fn revoke_ticket(
-        &mut self,
-        ticket: &SignedTicket,
-        now: SystemTime,
-    ) -> Result<TicketRevocationInsertOutcome, TicketRevocationStoreError> {
-        self.revoke_signature(&ticket.signature, ticket.expires_at(), now)
-    }
-
-    /// Insert a raw signature and expiry into the store.
-    ///
-    /// # Errors
-    /// Propagates [`TicketRevocationStoreError`] when persistence fails while
-    /// recording the revocation.
-    pub fn revoke_signature(
-        &mut self,
-        signature: &[u8],
-        expires_at: SystemTime,
-        now: SystemTime,
-    ) -> Result<TicketRevocationInsertOutcome, TicketRevocationStoreError> {
-        let fingerprint = compute_revocation_fingerprint(signature);
-        self.insert(fingerprint, expires_at, now)
-    }
-
-    /// Insert a ticket by hashing its serialized payload.
-    ///
-    /// # Errors
-    /// Propagates [`TicketRevocationStoreError`] when persistence fails while
-    /// recording the revocation.
-    pub fn revoke_ticket_bytes(
-        &mut self,
-        ticket: &Ticket,
-        now: SystemTime,
-    ) -> Result<TicketRevocationInsertOutcome, TicketRevocationStoreError> {
-        self.insert(
-            ticket.revocation_fingerprint(),
-            ticket.expires_at_time(),
-            now,
-        )
-    }
-
-    /// Insert a raw ticket payload into the store using its expiry.
+    /// Insert a canonical ticket payload into the store using its expiry.
     ///
     /// # Errors
     /// Propagates [`TicketRevocationStoreError`] when persistence fails while
@@ -427,270 +638,312 @@ impl TicketRevocationStore {
         now: SystemTime,
     ) -> Result<TicketRevocationInsertOutcome, TicketRevocationStoreError> {
         let fingerprint = ticket.revocation_fingerprint();
-        let expires_at = ticket.expires_at_time();
+        let expires_at = ticket.checked_expires_at_time().ok_or(
+            TicketRevocationStoreError::ExpiryTimestampOverflow(ticket.expires_at),
+        )?;
         self.insert(fingerprint, expires_at, now)
     }
-
-    /// Check if a signature has been revoked and is still within its TTL.
-    #[must_use]
-    pub fn is_revoked_signature(&self, signature: &[u8], now: SystemTime) -> bool {
-        let fingerprint = compute_revocation_fingerprint(signature);
-        self.is_revoked_fingerprint(&fingerprint, now)
-    }
-
     /// Check if a ticket payload has been revoked and is still within its TTL.
-    #[must_use]
-    pub fn is_ticket_payload_revoked(&self, ticket: &Ticket, now: SystemTime) -> bool {
+    ///
+    /// # Errors
+    /// Returns [`TicketRevocationStoreError`] when a previously failed mutation
+    /// cannot be made durable.
+    pub fn is_ticket_payload_revoked(
+        &mut self,
+        ticket: &Ticket,
+        now: SystemTime,
+    ) -> Result<bool, TicketRevocationStoreError> {
         let fingerprint = ticket.revocation_fingerprint();
         self.is_revoked_fingerprint(&fingerprint, now)
     }
-
-    /// Check if a ticket has been revoked.
-    #[must_use]
-    pub fn is_ticket_revoked(&self, ticket: &SignedTicket, now: SystemTime) -> bool {
-        self.is_revoked_signature(&ticket.signature, now)
-    }
-
     /// Number of active (non-expired) fingerprints.
-    #[must_use]
-    pub fn len(&self, now: SystemTime) -> usize {
-        self.records
+    ///
+    /// # Errors
+    /// Returns [`TicketRevocationStoreError`] when a previously failed mutation
+    /// cannot be made durable.
+    pub fn len(&mut self, now: SystemTime) -> Result<usize, TicketRevocationStoreError> {
+        let effective_now = self.effective_now_for_read(now)?;
+        Ok(self
+            .records
             .values()
-            .filter(|record| !is_expired(record.expires_at, now))
-            .count()
+            .filter(|record| !is_expired(record.expires_at, effective_now))
+            .count())
     }
-
-    /// Return the active fingerprints retained by the store.
-    #[must_use]
-    pub fn active_fingerprints(&self, now: SystemTime) -> Vec<[u8; 32]> {
-        self.records
-            .iter()
-            .filter_map(|(fingerprint, record)| {
-                if is_expired(record.expires_at, now) {
-                    None
-                } else {
-                    Some(*fingerprint)
-                }
-            })
-            .collect()
-    }
-
     /// Remove expired entries and persist updates.
     ///
     /// # Errors
     /// Returns [`TicketRevocationStoreError`] when the updated snapshot cannot be written.
     pub fn purge_expired(&mut self, now: SystemTime) -> Result<usize, TicketRevocationStoreError> {
         let before = self.records.len();
-        self.records
-            .retain(|_, record| !is_expired(record.expires_at, now));
+        let effective_now = self.observe_now(now);
+        self.prune_expired_in_memory(effective_now);
         let removed = before.saturating_sub(self.records.len());
-        if removed > 0 {
+        if self.dirty {
             self.persist()?;
         }
         Ok(removed)
     }
-
     fn insert(
         &mut self,
         fingerprint: [u8; 32],
         expires_at: SystemTime,
         now: SystemTime,
     ) -> Result<TicketRevocationInsertOutcome, TicketRevocationStoreError> {
-        self.records
-            .retain(|_, record| !is_expired(record.expires_at, now));
-        if is_expired(expires_at, now) {
+        let effective_now = self.observe_now(now);
+        self.prune_expired_in_memory(effective_now);
+        if is_expired(expires_at, effective_now) {
+            if self.dirty {
+                self.persist()?;
+            }
             return Ok(TicketRevocationInsertOutcome::rejected(
                 TicketRevocationInsertStatus::Expired,
             ));
         }
-        if exceeds_ttl(expires_at, now, self.limits.max_ttl) {
+        if exceeds_ttl(expires_at, effective_now, self.limits.max_ttl) {
+            if self.dirty {
+                self.persist()?;
+            }
             return Ok(TicketRevocationInsertOutcome::rejected(
                 TicketRevocationInsertStatus::TtlExceeded,
             ));
         }
         if self.records.contains_key(&fingerprint) {
+            if self.dirty {
+                self.persist()?;
+            }
             return Ok(TicketRevocationInsertOutcome::rejected(
                 TicketRevocationInsertStatus::Duplicate,
             ));
         }
-
-        let mut evicted = None;
         if self.records.len() >= self.limits.max_entries {
-            evicted = self.evict_oldest();
-            if evicted.is_none() && self.records.len() >= self.limits.max_entries {
-                return Ok(TicketRevocationInsertOutcome::rejected(
-                    TicketRevocationInsertStatus::Capacity,
-                ));
+            // An unexpired consumption record is a security invariant, not a
+            // cache entry. Forgetting one to admit a newer ticket would make
+            // the forgotten ticket replayable for the rest of its lifetime.
+            if self.dirty {
+                self.persist()?;
             }
+            return Ok(TicketRevocationInsertOutcome::rejected(
+                TicketRevocationInsertStatus::Capacity,
+            ));
         }
-
+        if self.records.try_reserve(1).is_err() {
+            if self.dirty {
+                self.persist()?;
+            }
+            return Err(TicketRevocationStoreError::Allocation { entries: 1 });
+        }
         self.records
             .insert(fingerprint, RevokedTicketRecord { expires_at });
+        self.dirty = true;
         self.persist()?;
-        Ok(TicketRevocationInsertOutcome::accepted(evicted))
+        Ok(TicketRevocationInsertOutcome::accepted())
     }
-
-    fn is_revoked_fingerprint(&self, fingerprint: &[u8; 32], now: SystemTime) -> bool {
-        self.records
-            .get(fingerprint)
-            .is_some_and(|record| !is_expired(record.expires_at, now))
-    }
-
-    fn evict_oldest(&mut self) -> Option<[u8; 32]> {
-        let oldest = self
+    fn is_revoked_fingerprint(
+        &mut self,
+        fingerprint: &[u8; 32],
+        now: SystemTime,
+    ) -> Result<bool, TicketRevocationStoreError> {
+        let effective_now = self.effective_now_for_read(now)?;
+        Ok(self
             .records
-            .iter()
-            .min_by_key(|(_, record)| record.expires_at)
-            .map(|(id, _)| *id);
-        if let Some(id) = oldest {
-            self.records.remove(&id);
-            return Some(id);
-        }
-        None
+            .get(fingerprint)
+            .is_some_and(|record| !is_expired(record.expires_at, effective_now)))
     }
-
     fn load_from_disk(&mut self, now: SystemTime) -> Result<(), TicketRevocationStoreError> {
-        let Some(path) = &self.path else {
+        let Some(ledger_lock) = &self.ledger_lock else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
-        }
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        let bytes = match read_optional_bounded_regular_file(
+            ledger_lock.custody(),
+            self.limits.max_snapshot_bytes(),
+            "ticket revocation snapshot",
+        ) {
+            Ok(Some(bytes)) => bytes,
+            // Materialise the empty ledger immediately so startup validates
+            // that replay state is actually durable before serving clients.
+            Ok(None) => return self.persist(),
             Err(err) => return Err(TicketRevocationStoreError::Io(err.to_string())),
         };
         if bytes.is_empty() {
-            return Ok(());
+            return Err(TicketRevocationStoreError::Parse(
+                "revocation snapshot is empty".to_owned(),
+            ));
         }
-        let snapshot: TicketRevocationSnapshot = decode_from_bytes(&bytes)
-            .map_err(|err| TicketRevocationStoreError::Parse(err.to_string()))?;
+        let snapshot: TicketRevocationSnapshot =
+            decode_canonical_with_limits(&bytes, self.limits.decode_limits())
+                .map_err(|err| TicketRevocationStoreError::Parse(err.to_string()))?;
+        drop(bytes);
+        if snapshot.version != REVOCATION_SNAPSHOT_VERSION_V1 {
+            return Err(TicketRevocationStoreError::Parse(format!(
+                "unsupported revocation snapshot version {}",
+                snapshot.version
+            )));
+        }
+        let persisted_high_watermark = decode_revocation_timestamp(
+            snapshot.high_watermark_secs,
+            snapshot.high_watermark_nanos,
+            "revocation high-water timestamp",
+        )?;
+        self.high_watermark = self.high_watermark.max(persisted_high_watermark);
+        let effective_now = self.observe_now(now);
+        if snapshot.entries.len() > self.limits.max_entries {
+            return Err(TicketRevocationStoreError::Parse(
+                "revocation snapshot exceeds capacity".to_owned(),
+            ));
+        }
+        if snapshot.entries.windows(2).any(|pair| {
+            revocation_snapshot_entry_order(&pair[0], &pair[1]) != std::cmp::Ordering::Less
+        }) {
+            return Err(TicketRevocationStoreError::Parse(
+                "revocation snapshot entries are not in strict canonical order".to_owned(),
+            ));
+        }
+        self.records
+            .try_reserve(snapshot.entries.len())
+            .map_err(|_| TicketRevocationStoreError::Allocation {
+                entries: snapshot.entries.len(),
+            })?;
         for entry in snapshot.entries {
-            let expires_at = UNIX_EPOCH + Duration::from_secs(entry.expires_at_secs);
-            if is_expired(expires_at, now) || exceeds_ttl(expires_at, now, self.limits.max_ttl) {
-                continue;
+            let expires_at = decode_revocation_timestamp(
+                entry.expires_at_secs,
+                entry.expires_at_nanos,
+                "revocation expiry timestamp",
+            )?;
+            if self
+                .records
+                .insert(entry.fingerprint, RevokedTicketRecord { expires_at })
+                .is_some()
+            {
+                return Err(TicketRevocationStoreError::Parse(
+                    "duplicate revocation fingerprint in snapshot".to_owned(),
+                ));
             }
-            self.records
-                .insert(entry.fingerprint, RevokedTicketRecord { expires_at });
+            if !is_expired(expires_at, effective_now)
+                && exceeds_ttl(expires_at, effective_now, self.limits.max_ttl)
+            {
+                return Err(TicketRevocationStoreError::Parse(format!(
+                    "active revocation expiry exceeds configured max_ttl of {:?}",
+                    self.limits.max_ttl
+                )));
+            }
         }
+        self.prune_expired_in_memory(effective_now);
         self.persist()
     }
-
-    fn persist(&self) -> Result<(), TicketRevocationStoreError> {
-        let Some(path) = &self.path else {
+    fn prune_expired_in_memory(&mut self, now: SystemTime) {
+        let previous_len = self.records.len();
+        self.records
+            .retain(|_, record| !is_expired(record.expires_at, now));
+        self.dirty |= self.records.len() != previous_len;
+    }
+    fn observe_now(&mut self, now: SystemTime) -> SystemTime {
+        if now > self.high_watermark {
+            self.high_watermark = now;
+            self.dirty = true;
+        }
+        self.high_watermark
+    }
+    fn effective_now_for_read(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<SystemTime, TicketRevocationStoreError> {
+        // Read-only observations never prune records or advance the durable
+        // clock. Retaining an entry makes a later clock rollback stricter: the
+        // entry becomes active again. A dirty mutation is different; no later
+        // successful decision may escape until its full snapshot is durable.
+        if self.dirty {
+            self.persist()?;
+        }
+        Ok(self.high_watermark.max(now))
+    }
+    fn persist(&mut self) -> Result<(), TicketRevocationStoreError> {
+        let Some(ledger_lock) = &self.ledger_lock else {
+            self.dirty = false;
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.records.len()).map_err(|_| {
+            TicketRevocationStoreError::Allocation {
+                entries: self.records.len(),
+            }
+        })?;
+        for (fingerprint, record) in &self.records {
+            let (expires_at_secs, expires_at_nanos) =
+                encode_revocation_timestamp(record.expires_at, "revocation expiry timestamp")?;
+            entries.push(TicketRevocationSnapshotEntry {
+                fingerprint: *fingerprint,
+                expires_at_secs,
+                expires_at_nanos,
+            });
         }
-        let mut entries: Vec<_> = self.records.iter().collect();
-        entries.sort_by_key(|(_, record)| record.expires_at);
+        entries.sort_by(revocation_snapshot_entry_order);
+        let (high_watermark_secs, high_watermark_nanos) =
+            encode_revocation_timestamp(self.high_watermark, "revocation high-water timestamp")?;
         let snapshot = TicketRevocationSnapshot {
-            entries: entries
-                .into_iter()
-                .filter_map(|(fingerprint, record)| {
-                    let expires_secs = record.expires_at.duration_since(UNIX_EPOCH).ok()?;
-                    Some(TicketRevocationSnapshotEntry {
-                        fingerprint: *fingerprint,
-                        expires_at_secs: expires_secs.as_secs(),
-                    })
-                })
-                .collect(),
+            version: REVOCATION_SNAPSHOT_VERSION_V1,
+            high_watermark_secs,
+            high_watermark_nanos,
+            entries,
         };
-        let buf =
-            to_bytes(&snapshot).map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
-        let tmp_path = path.with_extension("tmp");
-        fs::write(&tmp_path, buf).map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
-        fs::rename(&tmp_path, path).map_err(|err| TicketRevocationStoreError::Io(err.to_string()))
-    }
-}
-
-/// Policy controlling `PoW` verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Parameters {
-    difficulty: u8,
-    max_future_skew: Duration,
-    min_ttl: Duration,
-}
-
-/// Binding inputs mixed into a `PoW` challenge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChallengeBinding<'a> {
-    /// Descriptor commitment advertised by the relay.
-    pub descriptor_commit: &'a [u8],
-    /// Relay identifier bound into the challenge.
-    pub relay_id: &'a [u8],
-    /// Optional transcript hash to distinguish resumed circuits.
-    pub transcript_hash: Option<&'a [u8]>,
-}
-
-impl<'a> ChallengeBinding<'a> {
-    /// Construct a new binding descriptor.
-    #[must_use]
-    pub fn new(
-        descriptor_commit: &'a [u8],
-        relay_id: &'a [u8],
-        transcript_hash: Option<&'a [u8]>,
-    ) -> Self {
-        Self {
-            descriptor_commit,
-            relay_id,
-            transcript_hash,
-        }
-    }
-}
-
-impl Parameters {
-    /// Construct new `PoW` parameters.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `min_ttl` is zero or if `max_future_skew` is less than `min_ttl`.
-    #[must_use]
-    pub fn new(difficulty: u8, max_future_skew: Duration, min_ttl: Duration) -> Self {
-        assert!(min_ttl > Duration::ZERO, "min_ttl must be > 0");
-        assert!(
-            max_future_skew >= min_ttl,
-            "max_future_skew must be >= min_ttl"
+        let tmp = create_temporary_direct_regular_file(
+            ledger_lock.custody(),
+            "temporary ticket revocation snapshot",
+        )
+        .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        let mut bounded = BoundedWriter::new(
+            tmp,
+            self.limits.max_snapshot_bytes(),
+            "ticket revocation snapshot",
         );
-        Self {
-            difficulty,
-            max_future_skew,
-            min_ttl,
-        }
-    }
-
-    /// Returns the number of leading zero bits required in the solution digest.
-    #[must_use]
-    pub fn difficulty(&self) -> u8 {
-        self.difficulty
-    }
-
-    /// Maximum allowed future skew (ticket expiry - now).
-    #[must_use]
-    pub fn max_future_skew(&self) -> Duration {
-        self.max_future_skew
-    }
-
-    /// Minimum ticket lifetime allowed by the policy.
-    #[must_use]
-    pub fn min_ticket_ttl(&self) -> Duration {
-        self.min_ttl
-    }
-
-    /// Returns a copy of the parameters with the supplied difficulty.
-    #[must_use]
-    pub fn with_difficulty(&self, difficulty: u8) -> Self {
-        Self {
-            difficulty,
-            ..*self
-        }
+        norito::core::write_canonical_to_writer(&snapshot, &mut bounded)
+            .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        let tmp = bounded.into_inner();
+        tmp.as_file()
+            .sync_all()
+            .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        persist_temporary_snapshot(tmp, ledger_lock.custody(), "ticket revocation snapshot")
+            .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        #[cfg(unix)]
+        ledger_lock
+            .custody()
+            .sync_parent()
+            .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        self.dirty = false;
+        Ok(())
     }
 }
-
+fn revocation_snapshot_entry_order(
+    left: &TicketRevocationSnapshotEntry,
+    right: &TicketRevocationSnapshotEntry,
+) -> std::cmp::Ordering {
+    left.expires_at_secs
+        .cmp(&right.expires_at_secs)
+        .then_with(|| left.expires_at_nanos.cmp(&right.expires_at_nanos))
+        .then_with(|| left.fingerprint.cmp(&right.fingerprint))
+}
+fn decode_revocation_timestamp(
+    seconds: u64,
+    nanos: u32,
+    label: &str,
+) -> Result<SystemTime, TicketRevocationStoreError> {
+    if nanos >= 1_000_000_000 {
+        return Err(TicketRevocationStoreError::Parse(format!(
+            "{label} has noncanonical nanoseconds {nanos}"
+        )));
+    }
+    UNIX_EPOCH
+        .checked_add(Duration::new(seconds, nanos))
+        .ok_or_else(|| TicketRevocationStoreError::Parse(format!("{label} overflows system time")))
+}
+fn encode_revocation_timestamp(
+    timestamp: SystemTime,
+    label: &str,
+) -> Result<(u64, u32), TicketRevocationStoreError> {
+    let duration = timestamp.duration_since(UNIX_EPOCH).map_err(|_| {
+        TicketRevocationStoreError::Parse(format!("{label} predates the Unix epoch"))
+    })?;
+    Ok((duration.as_secs(), duration.subsec_nanos()))
+}
 /// Errors surfaced while validating tickets.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -700,26 +953,9 @@ pub enum Error {
     /// Ticket uses an unsupported version.
     #[error("unsupported pow ticket version {0}")]
     UnsupportedVersion(u8),
-    /// Ticket difficulty does not match policy.
-    #[error("ticket difficulty {ticket} does not match required {required}")]
-    DifficultyMismatch {
-        /// Difficulty encoded in the incoming ticket.
-        ticket: u8,
-        /// Difficulty required by local policy.
-        required: u8,
-    },
-    /// Ticket has expired.
-    #[error("pow ticket expired at {0}, current time {1}")]
-    Expired(u64, u64),
-    /// Ticket expires too far in the future relative to the relay clock.
-    #[error("pow ticket expires too far in the future (>{0:?})")]
-    FutureSkewExceeded(Duration),
-    /// Ticket TTL is shorter than the policy minimum.
-    #[error("pow ticket ttl shorter than required min ({0:?})")]
-    ExpiryWindowTooSmall(Duration),
-    /// Ticket failed the hash predicate.
-    #[error("pow ticket solution invalid")]
-    InvalidSolution,
+    /// Ticket expiry timestamp cannot be represented by `SystemTime`.
+    #[error("pow ticket expiry timestamp {0} overflows system time")]
+    ExpiryTimestampOverflow(u64),
     /// Signed ticket bound to a different relay than the verifier expects.
     #[error("pow ticket relay mismatch")]
     RelayMismatch,
@@ -741,419 +977,302 @@ pub enum Error {
     /// Revocation store failed to accept or load the entry.
     #[error("revocation store error: {0}")]
     RevocationStore(String),
-    /// System clock unavailable.
-    #[error("system clock error: {0}")]
-    Clock(#[from] std::time::SystemTimeError),
 }
-
-/// Errors surfaced while minting tickets.
-#[derive(Debug, Error)]
-pub enum MintError {
-    /// Requested TTL was shorter than the policy minimum.
-    #[error("requested ttl {requested:?} shorter than required minimum {required:?}")]
-    TtlTooShort {
-        /// TTL requested by the client.
-        requested: Duration,
-        /// Minimum TTL allowed by policy.
-        required: Duration,
-    },
-    /// Requested TTL exceeded the allowed future skew.
-    #[error("requested ttl {requested:?} exceeds max future skew {max_skew:?}")]
-    TtlTooLong {
-        /// TTL requested by the client.
-        requested: Duration,
-        /// Maximum future skew allowed by policy.
-        max_skew: Duration,
-    },
-    /// System clock unavailable.
-    #[error("system clock error: {0}")]
-    Clock(#[from] std::time::SystemTimeError),
+fn unix_time_from_secs(secs: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
-
-/// Verify a ticket using the local `PoW` parameters.
-///
-/// # Errors
-/// Returns [`Error`] if the ticket version or difficulty do not match the policy, the
-/// ticket has expired, the lifetime falls outside the configured window, or the solution
-/// fails the hash predicate.
-pub fn verify(
-    ticket: &Ticket,
-    binding: &ChallengeBinding<'_>,
-    params: &Parameters,
-) -> Result<(), Error> {
-    verify_at(ticket, binding, params, SystemTime::now())
-}
-
-/// Verify a ticket at a specific time (exposed for testing).
-///
-/// # Errors
-/// Mirrors [`verify`] while allowing the caller to supply the reference timestamp.
-pub fn verify_at(
-    ticket: &Ticket,
-    binding: &ChallengeBinding<'_>,
-    params: &Parameters,
-    now: SystemTime,
-) -> Result<(), Error> {
-    if ticket.version != Ticket::VERSION {
-        return Err(Error::UnsupportedVersion(ticket.version));
+fn validate_signed_ticket_signature_material(signature: &[u8]) -> Result<(), String> {
+    let expected = MlDsaSuite::MlDsa44.signature_len();
+    if signature.len() != expected {
+        return Err(format!(
+            "signed ticket signature must be {expected} bytes, got {}",
+            signature.len()
+        ));
     }
-    if ticket.difficulty != params.difficulty {
-        return Err(Error::DifficultyMismatch {
-            ticket: ticket.difficulty,
-            required: params.difficulty,
-        });
-    }
-    let now_duration = now.duration_since(UNIX_EPOCH)?;
-    let now_secs = now_duration.as_secs();
-    let expires_at = Duration::from_secs(ticket.expires_at);
-    let ttl_remaining = expires_at
-        .checked_sub(now_duration)
-        .ok_or(Error::Expired(ticket.expires_at, now_secs))?;
-    let deficit = params.min_ttl.saturating_sub(ttl_remaining);
-    if deficit > TTL_GRACE {
-        return Err(Error::ExpiryWindowTooSmall(params.min_ttl));
-    }
-    if ttl_remaining > params.max_future_skew {
-        return Err(Error::FutureSkewExceeded(params.max_future_skew));
-    }
-
-    let challenge = derive_challenge(binding, ticket.client_nonce, ticket.expires_at);
-    let digest = derive_solution_digest(&challenge, &ticket.solution);
-    if !leading_zero_bits_at_least(digest.as_bytes(), params.difficulty) {
-        return Err(Error::InvalidSolution);
+    if signature.iter().all(|&byte| byte == 0) {
+        return Err("signed ticket signature must not be all zero".to_owned());
     }
     Ok(())
 }
-
-/// Verify a signed ticket, enforcing relay/transcript bindings and replay protection.
-///
-/// # Errors
-/// Mirrors [`verify_signed_ticket_at`] while using the current system time.
-pub fn verify_signed_ticket(
-    signed_ticket: &SignedTicket,
-    public_key: &[u8],
-    binding: &ChallengeBinding<'_>,
-    params: &Parameters,
-    revocations: Option<&mut TicketRevocationStore>,
-) -> Result<(), Error> {
-    verify_signed_ticket_at(
-        signed_ticket,
-        public_key,
-        binding,
-        params,
-        revocations,
-        SystemTime::now(),
-    )
+fn compute_ticket_revocation_fingerprint(ticket: &TicketBytes) -> [u8; 32] {
+    let mut hasher = Hasher::new();
+    hasher.update(REVOCATION_DOMAIN);
+    hasher.update(ticket.as_ref());
+    hasher.finalize().into()
 }
-
-/// Verify a signed ticket at a fixed timestamp (exposed for testing).
-///
-/// The signature is verified against `public_key`, relay and transcript bindings
-/// must match the supplied `binding`, and (when provided) the revocation store
-/// is consulted to reject and persist replays.
-///
-/// # Errors
-/// Returns [`Error`] when signature verification fails, relay/transcript bindings
-/// mismatch, `PoW` validation fails, or the revocation store refuses the entry.
-pub fn verify_signed_ticket_at(
-    signed_ticket: &SignedTicket,
-    public_key: &[u8],
-    binding: &ChallengeBinding<'_>,
-    params: &Parameters,
-    revocations: Option<&mut TicketRevocationStore>,
-    now: SystemTime,
-) -> Result<(), Error> {
-    signed_ticket.verify(public_key)?;
-
-    if signed_ticket.relay_id != *binding.relay_id {
-        return Err(Error::RelayMismatch);
-    }
-    match (
-        signed_ticket.transcript_hash.as_ref(),
-        binding.transcript_hash,
-    ) {
-        (None, None) => {}
-        (Some(ticket), Some(binding_hash)) if ticket == binding_hash => {}
-        _ => return Err(Error::TranscriptMismatch),
-    }
-
-    verify_at(&signed_ticket.ticket, binding, params, now)?;
-
-    if let Some(store) = revocations {
-        if store.is_ticket_revoked(signed_ticket, now) {
-            return Err(Error::Replay);
-        }
-        let outcome = store
-            .revoke_ticket(signed_ticket, now)
-            .map_err(|err| Error::RevocationStore(err.to_string()))?;
-        handle_revocation_outcome(outcome, signed_ticket.ticket.expires_at, now)?;
-    }
-
-    Ok(())
-}
-
-/// Verify an unsigned ticket using the provided policy and bindings, recording
-/// revocations in the supplied store when present.
-///
-/// # Errors
-/// Mirrors [`verify_with_revocations_at`] while using the current system time.
-pub fn verify_with_revocations(
-    ticket: &Ticket,
-    binding: &ChallengeBinding<'_>,
-    params: &Parameters,
-    revocations: Option<&mut TicketRevocationStore>,
-) -> Result<(), Error> {
-    verify_with_revocations_at(ticket, binding, params, revocations, SystemTime::now())
-}
-
-/// Verify an unsigned ticket at a fixed timestamp and record its revocation.
-///
-/// # Errors
-/// Returns [`Error`] for validation failures or [`Error::RevocationStore`] when
-/// the replay guard rejects or fails to persist the ticket.
-pub fn verify_with_revocations_at(
-    ticket: &Ticket,
-    binding: &ChallengeBinding<'_>,
-    params: &Parameters,
-    revocations: Option<&mut TicketRevocationStore>,
-    now: SystemTime,
-) -> Result<(), Error> {
-    verify_at(ticket, binding, params, now)?;
-    record_revocation(ticket, revocations, now)
-}
-
-/// Record a ticket revocation in the provided store.
-///
-/// # Errors
-/// Returns [`Error::Replay`] for duplicates, [`Error::Expired`] when the ticket
-/// is stale, or [`Error::RevocationStore`] for persistence failures.
-pub fn record_revocation(
-    ticket: &Ticket,
-    revocations: Option<&mut TicketRevocationStore>,
-    now: SystemTime,
-) -> Result<(), Error> {
-    let Some(store) = revocations else {
-        return Ok(());
-    };
-    if store.is_ticket_payload_revoked(ticket, now) {
-        return Err(Error::Replay);
-    }
-    let outcome = store
-        .revoke_ticket_payload(ticket, now)
-        .map_err(|err| Error::RevocationStore(err.to_string()))?;
-    handle_revocation_outcome(outcome, ticket.expires_at, now)
-}
-
-/// Mint a ticket satisfying the policy, returning the serialized structure.
-///
-/// # Errors
-/// Returns [`MintError`] when the requested TTL violates the policy constraints or if the
-/// system clock cannot be queried.
-pub fn mint_ticket<R: RngCore + CryptoRng>(
-    params: &Parameters,
-    binding: &ChallengeBinding<'_>,
-    ttl: Duration,
-    rng: &mut R,
-) -> Result<Ticket, MintError> {
-    if ttl < params.min_ttl {
-        return Err(MintError::TtlTooShort {
-            requested: ttl,
-            required: params.min_ttl,
-        });
-    }
-    if ttl > params.max_future_skew {
-        return Err(MintError::TtlTooLong {
-            requested: ttl,
-            max_skew: params.max_future_skew,
-        });
-    }
-    let now = SystemTime::now();
-    let expires_at = now + ttl;
-    let expires_at_secs = expires_at.duration_since(UNIX_EPOCH)?.as_secs();
-    let mut client_nonce = [0u8; 32];
-    rng.fill_bytes(&mut client_nonce);
-    let challenge = derive_challenge(binding, client_nonce, expires_at_secs);
-
-    loop {
-        let mut solution = [0u8; 32];
-        rng.fill_bytes(&mut solution);
-        let digest = derive_solution_digest(&challenge, &solution);
-        if leading_zero_bits_at_least(digest.as_bytes(), params.difficulty) {
-            return Ok(Ticket {
-                version: 1,
-                difficulty: params.difficulty,
-                expires_at: expires_at_secs,
-                client_nonce,
-                solution,
-            });
-        }
-    }
-}
-
-fn derive_challenge(
-    binding: &ChallengeBinding<'_>,
-    client_nonce: [u8; 32],
-    expires_at: u64,
-) -> blake3::Hash {
-    let transcript_len = binding.transcript_hash.map_or(0, <[u8]>::len);
-    let relay_len = binding.relay_id.len();
-    let mut input = Vec::with_capacity(
-        CHALLENGE_DOMAIN.len()
-            + binding.descriptor_commit.len()
-            + relay_len
-            + transcript_len
-            + client_nonce.len()
-            + 8,
-    );
-    input.extend_from_slice(CHALLENGE_DOMAIN);
-    input.extend_from_slice(binding.descriptor_commit);
-    input.extend_from_slice(binding.relay_id);
-    if let Some(transcript) = binding.transcript_hash {
-        input.extend_from_slice(transcript);
-    }
-    input.extend_from_slice(&client_nonce);
-    input.extend_from_slice(&expires_at.to_be_bytes());
-    hash(&input)
-}
-
-fn derive_solution_digest(challenge: &blake3::Hash, solution: &[u8; 32]) -> blake3::Hash {
-    let mut input =
-        Vec::with_capacity(SOLUTION_DOMAIN.len() + challenge.as_bytes().len() + solution.len());
-    input.extend_from_slice(SOLUTION_DOMAIN);
-    input.extend_from_slice(challenge.as_bytes());
-    input.extend_from_slice(solution);
-    hash(&input)
-}
-
-fn leading_zero_bits_at_least(bytes: &[u8], bits: u8) -> bool {
-    if bits == 0 {
-        return true;
-    }
-    let full_bytes = (bits / 8) as usize;
-    let rem_bits = bits % 8;
-    if bytes.len() < full_bytes {
-        return false;
-    }
-    if bytes[..full_bytes].iter().any(|&byte| byte != 0) {
-        return false;
-    }
-    if rem_bits == 0 {
-        return true;
-    }
-    if bytes.len() <= full_bytes {
-        return false;
-    }
-    let mask = 0xFF << (8 - rem_bits);
-    bytes[full_bytes] & mask == 0
-}
-
-fn handle_revocation_outcome(
-    outcome: TicketRevocationInsertOutcome,
-    expires_at_secs: u64,
-    now: SystemTime,
-) -> Result<(), Error> {
-    match outcome.status {
-        TicketRevocationInsertStatus::Accepted => Ok(()),
-        TicketRevocationInsertStatus::Duplicate => Err(Error::Replay),
-        TicketRevocationInsertStatus::Expired => {
-            let now_secs = now.duration_since(UNIX_EPOCH)?;
-            Err(Error::Expired(expires_at_secs, now_secs.as_secs()))
-        }
-        TicketRevocationInsertStatus::TtlExceeded => Err(Error::RevocationStore(
-            "revocation ttl exceeded configured maximum".to_string(),
-        )),
-        TicketRevocationInsertStatus::Capacity => Err(Error::RevocationStore(
-            "revocation store at capacity".to_string(),
-        )),
-    }
-}
-
-fn compute_revocation_fingerprint(signature: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(REVOCATION_DOMAIN.len() + signature.len());
-    input.extend_from_slice(REVOCATION_DOMAIN);
-    input.extend_from_slice(signature);
-    hash(&input).into()
-}
-
 fn is_expired(expires_at: SystemTime, now: SystemTime) -> bool {
     expires_at
         .duration_since(now)
         .map_or(true, |remaining| remaining.is_zero())
 }
-
 fn exceeds_ttl(expires_at: SystemTime, now: SystemTime, max_ttl: Duration) -> bool {
     expires_at
         .duration_since(now)
         .map_or(true, |ttl| ttl > max_ttl)
 }
-
-impl fmt::Display for Parameters {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "difficulty={}, max_future_skew={}s, min_ttl={}s",
-            self.difficulty,
-            self.max_future_skew.as_secs(),
-            self.min_ttl.as_secs(),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use rand::SeedableRng;
-    use tempfile::tempdir;
-
     use super::*;
-
+    use tempfile::tempdir;
     const RELAY_A: [u8; 32] = [0xCC; 32];
-    const RELAY_B: [u8; 32] = [0xDD; 32];
-
-    fn params() -> Parameters {
-        Parameters::new(5, Duration::from_secs(600), Duration::from_secs(30))
+    const TRANSCRIPT: [u8; 32] = [0xEE; 32];
+    fn ticket_with_expiry(expires_at: u64, nonce: u8) -> Ticket {
+        Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at,
+            client_nonce: [nonce; 32],
+            solution: [nonce.wrapping_add(1); 32],
+        }
     }
-
-    fn binding(descriptor: &[u8; 32]) -> ChallengeBinding<'_> {
-        ChallengeBinding::new(descriptor, &RELAY_A, None)
-    }
-
-    fn other_binding(descriptor: &[u8; 32]) -> ChallengeBinding<'_> {
-        ChallengeBinding::new(descriptor, &RELAY_B, None)
-    }
-
     fn signed_ticket_with_expiry(expires_at: u64, signature_byte: u8) -> SignedTicket {
         SignedTicket {
-            ticket: Ticket {
-                version: 1,
-                difficulty: 0,
-                expires_at,
-                client_nonce: [0u8; 32],
-                solution: [0u8; 32],
-            },
+            ticket: ticket_with_expiry(expires_at, signature_byte),
             relay_id: RELAY_A,
-            transcript_hash: None,
-            signature: vec![signature_byte; 48],
+            transcript_hash: TRANSCRIPT,
+            signature: vec![signature_byte; MlDsaSuite::MlDsa44.signature_len()],
         }
     }
-
-    fn invalid_solution_for(
-        binding: &ChallengeBinding<'_>,
-        client_nonce: [u8; 32],
-        expires_at: u64,
-        difficulty: u8,
-    ) -> [u8; 32] {
-        let challenge = derive_challenge(binding, client_nonce, expires_at);
-        for suffix in u8::MIN..=u8::MAX {
-            let mut solution = [0u8; 32];
-            solution[31] = suffix;
-            let digest = derive_solution_digest(&challenge, &solution);
-            if !leading_zero_bits_at_least(digest.as_bytes(), difficulty) {
-                return solution;
-            }
-        }
-        panic!("expected at least one invalid solution for difficulty {difficulty}");
+    fn write_revocation_snapshot(
+        path: &std::path::Path,
+        mut entries: Vec<TicketRevocationSnapshotEntry>,
+    ) {
+        entries.sort_by(revocation_snapshot_entry_order);
+        let snapshot = TicketRevocationSnapshot {
+            version: REVOCATION_SNAPSHOT_VERSION_V1,
+            high_watermark_secs: 0,
+            high_watermark_nanos: 0,
+            entries,
+        };
+        let bytes = to_bytes(&snapshot).expect("encode revocation snapshot");
+        write_private_test_file(path, &bytes);
     }
+    fn write_private_test_file(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).expect("open private test file");
+        file.write_all(bytes).expect("write private test file");
+    }
+    #[test]
+    fn ticket_debug_redacts_bearer_proof_material() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 7,
+            expires_at: 1_700_000_123,
+            client_nonce: [17; 32],
+            solution: [34; 32],
+        };
 
+        let rendered = format!("{ticket:?}");
+        assert!(rendered.contains("version: 1"));
+        assert!(rendered.contains("difficulty: 7"));
+        assert!(rendered.contains("expires_at: 1700000123"));
+        assert_eq!(rendered.matches("[REDACTED]").count(), 2);
+        assert!(!rendered.contains("17, 17, 17"));
+        assert!(!rendered.contains("34, 34, 34"));
+    }
+    #[test]
+    fn ticket_drop_path_zeroizes_bearer_proof_material() {
+        assert!(std::mem::needs_drop::<Ticket>());
+        let mut ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 7,
+            expires_at: 1_700_000_123,
+            client_nonce: [17; 32],
+            solution: [34; 32],
+        };
+
+        ticket.zeroize_sensitive_fields();
+
+        assert_eq!(ticket.version, 0);
+        assert_eq!(ticket.difficulty, 0);
+        assert_eq!(ticket.expires_at, 0);
+        assert_eq!(ticket.client_nonce, [0; 32]);
+        assert_eq!(ticket.solution, [0; 32]);
+    }
+    #[test]
+    fn serialized_ticket_owner_redacts_and_scrubs() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 7,
+            expires_at: 1_700_000_123,
+            client_nonce: [17; 32],
+            solution: [34; 32],
+        };
+        let mut bytes = ticket.to_bytes();
+        assert!(std::mem::needs_drop::<TicketBytes>());
+        assert!(bytes.iter().any(|byte| *byte != 0));
+        assert_eq!(format!("{bytes:?}"), "TicketBytes(<redacted>)");
+        bytes.clear();
+        assert!(bytes.iter().all(|byte| *byte == 0));
+    }
+    #[test]
+    fn signed_ticket_debug_redacts_every_bearer_binding() {
+        let signed = SignedTicket {
+            ticket: Ticket {
+                version: Ticket::VERSION,
+                difficulty: 7,
+                expires_at: 1_700_000_123,
+                client_nonce: [17; 32],
+                solution: [34; 32],
+            },
+            relay_id: [51; 32],
+            transcript_hash: [68; 32],
+            signature: vec![85; MlDsaSuite::MlDsa44.signature_len()],
+        };
+
+        let rendered = format!("{signed:?}");
+        assert!(rendered.contains("SignedTicket"));
+        assert_eq!(rendered.matches("[REDACTED]").count(), 5);
+        for raw_prefix in [
+            "17, 17, 17",
+            "34, 34, 34",
+            "51, 51, 51",
+            "68, 68, 68",
+            "85, 85, 85",
+        ] {
+            assert!(
+                !rendered.contains(raw_prefix),
+                "debug output exposed bearer material: {rendered}"
+            );
+        }
+    }
+    #[test]
+    #[allow(unsafe_code)]
+    fn signed_ticket_drop_path_zeroizes_owned_bearer_material() {
+        assert!(std::mem::needs_drop::<SignedTicket>());
+        let signature_len = MlDsaSuite::MlDsa44.signature_len();
+        let mut signature = Vec::with_capacity(signature_len + 32);
+        let signature_capacity = signature.capacity();
+        signature.resize(signature_capacity, 85);
+        signature.truncate(signature_len);
+        let mut signed = SignedTicket {
+            ticket: Ticket {
+                version: Ticket::VERSION,
+                difficulty: 7,
+                expires_at: 1_700_000_123,
+                client_nonce: [17; 32],
+                solution: [34; 32],
+            },
+            relay_id: [51; 32],
+            transcript_hash: [68; 32],
+            signature,
+        };
+
+        signed.zeroize_sensitive_fields();
+
+        assert_eq!(signed.ticket.version, 0);
+        assert_eq!(signed.ticket.difficulty, 0);
+        assert_eq!(signed.ticket.expires_at, 0);
+        assert_eq!(signed.ticket.client_nonce, [0; 32]);
+        assert_eq!(signed.ticket.solution, [0; 32]);
+        assert_eq!(signed.relay_id, [0; 32]);
+        assert_eq!(signed.transcript_hash, [0; 32]);
+        assert!(signed.signature.is_empty());
+        assert_eq!(signed.signature.capacity(), signature_capacity);
+        // SAFETY: `zeroize_sensitive_fields` initializes and wipes every byte
+        // through the vector's capacity immediately before clearing its length.
+        unsafe { signed.signature.set_len(signature_capacity) };
+        assert!(signed.signature.iter().all(|byte| *byte == 0));
+        signed.signature.clear();
+    }
+    #[test]
+    fn signed_ticket_signing_payload_drop_path_zeroizes_staging_bytes() {
+        assert!(std::mem::needs_drop::<SignedTicketPayload>());
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 7,
+            expires_at: 1_700_000_123,
+            client_nonce: [17; 32],
+            solution: [34; 32],
+        };
+        let mut payload = SignedTicket::build_payload(&ticket, &[51; 32], &[68; 32]);
+        assert!(payload.bytes.iter().any(|byte| *byte != 0));
+
+        payload.zeroize_sensitive_fields();
+
+        assert!(payload.bytes.iter().all(|byte| *byte == 0));
+    }
+    #[test]
+    fn admission_transcript_commits_to_exact_client_hello() {
+        let client_hello = b"\x01soranet-client-hello\x01resume-binding-a";
+        let transcript = derive_admission_transcript(client_hello);
+        let mut expected = Hasher::new();
+        expected.update(ADMISSION_TRANSCRIPT_DOMAIN);
+        let length = u64::try_from(client_hello.len()).expect("test hello length fits in u64");
+        expected.update(&length.to_be_bytes());
+        expected.update(client_hello);
+        assert_eq!(transcript, *expected.finalize().as_bytes());
+        assert_eq!(transcript, derive_admission_transcript(client_hello));
+        let mut substituted = client_hello.to_vec();
+        *substituted.last_mut().expect("non-empty client hello") ^= 1;
+        assert_ne!(transcript, derive_admission_transcript(&substituted));
+        assert_ne!(transcript, derive_admission_transcript(&[]));
+    }
+    #[test]
+    fn ticket_binding_commitment_is_domain_separated_and_binds_every_field() {
+        let descriptor = [0x11; 32];
+        let relay = [0x22; 32];
+        let transcript = [0x33; 32];
+        let commitment = ticket_binding_commitment(&descriptor, &relay, &transcript);
+
+        let mut expected = Hasher::new();
+        expected.update(TICKET_BINDING_DOMAIN);
+        for field in [
+            descriptor.as_slice(),
+            relay.as_slice(),
+            transcript.as_slice(),
+        ] {
+            expected.update(&(field.len() as u64).to_be_bytes());
+            expected.update(field);
+        }
+        assert_eq!(commitment, *expected.finalize().as_bytes());
+
+        let changed_descriptor = [0x12; 32];
+        let changed_relay = [0x23; 32];
+        let changed_transcript = [0x34; 32];
+        assert_ne!(
+            commitment,
+            ticket_binding_commitment(&changed_descriptor, &relay, &transcript)
+        );
+        assert_ne!(
+            commitment,
+            ticket_binding_commitment(&descriptor, &changed_relay, &transcript)
+        );
+        assert_ne!(
+            commitment,
+            ticket_binding_commitment(&descriptor, &relay, &changed_transcript)
+        );
+    }
+    #[test]
+    fn revocation_fingerprint_matches_canonical_contiguous_layout() {
+        let client_nonce = [0x44; 32];
+        let expires_at = 1_700_000_123_u64;
+        let solution = [0x55; 32];
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at,
+            client_nonce,
+            solution,
+        };
+        let ticket_bytes = ticket.to_bytes();
+        let mut expected_revocation_input =
+            Vec::with_capacity(REVOCATION_DOMAIN.len() + ticket_bytes.len());
+        expected_revocation_input.extend_from_slice(REVOCATION_DOMAIN);
+        expected_revocation_input.extend_from_slice(&ticket_bytes);
+        let expected_revocation: [u8; 32] = blake3::hash(&expected_revocation_input).into();
+        assert_eq!(
+            compute_ticket_revocation_fingerprint(&ticket_bytes),
+            expected_revocation
+        );
+    }
     #[test]
     fn revocation_limits_require_positive_bounds() {
         assert!(
@@ -1164,22 +1283,59 @@ mod tests {
             TicketRevocationStoreLimits::new(1, Duration::ZERO).is_err(),
             "max ttl must be non-zero"
         );
+        assert!(
+            TicketRevocationStoreLimits::new(
+                TICKET_REVOCATION_STORE_MAX_ENTRIES_V1,
+                Duration::from_secs(1),
+            )
+            .is_ok(),
+            "the exact first-release ceiling must be accepted"
+        );
+        assert_eq!(
+            TicketRevocationStoreLimits::new(
+                TICKET_REVOCATION_STORE_MAX_ENTRIES_V1 + 1,
+                Duration::from_secs(1),
+            )
+            .expect_err("capacity above the first-release ceiling"),
+            TicketRevocationStoreError::CapacityTooLarge {
+                requested: TICKET_REVOCATION_STORE_MAX_ENTRIES_V1 + 1,
+                limit: TICKET_REVOCATION_STORE_MAX_ENTRIES_V1,
+            }
+        );
+        assert_eq!(
+            TicketRevocationStore::load(
+                PathBuf::new(),
+                TicketRevocationStoreLimits::new(1, Duration::from_secs(1)).expect("limits"),
+                UNIX_EPOCH,
+            )
+            .expect_err("empty persistent path"),
+            TicketRevocationStoreError::PathEmpty
+        );
     }
-
     #[test]
     fn ticket_round_trip() {
-        let mut rng = rand::rngs::StdRng::from_seed([0x42; 32]);
-        let params = params();
-        let descriptor = [0xAA; 32];
-        let ttl = Duration::from_secs(90);
-        let binding = binding(&descriptor);
-        let ticket = mint_ticket(&params, &binding, ttl, &mut rng).expect("mint");
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 5,
+            expires_at: 1_700_000_090,
+            client_nonce: [0x11; 32],
+            solution: [0x22; 32],
+        };
         let bytes = ticket.to_bytes();
         let parsed = Ticket::parse(&bytes).expect("parse");
         assert_eq!(ticket, parsed);
-        verify(&parsed, &binding, &params).expect("verify");
     }
-
+    #[test]
+    fn checked_ticket_expiry_rejects_unrepresentable_timestamp() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: u64::MAX,
+            client_nonce: [0u8; 32],
+            solution: [0u8; 32],
+        };
+        assert!(ticket.checked_expires_at_time().is_none());
+    }
     #[test]
     fn rejects_unsupported_ticket_version() {
         let mut bytes = [0u8; TICKET_LEN];
@@ -1187,96 +1343,53 @@ mod tests {
         let err = Ticket::parse(&bytes).expect_err("unsupported version should fail");
         assert!(matches!(err, Error::UnsupportedVersion(_)));
     }
-
     #[test]
     fn rejects_bad_length() {
         let err = Ticket::parse(&[0u8; 10]).expect_err("should fail");
-        matches!(err, Error::Malformed(_));
+        assert!(matches!(err, Error::Malformed(_)));
     }
-
     #[test]
-    fn detects_invalid_solution() {
-        let params = params();
-        let descriptor = [0xAA; 32];
-        let binding = binding(&descriptor);
-        let expires_at = SystemTime::now()
-            .checked_add(params.min_ticket_ttl())
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let client_nonce = [0x11; 32];
-        let mut ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at,
-            client_nonce,
-            solution: invalid_solution_for(&binding, client_nonce, expires_at, params.difficulty()),
-        };
-        let err = verify(&ticket, &binding, &params).expect_err("should fail");
-        assert!(matches!(err, Error::InvalidSolution));
-
-        ticket.difficulty = 0;
-        assert!(verify(&ticket, &binding, &params).is_err());
-    }
-
-    #[test]
-    fn detects_future_skew() {
-        let params = params();
-        let descriptor = [0u8; 32];
+    fn ticket_parse_rejects_truncated_prefixes_without_panic() {
         let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: SystemTime::now()
-                .checked_add(params.max_future_skew() + Duration::from_secs(60))
-                .unwrap()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            client_nonce: [0x22; 32],
-            solution: [0x33; 32],
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 1_700_000_120,
+            client_nonce: [0x11; 32],
+            solution: [0x22; 32],
         };
-        let binding = binding(&descriptor);
-        let err = verify(&ticket, &binding, &params).expect_err("should fail");
-        matches!(err, Error::FutureSkewExceeded(_));
+        let bytes = ticket.to_bytes();
+        for len in 0..TICKET_LEN {
+            let err = Ticket::parse(&bytes[..len])
+                .expect_err("truncated ticket prefix should fail closed");
+            assert!(matches!(err, Error::Malformed(_)));
+        }
     }
-
     #[test]
-    fn accepts_min_ttl_with_boundary_grace() {
-        let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let base = 1_700_000_000;
-        let descriptor = [0u8; 32];
+    fn ticket_parse_rejects_unrepresentable_expiry() {
         let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: base + params.min_ticket_ttl().as_secs(),
-            client_nonce: [0x44; 32],
-            solution: [0x55; 32],
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: u64::MAX,
+            client_nonce: [0x11; 32],
+            solution: [0x22; 32],
         };
-        let now = UNIX_EPOCH + Duration::from_secs(base + 1);
-        let binding = binding(&descriptor);
-        verify_at(&ticket, &binding, &params, now).expect("slack should accept ticket");
+        let err = Ticket::parse(&ticket.to_bytes())
+            .expect_err("unrepresentable expiry must fail at ticket parse time");
+        assert!(matches!(err, Error::ExpiryTimestampOverflow(u64::MAX)));
     }
-
     #[test]
-    fn rejects_ttl_far_below_min_even_with_grace() {
-        let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let base = 1_700_000_000;
-        let descriptor = [0u8; 32];
-        let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: base + params.min_ticket_ttl().as_secs(),
-            client_nonce: [0x55; 32],
-            solution: [0x66; 32],
-        };
-        let now = UNIX_EPOCH + Duration::from_secs(base + 2);
-        let binding = binding(&descriptor);
-        let err =
-            verify_at(&ticket, &binding, &params, now).expect_err("should reject insufficient ttl");
-        matches!(err, Error::ExpiryWindowTooSmall(_));
+    fn ticket_field_readers_reject_overflowed_offsets_without_advancing() {
+        let mut byte_cursor = usize::MAX;
+        let err = read_ticket_byte(&[], &mut byte_cursor)
+            .expect_err("overflowed byte cursor should fail closed");
+        assert!(matches!(err, Error::Malformed(_)));
+        assert_eq!(byte_cursor, usize::MAX);
+        let mut field_cursor = usize::MAX;
+        let err = read_ticket_field::<8>(&[], &mut field_cursor)
+            .expect_err("overflowed field cursor should fail closed");
+        assert!(matches!(err, Error::Malformed(_)));
+        assert_eq!(field_cursor, usize::MAX);
     }
-
     #[test]
     fn signed_ticket_roundtrip() {
         use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
@@ -1290,31 +1403,132 @@ mod tests {
         };
         let relay_id = [0x33; 32];
         let transcript = [0x44; 32];
-
-        let signed = SignedTicket::sign(ticket, &relay_id, Some(&transcript), kp.secret_key())
-            .expect("sign");
-
+        let signed =
+            SignedTicket::sign(ticket, &relay_id, &transcript, kp.secret_key()).expect("sign");
         signed.verify(kp.public_key()).expect("verify");
-
+        let encoded = signed.encode();
         // Tamper with ticket
-        let mut tampered = signed.clone();
+        let mut tampered = SignedTicket::decode(&encoded).expect("decode tamper fixture");
         tampered.ticket.difficulty = 0;
         tampered
             .verify(kp.public_key())
             .expect_err("tampered ticket");
-
         // Tamper with relay_id
-        let mut tampered_relay = signed.clone();
+        let mut tampered_relay = SignedTicket::decode(&encoded).expect("decode relay fixture");
         tampered_relay.relay_id[0] ^= 0xFF;
         tampered_relay
             .verify(kp.public_key())
             .expect_err("tampered relay");
     }
+    #[test]
+    fn signed_and_unsigned_forms_share_one_replay_identity() {
+        use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
 
+        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 10_120,
+            client_nonce: [0x11; 32],
+            solution: [0x22; 32],
+        };
+        let fingerprint = ticket.revocation_fingerprint();
+        let ticket_bytes = ticket.to_vec();
+        let signed_a = SignedTicket::sign(
+            Ticket::parse(&ticket_bytes).expect("decode first presentation"),
+            &RELAY_A,
+            &TRANSCRIPT,
+            keypair.secret_key(),
+        )
+        .expect("sign first presentation");
+        let signed_b = SignedTicket::sign(
+            Ticket::parse(&ticket_bytes).expect("decode second presentation"),
+            &RELAY_A,
+            &TRANSCRIPT,
+            keypair.secret_key(),
+        )
+        .expect("re-sign same ticket");
+        assert_ne!(
+            signed_a.signature, signed_b.signature,
+            "ML-DSA re-signing fixture must exercise distinct randomized signatures"
+        );
+
+        assert_eq!(signed_a.ticket.revocation_fingerprint(), fingerprint);
+        assert_eq!(signed_b.ticket.revocation_fingerprint(), fingerprint);
+        assert_eq!(
+            signed_a.ticket.revocation_fingerprint(),
+            signed_b.ticket.revocation_fingerprint(),
+            "randomized re-signing must not mint a fresh replay identity"
+        );
+
+        let distinct = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 10_120,
+            client_nonce: [0x11; 32],
+            solution: [0x23; 32],
+        };
+        assert_ne!(fingerprint, distinct.revocation_fingerprint());
+
+        let now = UNIX_EPOCH + Duration::from_secs(10_000);
+        let limits =
+            TicketRevocationStoreLimits::new(4, Duration::from_secs(300)).expect("replay limits");
+        let mut signed_first = TicketRevocationStore::in_memory(limits).expect("store");
+        assert_eq!(
+            signed_first
+                .revoke_ticket_payload(&signed_a.ticket, now)
+                .expect("consume signed form")
+                .status,
+            TicketRevocationInsertStatus::Accepted
+        );
+        assert_eq!(
+            signed_first
+                .revoke_ticket_payload(&ticket, now)
+                .expect("consume unsigned form")
+                .status,
+            TicketRevocationInsertStatus::Duplicate
+        );
+
+        let mut unsigned_first = TicketRevocationStore::in_memory(limits).expect("store");
+        assert_eq!(
+            unsigned_first
+                .revoke_ticket_payload(&ticket, now)
+                .expect("consume unsigned form")
+                .status,
+            TicketRevocationInsertStatus::Accepted
+        );
+        assert_eq!(
+            unsigned_first
+                .revoke_ticket_payload(&signed_b.ticket, now)
+                .expect("consume re-signed form")
+                .status,
+            TicketRevocationInsertStatus::Duplicate
+        );
+    }
+    #[test]
+    fn signed_ticket_payload_matches_canonical_contiguous_layout() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 7,
+            expires_at: 1_700_000_600,
+            client_nonce: [0x11; 32],
+            solution: [0x22; 32],
+        };
+        let relay_id = [0x33; 32];
+        let transcript = [0x44; 32];
+        let payload = SignedTicket::build_payload(&ticket, &relay_id, &transcript);
+        let mut expected =
+            Vec::with_capacity(SIGNING_DOMAIN.len() + TICKET_LEN + relay_id.len() + 32);
+        expected.extend_from_slice(SIGNING_DOMAIN);
+        expected.extend_from_slice(&ticket.to_bytes());
+        expected.extend_from_slice(&relay_id);
+        expected.extend_from_slice(&transcript);
+        assert_eq!(payload.as_slice(), expected.as_slice());
+        assert_eq!(payload.as_slice().len(), SIGNED_TICKET_PAYLOAD_LEN);
+    }
     #[test]
     fn signed_ticket_encode_decode_roundtrip() {
         use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
-
         let kp = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
         let ticket = Ticket {
             version: 1,
@@ -1323,16 +1537,57 @@ mod tests {
             client_nonce: [0xAA; 32],
             solution: [0xBB; 32],
         };
-        let signed =
-            SignedTicket::sign(ticket, &RELAY_A, None, kp.secret_key()).expect("sign ticket");
+        let signed = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, kp.secret_key())
+            .expect("sign ticket");
         let encoded = signed.encode();
         let decoded = SignedTicket::decode(&encoded).expect("decode");
         assert_eq!(decoded, signed);
-
         let err = SignedTicket::decode(&[]).expect_err("empty payload should fail");
         assert!(matches!(err, Error::Malformed(_)));
     }
+    #[test]
+    fn signed_ticket_decode_rejects_trailing_and_oversized_input() {
+        let ticket = signed_ticket_with_expiry(1_700_000_600, 0xA5);
+        let mut trailing = ticket.encode();
+        trailing.push(0);
+        let error = SignedTicket::decode(&trailing)
+            .expect_err("bare signed-ticket decoding must consume every byte");
+        assert!(matches!(error, Error::Malformed(_)));
 
+        let oversized = vec![0_u8; SIGNED_TICKET_MAX_ENCODED_BYTES_V1 + 1];
+        let error = SignedTicket::decode(&oversized)
+            .expect_err("oversized input must fail before Norito decoding");
+        assert!(
+            matches!(&error, Error::Malformed(message) if message.contains("first-release maximum")),
+            "unexpected error: {error}"
+        );
+    }
+    #[test]
+    fn signed_ticket_decode_rejects_payload_without_transcript() {
+        #[derive(NoritoSerialize)]
+        struct SignedTicketWithoutTranscript {
+            ticket: Ticket,
+            relay_id: [u8; 32],
+            transcript_hash: Option<[u8; 32]>,
+            signature: Vec<u8>,
+        }
+        let payload = SignedTicketWithoutTranscript {
+            ticket: Ticket {
+                version: Ticket::VERSION,
+                difficulty: 1,
+                expires_at: 1_700_000_600,
+                client_nonce: [0x11; 32],
+                solution: [0x22; 32],
+            },
+            relay_id: RELAY_A,
+            transcript_hash: None,
+            signature: vec![0x33; MlDsaSuite::MlDsa44.signature_len()],
+        };
+        let encoded = encode_adaptive(&payload);
+        let err = SignedTicket::decode(&encoded)
+            .expect_err("first-release signed tickets require a transcript field");
+        assert!(matches!(err, Error::Malformed(_)));
+    }
     #[test]
     fn signed_ticket_decode_rejects_unsupported_version() {
         let ticket = Ticket {
@@ -1345,127 +1600,744 @@ mod tests {
         let signed = SignedTicket {
             ticket,
             relay_id: RELAY_A,
-            transcript_hash: None,
+            transcript_hash: TRANSCRIPT,
             signature: vec![0x11],
         };
         let encoded = signed.encode();
         let err = SignedTicket::decode(&encoded).expect_err("unsupported version should fail");
         assert!(matches!(err, Error::UnsupportedVersion(_)));
     }
-
     #[test]
-    fn ticket_reuse_is_allowed_with_same_binding() {
-        let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let mut rng = rand::rngs::StdRng::from_seed([0x77; 32]);
-        let descriptor = [0x42; 32];
-        let binding = binding(&descriptor);
-        let ticket =
-            mint_ticket(&params, &binding, Duration::from_secs(120), &mut rng).expect("mint");
-
-        verify(&ticket, &binding, &params).expect("first verify");
-        verify(&ticket, &binding, &params).expect("replay verify");
-    }
-
-    #[test]
-    fn ticket_reuse_rejected_with_mismatched_binding() {
-        let params = Parameters::new(3, Duration::from_secs(600), Duration::from_secs(30));
-        let mut rng = rand::rngs::StdRng::from_seed([0x55; 32]);
-        let descriptor = [0x24; 32];
-        let binding = binding(&descriptor);
-        let other = other_binding(&descriptor);
-        for _ in 0..8 {
-            let ticket =
-                mint_ticket(&params, &binding, Duration::from_secs(120), &mut rng).expect("mint");
-
-            verify(&ticket, &binding, &params).expect("verify with original binding");
-            if let Err(err) = verify(&ticket, &other, &params) {
-                assert!(matches!(err, Error::InvalidSolution));
-                return;
+    fn signed_ticket_decode_rejects_invalid_signature_length() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len() + 1],
+        };
+        let encoded = signed.encode();
+        let err = SignedTicket::decode(&encoded).expect_err("invalid signature length should fail");
+        match err {
+            Error::Malformed(message) => {
+                assert!(message.contains("signature"));
+                assert!(message.contains("bytes"));
             }
+            other => panic!("expected malformed signature length, got {other:?}"),
         }
-        panic!("mismatched relay should fail");
     }
-
     #[test]
-    fn rejects_mismatched_transcript_hash() {
-        let params = Parameters::new(8, Duration::from_secs(300), Duration::from_secs(45));
-        let mut rng = rand::rngs::StdRng::from_seed([0x12; 32]);
-        let descriptor = [0xAC; 32];
-        let transcript_a = [0x01; 32];
-        let transcript_b = [0x02; 32];
-        let binding = ChallengeBinding::new(&descriptor, &RELAY_A, Some(&transcript_a));
-        let mismatched = ChallengeBinding::new(&descriptor, &RELAY_A, Some(&transcript_b));
-
-        let mut observed_failure = false;
-        for _ in 0..64 {
-            let ticket =
-                mint_ticket(&params, &binding, Duration::from_secs(120), &mut rng).expect("mint");
-            verify(&ticket, &binding, &params).expect("expected transcript to verify");
-            if verify(&ticket, &mismatched, &params).is_err() {
-                observed_failure = true;
-                break;
-            }
+    fn signed_ticket_decode_rejects_all_zero_signature_material() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: vec![0u8; MlDsaSuite::MlDsa44.signature_len()],
+        };
+        let encoded = signed.encode();
+        let err = SignedTicket::decode(&encoded).expect_err("all-zero signature should fail");
+        match err {
+            Error::Malformed(message) => assert!(message.contains("all zero")),
+            other => panic!("expected malformed all-zero signature, got {other:?}"),
         }
+    }
+    #[test]
+    fn signed_ticket_decode_rejects_unrepresentable_expiry_before_signature_preflight() {
+        let signed = SignedTicket {
+            ticket: Ticket {
+                version: Ticket::VERSION,
+                difficulty: 0,
+                expires_at: u64::MAX,
+                client_nonce: [0xAA; 32],
+                solution: [0xBB; 32],
+            },
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: Vec::new(),
+        };
+        let encoded = signed.encode();
+        let err = SignedTicket::decode(&encoded)
+            .expect_err("unrepresentable expiry must fail before signature preflight");
+        assert!(matches!(err, Error::ExpiryTimestampOverflow(u64::MAX)));
+    }
+    #[test]
+    fn signed_ticket_verify_rejects_unrepresentable_expiry_before_signature_preflight() {
+        let signed = SignedTicket {
+            ticket: Ticket {
+                version: Ticket::VERSION,
+                difficulty: 0,
+                expires_at: u64::MAX,
+                client_nonce: [0xAA; 32],
+                solution: [0xBB; 32],
+            },
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: Vec::new(),
+        };
+        let err = signed
+            .verify(&[])
+            .expect_err("unrepresentable expiry must fail before signature preflight");
+        assert!(matches!(err, Error::ExpiryTimestampOverflow(u64::MAX)));
+    }
+    #[test]
+    fn signed_ticket_verify_rejects_invalid_signature_length_before_backend() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len() - 1],
+        };
+        let err = signed
+            .verify(&[])
+            .expect_err("invalid signature length should fail before key validation");
+        match err {
+            Error::Malformed(message) => {
+                assert!(message.contains("signature"));
+                assert!(message.contains("bytes"));
+            }
+            other => panic!("expected malformed signature length, got {other:?}"),
+        }
+    }
+    #[test]
+    fn signed_ticket_verify_rejects_all_zero_signature_before_backend() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: vec![0u8; MlDsaSuite::MlDsa44.signature_len()],
+        };
+        let err = signed
+            .verify(&[])
+            .expect_err("all-zero signature should fail before key validation");
+        match err {
+            Error::Malformed(message) => assert!(message.contains("all zero")),
+            other => panic!("expected malformed all-zero signature, got {other:?}"),
+        }
+    }
+    #[test]
+    fn signed_ticket_verify_rejects_unsupported_version_before_signature_preflight() {
+        let ticket = Ticket {
+            version: Ticket::VERSION + 1,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: Vec::new(),
+        };
+        let err = signed
+            .verify(&[])
+            .expect_err("unsupported version must fail before signature checks");
+        assert!(matches!(err, Error::UnsupportedVersion(_)));
+    }
+    #[test]
+    fn signed_ticket_sign_rejects_unsupported_version_before_secret_key_preflight() {
+        let ticket = Ticket {
+            version: Ticket::VERSION + 1,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &[])
+            .expect_err("unsupported version must fail before secret-key validation");
+        assert!(matches!(err, Error::UnsupportedVersion(_)));
+    }
+    #[test]
+    fn signed_ticket_sign_rejects_unrepresentable_expiry_before_secret_key_preflight() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: u64::MAX,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &[])
+            .expect_err("unrepresentable expiry must fail before secret-key validation");
+        assert!(matches!(err, Error::ExpiryTimestampOverflow(u64::MAX)));
+    }
+    #[test]
+    fn signed_ticket_sign_rejects_invalid_secret_key_length_before_backend() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &[])
+            .expect_err("invalid secret key length must fail before signing");
+        match err {
+            Error::Signing(message) => {
+                assert!(
+                    message.contains("secret key"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected signing key length error, got {other:?}"),
+        }
+    }
+    #[test]
+    fn signed_ticket_sign_rejects_all_zero_secret_key_material_before_backend() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let secret_key = vec![0u8; MlDsaSuite::MlDsa44.secret_key_len()];
+        let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &secret_key)
+            .expect_err("all-zero secret key must fail before signing");
+        match err {
+            Error::Signing(message) => {
+                assert!(message.contains("all zero"), "unexpected error: {message}");
+            }
+            other => panic!("expected all-zero secret key error, got {other:?}"),
+        }
+    }
+    #[test]
+    fn signed_ticket_verify_rejects_invalid_public_key_length_before_backend() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len()],
+        };
+        let err = signed
+            .verify(&[])
+            .expect_err("invalid public key length must fail before backend verification");
+        match err {
+            Error::PostQuantum(message) => {
+                assert!(
+                    message.contains("public key"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected public key length error, got {other:?}"),
+        }
+    }
+    #[test]
+    fn signed_ticket_verify_rejects_all_zero_public_key_material_before_backend() {
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 123,
+            client_nonce: [0xAA; 32],
+            solution: [0xBB; 32],
+        };
+        let signed = SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len()],
+        };
+        let all_zero_public_key = vec![0u8; MlDsaSuite::MlDsa44.public_key_len()];
+        let err = signed
+            .verify(&all_zero_public_key)
+            .expect_err("all-zero public key must fail before backend verification");
+        match err {
+            Error::PostQuantum(message) => {
+                assert!(message.contains("all zero"), "unexpected error: {message}");
+            }
+            other => panic!("expected all-zero public key error, got {other:?}"),
+        }
+    }
+    #[test]
+    fn revocation_store_materializes_empty_ledger_on_load() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("nested/revocations.norito");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let mut store = TicketRevocationStore::load(&path, limits, now).expect("create ledger");
+        assert_eq!(store.len(now).expect("len"), 0);
         assert!(
-            observed_failure,
-            "mismatched transcript should reject minted tickets"
+            std::fs::metadata(&path).expect("ledger metadata").len() > 0,
+            "startup must materialize a parseable durable snapshot"
+        );
+        drop(store);
+        let mut reloaded = TicketRevocationStore::load(&path, limits, now).expect("reload ledger");
+        assert_eq!(reloaded.len(now).expect("len"), 0);
+    }
+    #[test]
+    fn revocation_store_high_watermark_prevents_clock_rollback_replay() {
+        let initial = UNIX_EPOCH + Duration::from_secs(1_000);
+        let expiry = UNIX_EPOCH + Duration::from_secs(1_100);
+        let rollback = UNIX_EPOCH + Duration::from_secs(1_050);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("clock-rollback.norito");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let ticket = ticket_with_expiry(1_100, 0xA5);
+        {
+            let mut store = TicketRevocationStore::load(&path, limits, initial).expect("load");
+            assert_eq!(
+                store
+                    .revoke_ticket_payload(&ticket, initial)
+                    .expect("initial revocation")
+                    .status,
+                TicketRevocationInsertStatus::Accepted
+            );
+            assert_eq!(store.purge_expired(expiry).expect("purge at expiry"), 1);
+            assert_eq!(
+                store
+                    .revoke_ticket_payload(&ticket, rollback)
+                    .expect("rollback insertion status")
+                    .status,
+                TicketRevocationInsertStatus::Expired,
+                "a regressed clock must not reopen a consumed ticket"
+            );
+        }
+        let mut reloaded =
+            TicketRevocationStore::load(&path, limits, rollback).expect("rollback reload");
+        assert_eq!(
+            reloaded
+                .revoke_ticket_payload(&ticket, rollback)
+                .expect("restart rollback insertion status")
+                .status,
+            TicketRevocationInsertStatus::Expired,
+            "the durable high-water mark must survive restart"
         );
     }
-
     #[test]
-    fn revocation_store_persists_and_evicts_oldest() {
+    fn revocation_queries_do_not_write_and_rollback_fails_closed() {
+        let initial = UNIX_EPOCH + Duration::from_secs(1_000);
+        let expiry = UNIX_EPOCH + Duration::from_secs(1_100);
+        let rollback = UNIX_EPOCH + Duration::from_secs(1_050);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("query-clock-high-water.norito");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let ticket = ticket_with_expiry(1_100, 0xA5);
+        {
+            let mut store = TicketRevocationStore::load(&path, limits, initial).expect("load");
+            store
+                .revoke_ticket_payload(&ticket, initial)
+                .expect("initial revocation");
+            let snapshot_before_query = std::fs::read(&path).expect("read snapshot before query");
+            assert!(
+                !store
+                    .is_ticket_payload_revoked(&ticket, expiry)
+                    .expect("expiry query")
+            );
+            assert_eq!(store.len(expiry).expect("active length at expiry"), 0);
+            assert_eq!(
+                std::fs::read(&path).expect("read snapshot after query"),
+                snapshot_before_query,
+                "read-only queries must not force an atomic snapshot rewrite"
+            );
+        }
+        let mut reloaded =
+            TicketRevocationStore::load(&path, limits, rollback).expect("rollback reload");
+        assert!(
+            reloaded
+                .is_ticket_payload_revoked(&ticket, rollback)
+                .expect("rollback query"),
+            "the retained revocation must become active again after rollback"
+        );
+        assert_eq!(
+            reloaded
+                .revoke_ticket_payload(&ticket, rollback)
+                .expect("rollback revocation")
+                .status,
+            TicketRevocationInsertStatus::Duplicate
+        );
+    }
+    #[test]
+    fn revocation_store_durably_observes_rejected_insert_time() {
+        let initial = UNIX_EPOCH + Duration::from_secs(1_000);
+        let observed = UNIX_EPOCH + Duration::from_mins(20);
+        let rollback = UNIX_EPOCH + Duration::from_secs(1_050);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("rejected-clock-high-water.norito");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let ticket = ticket_with_expiry(1_200, 0xA5);
+        {
+            let mut store = TicketRevocationStore::load(&path, limits, initial).expect("load");
+            assert_eq!(
+                store
+                    .revoke_ticket_payload(&ticket, observed)
+                    .expect("expired revocation")
+                    .status,
+                TicketRevocationInsertStatus::Expired
+            );
+        }
+        let mut reloaded =
+            TicketRevocationStore::load(&path, limits, rollback).expect("rollback reload");
+        assert_eq!(
+            reloaded
+                .revoke_ticket_payload(&ticket, rollback)
+                .expect("rollback revocation")
+                .status,
+            TicketRevocationInsertStatus::Expired
+        );
+    }
+    #[test]
+    fn revocation_store_retries_dirty_snapshot_after_failed_write() {
+        let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(300)).expect("limits");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let ticket = ticket_with_expiry(1_120, 0xA5);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("dirty-retry.norito");
+        let mut store = TicketRevocationStore::load(&path, limits, now).expect("load");
+        std::fs::remove_file(&path).expect("remove initial snapshot");
+        std::fs::create_dir(&path).expect("block snapshot destination");
+        let error = store
+            .revoke_ticket_payload(&ticket, now)
+            .expect_err("the first snapshot write must fail");
+        assert!(matches!(error, TicketRevocationStoreError::Io(_)));
+        std::fs::remove_dir(&path).expect("remove snapshot blocker");
+
+        assert!(
+            store
+                .is_ticket_payload_revoked(&ticket, now)
+                .expect("a later query must retry the dirty snapshot")
+        );
+        drop(store);
+
+        let mut reloaded = TicketRevocationStore::load(&path, limits, now).expect("reload");
+        assert!(
+            reloaded
+                .is_ticket_payload_revoked(&ticket, now)
+                .expect("failed-write revocation must survive restart after retry")
+        );
+    }
+    #[test]
+    fn revocation_store_preserves_subsecond_expiry_and_high_watermark() {
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let initial = UNIX_EPOCH + Duration::new(1_000, 100_000_000);
+        let expiry = UNIX_EPOCH + Duration::new(1_100, 500_000_000);
+        let before_expiry = UNIX_EPOCH + Duration::new(1_100, 250_000_000);
+        let ticket = ticket_with_expiry(1_101, 0xA5);
+        let fingerprint = ticket.revocation_fingerprint();
+        let dir = tempdir().expect("tempdir");
+        let expiry_path = dir.path().join("subsecond-expiry.norito");
+        {
+            let mut store =
+                TicketRevocationStore::load(&expiry_path, limits, initial).expect("load");
+            assert_eq!(
+                store
+                    .insert(fingerprint, expiry, initial)
+                    .expect("revoke ticket fingerprint")
+                    .status,
+                TicketRevocationInsertStatus::Accepted
+            );
+        }
+        let mut reloaded = TicketRevocationStore::load(&expiry_path, limits, before_expiry)
+            .expect("reload before subsecond expiry");
+        assert!(
+            reloaded
+                .is_revoked_fingerprint(&fingerprint, before_expiry)
+                .expect("ticket remains revoked")
+        );
+        assert_eq!(
+            reloaded
+                .insert(fingerprint, expiry, before_expiry)
+                .expect("duplicate revocation")
+                .status,
+            TicketRevocationInsertStatus::Duplicate
+        );
+        drop(reloaded);
+
+        let high_water_path = dir.path().join("subsecond-high-water.norito");
+        let observed = UNIX_EPOCH + Duration::new(1_200, 500_000_000);
+        let rollback = UNIX_EPOCH + Duration::new(1_200, 250_000_000);
+        let rollback_expiry = UNIX_EPOCH + Duration::new(1_200, 400_000_000);
+        let rollback_ticket = ticket_with_expiry(1_201, 0x5A);
+        let rollback_fingerprint = rollback_ticket.revocation_fingerprint();
+        {
+            let mut store =
+                TicketRevocationStore::load(&high_water_path, limits, initial).expect("load");
+            assert_eq!(
+                store
+                    .insert(fingerprint, observed, observed)
+                    .expect("expired observation")
+                    .status,
+                TicketRevocationInsertStatus::Expired
+            );
+        }
+        let mut reloaded = TicketRevocationStore::load(&high_water_path, limits, rollback)
+            .expect("reload after subsecond rollback");
+        assert_eq!(
+            reloaded
+                .insert(rollback_fingerprint, rollback_expiry, rollback)
+                .expect("rollback revocation")
+                .status,
+            TicketRevocationInsertStatus::Expired
+        );
+    }
+    #[test]
+    fn revocation_store_fails_closed_without_evicting_active_records() {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("revocations.norito");
         let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
         let mut store = TicketRevocationStore::load(&path, limits, now).expect("load");
-
-        let ticket_a = signed_ticket_with_expiry(1_120, 0xAA);
-        let ticket_b = signed_ticket_with_expiry(1_140, 0xBB);
-        let ticket_c = signed_ticket_with_expiry(1_160, 0xCC);
-
-        let outcome_a = store.revoke_ticket(&ticket_a, now).expect("insert a");
+        let ticket_a = ticket_with_expiry(1_120, 0xAA);
+        let ticket_b = ticket_with_expiry(1_140, 0xBB);
+        let ticket_c = ticket_with_expiry(1_160, 0xCC);
+        let outcome_a = store
+            .revoke_ticket_payload(&ticket_a, now)
+            .expect("insert a");
         assert_eq!(outcome_a.status, TicketRevocationInsertStatus::Accepted);
-        let outcome_b = store.revoke_ticket(&ticket_b, now).expect("insert b");
+        let outcome_b = store
+            .revoke_ticket_payload(&ticket_b, now)
+            .expect("insert b");
         assert_eq!(outcome_b.status, TicketRevocationInsertStatus::Accepted);
-        let outcome_c = store.revoke_ticket(&ticket_c, now).expect("insert c");
-        assert_eq!(outcome_c.status, TicketRevocationInsertStatus::Accepted);
+        let outcome_c = store
+            .revoke_ticket_payload(&ticket_c, now)
+            .expect("insert c");
         assert_eq!(
-            outcome_c.evicted,
-            Some(ticket_a.revocation_fingerprint()),
-            "oldest ticket should be evicted when capacity is reached"
+            outcome_c.status,
+            TicketRevocationInsertStatus::Capacity,
+            "a full store must reject new consumption records"
         );
-        assert!(store.is_ticket_revoked(&ticket_c, now));
-        assert!(!store.is_ticket_revoked(&ticket_a, now));
-
+        assert!(
+            store
+                .is_ticket_payload_revoked(&ticket_a, now)
+                .expect("ticket a")
+        );
+        assert!(
+            store
+                .is_ticket_payload_revoked(&ticket_b, now)
+                .expect("ticket b")
+        );
+        assert!(
+            !store
+                .is_ticket_payload_revoked(&ticket_c, now)
+                .expect("ticket c")
+        );
+        assert_eq!(store.len(now).expect("active entries"), 2);
         let reload_now = UNIX_EPOCH + Duration::from_secs(1_250);
-        let reloaded =
+        drop(store);
+        let mut reloaded =
             TicketRevocationStore::load(&path, limits, reload_now).expect("reload from disk");
         assert_eq!(
-            reloaded.len(reload_now),
+            reloaded.len(reload_now).expect("reloaded len"),
             0,
             "expired entries must be pruned on load"
         );
     }
-
+    #[test]
+    fn revocation_store_load_rejects_over_capacity_snapshot() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("revocations.norito");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let old = [0x01; 32];
+        let middle = [0x02; 32];
+        let newest = [0x03; 32];
+        write_revocation_snapshot(
+            &path,
+            vec![
+                TicketRevocationSnapshotEntry {
+                    fingerprint: old,
+                    expires_at_secs: 2_120,
+                    expires_at_nanos: 0,
+                },
+                TicketRevocationSnapshotEntry {
+                    fingerprint: middle,
+                    expires_at_secs: 2_160,
+                    expires_at_nanos: 0,
+                },
+                TicketRevocationSnapshotEntry {
+                    fingerprint: newest,
+                    expires_at_secs: 2_220,
+                    expires_at_nanos: 0,
+                },
+            ],
+        );
+        let err =
+            TicketRevocationStore::load(&path, limits, now).expect_err("snapshot must fail closed");
+        assert_eq!(
+            err,
+            TicketRevocationStoreError::Parse("revocation snapshot exceeds capacity".to_owned())
+        );
+    }
+    #[test]
+    fn revocation_store_load_rejects_empty_snapshot() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("revocations.norito");
+        write_private_test_file(&path, b"");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let err =
+            TicketRevocationStore::load(&path, limits, now).expect_err("snapshot must fail closed");
+        assert_eq!(
+            err,
+            TicketRevocationStoreError::Parse("revocation snapshot is empty".to_owned())
+        );
+    }
+    #[test]
+    fn revocation_store_rejects_noncanonical_snapshot_nanoseconds() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("noncanonical-nanoseconds.norito");
+        let snapshot = TicketRevocationSnapshot {
+            version: REVOCATION_SNAPSHOT_VERSION_V1,
+            high_watermark_secs: 2_000,
+            high_watermark_nanos: 1_000_000_000,
+            entries: Vec::new(),
+        };
+        write_private_test_file(&path, &to_bytes(&snapshot).expect("encode snapshot"));
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let error = TicketRevocationStore::load(&path, limits, now)
+            .expect_err("noncanonical nanoseconds must fail closed");
+        assert!(matches!(
+            error,
+            TicketRevocationStoreError::Parse(message)
+                if message.contains("noncanonical nanoseconds")
+        ));
+    }
+    #[test]
+    fn revocation_store_load_rejects_active_entry_beyond_ttl() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("revocations.norito");
+        write_revocation_snapshot(
+            &path,
+            vec![TicketRevocationSnapshotEntry {
+                fingerprint: [0x31; 32],
+                expires_at_secs: 2_120,
+                expires_at_nanos: 0,
+            }],
+        );
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(60)).expect("limits");
+        let err =
+            TicketRevocationStore::load(&path, limits, now).expect_err("snapshot must fail closed");
+        assert!(
+            matches!(err, TicketRevocationStoreError::Parse(message) if message.contains("max_ttl"))
+        );
+    }
+    #[test]
+    fn revocation_store_load_rejects_duplicate_fingerprints() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("revocations.norito");
+        let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(300)).expect("limits");
+        let fingerprint = [0x44; 32];
+        write_revocation_snapshot(
+            &path,
+            vec![
+                TicketRevocationSnapshotEntry {
+                    fingerprint,
+                    expires_at_secs: 2_120,
+                    expires_at_nanos: 0,
+                },
+                TicketRevocationSnapshotEntry {
+                    fingerprint,
+                    expires_at_secs: 2_160,
+                    expires_at_nanos: 0,
+                },
+            ],
+        );
+        let err =
+            TicketRevocationStore::load(&path, limits, now).expect_err("duplicate should fail");
+        match err {
+            TicketRevocationStoreError::Parse(message) => {
+                assert!(message.contains("duplicate"));
+                assert!(message.contains("fingerprint"));
+            }
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+    #[test]
+    fn revocation_store_load_rejects_overflowing_expiry() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("revocations.norito");
+        let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(300)).expect("limits");
+        write_revocation_snapshot(
+            &path,
+            vec![TicketRevocationSnapshotEntry {
+                fingerprint: [0x55; 32],
+                expires_at_secs: u64::MAX,
+                expires_at_nanos: 0,
+            }],
+        );
+        let err =
+            TicketRevocationStore::load(&path, limits, now).expect_err("overflow should fail");
+        match err {
+            TicketRevocationStoreError::Parse(message) => {
+                assert!(message.contains("expiry"));
+                assert!(message.contains("overflows"));
+            }
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
     #[test]
     fn revocation_store_rejects_ttl_overflow_and_expiry() {
         let now = UNIX_EPOCH + Duration::from_secs(5_000);
         let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(60)).expect("limits");
         let mut store = TicketRevocationStore::in_memory(limits).expect("store");
-
-        let future = signed_ticket_with_expiry(5_200, 0x01);
-        let overdue = signed_ticket_with_expiry(4_900, 0x02);
-
-        let too_long = store.revoke_ticket(&future, now).expect("insert");
+        let future = ticket_with_expiry(5_200, 0x01);
+        let overdue = ticket_with_expiry(4_900, 0x02);
+        let too_long = store.revoke_ticket_payload(&future, now).expect("insert");
         assert_eq!(too_long.status, TicketRevocationInsertStatus::TtlExceeded);
-        assert_eq!(store.len(now), 0);
-
-        let expired = store.revoke_ticket(&overdue, now).expect("insert overdue");
+        assert_eq!(store.len(now).expect("len"), 0);
+        let expired = store
+            .revoke_ticket_payload(&overdue, now)
+            .expect("insert overdue");
         assert_eq!(expired.status, TicketRevocationInsertStatus::Expired);
-        assert_eq!(store.len(now), 0);
+        assert_eq!(store.len(now).expect("len"), 0);
     }
-
+    #[test]
+    fn revocation_store_rejects_unrepresentable_ticket_expiry_without_panic() {
+        let now = UNIX_EPOCH + Duration::from_secs(5_000);
+        let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(60)).expect("limits");
+        let mut store = TicketRevocationStore::in_memory(limits).expect("store");
+        let ticket = Ticket {
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: u64::MAX,
+            client_nonce: [0u8; 32],
+            solution: [0u8; 32],
+        };
+        let err = store
+            .revoke_ticket_payload(&ticket, now)
+            .expect_err("overflowed ticket payload expiry should fail closed");
+        assert!(matches!(
+            err,
+            TicketRevocationStoreError::ExpiryTimestampOverflow(u64::MAX)
+        ));
+        assert_eq!(store.len(now).expect("len"), 0);
+    }
     #[test]
     fn revocation_store_purges_and_persists() {
         let now = UNIX_EPOCH + Duration::from_secs(10_000);
@@ -1473,30 +2345,42 @@ mod tests {
         let path = dir.path().join("revocations.norito");
         let limits = TicketRevocationStoreLimits::new(3, Duration::from_secs(180)).expect("limits");
         let mut store = TicketRevocationStore::load(&path, limits, now).expect("load");
-
-        let short = signed_ticket_with_expiry(10_050, 0x10);
-        let long = signed_ticket_with_expiry(10_140, 0x20);
-        store.revoke_ticket(&short, now).expect("short insert");
-        store.revoke_ticket(&long, now).expect("long insert");
-
+        let short = ticket_with_expiry(10_050, 0x10);
+        let long = ticket_with_expiry(10_140, 0x20);
+        store
+            .revoke_ticket_payload(&short, now)
+            .expect("short insert");
+        store
+            .revoke_ticket_payload(&long, now)
+            .expect("long insert");
         let later = UNIX_EPOCH + Duration::from_secs(10_120);
         let removed = store.purge_expired(later).expect("purge");
         assert_eq!(removed, 1);
-        assert!(store.is_ticket_revoked(&long, later));
-        assert!(!store.is_ticket_revoked(&short, later));
-
-        let reloaded =
+        assert!(
+            store
+                .is_ticket_payload_revoked(&long, later)
+                .expect("long ticket")
+        );
+        assert!(
+            !store
+                .is_ticket_payload_revoked(&short, later)
+                .expect("short ticket")
+        );
+        drop(store);
+        let mut reloaded =
             TicketRevocationStore::load(&path, limits, later).expect("reload after purge");
-        assert_eq!(reloaded.len(later), 1);
-        assert!(reloaded.is_ticket_revoked(&long, later));
+        assert_eq!(reloaded.len(later).expect("reloaded len"), 1);
+        assert!(
+            reloaded
+                .is_ticket_payload_revoked(&long, later)
+                .expect("reloaded long ticket")
+        );
     }
-
     #[test]
-    fn revocation_store_handles_raw_ticket_bytes() {
-        let now = UNIX_EPOCH + Duration::from_secs(12_000);
+    fn revocation_store_handles_canonical_ticket_payload() {
+        let now = UNIX_EPOCH + Duration::from_mins(200);
         let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(600)).expect("limits");
         let mut store = TicketRevocationStore::in_memory(limits).expect("store");
-
         let ticket = Ticket {
             version: 1,
             difficulty: 0,
@@ -1504,186 +2388,157 @@ mod tests {
             client_nonce: [0xAB; 32],
             solution: [0xCD; 32],
         };
-
         let first = store
-            .revoke_ticket_bytes(&ticket, now)
+            .revoke_ticket_payload(&ticket, now)
             .expect("first insert should succeed");
         assert_eq!(first.status, TicketRevocationInsertStatus::Accepted);
-
         let duplicate = store
-            .revoke_ticket_bytes(&ticket, now)
+            .revoke_ticket_payload(&ticket, now)
             .expect("duplicate insert should succeed");
         assert_eq!(duplicate.status, TicketRevocationInsertStatus::Duplicate);
     }
-
     #[test]
-    fn verify_with_revocations_rejects_replay_and_persists() {
+    fn raw_ticket_revocation_rejects_replay_and_persists() {
         let now = UNIX_EPOCH + Duration::from_secs(2_000);
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("revocations.norito");
         let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(600)).expect("limits");
         let mut store = TicketRevocationStore::load(&path, limits, now).expect("load");
-
-        let descriptor = [0xAB; 32];
-        let binding = binding(&descriptor);
-        let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(60));
         let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: now
-                .checked_add(Duration::from_secs(300))
-                .unwrap()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
+            version: Ticket::VERSION,
+            difficulty: 0,
+            expires_at: 2_300,
             client_nonce: [0x10; 32],
             solution: [0x20; 32],
         };
-
-        verify_with_revocations_at(&ticket, &binding, &params, Some(&mut store), now)
-            .expect("first verification");
-        let err = verify_with_revocations_at(&ticket, &binding, &params, Some(&mut store), now)
-            .expect_err("replay should be rejected");
-        matches!(err, Error::Replay);
-
+        let first = store
+            .revoke_ticket_payload(&ticket, now)
+            .expect("first revocation");
+        assert_eq!(first.status, TicketRevocationInsertStatus::Accepted);
+        let duplicate = store
+            .revoke_ticket_payload(&ticket, now)
+            .expect("duplicate revocation");
+        assert_eq!(duplicate.status, TicketRevocationInsertStatus::Duplicate);
         let later = now + Duration::from_secs(30);
+        drop(store);
         let mut reloaded =
             TicketRevocationStore::load(&path, limits, later).expect("reload revocations");
-        let err =
-            verify_with_revocations_at(&ticket, &binding, &params, Some(&mut reloaded), later)
-                .expect_err("replay should persist");
-        matches!(err, Error::Replay);
+        assert!(
+            reloaded
+                .is_ticket_payload_revoked(&ticket, later)
+                .expect("persisted revocation")
+        );
     }
-
     #[test]
-    fn revocation_store_accepts_new_ticket_after_eviction() {
+    fn revocation_store_capacity_never_makes_consumed_ticket_replayable() {
         let now = UNIX_EPOCH + Duration::from_secs(8_000);
         let limits = TicketRevocationStoreLimits::new(1, Duration::from_secs(300)).expect("limits");
         let mut store = TicketRevocationStore::in_memory(limits).expect("store");
-
-        let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(60));
-        let descriptor = [0xBC; 32];
-        let binding = binding(&descriptor);
-
         let mk_ticket = |expires_at_secs: u64, nonce: u8| Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
+            version: Ticket::VERSION,
+            difficulty: 0,
             expires_at: expires_at_secs,
             client_nonce: [nonce; 32],
             solution: [nonce.wrapping_add(1); 32],
         };
-
         let ticket_a = mk_ticket(8_120, 0x01);
         let ticket_b = mk_ticket(8_140, 0x02);
-
-        verify_with_revocations_at(&ticket_a, &binding, &params, Some(&mut store), now)
-            .expect("accept ticket a");
-        verify_with_revocations_at(&ticket_b, &binding, &params, Some(&mut store), now)
-            .expect("accept ticket b and evict a");
-
-        assert!(
-            store.is_ticket_payload_revoked(&ticket_b, now),
-            "newest ticket should remain"
+        assert_eq!(
+            store
+                .revoke_ticket_payload(&ticket_a, now)
+                .expect("accept ticket a")
+                .status,
+            TicketRevocationInsertStatus::Accepted
+        );
+        assert_eq!(
+            store
+                .revoke_ticket_payload(&ticket_b, now)
+                .expect("reject ticket b")
+                .status,
+            TicketRevocationInsertStatus::Capacity
         );
         assert!(
-            !store.is_ticket_payload_revoked(&ticket_a, now),
-            "evicted ticket should be allowed again"
+            store
+                .is_ticket_payload_revoked(&ticket_a, now)
+                .expect("ticket a query"),
+            "accepted ticket must remain consumed"
         );
-
-        verify_with_revocations_at(&ticket_a, &binding, &params, Some(&mut store), now)
-            .expect("evicted ticket should insert again");
+        assert!(
+            !store
+                .is_ticket_payload_revoked(&ticket_b, now)
+                .expect("ticket b query"),
+            "rejected ticket must not displace active consumption state"
+        );
+        assert_eq!(
+            store
+                .revoke_ticket_payload(&ticket_a, now)
+                .expect("ticket a remains consumed")
+                .status,
+            TicketRevocationInsertStatus::Duplicate
+        );
     }
-
     #[test]
     fn signed_ticket_replay_rejected_after_reload() {
         use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
-
         let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
-        let now = UNIX_EPOCH + Duration::from_secs(42_000);
+        let now = UNIX_EPOCH + Duration::from_mins(700);
         let limits = TicketRevocationStoreLimits::new(8, Duration::from_secs(600)).expect("limits");
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("replay_store.norito");
         let mut store = TicketRevocationStore::load(&path, limits, now).expect("store");
-
-        let params = Parameters::new(0, Duration::from_secs(900), Duration::from_secs(60));
         let descriptor = [0xAA; 32];
         let expires_at = now.duration_since(UNIX_EPOCH).expect("epoch").as_secs() + 120;
         let ticket = Ticket {
-            version: 1,
+            version: Ticket::VERSION,
             difficulty: 0,
             expires_at,
-            client_nonce: [0u8; 32],
+            client_nonce: ticket_binding_commitment(&descriptor, &RELAY_A, &TRANSCRIPT),
             solution: [0u8; 32],
         };
-        let binding = ChallengeBinding::new(&descriptor, &RELAY_A, None);
         let signed =
-            SignedTicket::sign(ticket, &RELAY_A, None, keypair.secret_key()).expect("sign");
-
-        verify_signed_ticket_at(
-            &signed,
-            keypair.public_key(),
-            &binding,
-            &params,
-            Some(&mut store),
-            now,
-        )
-        .expect("first verification");
-
-        let err = verify_signed_ticket_at(
-            &signed,
-            keypair.public_key(),
-            &binding,
-            &params,
-            Some(&mut store),
-            now,
-        )
-        .expect_err("replay must fail");
-        assert!(matches!(err, Error::Replay));
-
+            SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, keypair.secret_key()).expect("sign");
+        signed.verify(keypair.public_key()).expect("signature");
+        assert_eq!(
+            store
+                .revoke_ticket_payload(&signed.ticket, now)
+                .expect("first revocation")
+                .status,
+            TicketRevocationInsertStatus::Accepted
+        );
+        assert_eq!(
+            store
+                .revoke_ticket_payload(&signed.ticket, now)
+                .expect("duplicate revocation")
+                .status,
+            TicketRevocationInsertStatus::Duplicate
+        );
         let later = now + Duration::from_secs(30);
+        drop(store);
         let mut reloaded =
             TicketRevocationStore::load(&path, limits, later).expect("reload from disk");
-        let err = verify_signed_ticket_at(
-            &signed,
-            keypair.public_key(),
-            &binding,
-            &params,
-            Some(&mut reloaded),
-            later,
-        )
-        .expect_err("replay should persist across reload");
-        assert!(matches!(err, Error::Replay));
+        assert!(
+            reloaded
+                .is_ticket_payload_revoked(&signed.ticket, later)
+                .expect("replay persists across reload")
+        );
     }
-
     #[test]
-    fn signed_ticket_relay_mismatch_is_reported() {
-        use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
-
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
-        let now = UNIX_EPOCH + Duration::from_secs(50_000);
-        let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(45));
-        let descriptor = [0x55; 32];
-        let expires_at = now.duration_since(UNIX_EPOCH).expect("epoch").as_secs() + 90;
-        let ticket = Ticket {
-            version: 1,
-            difficulty: 0,
-            expires_at,
-            client_nonce: [0u8; 32],
-            solution: [0u8; 32],
-        };
-        let signed =
-            SignedTicket::sign(ticket, &RELAY_A, None, keypair.secret_key()).expect("sign");
-        let mismatched = ChallengeBinding::new(&descriptor, &RELAY_B, None);
-
-        let err = verify_signed_ticket_at(
-            &signed,
-            keypair.public_key(),
-            &mismatched,
-            &params,
-            None,
-            now,
-        )
-        .expect_err("relay mismatch should fail");
-        assert!(matches!(err, Error::RelayMismatch));
+    fn revocation_store_rejects_concurrent_ledger_owner() {
+        let now = UNIX_EPOCH + Duration::from_mins(1000);
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(120)).expect("limits");
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("single_owner.norito");
+        let owner = TicketRevocationStore::load(&path, limits, now).expect("first owner");
+        let error = TicketRevocationStore::load(&path, limits, now)
+            .expect_err("a second ledger owner must fail closed");
+        assert!(
+            matches!(&error, TicketRevocationStoreError::Io(message) if message.contains("exclusive replay-ledger lock")),
+            "unexpected concurrent-owner error: {error:?}"
+        );
+        drop(owner);
+        TicketRevocationStore::load(&path, limits, now).expect("lock released with owner");
     }
 }
+
+#[cfg(test)]
+mod captured_schema_tests;

@@ -2,41 +2,61 @@
 //!
 //! This crate exposes ML-KEM and ML-DSA helpers plus the hedged RNG and HKDF
 //! utilities needed by the `SoraNet` handshake.
-
-#![cfg_attr(
-    any(feature = "ffi-artifacts", soranet_pq_primary_package),
-    crate_type = "cdylib"
-)]
-#![cfg_attr(
-    any(feature = "ffi-artifacts", soranet_pq_primary_package),
-    crate_type = "staticlib"
-)]
 #![allow(unsafe_code)]
 #![deny(missing_docs)]
-
+#[cfg(all(test, feature = "pqc"))]
+mod acvp_tests;
+#[cfg(feature = "pqc")]
 pub mod ffi;
 mod hkdf;
+#[cfg(feature = "pqc")]
 mod mldsa;
+#[cfg(feature = "pqc")]
 mod mlkem;
+#[cfg(all(test, feature = "pqc"))]
+mod nistkat_sha256;
 mod rng;
-
+#[cfg(not(feature = "pqc"))]
+mod wire;
+#[cfg(feature = "pqc")]
+pub use crate::mldsa::{
+    MlDsaError, MlDsaFipsSeed, MlDsaKeyPair, MlDsaPreparedVerifyingKey, MlDsaSignature, MlDsaSuite,
+    generate_mldsa_fips_seed, generate_mldsa_keypair, generate_mldsa_keypair_from_fips_seed,
+    generate_mldsa_keypair_from_os, generate_mldsa_keypair_from_rng,
+    generate_mldsa_keypair_from_seed, mldsa_public_key_from_secret_key, sign_mldsa,
+    sign_mldsa_from_os, sign_mldsa_from_rng, sign_mldsa65_detached, validate_mldsa_public_key,
+    validate_mldsa_secret_key, validate_mldsa_signature, verify_mldsa, verify_mldsa65_detached,
+};
+#[cfg(feature = "pqc")]
+pub use crate::mlkem::{
+    MlKemCiphertext, MlKemError, MlKemKeyPair, MlKemMetadata, MlKemParameters, MlKemSharedSecret,
+    MlKemSuite, SuiteParseError, decapsulate_mlkem, decapsulate_mlkem_into, encapsulate_mlkem,
+    encapsulate_mlkem_from_os, encapsulate_mlkem_from_rng, encapsulate_mlkem_from_seed,
+    encapsulate_mlkem_into, generate_mlkem_keypair, generate_mlkem_keypair_from_os,
+    generate_mlkem_keypair_from_rng, generate_mlkem_keypair_from_seed, generate_mlkem_keypair_into,
+    mlkem_metadata, mlkem_parameters, validate_mlkem_ciphertext, validate_mlkem_key_pair,
+    validate_mlkem_public_key, validate_mlkem_secret_key,
+};
+#[cfg(not(feature = "pqc"))]
+pub use crate::wire::{MlDsaSuite, UnsupportedPqcError};
 pub use crate::{
     hkdf::{HkdfDomain, HkdfSuite, derive_labeled_hkdf},
-    mldsa::{
-        MlDsaError, MlDsaKeyPair, MlDsaSignature, MlDsaSuite, generate_mldsa_keypair,
-        generate_mldsa_keypair_from_os, generate_mldsa_keypair_from_seed, sign_mldsa,
-        sign_mldsa_from_os, verify_mldsa,
-    },
-    mlkem::{
-        MlKemCiphertext, MlKemKeyPair, MlKemMetadata, MlKemParameters, MlKemSharedSecret,
-        MlKemSuite, SuiteParseError, decapsulate_mlkem, encapsulate_mlkem,
-        encapsulate_mlkem_from_os, encapsulate_mlkem_from_seed, generate_mlkem_keypair,
-        generate_mlkem_keypair_from_os, generate_mlkem_keypair_from_seed, mlkem_metadata,
-        mlkem_parameters, validate_mlkem_ciphertext, validate_mlkem_public_key,
-        validate_mlkem_secret_key,
-    },
     rng::{
         HedgedChaCha20Rng, HedgedEntropyStatus, HedgedRngSeed, RngError,
         deterministic_chacha20_rng, hedged_chacha20_rng, hedged_chacha20_rng_from_os,
+        hedged_chacha20_rng_from_rng,
     },
 };
+
+/// A fixed-size protocol field had an incorrect encoded length.
+#[cfg(feature = "pqc")]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("invalid {name} length: expected {expected}, found {actual}")]
+pub struct EncodingLengthError {
+    /// Protocol field name.
+    pub name: &'static str,
+    /// Encoded byte count received.
+    pub actual: usize,
+    /// Required encoded byte count.
+    pub expected: usize,
+}

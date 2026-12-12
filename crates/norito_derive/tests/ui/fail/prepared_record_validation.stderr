@@ -1,0 +1,28 @@
+error[E0271]: type mismatch resolving `<Destination as DecodeField<0, u8>>::Value == u8`
+  --> tests/ui/fail/prepared_record_validation.rs:31:29
+   |
+31 |     requires_actual_value::<Checked>();
+   |                             ^^^^^^^ type mismatch resolving `<Destination as DecodeField<0, u8>>::Value == u8`
+   |
+note: expected this to be `u8`
+  --> tests/ui/fail/prepared_record_validation.rs:21:18
+   |
+21 |     type Value = ();
+   |                  ^^
+note: required for `Checked` to implement `DecodeValueFields<Destination>`
+  --> tests/ui/fail/prepared_record_validation.rs:8:8
+   |
+ 6 | #[derive(norito::DeserializePayload)]
+   |          -------------------------- type parameter would need to implement `DecodeValueFields<Destination>`
+ 7 | #[norito(decode_fields, validate = "Self::validate")]
+ 8 | struct Checked {
+   |        ^^^^^^^
+   = help: consider manually implementing `DecodeValueFields<Destination>` to avoid undesired bounds caused by "imperfect derives"
+   = note: to learn more, visit <https://github.com/rust-lang/rust/issues/26925>
+   = note: associated types for the current `impl` cannot be restricted in `where` clauses
+   = note: associated types for the current `impl` cannot be restricted in `where` clauses
+note: required by a bound in `requires_actual_value`
+  --> tests/ui/fail/prepared_record_validation.rs:30:33
+   |
+30 |     fn requires_actual_value<T: DecodeValueFields<Destination>>() {}
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `requires_actual_value`

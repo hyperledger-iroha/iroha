@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -11,16 +12,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_FILE = fileURLToPath(import.meta.url);
+const SCRIPT_DIR = path.dirname(SCRIPT_FILE);
 const JS_DIR = path.resolve(SCRIPT_DIR, "..");
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../../..");
 const DEFAULT_COMPOSE_FILE = path.join(REPO_ROOT, "defaults", "docker-compose.single.yml");
 const DEFAULT_TORII_URL = process.env.IROHA_TORII_INTEGRATION_URL ?? "http://127.0.0.1:8080";
-const DEFAULT_SERVICE = process.env.COMPOSE_SERVICE ?? "irohad0";
+const DEFAULT_SERVICE = process.env.COMPOSE_SERVICE;
 const DEFAULT_WAIT_SECONDS = Number.parseInt(process.env.JS_TORII_WAIT_SECONDS ?? process.env.WAIT_SECONDS ?? "", 10) || 90;
 const DEFAULT_ACCOUNT_ID =
   process.env.IROHA_TORII_INTEGRATION_ACCOUNT_ID ??
-  "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB";
+  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 const DEFAULT_PRIVATE_KEY_HEX =
   process.env.IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX ??
   "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53";
@@ -38,7 +40,7 @@ const { values, positionals } = parseArgs({
     "compose-bin": { type: "string" },
     start: { type: "boolean" },
     "no-start": { type: "boolean" },
-    "skip-install": { type: "boolean" },
+    qualification: { type: "boolean" },
     "enable-iso": { type: "boolean" },
     "iso-alias": { type: "string" },
     "iso-alias-index": { type: "string" },
@@ -62,7 +64,8 @@ const waitSeconds = values["wait-seconds"]
   ? Number.parseInt(values["wait-seconds"], 10)
   : DEFAULT_WAIT_SECONDS;
 const composeBin = values["compose-bin"] ?? process.env.JS_TORII_COMPOSE_BIN ?? process.env.COMPOSE_BIN;
-const skipInstall = values["skip-install"] ?? parseBooleanEnv(process.env.JS_TORII_SKIP_INSTALL ?? "0");
+const qualificationEnabled =
+  values.qualification ?? parseBooleanEnv(process.env.JS_TORII_QUALIFICATION ?? "0");
 const isoCliOptions = {
   enabled: values["enable-iso"],
   alias: values["iso-alias"],
@@ -79,19 +82,20 @@ async function main() {
   if (shouldStart && !existsSync(composeFile)) {
     throw new Error(`compose file not found: ${composeFile}`);
   }
+  if (shouldStart && composeFile === DEFAULT_COMPOSE_FILE) {
+    await validateDefaultComposeGenesisArtifacts();
+  }
 
   const composeCommand = shouldStart ? await detectComposeCommand(composeBin) : null;
   let composeRunning = false;
 
   try {
-    if (!skipInstall) {
-      await runProcess("npm", ["ci", "--no-audit", "--prefer-offline"], { cwd: JS_DIR });
-    }
+    await runProcess(...npmCommand(["ci", "--no-audit", "--prefer-offline"]), { cwd: JS_DIR });
 
-    await runProcess("npm", ["run", "build:native"], { cwd: JS_DIR });
+    await runProcess(...npmCommand(["run", "build:native"]), { cwd: JS_DIR });
 
     if (shouldStart && composeCommand) {
-      await runCompose(composeCommand, ["-f", composeFile, "up", "-d", composeService]);
+      await runCompose(composeCommand, composeUpArgs(composeFile, composeService));
       composeRunning = true;
     }
 
@@ -134,6 +138,10 @@ async function main() {
     if (isoJsonOverrides.pacs009 && !testEnv.IROHA_TORII_INTEGRATION_ISO_PACS009) {
       testEnv.IROHA_TORII_INTEGRATION_ISO_PACS009 = isoJsonOverrides.pacs009;
     }
+    if (qualificationEnabled) {
+      testEnv.IROHA_JS_RELEASE_INTEGRATION = "1";
+      validateQualificationEnvironment(testEnv);
+    }
 
     await runProcess("node", ["--test", ...testArgs], {
       cwd: JS_DIR,
@@ -147,6 +155,150 @@ async function main() {
         console.warn(`[integration] failed to stop compose stack: ${error}`);
       }
     }
+  }
+}
+
+export function composeUpArgs(composeFile, composeService) {
+  const args = ["-f", composeFile, "up", "-d"];
+  if (composeService) {
+    args.push(composeService);
+  }
+  return args;
+}
+
+function isCanonicalCheckedNetworkIdRecord(record) {
+  const match = /^hash:([0-9A-F]{63}[13579BDF])#([0-9A-F]{4})\n$/.exec(record);
+  if (!match) {
+    return false;
+  }
+  const [, body, checksum] = match;
+  let crc = 0xffff;
+  for (const byte of Buffer.from(`hash:${body}`, "ascii")) {
+    crc ^= byte << 8;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return checksum === crc.toString(16).toUpperCase().padStart(4, "0");
+}
+
+export async function validateDefaultComposeGenesisArtifacts(env = process.env) {
+  for (const name of [
+    "IROHA_GENESIS_PUBLIC_KEY_FILE",
+    "IROHA_GENESIS_SIGNED_FILE",
+    "IROHA_GENESIS_EXPECTED_HASH_FILE",
+  ]) {
+    const artifactPath = env[name];
+    if (!artifactPath) {
+      throw new Error(
+        `${name} is required by the default Compose stack; generate a signed genesis, ` +
+          "verifier key, and checked network identity with kagami",
+      );
+    }
+    if (!existsSync(artifactPath)) {
+      throw new Error(`${name} does not point to an existing file`);
+    }
+    if (name === "IROHA_GENESIS_SIGNED_FILE") {
+      const body = await readFile(artifactPath);
+      if (body.length === 0) {
+        throw new Error(`${name} must point to a non-empty file`);
+      }
+      continue;
+    }
+    const record = await readFile(artifactPath, "utf8");
+    const payload = record.endsWith("\n") ? record.slice(0, -1) : record;
+    if (
+      !record.endsWith("\n") ||
+      payload.length === 0 ||
+      payload.includes("\n") ||
+      payload.includes("\r") ||
+      payload !== payload.trim()
+    ) {
+      throw new Error(`${name} must contain exactly one non-empty record and a final newline`);
+    }
+    if (
+      name === "IROHA_GENESIS_EXPECTED_HASH_FILE" &&
+      !isCanonicalCheckedNetworkIdRecord(record)
+    ) {
+      throw new Error(`${name} must contain one canonical checked NetworkId record`);
+    }
+  }
+}
+
+export function validateQualificationEnvironment(env = process.env) {
+  const missing = [];
+  const requireText = (name) => {
+    if (typeof env[name] !== "string" || env[name].trim().length === 0) {
+      missing.push(name);
+    }
+  };
+  const requireEnabled = (name) => {
+    if (env[name] !== "1") {
+      missing.push(`${name}=1`);
+    }
+  };
+
+  for (const name of [
+    "IROHA_TORII_INTEGRATION_URL",
+    "IROHA_TORII_INTEGRATION_SORAFS_FETCH_MANIFEST",
+    "IROHA_TORII_INTEGRATION_SORAFS_FETCH_LENGTH",
+    "IROHA_TORII_INTEGRATION_SORAFS_POR_WEEK",
+    "IROHA_TORII_INTEGRATION_UAID",
+    "IROHA_TORII_INTEGRATION_UAID_DATASPACE",
+    "IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_MANIFEST",
+    "IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_REVOKE_EPOCH",
+    "IROHA_TORII_INTEGRATION_DA_TICKET",
+    "IROHA_TORII_INTEGRATION_DA_GATEWAYS",
+  ]) {
+    requireText(name);
+  }
+  for (const name of [
+    "IROHA_TORII_INTEGRATION_MUTATE",
+    "IROHA_TORII_INTEGRATION_SORAFS_ENABLED",
+    "IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_ENABLED",
+    "IROHA_TORII_INTEGRATION_DA_ENABLED",
+  ]) {
+    requireEnabled(name);
+  }
+  if (missing.length !== 0) {
+    throw new Error(
+      `release qualification requires explicit live inputs: ${missing.join(", ")}`,
+    );
+  }
+
+  const fetchLength = Number(env.IROHA_TORII_INTEGRATION_SORAFS_FETCH_LENGTH);
+  if (!Number.isSafeInteger(fetchLength) || fetchLength <= 0) {
+    throw new Error(
+      "IROHA_TORII_INTEGRATION_SORAFS_FETCH_LENGTH must be a positive safe integer for release qualification",
+    );
+  }
+  const dataspace = Number(env.IROHA_TORII_INTEGRATION_UAID_DATASPACE);
+  if (!Number.isSafeInteger(dataspace) || dataspace < 0) {
+    throw new Error(
+      "IROHA_TORII_INTEGRATION_UAID_DATASPACE must be a non-negative safe integer for release qualification",
+    );
+  }
+  const revokeEpoch = Number(
+    env.IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_REVOKE_EPOCH,
+  );
+  if (!Number.isSafeInteger(revokeEpoch) || revokeEpoch < 0) {
+    throw new Error(
+      "IROHA_TORII_INTEGRATION_SPACE_DIRECTORY_REVOKE_EPOCH must be a non-negative safe integer for release qualification",
+    );
+  }
+  let gateways;
+  try {
+    gateways = JSON.parse(env.IROHA_TORII_INTEGRATION_DA_GATEWAYS);
+  } catch (error) {
+    throw new Error(
+      "IROHA_TORII_INTEGRATION_DA_GATEWAYS must be valid JSON for release qualification",
+      { cause: error },
+    );
+  }
+  if (!Array.isArray(gateways) || gateways.length < 2) {
+    throw new Error(
+      "IROHA_TORII_INTEGRATION_DA_GATEWAYS must describe at least two gateways for release qualification",
+    );
   }
 }
 
@@ -292,7 +444,9 @@ function normalizeCliString(value) {
   return trimmed.length === 0 ? null : trimmed;
 }
 
-main().catch((error) => {
-  console.error(`[integration] ${error.message}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === SCRIPT_FILE) {
+  main().catch((error) => {
+    console.error(`[integration] ${error.message}`);
+    process.exitCode = 1;
+  });
+}

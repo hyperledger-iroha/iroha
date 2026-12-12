@@ -8,8 +8,11 @@ import path from "node:path";
 import os from "node:os";
 import process from "node:process";
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { verifyNativeBinding } from "../src/native.js";
+import { probeNativeBindingExports } from "./copy-native.mjs";
 
 const DEFAULT_REGISTRY = "https://registry.npmjs.org/";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -29,28 +32,44 @@ const collectNativeEvidence = async (repoRoot) => {
     return null;
   }
   const stat = await fs.stat(nativePath);
-  const sha256 = await hashFile(nativePath, "sha256");
+  const verification = verifyNativeBinding(nativePath, { manifestPath });
+  if (!verification.ok) {
+    throw new Error(
+      `Native release evidence failed checksum verification (${verification.status})`,
+    );
+  }
+  const sourceRevision = (
+    await runCommand("git", ["rev-parse", "--verify", "HEAD"], { cwd: repoRoot })
+  ).stdout.trim();
+  const sourceStatus = (
+    await runCommand(
+      "git",
+      ["status", "--porcelain=v1", "--untracked-files=all"],
+      { cwd: repoRoot },
+    )
+  ).stdout.trim();
+  if (
+    sourceStatus.length !== 0 ||
+    verification.sourceTreeClean !== true ||
+    verification.sourceGitRevision !== sourceRevision
+  ) {
+    throw new Error(
+      "Native release evidence must match the exact clean release source revision",
+    );
+  }
+  const bridgeAbiVersion = probeNativeBindingExports(nativePath);
+  const sha256 = verification.sha256;
   const sha512 = await hashFile(nativePath, "sha512");
   const platformKey = `${process.platform}-${process.arch}`;
-  let expectedSha256 = null;
-  if (await exists(manifestPath)) {
-    try {
-      const raw = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-      const entries = raw?.entries ?? raw;
-      expectedSha256 =
-        entries?.[platformKey]?.sha256 ??
-        entries?.[platformKey.toLowerCase()]?.sha256 ??
-        null;
-    } catch {
-      expectedSha256 = null;
-    }
-  }
   return {
     filename: path.basename(nativePath),
     size: stat.size,
     sha256,
     sha512,
-    expectedSha256,
+    expectedSha256: verification.expectedSha256,
+    bridgeAbiVersion,
+    sourceGitRevision: verification.sourceGitRevision,
+    sourceTreeClean: verification.sourceTreeClean,
     platform: platformKey,
     manifestPresent: await exists(manifestPath),
   };
@@ -223,7 +242,7 @@ async function runNpmPack({ args, packDir }) {
   if (!packDir) {
     throw new Error("runNpmPack requires packDir");
   }
-  const { stdout } = await runCommand("npm", args, { cwd: JS_DIR });
+  const { stdout } = await runCommand(...npmCommand(args), { cwd: JS_DIR });
   const trimmed = stdout.trim();
   const entries = trimmed ? JSON.parse(trimmed) : [];
   const filename = entries.at(-1)?.filename;

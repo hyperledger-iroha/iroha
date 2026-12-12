@@ -1,56 +1,75 @@
 import { test as baseTest } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
+  _createTransactionApi,
   buildRegisterDomainTransaction,
   buildTransaction,
+  buildRegisterPinManifestInstruction,
+  buildRegisterPinManifestTransaction,
   buildMintAssetTransaction,
   buildMintAndTransferTransaction,
-  buildRegisterDomainAndMintTransaction,
   buildRegisterAssetDefinitionMintAndTransferTransaction,
   buildTransferAssetTransaction,
-  buildRegisterRwaTransaction,
   buildTransferRwaTransaction,
-  buildSetRwaKeyValueTransaction,
-  buildRemoveRwaKeyValueTransaction,
-  buildCreateKaigiTransaction,
-  buildJoinKaigiTransaction,
-  buildRegisterKaigiRelayTransaction,
-  buildRegisterSmartContractCodeTransaction,
-  buildRegisterSmartContractBytesTransaction,
-  buildRemoveSmartContractBytesTransaction,
-  buildProposeDeployContractTransaction,
-  buildCastZkBallotTransaction,
-  buildCastPlainBallotTransaction,
-  buildEnactReferendumTransaction,
-  buildFinalizeReferendumTransaction,
-  buildPersistCouncilForEpochTransaction,
-  buildRegisterZkAssetTransaction,
-  buildScheduleConfidentialPolicyTransitionTransaction,
-  buildCancelConfidentialPolicyTransitionTransaction,
-  buildShieldTransaction,
-  buildZkTransferTransaction,
-  buildUnshieldTransaction,
-  buildCreateElectionTransaction,
-  buildSubmitBallotTransaction,
-  buildFinalizeElectionTransaction,
   hashSignedTransaction,
+  hashSignedTransactionPayload,
+  hashInstructionBatch,
+  feePaymentIntentToNoritoJson,
 } from "../src/transaction.js";
+import * as transactionExports from "../src/transaction.js";
+import { createNativeRuntime } from "../src/nativeRuntime.js";
 import {
+  buildBurnAssetInstruction,
   buildMintAssetInstruction,
   buildRegisterDomainInstruction,
+  buildSetAccountKeyValueInstruction,
+  buildTransferAssetInstruction,
 } from "../src/instructionBuilders.js";
 import { AccountAddress } from "../src/address.js";
+import { ToriiClient } from "../src/toriiClient.js";
+import { NetworkId } from "../src/networkId.js";
 import { makeNativeTest } from "./helpers/native.js";
 
 const AUTHORITY_PUBLIC_KEY_HEX =
   "CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 const AUTHORITY_ID = i105FromEd25519PublicKeyHex(AUTHORITY_PUBLIC_KEY_HEX);
-const AUTHORITY_ID_INPUT = i105FromEd25519PublicKeyHex(AUTHORITY_PUBLIC_KEY_HEX);
-const PRIVATE_KEY = Buffer.alloc(32, 0x11);
+const AUTHORITY_ID_INPUT = i105FromEd25519PublicKeyHex(
+  AUTHORITY_PUBLIC_KEY_HEX,
+);
+const PRIVATE_KEY = Buffer.from(
+  "CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53",
+  "hex",
+);
+const NETWORK_ID = NetworkId.parse(
+  "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+);
+const NETWORK_ID_BYTES = Buffer.from(NETWORK_ID.toBytes());
+const AUTHORITY_FEE_PAYMENT = Object.freeze({
+  payer: "authority",
+  chargeLimits: Object.freeze([]),
+});
+const IVM_AUTHORITY_FEE_PAYMENT = Object.freeze({
+  payer: "authority",
+  chargeLimits: Object.freeze([]),
+  gasLimit: 1_000,
+});
+const ZK_IVM_BYTECODE_BASE64 = Buffer.from([
+  0x49, 0x56, 0x4d, 0x00,
+  0x01, 0x01, 0x01, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x01,
+  ...Array(32).fill(0),
+]).toString("base64");
 const RELAY_PUBLIC_KEY_HEX =
   "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201";
 const RELAY_ACCOUNT_ID = i105FromEd25519PublicKeyHex(RELAY_PUBLIC_KEY_HEX);
-const RELAY_ACCOUNT_ID_INPUT = i105FromEd25519PublicKeyHex(RELAY_PUBLIC_KEY_HEX);
+const RELAY_ACCOUNT_ID_INPUT =
+  i105FromEd25519PublicKeyHex(RELAY_PUBLIC_KEY_HEX);
+const THIRD_RELAY_ACCOUNT_ID_INPUT = i105FromEd25519PublicKeyHex(
+  "D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737",
+);
 const ASSET_DEFINITION_ID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 const LILY_ASSET_DEFINITION_ID = "61CtjvNd9T3THAR65GsMVHr82Bjc";
 const CANONICAL_ASSET_ID_INPUT = `${ASSET_DEFINITION_ID}#${AUTHORITY_ID}`;
@@ -62,9 +81,30 @@ const RWA_ID =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$commodities.sora";
 const test = makeNativeTest(baseTest);
 
+function acceptedAuthorityFeeQuote(payload, intent = payload.fee_payment) {
+  assert.equal(intent.payer, "authority");
+  return {
+    intent,
+    observation: {
+      ledger_time_ms: 1,
+      next_block_height: 1,
+      route_dataspace_id: 0,
+    },
+    components: intent.value.charge_limits.map((limit) => ({ ...limit })),
+    capacities: [],
+    decision: {
+      status: "accepted",
+      value: {
+        debit_source: { kind: "account", value: payload.authority },
+        program_revision: null,
+      },
+    },
+  };
+}
+
 function i105FromEd25519PublicKeyHex(publicKeyHex) {
   const publicKey = Buffer.from(publicKeyHex.trim(), "hex");
-  return AccountAddress.fromAccount({ publicKey }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 }
 
 function encodeAssetIdForKnownAccount(assetDefinitionId, accountId) {
@@ -72,7 +112,9 @@ function encodeAssetIdForKnownAccount(assetDefinitionId, accountId) {
   if (accountId === AUTHORITY_ID || accountId === AUTHORITY_ID_INPUT) {
     return CANONICAL_ASSET_ID_INPUT;
   }
-  throw new Error(`unexpected account id for test asset encoding: ${accountId}`);
+  throw new Error(
+    `unexpected account id for test asset encoding: ${accountId}`,
+  );
 }
 
 function crc16(tag, body) {
@@ -105,8 +147,57 @@ function normalizedHashHex(bytes) {
   }
   buffer[buffer.length - 1] |= 1;
   const body = buffer.toString("hex").toUpperCase();
-  const checksum = crc16("hash", body).toString(16).toUpperCase().padStart(4, "0");
+  const checksum = crc16("hash", body)
+    .toString(16)
+    .toUpperCase()
+    .padStart(4, "0");
   return `hash:${body}#${checksum}`;
+}
+
+function hex32(byte) {
+  return `0x${Buffer.alloc(32, byte).toString("hex")}`;
+}
+
+function mutateFirstSignedTransactionSignatureByte(signedTransaction) {
+  const bytes = Buffer.from(signedTransaction);
+  assert.equal(
+    bytes[0],
+    1,
+    "signed transaction fixture must be VersionedSignedTransaction V1",
+  );
+  const versionedPayloadOffset = 1;
+
+  const readCompactLength = (offset) => {
+    let value = 0;
+    let shift = 0;
+    for (let index = 0; index < 10; index += 1) {
+      const byte = bytes[offset + index];
+      assert.notEqual(byte, undefined, "compact length must not be truncated");
+      value += (byte & 0x7f) * 2 ** shift;
+      if ((byte & 0x80) === 0) {
+        assert.ok(Number.isSafeInteger(value), "compact length must be safe");
+        return { next: offset + index + 1, value };
+      }
+      shift += 7;
+    }
+    throw new Error("compact length must terminate within 10 bytes");
+  };
+
+  const signatureField = readCompactLength(versionedPayloadOffset);
+  const signaturePayload = readCompactLength(signatureField.next);
+  assert.ok(
+    signaturePayload.next + signaturePayload.value <= bytes.length,
+    "signature payload must fit in the transaction",
+  );
+  assert.equal(
+    bytes.readBigUInt64LE(signaturePayload.next),
+    64n,
+    "fixture must contain one 64-byte Ed25519 signature",
+  );
+  const firstSignatureByte = readCompactLength(signaturePayload.next + 8);
+  assert.equal(firstSignatureByte.value, 1, "signature byte field must contain one byte");
+  bytes[firstSignatureByte.next] ^= 0x80;
+  return bytes;
 }
 
 function toByteArray(bytes) {
@@ -115,8 +206,9 @@ function toByteArray(bytes) {
 
 function buildSampleRegisterDomain(additionalOptions = {}) {
   return buildRegisterDomainTransaction({
-    chainId: "test-chain",
+    networkId: NETWORK_ID,
     authority: AUTHORITY_ID_INPUT,
+    feePayment: AUTHORITY_FEE_PAYMENT,
     domainId: "garden_of_live_flowers.sora",
     metadata: { key: "value" },
     creationTimeMs: 1_700_000_000_000,
@@ -130,6 +222,7 @@ function buildSampleRegisterDomain(additionalOptions = {}) {
 test("buildRegisterDomainTransaction returns canonical hash", () => {
   const built = buildSampleRegisterDomain();
   assert.ok(Buffer.isBuffer(built.signedTransaction));
+  assert.equal(built.signedTransaction[0], 1);
   assert.ok(Buffer.isBuffer(built.hash));
   assert.equal(built.hash.length, 32);
 
@@ -137,6 +230,58 @@ test("buildRegisterDomainTransaction returns canonical hash", () => {
     encoding: "buffer",
   });
   assert.deepEqual(recomputed, built.hash);
+});
+
+test("hashSignedTransactionPayload returns the detached scaffold preimage", () => {
+  const first = buildSampleRegisterDomain();
+  const signatureMutated = mutateFirstSignedTransactionSignatureByte(
+    first.signedTransaction,
+  );
+  const firstPayloadHash = hashSignedTransactionPayload(
+    first.signedTransaction,
+    { encoding: "buffer" },
+  );
+  const secondPayloadHash = hashSignedTransactionPayload(
+    signatureMutated,
+    { encoding: "buffer" },
+  );
+
+  assert.equal(firstPayloadHash.length, 32);
+  assert.deepEqual(firstPayloadHash, secondPayloadHash);
+  assert.deepEqual(
+    hashSignedTransaction(first.signedTransaction, { encoding: "buffer" }),
+    hashSignedTransaction(signatureMutated, { encoding: "buffer" }),
+  );
+});
+
+test("hashInstructionBatch binds a settlement batch to its source marker", () => {
+  const transfer = buildTransferAssetInstruction({
+    sourceAssetHoldingId: CANONICAL_ASSET_ID_INPUT,
+    quantity: "2800",
+    destinationAccountId: RELAY_ACCOUNT_ID_INPUT,
+  });
+  const batchFor = (sourceTxHash) => [
+    buildSetAccountKeyValueInstruction({
+      accountId: AUTHORITY_ID_INPUT,
+      key: `pk_cbuae_settlement_${sourceTxHash}`,
+      value: {
+        protocol: "pk-cbuae-settlement",
+        version: 1,
+        source_tx_hash: sourceTxHash,
+      },
+    }),
+    transfer,
+  ];
+  const first = hashInstructionBatch(batchFor("a".repeat(64)), 753, {
+    encoding: "buffer",
+  });
+  const second = hashInstructionBatch(batchFor("b".repeat(64)), 753, {
+    encoding: "buffer",
+  });
+
+  assert.equal(first.length, 32);
+  assert.equal(second.length, 32);
+  assert.notDeepEqual(first, second);
 });
 
 test("buildRegisterDomainTransaction accepts metadata JSON strings", () => {
@@ -150,19 +295,870 @@ test("buildRegisterDomainTransaction accepts metadata JSON strings", () => {
 });
 
 test("buildTransaction normalizes instruction objects", () => {
-  const instruction = buildMintAssetInstruction({ assetId: ASSET_ID_INPUT, quantity: "2" });
+  const instruction = buildMintAssetInstruction({
+    assetId: ASSET_ID_INPUT,
+    quantity: "2",
+  });
   const captures = [];
   const fakeResult = {
     signed_transaction: Buffer.from([0x01, 0x02]),
     hash: Buffer.alloc(32, 0xaa),
   };
 
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (
-        chainId,
+        networkId,
         authority,
         instructions,
+        feePaymentJson,
+        metadataPayload,
+        creationTimeMs,
+        ttlMs,
+        nonce,
+        secret,
+        privateKeyAlgorithm,
+      ) => {
+        captures.push({
+          networkId,
+          authority,
+          instructions,
+          feePaymentJson,
+          metadataPayload,
+          creationTimeMs,
+          ttlMs,
+          nonce,
+          secret,
+          privateKeyAlgorithm,
+        });
+        return fakeResult;
+      },
+    },
+    (transaction) => {
+      const built = transaction.buildTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        instructions: [instruction],
+        metadata: { tag: "value" },
+        creationTimeMs: 10,
+        ttlMs: 20,
+        nonce: 5,
+        privateKey: PRIVATE_KEY,
+        privateKeyAlgorithm: "secp256k1",
+      });
+      assert.deepEqual(
+        built.signedTransaction,
+        Buffer.from(fakeResult.signed_transaction),
+      );
+      assert.deepEqual(built.hash, Buffer.from(fakeResult.hash));
+    },
+  );
+
+  assert.equal(captures.length, 1);
+  const call = captures[0];
+  assert.deepEqual(Buffer.from(call.networkId), NETWORK_ID_BYTES);
+  assert.equal(call.authority, AUTHORITY_ID);
+  assert.deepEqual(call.instructions, [JSON.stringify(instruction)]);
+  assert.deepEqual(JSON.parse(call.feePaymentJson), {
+    payer: "authority",
+    value: { charge_limits: [], gas_limit: null },
+  });
+  assert.equal(call.metadataPayload, JSON.stringify({ tag: "value" }));
+  assert.equal(call.creationTimeMs, 10);
+  assert.equal(call.ttlMs, 20);
+  assert.equal(call.nonce, 5);
+  assert.equal(call.privateKeyAlgorithm, "secp256k1");
+});
+
+test("mixed executable batch builder forwards ordered copied entries", () => {
+  const instruction = buildMintAssetInstruction({
+    assetId: ASSET_ID_INPUT,
+    quantity: "2",
+  });
+  const expectedCodeHash = Buffer.alloc(32, 0x41);
+  const argumentsBytes = Uint8Array.from([0x4b, 0x4f, 0x54, 0x4f]);
+  const captures = [];
+  const fakeResult = {
+    signed_transaction: Buffer.from([0x04, 0x01]),
+    hash: Buffer.alloc(32, 0xab),
+  };
+  withTransactionApi(
+    {
+      buildExecutableBatchTransaction: (...args) => {
+        captures.push(args);
+        return fakeResult;
+      },
+    },
+    (transaction) => {
+      const result = transaction.buildExecutableBatchTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        entries: [
+          { kind: "instruction", instruction },
+          {
+            kind: "contractCall",
+            contractAddress:
+              "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh",
+            expectedCodeHash,
+            entrypoint: "run",
+            arguments: argumentsBytes,
+          },
+          { kind: "instruction", instruction },
+        ],
+        feePayment: IVM_AUTHORITY_FEE_PAYMENT,
+        privateKey: PRIVATE_KEY,
+      });
+      assert.deepEqual(result.signedTransaction, fakeResult.signed_transaction);
+      assert.deepEqual(result.hash, fakeResult.hash);
+    },
+  );
+  expectedCodeHash.fill(0);
+  argumentsBytes.fill(0);
+
+  assert.equal(captures.length, 1);
+  const entries = captures[0][2].map((entry) => JSON.parse(entry));
+  assert.deepEqual(entries.map(({ kind }) => kind), [
+    "instruction",
+    "contractCall",
+    "instruction",
+  ]);
+  assert.equal(entries[1].expectedCodeHash, "41".repeat(32).toUpperCase());
+  assert.deepEqual(entries[1].arguments, [0x4b, 0x4f, 0x54, 0x4f]);
+  assert.equal(JSON.parse(captures[0][3]).value.gas_limit, 1000);
+});
+
+test("mixed executable batch draft and validation reject missing requirements", () => {
+  const call = {
+    kind: "contractCall",
+    contractAddress:
+      "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh",
+    expectedCodeHash: Buffer.alloc(32, 0x41),
+    entrypoint: "run",
+  };
+  withTransactionApi(
+    {
+      buildExecutableBatchTransactionPayload: (...args) => ({
+        payload_json: JSON.stringify({ instructions: { Batch: [] } }),
+        payload_bytes: Buffer.from([4]),
+        payload_hash: Buffer.alloc(32, 5),
+        args,
+      }),
+    },
+    (transaction) => {
+      assert.throws(
+        () =>
+          transaction.buildExecutableBatchTransactionPayload({
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            entries: [call],
+            feePayment: AUTHORITY_FEE_PAYMENT,
+          }),
+        /gasLimit is required/u,
+      );
+      assert.throws(
+        () =>
+          transaction.buildExecutableBatchTransactionPayload({
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            entries: [],
+            feePayment: IVM_AUTHORITY_FEE_PAYMENT,
+          }),
+        /non-empty array/u,
+      );
+      assert.throws(
+        () =>
+          transaction.buildExecutableBatchTransactionPayload({
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            entries: [{ ...call, expectedCodeHash: Buffer.alloc(31) }],
+            feePayment: IVM_AUTHORITY_FEE_PAYMENT,
+          }),
+        /exactly 32 bytes/u,
+      );
+      for (const contractAddress of [
+        "abc",
+        call.contractAddress.toUpperCase(),
+        `${call.contractAddress.slice(0, -1)}p`,
+        "irohac1qyqqqqqqqqqqqzgfpg9scrgwpugpzysnzs23v9ccrydpk8q7ca9ly",
+        "irohac1qgqqqqqqqqqqqzgfpg9scrgwpugpzysnzs23v9ccrydpk8qhk43nl",
+      ]) {
+        assert.throws(
+          () =>
+            transaction.buildExecutableBatchTransactionPayload({
+              networkId: NETWORK_ID,
+              authority: AUTHORITY_ID_INPUT,
+              entries: [{ ...call, contractAddress }],
+              feePayment: IVM_AUTHORITY_FEE_PAYMENT,
+            }),
+          /contractAddress/u,
+        );
+      }
+    },
+  );
+});
+
+test("quote-to-sign helpers preserve the exact unsigned payload", () => {
+  const instruction = buildMintAssetInstruction({
+    assetId: ASSET_ID_INPUT,
+    quantity: "2",
+  });
+  const payload = {
+    domain: { kind: "network", value: NETWORK_ID.literal },
+    authority: AUTHORITY_ID,
+    creation_time_ms: 10,
+    instructions: { Instructions: [instruction] },
+    time_to_live_ms: 20,
+    nonce: 5,
+    fee_payment: {
+      payer: "authority",
+      value: { charge_limits: [], gas_limit: null },
+    },
+    metadata: {},
+  };
+  const payloadJson = JSON.stringify(payload);
+  const draftCaptures = [];
+  const signCaptures = [];
+  withTransactionApi(
+    {
+      buildTransactionPayload: (...args) => {
+        draftCaptures.push(args);
+        return {
+          payload_json: payloadJson,
+          payload_bytes: Buffer.from([0x10, 0x11]),
+          payload_hash: Buffer.alloc(32, 0x12),
+        };
+      },
+      signQuotedTransactionPayload: (...args) => {
+        signCaptures.push(args);
+        return {
+          signed_transaction: Buffer.from([0x20, 0x21]),
+          hash: Buffer.alloc(32, 0x22),
+        };
+      },
+    },
+    (transaction) => {
+      const draft = transaction.buildTransactionPayload({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        instructions: [instruction],
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        metadata: {},
+        creationTimeMs: 10,
+        ttlMs: 20,
+        nonce: 5,
+      });
+      assert.deepEqual(draft.payload, payload);
+      assert.equal(draft.payloadJson, payloadJson);
+      const quotedIntent = {
+        payer: "authority",
+        value: {
+          charge_limits: [
+            {
+              kind: { kind: "nexus", value: null },
+              asset_definition_id: ASSET_DEFINITION_ID,
+              max_amount: "3",
+            },
+          ],
+          gas_limit: null,
+        },
+      };
+      const signed = transaction.signQuotedTransactionPayload({
+        networkId: NETWORK_ID,
+        payload: draft,
+        quotedFeePayment: quotedIntent,
+        privateKey: PRIVATE_KEY,
+        privateKeyAlgorithm: "ed25519",
+      });
+      assert.deepEqual(signed.signedTransaction, Buffer.from([0x20, 0x21]));
+      assert.deepEqual(signed.hash, Buffer.alloc(32, 0x22));
+      assert.deepEqual(Buffer.from(signCaptures[0][0]), NETWORK_ID_BYTES);
+      assert.equal(signCaptures[0][1], payloadJson);
+      assert.deepEqual(JSON.parse(signCaptures[0][2]), quotedIntent);
+    },
+  );
+  assert.equal(draftCaptures.length, 1);
+  assert.deepEqual(Buffer.from(draftCaptures[0][0]), NETWORK_ID_BYTES);
+  assert.equal(draftCaptures[0][1], AUTHORITY_ID);
+  assert.deepEqual(draftCaptures[0][2], [JSON.stringify(instruction)]);
+});
+
+test("quoteAndSignTransaction performs the guided exact-payload flow", async () => {
+  const instruction = buildMintAssetInstruction({
+    assetId: ASSET_ID_INPUT,
+    quantity: "1",
+  });
+  const payload = {
+    domain: { kind: "network", value: NETWORK_ID.literal },
+    authority: AUTHORITY_ID,
+    fee_payment: {
+      payer: "authority",
+      value: { charge_limits: [], gas_limit: null },
+    },
+  };
+  const quotedIntent = {
+    payer: "authority",
+    value: {
+      charge_limits: [
+        {
+          kind: { kind: "nexus", value: null },
+          asset_definition_id: ASSET_DEFINITION_ID,
+          max_amount: "1",
+        },
+      ],
+      gas_limit: null,
+    },
+  };
+  const calls = [];
+  await withTransactionApi(
+    {
+      buildTransactionPayload: () => ({
+        payload_json: JSON.stringify(payload),
+        payload_bytes: Buffer.from([1]),
+        payload_hash: Buffer.alloc(32, 2),
+      }),
+      signQuotedTransactionPayload: (...args) => {
+        calls.push(["sign", ...args]);
+        return {
+          signed_transaction: Buffer.from([3]),
+          hash: Buffer.alloc(32, 4),
+        };
+      },
+    },
+    async (transaction) => {
+      const client = {
+        async quoteFees(draft, options) {
+          calls.push(["quote", draft, options]);
+          return acceptedAuthorityFeeQuote(payload, quotedIntent);
+        },
+      };
+      const result = await transaction.quoteAndSignTransaction(client, {
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        instructions: [instruction],
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        privateKey: PRIVATE_KEY,
+      });
+      assert.deepEqual(result.signedTransaction, Buffer.from([3]));
+      assert.deepEqual(result.quote.intent, quotedIntent);
+    },
+  );
+  assert.equal(calls[0][0], "quote");
+  assert.equal(calls[0][2].canonicalAuth.accountId, AUTHORITY_ID_INPUT);
+  assert.equal(calls[1][0], "sign");
+  assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
+  assert.equal(calls[1][2], JSON.stringify(payload));
+  assert.deepEqual(JSON.parse(calls[1][3]), quotedIntent);
+});
+
+baseTest("quoteAndSignTransaction applies requested fee headroom after quoting", async () => {
+  const instruction = buildMintAssetInstruction({
+    assetId: ASSET_ID_INPUT,
+    quantity: "1",
+  });
+  const payload = {
+    domain: { kind: "network", value: NETWORK_ID.literal },
+    authority: AUTHORITY_ID,
+    fee_payment: {
+      payer: "authority",
+      value: { charge_limits: [], gas_limit: null },
+    },
+  };
+  const quotedIntent = {
+    payer: "authority",
+    value: {
+      charge_limits: [
+        {
+          kind: { kind: "nexus", value: null },
+          asset_definition_id: ASSET_DEFINITION_ID,
+          max_amount: "1",
+        },
+      ],
+      gas_limit: null,
+    },
+  };
+  const calls = [];
+  await withTransactionApi(
+    {
+      buildTransactionPayload: () => ({
+        payload_json: JSON.stringify(payload),
+        payload_bytes: Buffer.from([1]),
+        payload_hash: Buffer.alloc(32, 2),
+      }),
+      signQuotedTransactionPayload: (...args) => {
+        calls.push(["sign", ...args]);
+        return {
+          signed_transaction: Buffer.from([3]),
+          hash: Buffer.alloc(32, 4),
+        };
+      },
+    },
+    async (transaction) => {
+      const client = {
+        async quoteFees(draft, options) {
+          calls.push(["quote", draft, options]);
+          return acceptedAuthorityFeeQuote(payload, quotedIntent);
+        },
+      };
+      const result = await transaction.quoteAndSignTransaction(client, {
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        instructions: [instruction],
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        privateKey: PRIVATE_KEY,
+      }, { feeLimitMarginBps: 20_000 });
+      assert.deepEqual(result.signedTransaction, Buffer.from([3]));
+      assert.deepEqual(result.quote.intent, quotedIntent);
+    },
+  );
+  assert.equal(calls[0][0], "quote");
+  assert.equal(calls[0][2].canonicalAuth.accountId, AUTHORITY_ID_INPUT);
+  assert.equal(calls[1][0], "sign");
+  assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
+  assert.equal(calls[1][2], JSON.stringify(payload));
+  const expectedIntent = structuredClone(quotedIntent);
+  expectedIntent.value.charge_limits[0].max_amount = "2";
+  assert.deepEqual(JSON.parse(calls[1][3]), expectedIntent);
+});
+
+baseTest("quoteAndSignTransaction rejects an unbound injectable-client quote before signing", async () => {
+  const instruction = buildMintAssetInstruction({
+    assetId: ASSET_ID_INPUT,
+    quantity: "1",
+  });
+  const payload = {
+    domain: { kind: "network", value: NETWORK_ID.literal },
+    authority: AUTHORITY_ID,
+    fee_payment: {
+      payer: "authority",
+      value: { charge_limits: [], gas_limit: null },
+    },
+  };
+  let signCalls = 0;
+  await withTransactionApi(
+    {
+      buildTransactionPayload: () => ({
+        payload_json: JSON.stringify(payload),
+        payload_bytes: Buffer.from([1]),
+        payload_hash: Buffer.alloc(32, 2),
+      }),
+      signQuotedTransactionPayload: () => {
+        signCalls += 1;
+        return {
+          signed_transaction: Buffer.from([3]),
+          hash: Buffer.alloc(32, 4),
+        };
+      },
+    },
+    async (transaction) => {
+      const invalidQuote = acceptedAuthorityFeeQuote(payload);
+      invalidQuote.observation.next_block_height = 0;
+      await assert.rejects(
+        () => transaction.quoteAndSignTransaction(
+          { async quoteFees() { return invalidQuote; } },
+          {
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            instructions: [instruction],
+            feePayment: AUTHORITY_FEE_PAYMENT,
+            privateKey: PRIVATE_KEY,
+          },
+        ),
+        /next_block_height/u,
+      );
+    },
+  );
+  assert.equal(signCalls, 0);
+});
+
+baseTest("quoted transaction signers require one nominal NetworkId", () => {
+  let nativeCalls = 0;
+  const binding = {
+    signQuotedTransactionPayload() {
+      nativeCalls += 1;
+      throw new Error("native signer must not run");
+    },
+    signQuotedIvmProvedTransactionPayload() {
+      nativeCalls += 1;
+      throw new Error("native signer must not run");
+    },
+  };
+  withTransactionApi(binding, (transaction) => {
+    for (const signer of [
+      (networkInput) =>
+        transaction.signQuotedTransactionPayload({
+          ...networkInput,
+          payload: {},
+          quotedFeePayment: AUTHORITY_FEE_PAYMENT,
+          privateKey: PRIVATE_KEY,
+        }),
+      (networkInput) =>
+        transaction.signQuotedIvmProvedTransactionPayload({
+          ...networkInput,
+          payload: {},
+          attachment: {},
+          quotedFeePayment: AUTHORITY_FEE_PAYMENT,
+          privateKey: PRIVATE_KEY,
+        }),
+    ]) {
+      assert.throws(
+        () => signer({ networkId: NETWORK_ID.literal }),
+        /input\.networkId must be a NetworkId/u,
+      );
+      for (const retired of ["chain", "chainId", "chain_id"]) {
+        assert.throws(
+          () => signer({ networkId: NETWORK_ID, [retired]: "retired" }),
+          /is unsupported; provide the nominal networkId field/u,
+        );
+      }
+    }
+  });
+  assert.equal(nativeCalls, 0);
+});
+
+baseTest("buildRegisterPinManifestInstruction binds the canonical pin fields", () => {
+  const successor = Buffer.alloc(32, 0x44);
+  const instruction = buildRegisterPinManifestInstruction({
+    manifestPayload: Buffer.from("manifest"),
+    alias: {
+      namespace: "docs",
+      name: "main",
+      proof: Buffer.from("alias-proof"),
+    },
+    successorOf: successor,
+  });
+
+  assert.deepEqual(instruction, {
+    RegisterPinManifest: {
+      manifest_payload: Buffer.from("manifest").toString("base64"),
+      alias: {
+        namespace: "docs",
+        name: "main",
+        proof: Buffer.from("alias-proof").toString("base64"),
+      },
+      successor_of: [...successor],
+    },
+  });
+  assert.throws(
+    () =>
+      buildRegisterPinManifestInstruction({
+        manifestPayload: Buffer.alloc(0),
+      }),
+    /manifestPayload must contain/,
+  );
+  assert.throws(
+    () =>
+      buildRegisterPinManifestInstruction({
+        manifestPayload: Buffer.from("manifest"),
+        successorOf: Buffer.alloc(32),
+      }),
+    /32 non-zero bytes/,
+  );
+  for (const retiredField of ["submittedEpoch", "submitted_epoch"]) {
+    assert.throws(
+      () =>
+        buildRegisterPinManifestInstruction({
+          manifestPayload: Buffer.from("manifest"),
+          [retiredField]: 42,
+        }),
+      /no longer accepts a submitted epoch/,
+    );
+  }
+});
+
+baseTest("buildRegisterPinManifestTransaction rejects a retired submitted epoch", () => {
+  assert.throws(
+    () =>
+      buildRegisterPinManifestTransaction(null, {
+        manifestPayload: Buffer.from("manifest"),
+        submittedEpoch: 42,
+      }),
+    /no longer accepts a submitted epoch/,
+  );
+});
+
+test("buildRegisterPinManifestTransaction quotes and signs exactly one instruction", async () => {
+  const draftCalls = [];
+  const payload = {
+    domain: { kind: "network", value: NETWORK_ID.literal },
+    authority: AUTHORITY_ID,
+    fee_payment: {
+      payer: "authority",
+      value: { charge_limits: [], gas_limit: null },
+    },
+  };
+  const quotedIntent = payload.fee_payment;
+  await withTransactionApi(
+    {
+      buildTransactionPayload: (...args) => {
+        draftCalls.push(args);
+        return {
+          payload_json: JSON.stringify(payload),
+          payload_bytes: Buffer.from([1]),
+          payload_hash: Buffer.alloc(32, 2),
+        };
+      },
+      signQuotedTransactionPayload: () => ({
+        signed_transaction: Buffer.from([3]),
+        hash: Buffer.alloc(32, 4),
+      }),
+    },
+    async (transaction) => {
+      const client = {
+        async quoteFees() {
+          return acceptedAuthorityFeeQuote(payload, quotedIntent);
+        },
+      };
+      const result = await transaction.buildRegisterPinManifestTransaction(client, {
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        privateKey: PRIVATE_KEY,
+        manifestPayload: Buffer.from("manifest"),
+      });
+      assert.deepEqual(result.signedTransaction, Buffer.from([3]));
+    },
+  );
+
+  assert.equal(draftCalls.length, 1);
+  assert.equal(draftCalls[0][2].length, 1);
+  assert.deepEqual(JSON.parse(draftCalls[0][2][0]), {
+    RegisterPinManifest: {
+      manifest_payload: Buffer.from("manifest").toString("base64"),
+      alias: null,
+      successor_of: null,
+    },
+  });
+
+});
+
+test("proved-IVM quote draft preserves the proof attachment through signing", () => {
+  const payload = {
+    domain: { kind: "network", value: NETWORK_ID.literal },
+    authority: AUTHORITY_ID,
+    fee_payment: {
+      payer: "authority",
+      value: { charge_limits: [], gas_limit: 5000 },
+    },
+  };
+  const proved = { bytecode: "TlJUMAAAAA==", overlay: [] };
+  const attachment = {
+    backend: "pipa-r/pasta",
+    proof: { backend: "pipa-r/pasta", bytes: [1, 2, 3] },
+    vk_ref: { backend: "pipa-r/pasta", name: "ivm-exec-v1" },
+  };
+  const calls = [];
+  withTransactionApi(
+    {
+      buildIvmProvedTransactionPayload: (...args) => {
+        calls.push(["draft", ...args]);
+        return {
+          payload_json: JSON.stringify(payload),
+          payload_bytes: Buffer.from([0x10]),
+          payload_hash: Buffer.alloc(32, 0x11),
+        };
+      },
+      signQuotedIvmProvedTransactionPayload: (...args) => {
+        calls.push(["sign", ...args]);
+        return {
+          signed_transaction: Buffer.from([0x20]),
+          hash: Buffer.alloc(32, 0x21),
+        };
+      },
+    },
+    (transaction) => {
+      const draft = transaction.buildIvmProvedTransactionPayload({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        proved,
+        attachment,
+        feePayment: {
+          ...AUTHORITY_FEE_PAYMENT,
+          gasLimit: 5000,
+        },
+      });
+      const signed = transaction.signQuotedIvmProvedTransactionPayload({
+        networkId: NETWORK_ID,
+        payload: draft,
+        quotedFeePayment: payload.fee_payment,
+        privateKey: PRIVATE_KEY,
+      });
+      assert.deepEqual(draft.attachment, attachment);
+      assert.equal(draft.attachmentJson, JSON.stringify(attachment));
+      assert.deepEqual(signed.signedTransaction, Buffer.from([0x20]));
+    },
+  );
+  assert.equal(calls[0][0], "draft");
+  assert.equal(calls[1][0], "sign");
+  assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
+  assert.equal(calls[1][2], JSON.stringify(payload));
+  assert.equal(calls[1][3], JSON.stringify(attachment));
+  assert.deepEqual(JSON.parse(calls[1][4]), payload.fee_payment);
+});
+
+test("feePaymentIntentToNoritoJson binds exact sponsor revision and limits", () => {
+  const programId = `${AUTHORITY_ID_INPUT}/wallet-onboarding`;
+  const parsed = JSON.parse(
+    feePaymentIntentToNoritoJson({
+      payer: "sponsor",
+      programId,
+      programRevision: "7",
+      chargeLimits: [
+        {
+          kind: "nexus",
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          maxAmount: "1.25",
+        },
+      ],
+      gasLimit: "5000",
+    }),
+  );
+  assert.deepEqual(parsed, {
+    payer: "sponsor",
+    value: {
+      program_id: {
+        sponsor: AUTHORITY_ID_INPUT,
+        name: "wallet-onboarding",
+      },
+      program_revision: 7,
+      charge_limits: [
+        {
+          kind: { kind: "nexus", value: null },
+          asset_definition_id: ASSET_DEFINITION_ID,
+          max_amount: "1.25",
+        },
+      ],
+      gas_limit: 5000,
+    },
+  });
+});
+
+test("buildTransaction requires an explicit fee payment intent", () => {
+  withTransactionApi(
+    {
+      buildTransaction: () => {
+        throw new Error("native builder should not be called");
+      },
+    },
+    (transaction) => {
+      assert.throws(
+        () =>
+          transaction.buildTransaction({
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            instructions: [{ Log: { level: "INFO", message: "hello" } }],
+            privateKey: PRIVATE_KEY,
+          }),
+        /feePayment must be a non-null object/i,
+      );
+    },
+  );
+});
+
+test("transaction helper wrappers forward privateKeyAlgorithm", () => {
+  const captures = [];
+  const fakeResult = {
+    signed_transaction: Buffer.from([0x03, 0x04]),
+    hash: Buffer.alloc(32, 0xbb),
+  };
+
+  withTransactionApi(
+    {
+      buildTransaction: (
+        _chainId,
+        _authority,
+        _instructions,
+        _feePaymentJson,
+        _metadataPayload,
+        _creationTimeMs,
+        _ttlMs,
+        _nonce,
+        _secret,
+        privateKeyAlgorithm,
+      ) => {
+        captures.push(privateKeyAlgorithm);
+        return fakeResult;
+      },
+    },
+    (transaction) => {
+      transaction.buildMintAssetTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetHoldingId: ASSET_ID_INPUT,
+        quantity: "2",
+        privateKey: PRIVATE_KEY,
+        privateKeyAlgorithm: "secp256k1",
+      });
+    },
+  );
+
+  assert.deepEqual(captures, ["secp256k1"]);
+});
+
+test("transaction helper wrappers do not omit privateKeyAlgorithm forwarding", () => {
+  const source = readFileSync(
+    new URL("../src/transaction.js", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    /privateKey,\n\s*\}\);/u.test(source),
+    false,
+    "a buildTransaction call forwards privateKey but not privateKeyAlgorithm",
+  );
+  assert.equal(
+    /privateKey,\n\}\) \{/u.test(source),
+    false,
+    "a transaction helper accepts privateKey without privateKeyAlgorithm",
+  );
+});
+
+test("buildTransaction rejects empty instruction arrays", () => {
+  assert.throws(
+    () =>
+      buildTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        instructions: [],
+        privateKey: PRIVATE_KEY,
+      }),
+    /non-empty array/i,
+  );
+});
+
+ test("buildIvmProvedTransaction normalizes proved executable and attachment", () => {
+  const captures = [];
+  const fakeResult = {
+    signed_transaction: Buffer.from([0x03, 0x04]),
+    hash: Buffer.alloc(32, 0xbb),
+  };
+  const proved = {
+    bytecode: ZK_IVM_BYTECODE_BASE64,
+    overlay: [],
+    events_commitment: normalizedHashHex(Buffer.alloc(32, 0x01)),
+    gas_policy_commitment: normalizedHashHex(Buffer.alloc(32, 0x02)),
+  };
+  const attachment = {
+    backend: "pipa-r/pasta",
+    proof: {
+      backend: "pipa-r/pasta",
+      bytes: [1, 2, 3],
+    },
+    vk_ref: {
+      backend: "pipa-r/pasta",
+      name: "ivm-exec-v1",
+    },
+  };
+
+  withTransactionApi(
+    {
+      buildIvmProvedTransaction: (
+        networkId,
+        authority,
+        provedPayload,
+        attachmentPayload,
+        feePaymentJson,
         metadataPayload,
         creationTimeMs,
         ttlMs,
@@ -170,9 +1166,11 @@ test("buildTransaction normalizes instruction objects", () => {
         secret,
       ) => {
         captures.push({
-          chainId,
+          networkId,
           authority,
-          instructions,
+          provedPayload,
+          attachmentPayload,
+          feePaymentJson,
           metadataPayload,
           creationTimeMs,
           ttlMs,
@@ -182,50 +1180,69 @@ test("buildTransaction normalizes instruction objects", () => {
         return fakeResult;
       },
     },
-    () => {
-      const built = buildTransaction({
-        chainId: "test-chain",
+    (transaction) => {
+      const built = transaction.buildIvmProvedTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        instructions: [instruction],
-        metadata: { tag: "value" },
+        feePayment: IVM_AUTHORITY_FEE_PAYMENT,
+        proved,
+        attachment,
+        metadata: { purpose: "proof-test" },
         creationTimeMs: 10,
         ttlMs: 20,
         nonce: 5,
         privateKey: PRIVATE_KEY,
       });
-      assert.deepEqual(built.signedTransaction, Buffer.from(fakeResult.signed_transaction));
+      assert.deepEqual(
+        built.signedTransaction,
+        Buffer.from(fakeResult.signed_transaction),
+      );
       assert.deepEqual(built.hash, Buffer.from(fakeResult.hash));
     },
   );
 
   assert.equal(captures.length, 1);
   const call = captures[0];
-  assert.equal(call.chainId, "test-chain");
+  assert.deepEqual(Buffer.from(call.networkId), NETWORK_ID_BYTES);
   assert.equal(call.authority, AUTHORITY_ID);
-  assert.deepEqual(call.instructions, [JSON.stringify(instruction)]);
-  assert.equal(call.metadataPayload, JSON.stringify({ tag: "value" }));
+  assert.deepEqual(JSON.parse(call.provedPayload), proved);
+  assert.deepEqual(JSON.parse(call.attachmentPayload), attachment);
+  assert.equal(JSON.parse(call.feePaymentJson).value.gas_limit, 1_000);
+  assert.equal(call.metadataPayload, JSON.stringify({ purpose: "proof-test" }));
   assert.equal(call.creationTimeMs, 10);
   assert.equal(call.ttlMs, 20);
   assert.equal(call.nonce, 5);
 });
 
-test("buildTransaction rejects empty instruction arrays", () => {
-  assert.throws(
-    () =>
-      buildTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        instructions: [],
-        privateKey: PRIVATE_KEY,
-      }),
-    /non-empty array/i,
+test("buildIvmProvedTransaction rejects empty proved payload strings", () => {
+  withTransactionApi(
+    {
+      buildIvmProvedTransaction: () => {
+        throw new Error("native builder should not be called");
+      },
+    },
+    (transaction) => {
+      assert.throws(
+        () =>
+          transaction.buildIvmProvedTransaction({
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            feePayment: IVM_AUTHORITY_FEE_PAYMENT,
+            proved: " ",
+            attachment: {},
+            privateKey: PRIVATE_KEY,
+          }),
+        /proved must not be an empty JSON string/i,
+      );
+    },
   );
 });
 
 test("buildMintAssetTransaction returns canonical hash", () => {
   const built = buildMintAssetTransaction({
-    chainId: "test-chain",
+    networkId: NETWORK_ID,
     authority: AUTHORITY_ID_INPUT,
+    feePayment: AUTHORITY_FEE_PAYMENT,
     assetId: CANONICAL_ASSET_ID_INPUT,
     quantity: "10",
     privateKey: PRIVATE_KEY,
@@ -239,8 +1256,9 @@ test("buildMintAssetTransaction returns canonical hash", () => {
 
 test("buildTransferAssetTransaction returns canonical hash", () => {
   const built = buildTransferAssetTransaction({
-    chainId: "test-chain",
+    networkId: NETWORK_ID,
     authority: AUTHORITY_ID_INPUT,
+    feePayment: AUTHORITY_FEE_PAYMENT,
     sourceAssetId: CANONICAL_ASSET_ID_INPUT,
     quantity: "3",
     destinationAccountId: AUTHORITY_ID_INPUT,
@@ -255,8 +1273,9 @@ test("buildTransferAssetTransaction returns canonical hash", () => {
 
 test("buildTransferRwaTransaction returns canonical hash", () => {
   const built = buildTransferRwaTransaction({
-    chainId: "test-chain",
+    networkId: NETWORK_ID,
     authority: AUTHORITY_ID_INPUT,
+    feePayment: AUTHORITY_FEE_PAYMENT,
     sourceAccountId: AUTHORITY_ID_INPUT,
     rwaId: RWA_ID,
     quantity: "3",
@@ -270,22 +1289,72 @@ test("buildTransferRwaTransaction returns canonical hash", () => {
   assert.deepEqual(recomputed, built.hash);
 });
 
+baseTest("transaction builders reject padded authority and asset definition IDs before native dispatch", () => {
+  const calls = [];
+  withTransactionApi(
+    {
+      buildTransaction: () => {
+        calls.push("buildTransaction");
+        return {
+          signed_transaction: Buffer.from([0x47]),
+          hash: Buffer.alloc(32, 0x47),
+        };
+      },
+    },
+    (transaction) => {
+      assert.throws(
+        () =>
+          transaction.buildTransaction({
+            networkId: NETWORK_ID,
+            authority: ` ${AUTHORITY_ID_INPUT}`,
+            feePayment: AUTHORITY_FEE_PAYMENT,
+            instructions: [{ RegisterDomain: { id: "wonderland" } }],
+            privateKey: PRIVATE_KEY,
+          }),
+        /authority must not contain surrounding whitespace/u,
+      );
+      assert.throws(
+        () =>
+          transaction.buildRegisterAssetDefinitionAndMintTransaction({
+            networkId: NETWORK_ID,
+            authority: AUTHORITY_ID_INPUT,
+            feePayment: AUTHORITY_FEE_PAYMENT,
+            assetDefinition: {
+              assetDefinitionId: `${ASSET_DEFINITION_ID} `,
+              name: "Rose",
+              owningDomain: null,
+              balanceScopePolicy: "Global",
+              spec: { scale: 0 },
+            },
+            privateKey: PRIVATE_KEY,
+          }),
+        /assetDefinition\.assetDefinitionId must not contain surrounding whitespace/u,
+      );
+    },
+  );
+  assert.deepEqual(calls, []);
+});
+
 test("buildRegisterRwaTransaction forwards canonical instruction payload", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((json) => JSON.parse(json)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((json) => JSON.parse(json)),
+        });
         return {
           signed_transaction: Buffer.from([0x44]),
           hash: Buffer.alloc(32, 0xdd),
         };
       },
     },
-    () =>
-      buildRegisterRwaTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterRwaTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         rwa: {
           domain: "commodities.sora",
           quantity: "10.5",
@@ -322,28 +1391,33 @@ test("buildRegisterRwaTransaction forwards canonical instruction payload", () =>
 
 test("buildRwaKeyValueTransactions forward canonical instruction payloads", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((json) => JSON.parse(json)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((json) => JSON.parse(json)),
+        });
         return {
           signed_transaction: Buffer.from([0x45]),
           hash: Buffer.alloc(32, 0xee),
         };
       },
     },
-    () => {
-      buildSetRwaKeyValueTransaction({
-        chainId: "test-chain",
+    (transaction) => {
+      transaction.buildSetRwaKeyValueTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         rwaId: RWA_ID,
         key: "grade",
         value: { origin: "AE", score: BigInt(9) },
         privateKey: PRIVATE_KEY,
       });
-      buildRemoveRwaKeyValueTransaction({
-        chainId: "test-chain",
+      transaction.buildRemoveRwaKeyValueTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         rwaId: RWA_ID,
         key: "grade",
         privateKey: PRIVATE_KEY,
@@ -373,17 +1447,18 @@ test("buildMintAndTransferTransaction composes instructions in order", () => {
     signed_transaction: Buffer.from([0x10, 0x20]),
     hash: Buffer.alloc(32, 0xbb),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_, __, instructions) => {
         captures.push(instructions.map((payload) => JSON.parse(payload)));
         return fakeResult;
       },
     },
-    () => {
-      const result = buildMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) => {
+      const result = transaction.buildMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         mint: { assetId: ASSET_ID_INPUT, quantity: "6" },
         transfer: {
           quantity: "2",
@@ -412,20 +1487,24 @@ test("buildMintAndTransferTransaction composes instructions in order", () => {
 
 test("buildRegisterDomainAndMintTransaction supports mint arrays", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((j) => JSON.parse(j)),
+        });
         return {
           signed_transaction: Buffer.from([0x30]),
           hash: Buffer.alloc(32, 0xcc),
         };
       },
     },
-    () =>
-      buildRegisterDomainAndMintTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterDomainAndMintTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         domain: { domainId: "wonderland.sora" },
         mints: [
           { assetId: ASSET_ID_INPUT, quantity: "4" },
@@ -458,23 +1537,36 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction supports transfer a
   const captures = [];
   const secondAccountIdPublicKeyHex =
     "1AA70BFDE38BFD7CBE6AD29E59F290D4A4B0DD02792C0CE7371477C4E0D62759";
-  const secondAccountId = i105FromEd25519PublicKeyHex(secondAccountIdPublicKeyHex);
-  const secondAccountIdInput = i105FromEd25519PublicKeyHex(secondAccountIdPublicKeyHex);
-  withNativeBinding(
+  const secondAccountId = i105FromEd25519PublicKeyHex(
+    secondAccountIdPublicKeyHex,
+  );
+  const secondAccountIdInput = i105FromEd25519PublicKeyHex(
+    secondAccountIdPublicKeyHex,
+  );
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((j) => JSON.parse(j)),
+        });
         return {
           signed_transaction: Buffer.from([0x31]),
           hash: Buffer.alloc(32, 0xdd),
         };
       },
     },
-    () =>
-      buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAssetDefinitionMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [
           { assetId: CANONICAL_ASSET_ID_INPUT, quantity: "7" },
           { assetId: SECOND_CANONICAL_ASSET_ID_INPUT, quantity: "2" },
@@ -531,22 +1623,31 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction supports transfer a
 
 test("buildRegisterAssetDefinitionMintAndTransferTransaction derives asset ids from accountId", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       encodeAssetId: encodeAssetIdForKnownAccount,
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((j) => JSON.parse(j)),
+        });
         return {
           signed_transaction: Buffer.from([0x32]),
           hash: Buffer.alloc(32, 0xee),
         };
       },
     },
-    () =>
-      buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAssetDefinitionMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [
           {
             accountId: AUTHORITY_ID_INPUT,
@@ -554,7 +1655,9 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction derives asset ids f
             quantity: "1",
           },
         ],
-        transfers: [{ quantity: "1", destinationAccountId: AUTHORITY_ID_INPUT }],
+        transfers: [
+          { quantity: "1", destinationAccountId: AUTHORITY_ID_INPUT },
+        ],
         privateKey: PRIVATE_KEY,
       }),
   );
@@ -571,8 +1674,9 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction derives asset ids f
 
 test("buildMintAndTransferTransaction returns canonical hash", () => {
   const built = buildMintAndTransferTransaction({
-    chainId: "test-chain",
+    networkId: NETWORK_ID,
     authority: AUTHORITY_ID_INPUT,
+    feePayment: AUTHORITY_FEE_PAYMENT,
     mint: { assetId: CANONICAL_ASSET_ID_INPUT, quantity: "8" },
     transfer: {
       sourceAssetId: CANONICAL_ASSET_ID_INPUT,
@@ -590,9 +1694,15 @@ test("buildMintAndTransferTransaction returns canonical hash", () => {
 
 test("buildRegisterAssetDefinitionMintAndTransferTransaction returns canonical hash", () => {
   const built = buildRegisterAssetDefinitionMintAndTransferTransaction({
-    chainId: "test-chain",
+    networkId: NETWORK_ID,
     authority: AUTHORITY_ID_INPUT,
-    assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+    feePayment: AUTHORITY_FEE_PAYMENT,
+    assetDefinition: {
+      assetDefinitionId: ASSET_DEFINITION_ID,
+      name: "Rose",
+      owningDomain: null,
+      balanceScopePolicy: "Global",
+    },
     mint: { assetId: CANONICAL_ASSET_ID_INPUT, quantity: "4" },
     transfer: {
       sourceAssetId: CANONICAL_ASSET_ID_INPUT,
@@ -614,17 +1724,21 @@ test("buildCreateKaigiTransaction composes Kaigi create instruction", () => {
     signed_transaction: Buffer.from([0x40]),
     hash: Buffer.alloc(32, 0x55),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((payload) => JSON.parse(payload)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
         return fakeResult;
       },
     },
-    () =>
-      buildCreateKaigiTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildCreateKaigiTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         call: {
           id: { domainId: "wonderland.sora", callName: "weekly-sync" },
           host: AUTHORITY_ID_INPUT,
@@ -636,6 +1750,16 @@ test("buildCreateKaigiTransaction composes Kaigi create instruction", () => {
                 relayId: RELAY_ACCOUNT_ID_INPUT,
                 hpkePublicKey: Buffer.alloc(32, 0x01),
                 weight: 2,
+              },
+              {
+                relayId: AUTHORITY_ID_INPUT,
+                hpkePublicKey: Buffer.alloc(32, 0x02),
+                weight: 3,
+              },
+              {
+                relayId: THIRD_RELAY_ACCOUNT_ID_INPUT,
+                hpkePublicKey: Buffer.alloc(32, 0x03),
+                weight: 4,
               },
             ],
           },
@@ -652,6 +1776,7 @@ test("buildCreateKaigiTransaction composes Kaigi create instruction", () => {
     call_name: "weekly-sync",
   });
   assert.equal(created.Kaigi.CreateKaigi.call.gas_rate_per_minute, 120);
+  assert.equal(created.Kaigi.CreateKaigi.call.relay_manifest.hops.length, 3);
   assert.deepEqual(created.Kaigi.CreateKaigi.call.relay_manifest.hops[0], {
     relay_id: RELAY_ACCOUNT_ID,
     hpke_public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
@@ -663,28 +1788,32 @@ test("buildCreateKaigiTransaction composes Kaigi create instruction", () => {
 test("buildCreateKaigiTransaction preserves privacy artifacts", () => {
   const captures = [];
   const commitment = Buffer.alloc(32, 0x33);
-  const nullifier = Buffer.alloc(32, 0x44);
+  const nullifier = Buffer.alloc(32, 0x24);
   const proof = Buffer.from([0xfa, 0xce]);
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((payload) => JSON.parse(payload)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
         return {
           signed_transaction: Buffer.from([0x40]),
           hash: Buffer.alloc(32, 0x55),
         };
       },
     },
-    () =>
-      buildCreateKaigiTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildCreateKaigiTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         call: {
           id: "wonderland.sora:private-room",
           host: AUTHORITY_ID_INPUT,
           privacyMode: "ZkRosterV1",
-          commitment: { commitment, aliasTag: "host" },
-          nullifier: { digest: nullifier, issuedAtMs: 12 },
+          commitment: { commitment },
+          nullifier: { digest: nullifier },
           proof,
         },
         privateKey: PRIVATE_KEY,
@@ -692,13 +1821,13 @@ test("buildCreateKaigiTransaction preserves privacy artifacts", () => {
   );
   const [{ instructions }] = captures;
   const created = instructions[0].Kaigi.CreateKaigi;
-  assert.equal(created.commitment.commitment, normalizedHashHex(commitment));
-  assert.equal(created.nullifier.digest, normalizedHashHex(nullifier));
+  assert.deepEqual(created.commitment.commitment, Array.from(commitment));
+  assert.deepEqual(created.nullifier.digest, Array.from(nullifier));
   assert.equal(created.proof, proof.toString("base64"));
 });
 
 test("buildJoinKaigiTransaction normalizes binary fields", () => {
-  const commitment = Buffer.alloc(32, 0x77);
+  const commitment = Buffer.alloc(32, 0x17);
   const nullifier = Buffer.alloc(32, 0x22);
   const proof = Buffer.from([0xaa, 0xbb, 0xcc, 0xdd]);
   const captures = [];
@@ -706,22 +1835,26 @@ test("buildJoinKaigiTransaction normalizes binary fields", () => {
     signed_transaction: Buffer.from([0x41]),
     hash: Buffer.alloc(32, 0x66),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((payload) => JSON.parse(payload)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
         return fakeResult;
       },
     },
-    () =>
-      buildJoinKaigiTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildJoinKaigiTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         join: {
           callId: "wonderland.sora:weekly-sync",
           participant: AUTHORITY_ID_INPUT,
-          commitment: { commitment, aliasTag: "alice" },
-          nullifier: { digest: nullifier, issuedAtMs: 42 },
+          commitment: { commitment },
+          nullifier: { digest: nullifier },
           proof,
         },
         privateKey: PRIVATE_KEY,
@@ -731,9 +1864,12 @@ test("buildJoinKaigiTransaction normalizes binary fields", () => {
   const [{ instructions }] = captures;
   const joinInstruction = instructions[0].Kaigi.JoinKaigi;
   assert.equal(joinInstruction.participant, AUTHORITY_ID);
-  assert.equal(joinInstruction.commitment.commitment, normalizedHashHex(commitment));
-  assert.equal(joinInstruction.nullifier.digest, normalizedHashHex(nullifier));
-  assert.equal(joinInstruction.nullifier.issued_at_ms, 42);
+  assert.deepEqual(
+    joinInstruction.commitment.commitment,
+    Array.from(commitment),
+  );
+  assert.deepEqual(joinInstruction.nullifier.digest, Array.from(nullifier));
+  assert.deepEqual(Object.keys(joinInstruction.nullifier), ["digest"]);
   assert.equal(joinInstruction.proof, proof.toString("base64"));
 });
 
@@ -745,17 +1881,21 @@ test("buildRegisterKaigiRelayTransaction encodes hpke key", () => {
   };
   const relayId = RELAY_ACCOUNT_ID;
   const relayIdInput = RELAY_ACCOUNT_ID_INPUT;
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((payload) => JSON.parse(payload)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
         return fakeResult;
       },
     },
-    () =>
-      buildRegisterKaigiRelayTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterKaigiRelayTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         relay: {
           relayId: relayIdInput,
           hpkePublicKey: Buffer.alloc(32, 0xaa),
@@ -775,61 +1915,178 @@ test("buildRegisterKaigiRelayTransaction encodes hpke key", () => {
   assert.equal(relayInstruction.relay.bandwidth_class, 6);
 });
 
-test("buildProposeDeployContractTransaction wraps proposal", () => {
+test("buildUnregisterKaigiRelayTransaction composes relay retirement", () => {
+  const captures = [];
+  const fakeResult = {
+    signed_transaction: Buffer.from([0x42]),
+    hash: Buffer.alloc(32, 0x77),
+  };
+  withTransactionApi(
+    {
+      buildTransaction: (_chain, authority, instructions) => {
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
+        return fakeResult;
+      },
+    },
+    (transaction) =>
+      transaction.buildUnregisterKaigiRelayTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        relayId: RELAY_ACCOUNT_ID_INPUT,
+        privateKey: PRIVATE_KEY,
+      }),
+  );
+  assert.equal(captures.length, 1);
+  assert.equal(
+    captures[0].instructions[0].Kaigi.UnregisterKaigiRelay.relay_id,
+    RELAY_ACCOUNT_ID,
+  );
+});
+
+test("buildReportKaigiRelayHealthTransaction composes relay feedback", () => {
+  const captures = [];
+  const fakeResult = {
+    signed_transaction: Buffer.from([0x42]),
+    hash: Buffer.alloc(32, 0x77),
+  };
+  withTransactionApi(
+    {
+      buildTransaction: (_chain, authority, instructions) => {
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
+        return fakeResult;
+      },
+    },
+    (transaction) =>
+      transaction.buildReportKaigiRelayHealthTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        report: {
+          callId: "wonderland.sora:weekly-sync",
+          relayId: RELAY_ACCOUNT_ID_INPUT,
+          status: "Unavailable",
+          reportedAtMs: 1701123456789,
+          notes: "relay timeout",
+        },
+        privateKey: PRIVATE_KEY,
+      }),
+  );
+  assert.equal(captures.length, 1);
+  const report = captures[0].instructions[0].Kaigi.ReportKaigiRelayHealth;
+  assert.deepEqual(report, {
+    call_id: {
+      domain_id: "wonderland.sora",
+      call_name: "weekly-sync",
+    },
+    relay_id: RELAY_ACCOUNT_ID,
+    status: { status: "Unavailable", state: null },
+    reported_at_ms: 1701123456789,
+    notes: "relay timeout",
+  });
+});
+
+baseTest("buildProposeDeployContractTransaction wraps proposal", () => {
   const captures = [];
   const fakeResult = {
     signed_transaction: Buffer.from([0x10]),
     hash: Buffer.alloc(32, 0x10),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
-        captures.push({ authority, instructions: instructions.map((payload) => JSON.parse(payload)) });
+        captures.push({
+          authority,
+          instructions: instructions.map((payload) => JSON.parse(payload)),
+        });
         return fakeResult;
       },
     },
-    () =>
-      buildProposeDeployContractTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildProposeDeployContractTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         proposal: {
-          contractAddress: "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
+          contractAddress:
+            "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
           codeHash: "aa".repeat(32),
           abiHash: "bb".repeat(32),
-          window: { lower: 1, upper: 2 },
         },
         privateKey: PRIVATE_KEY,
       }),
   );
   assert.equal(captures.length, 1);
   const propose = captures[0].instructions[0].ProposeDeployContract;
+  assert.equal(Object.hasOwn(propose, "proposal_operator"), false);
   assert.equal(
     propose.contract_address,
-    "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
+    "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
   );
+  assert.equal(propose.code_hash, "aa".repeat(32));
+  assert.equal(propose.abi_hash, "bb".repeat(32));
+  assert.equal(propose.abi_version, 1);
+  assert.equal(Object.hasOwn(propose, "window"), false);
+  assert.equal(Object.hasOwn(propose, "mode"), false);
 });
 
-test("buildCastZkBallotTransaction encodes ballot", () => {
+baseTest("buildProposeDeployContractTransaction rejects the retired operator field", () => {
+  let nativeCalls = 0;
+  assert.throws(
+    () => withTransactionApi(
+      {
+        buildTransaction: () => {
+          nativeCalls += 1;
+          throw new Error("mismatched proposal reached transaction construction");
+        },
+      },
+      (transaction) => transaction.buildProposeDeployContractTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        proposal: {
+          proposalOperator: RELAY_ACCOUNT_ID_INPUT,
+          contractAddress:
+            "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
+          codeHash: "aa".repeat(32),
+          abiHash: "bb".repeat(32),
+        },
+        privateKey: PRIVATE_KEY,
+      }),
+    ),
+    /proposalOperator/u,
+  );
+  assert.equal(nativeCalls, 0);
+});
+
+baseTest("buildCastZkBallotTransaction encodes ballot", () => {
   const captures = [];
   const fakeResult = {
     signed_transaction: Buffer.from([0x11]),
     hash: Buffer.alloc(32, 0x11),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push(JSON.parse(instructions[0]));
         return fakeResult;
       },
     },
-    () =>
-      buildCastZkBallotTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildCastZkBallotTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         ballot: {
           electionId: "ref-1",
           proof: Buffer.alloc(32, 0x01),
-          publicInputs: { tally: "aye" },
+          publicInputs: { direction: "Aye" },
         },
         privateKey: PRIVATE_KEY,
       }),
@@ -843,21 +2100,22 @@ test("buildCastPlainBallotTransaction normalizes amount", () => {
     signed_transaction: Buffer.from([0x12]),
     hash: Buffer.alloc(32, 0x12),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push(JSON.parse(instructions[0]));
         return fakeResult;
       },
     },
-    () =>
-      buildCastPlainBallotTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildCastPlainBallotTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         ballot: {
           referendumId: "ref-2",
           owner: AUTHORITY_ID_INPUT,
-          amount: 10,
+          amount: "10",
           durationBlocks: 5,
           direction: "aye",
         },
@@ -867,90 +2125,94 @@ test("buildCastPlainBallotTransaction normalizes amount", () => {
   assert.equal(captures[0].CastPlainBallot.direction, 0);
 });
 
-test("buildEnactReferendumTransaction wraps enactment", () => {
+test("buildUpdatePlainConvictionTransaction signs one choice-free update", () => {
   const captures = [];
   const fakeResult = {
-    signed_transaction: Buffer.from([0x13]),
-    hash: Buffer.alloc(32, 0x13),
+    signed_transaction: Buffer.from([0x12]),
+    hash: Buffer.alloc(32, 0x12),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push(JSON.parse(instructions[0]));
         return fakeResult;
       },
     },
-    () =>
-      buildEnactReferendumTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildUpdatePlainConvictionTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        enactment: {
-          referendumId: Buffer.alloc(32, 0x33),
-          preimageHash: Buffer.alloc(32, 0x44),
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        update: {
+          referendumId: "ref-2",
+          owner: AUTHORITY_ID_INPUT,
+          amount: "10",
+          durationBlocks: 5,
         },
         privateKey: PRIVATE_KEY,
       }),
   );
-  assert.ok(captures[0].EnactReferendum);
+  assert.deepEqual(Object.keys(captures[0].UpdatePlainConviction), [
+    "referendum_id", "owner", "amount", "duration_blocks",
+  ]);
+  assert.equal(captures[0].UpdatePlainConviction.amount, "10");
 });
 
-test("buildFinalizeReferendumTransaction normalizes proposal id", () => {
+test("public ballot transaction and batch serializers retain raw max-u64 duration tokens", () => {
+  const maximum = 0xffff_ffff_ffff_ffffn;
   const captures = [];
-  const fakeResult = {
-    signed_transaction: Buffer.from([0x14]),
-    hash: Buffer.alloc(32, 0x14),
-  };
-  withNativeBinding(
-    {
-      buildTransaction: (_chain, authority, instructions) => {
-        captures.push(JSON.parse(instructions[0]));
-        return fakeResult;
-      },
+  const result = { signed_transaction: Buffer.from([0x12]), hash: Buffer.alloc(32, 0x12) };
+  withTransactionApi({
+    buildTransaction: (_network, _authority, instructions) => {
+      captures.push(instructions[0]);
+      return result;
     },
-    () =>
-      buildFinalizeReferendumTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        finalization: {
-          referendumId: "ref-3",
-          proposalId: Buffer.alloc(32, 0x55),
-        },
-        privateKey: PRIVATE_KEY,
-      }),
-  );
-  assert.deepEqual(
-    captures[0].FinalizeReferendum.proposal_id,
-    toByteArray(Buffer.alloc(32, 0x55)),
-  );
-});
-
-test("buildPersistCouncilForEpochTransaction wraps council", () => {
-  const captures = [];
-  const fakeResult = {
-    signed_transaction: Buffer.from([0x15]),
-    hash: Buffer.alloc(32, 0x15),
-  };
-  withNativeBinding(
-    {
-      buildTransaction: (_chain, authority, instructions) => {
-        captures.push(JSON.parse(instructions[0]));
-        return fakeResult;
-      },
+    buildExecutableBatchTransaction: (_network, _authority, entries) => {
+      captures.push(entries[0]);
+      return result;
     },
-    () =>
-      buildPersistCouncilForEpochTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        record: {
-          epoch: 1,
-          members: [AUTHORITY_ID_INPUT],
-          candidatesCount: 5,
-          derivedBy: "Vrf",
+  }, (transaction) => {
+    const shared = {
+      networkId: NETWORK_ID,
+      authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
+      privateKey: PRIVATE_KEY,
+    };
+    const cast = {
+      referendumId: "ref-max-cast",
+      owner: AUTHORITY_ID_INPUT,
+      amount: "10",
+      durationBlocks: maximum,
+      direction: "aye",
+    };
+    const update = {
+      referendumId: "ref-max-update",
+      owner: AUTHORITY_ID_INPUT,
+      amount: "10",
+      durationBlocks: maximum.toString(10),
+    };
+    transaction.buildCastPlainBallotTransaction({ ...shared, ballot: cast });
+    transaction.buildUpdatePlainConvictionTransaction({ ...shared, update });
+    transaction.buildExecutableBatchTransaction({
+      ...shared,
+      entries: [{ kind: "instruction", instruction: {
+        UpdatePlainConviction: {
+          referendum_id: update.referendumId,
+          owner: AUTHORITY_ID_INPUT,
+          amount: update.amount,
+          duration_blocks: maximum,
         },
-        privateKey: PRIVATE_KEY,
-      }),
-  );
-  assert.equal(captures[0].PersistCouncilForEpoch.members.length, 1);
+      } }],
+    });
+  });
+  assert.equal(captures.length, 3);
+  for (const serialized of captures) {
+    assert.match(serialized, /"duration_blocks":18446744073709551615/u);
+    assert.doesNotMatch(serialized, /"duration_blocks":"18446744073709551615"/u);
+  }
+  assert.match(captures[0], /^\{"CastPlainBallot":/u);
+  assert.match(captures[1], /^\{"UpdatePlainConviction":/u);
+  assert.match(captures[2], /^\{"kind":"instruction","instruction":\{"UpdatePlainConviction":/u);
 });
 
 test("buildRegisterSmartContractCodeTransaction wraps manifest instruction", () => {
@@ -959,10 +2221,10 @@ test("buildRegisterSmartContractCodeTransaction wraps manifest instruction", () 
     signed_transaction: Buffer.from([0x01]),
     hash: Buffer.alloc(32, 0xbb),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (
-        chainId,
+        networkId,
         authority,
         instructions,
         metadataPayload,
@@ -972,7 +2234,7 @@ test("buildRegisterSmartContractCodeTransaction wraps manifest instruction", () 
         secret,
       ) => {
         captures.push({
-          chainId,
+          networkId,
           authority,
           instructions,
           metadataPayload,
@@ -984,12 +2246,15 @@ test("buildRegisterSmartContractCodeTransaction wraps manifest instruction", () 
         return fakeResult;
       },
     },
-    () => {
-      const result = buildRegisterSmartContractCodeTransaction({
-        chainId: "test-chain",
+    (transaction) => {
+      const result = transaction.buildRegisterSmartContractCodeTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        artifactId: { dataspaceId: "18446744073709551615", codeHash: Buffer.alloc(32, 0xab) },
         manifest: {
-          codeHash: Buffer.alloc(32, 0xaa),
+          permissions: [], events: [], enum_types: [],
+          codeHash: Buffer.alloc(32, 0xab),
           compilerFingerprint: "rustc",
         },
         privateKey: PRIVATE_KEY,
@@ -999,7 +2264,13 @@ test("buildRegisterSmartContractCodeTransaction wraps manifest instruction", () 
   );
   assert.equal(captures.length, 1);
   const parsed = JSON.parse(captures[0].instructions[0]);
-  assert.equal(parsed.RegisterSmartContractCode.manifest.compiler_fingerprint, "rustc");
+  assert.equal(parsed.RegisterSmartContractCode.artifact_id.dataspace_id, "18446744073709551615");
+  assert.equal(Object.hasOwn(parsed.RegisterSmartContractCode, "code_hash"), false);
+  assert.equal(parsed.RegisterSmartContractCode.artifact_id.code_hash, parsed.RegisterSmartContractCode.manifest.code_hash);
+  assert.equal(
+    parsed.RegisterSmartContractCode.manifest.compiler_fingerprint,
+    "rustc",
+  );
 });
 
 test("buildRegisterSmartContractBytesTransaction encodes code payload", () => {
@@ -1009,10 +2280,10 @@ test("buildRegisterSmartContractBytesTransaction encodes code payload", () => {
     signed_transaction: Buffer.from([0x02]),
     hash: Buffer.alloc(32, 0xcc),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (
-        chainId,
+        networkId,
         authority,
         instructions,
         metadataPayload,
@@ -1022,7 +2293,7 @@ test("buildRegisterSmartContractBytesTransaction encodes code payload", () => {
         secret,
       ) => {
         captures.push({
-          chainId,
+          networkId,
           authority,
           instructions,
           metadataPayload,
@@ -1034,11 +2305,12 @@ test("buildRegisterSmartContractBytesTransaction encodes code payload", () => {
         return fakeResult;
       },
     },
-    () => {
-      const result = buildRegisterSmartContractBytesTransaction({
-        chainId: "test-chain",
+    (transaction) => {
+      const result = transaction.buildRegisterSmartContractBytesTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        codeHash: Buffer.alloc(32, 0xdd),
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        artifactId: { dataspaceId: "18446744073709551615", codeHash: Buffer.alloc(32, 0xdd) },
         code: codeBytes,
         privateKey: PRIVATE_KEY,
       });
@@ -1046,7 +2318,12 @@ test("buildRegisterSmartContractBytesTransaction encodes code payload", () => {
     },
   );
   const parsed = JSON.parse(captures[0].instructions[0]);
-  assert.equal(parsed.RegisterSmartContractBytes.code, codeBytes.toString("base64"));
+  assert.equal(parsed.RegisterSmartContractBytes.artifact_id.dataspace_id, "18446744073709551615");
+  assert.equal(Object.hasOwn(parsed.RegisterSmartContractBytes, "code_hash"), false);
+  assert.equal(
+    parsed.RegisterSmartContractBytes.code,
+    codeBytes.toString("base64"),
+  );
 });
 
 test("buildRemoveSmartContractBytesTransaction wraps removal payload", () => {
@@ -1055,151 +2332,110 @@ test("buildRemoveSmartContractBytesTransaction wraps removal payload", () => {
     signed_transaction: Buffer.from([0x04]),
     hash: Buffer.alloc(32, 0xee),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (...args) => {
         captures.push(args[2]);
         return fakeResult;
       },
     },
-    () => {
-      buildRemoveSmartContractBytesTransaction({
-        chainId: "test-chain",
+    (transaction) => {
+      transaction.buildRemoveSmartContractBytesTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        codeHash: Buffer.alloc(32, 0xaa),
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        artifactId: { dataspaceId: "18446744073709551615", codeHash: Buffer.alloc(32, 0xab) },
         reason: "cleanup",
         privateKey: PRIVATE_KEY,
       });
     },
   );
   const parsed = JSON.parse(captures[0][0]);
+  assert.equal(parsed.RemoveSmartContractBytes.artifact_id.dataspace_id, "18446744073709551615");
+  assert.equal(Object.hasOwn(parsed.RemoveSmartContractBytes, "code_hash"), false);
   assert.equal(parsed.RemoveSmartContractBytes.reason, "cleanup");
 });
 
-test("confidential transaction builders wrap expected instruction payloads", () => {
-  const encryptedPayload = {
-    version: 1,
-    ephemeralPublicKey: Buffer.alloc(32, 0x01),
-    nonce: Buffer.alloc(24, 0x02),
-    ciphertext: Buffer.from("note"),
-  };
+baseTest("retired generic confidential transaction builders are not exported", () => {
+  for (const parts of [["Shi", "eld"], ["Zk", "Transfer"], ["Un", "shield"]]) {
+    const exportedName = ["build", parts.join(""), "Transaction"].join("");
+    assert.equal(transactionExports[exportedName], undefined, exportedName);
+  }
+});
+
+test("supported confidential transaction builders wrap expected instruction payloads", () => {
   const proof = {
-    backend: "halo2/ipa",
+    backend: "pipa-r/pasta",
     proof: Buffer.from("proof"),
-    verifyingKeyRef: "halo2/ipa:vk_transfer",
+    verifyingKeyRef: { backend: "pipa-r/pasta", name: "vk_governance" },
   };
-  const register = captureInstructionObject(() =>
-      buildRegisterZkAssetTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        registration: {
+  const register = captureInstructionObject((transaction) =>
+    transaction.buildRegisterZkAssetTransaction({
+      networkId: NETWORK_ID,
+      authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
+      registration: {
         assetDefinitionId: ASSET_DEFINITION_ID,
-          mode: "Hybrid",
-          transferVerifyingKey: "halo2/ipa:vk_transfer",
-        },
+      },
       privateKey: PRIVATE_KEY,
     }),
   );
   assert.ok(register.zk?.RegisterZkAsset);
 
-  const policy = captureInstructionObject(() =>
-      buildScheduleConfidentialPolicyTransitionTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        transition: {
+  const policy = captureInstructionObject((transaction) =>
+    transaction.buildScheduleConfidentialPolicyTransitionTransaction({
+      networkId: NETWORK_ID,
+      authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
+      transition: {
         assetDefinitionId: ASSET_DEFINITION_ID,
-          newMode: "TransparentOnly",
-          effectiveHeight: 5,
-          transitionId: Buffer.alloc(32, 0xaa),
+        newMode: "TransparentOnly",
+        effectiveHeight: 5,
+        transitionId: Buffer.alloc(32, 0xaa),
       },
       privateKey: PRIVATE_KEY,
     }),
   );
   assert.ok(policy.zk?.ScheduleConfidentialPolicyTransition);
 
-  const cancel = captureInstructionObject(() =>
-      buildCancelConfidentialPolicyTransitionTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        cancellation: {
+  const cancel = captureInstructionObject((transaction) =>
+    transaction.buildCancelConfidentialPolicyTransitionTransaction({
+      networkId: NETWORK_ID,
+      authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
+      cancellation: {
         assetDefinitionId: ASSET_DEFINITION_ID,
-          transitionId: Buffer.alloc(32, 0xbb),
-        },
+        transitionId: Buffer.alloc(32, 0xbb),
+      },
       privateKey: PRIVATE_KEY,
     }),
   );
   assert.ok(cancel.zk?.CancelConfidentialPolicyTransition);
 
-  const shield = captureInstructionObject(() =>
-      buildShieldTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        shield: {
-        assetDefinitionId: ASSET_DEFINITION_ID,
-          fromAccountId: AUTHORITY_ID_INPUT,
-          amount: "10",
-          noteCommitment: Buffer.alloc(32, 0x03),
-        encryptedPayload,
-      },
-      privateKey: PRIVATE_KEY,
-    }),
-  );
-  assert.ok(shield.zk?.Shield);
-
-  const transfer = captureInstructionObject(() =>
-      buildZkTransferTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        transfer: {
-        assetDefinitionId: ASSET_DEFINITION_ID,
-          inputs: [Buffer.alloc(32, 0x10)],
-          outputs: [Buffer.alloc(32, 0x20)],
-          proof,
-      },
-      privateKey: PRIVATE_KEY,
-    }),
-  );
-  assert.ok(transfer.zk?.ZkTransfer);
-
-  const unshield = captureInstructionObject(() =>
-      buildUnshieldTransaction({
-        chainId: "test-chain",
-        authority: AUTHORITY_ID_INPUT,
-        unshield: {
-        assetDefinitionId: ASSET_DEFINITION_ID,
-          destinationAccountId: AUTHORITY_ID_INPUT,
-          publicAmount: 3,
-          inputs: [Buffer.alloc(32, 0x30)],
-        proof,
-        rootHint: Buffer.alloc(32, 0x40),
-      },
-      privateKey: PRIVATE_KEY,
-    }),
-  );
-  assert.ok(unshield.zk?.Unshield);
-
-  const election = captureInstructionObject(() =>
-    buildCreateElectionTransaction({
-      chainId: "test-chain",
+  const election = captureInstructionObject((transaction) =>
+    transaction.buildCreateElectionTransaction({
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
       election: {
         electionId: "election-1",
         options: 2,
         eligibleRoot: Buffer.alloc(32, 0x05),
         startTs: 1,
         endTs: 2,
-        ballotVerifyingKey: "halo2/ipa:vk_ballot",
-        tallyVerifyingKey: { backend: "halo2/ipa", name: "vk_tally" },
+        ballotVerifyingKey: "pipa-r/pasta:vk_ballot",
+        tallyVerifyingKey: { backend: "pipa-r/pasta", name: "vk_tally" },
       },
       privateKey: PRIVATE_KEY,
     }),
   );
   assert.ok(election.zk?.CreateElection);
 
-  const ballot = captureInstructionObject(() =>
-    buildSubmitBallotTransaction({
-      chainId: "test-chain",
+  const ballot = captureInstructionObject((transaction) =>
+    transaction.buildSubmitBallotTransaction({
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
       ballot: {
         electionId: "election-1",
         ciphertext: Buffer.from("encrypted"),
@@ -1211,13 +2447,14 @@ test("confidential transaction builders wrap expected instruction payloads", () 
   );
   assert.ok(ballot.zk?.SubmitBallot);
 
-  const finalize = captureInstructionObject(() =>
-    buildFinalizeElectionTransaction({
-      chainId: "test-chain",
+  const finalize = captureInstructionObject((transaction) =>
+    transaction.buildFinalizeElectionTransaction({
+      networkId: NETWORK_ID,
       authority: AUTHORITY_ID_INPUT,
+      feePayment: AUTHORITY_FEE_PAYMENT,
       finalization: {
         electionId: "election-1",
-        tally: [1n],
+        tally: [1n, 0n],
         tallyProof: proof,
       },
       privateKey: PRIVATE_KEY,
@@ -1232,10 +2469,10 @@ function captureInstructionObject(buildFn) {
     signed_transaction: Buffer.from([0xff]),
     hash: Buffer.alloc(32, 0xff),
   };
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (
-        chainId,
+        networkId,
         authority,
         instructions,
         metadataPayload,
@@ -1245,7 +2482,7 @@ function captureInstructionObject(buildFn) {
         secret,
       ) => {
         captures.push({
-          chainId,
+          networkId,
           authority,
           instructions: instructions.map((payload) => JSON.parse(payload)),
           metadataPayload,
@@ -1262,12 +2499,6 @@ function captureInstructionObject(buildFn) {
   return captures[0].instructions[0];
 }
 
-function withNativeBinding(binding, fn) {
-  const previous = globalThis.__IROHA_NATIVE_BINDING__;
-  globalThis.__IROHA_NATIVE_BINDING__ = binding;
-  try {
-    return fn();
-  } finally {
-    globalThis.__IROHA_NATIVE_BINDING__ = previous;
-  }
+function withTransactionApi(binding, fn) {
+  return fn(_createTransactionApi(createNativeRuntime(binding)));
 }

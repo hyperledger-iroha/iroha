@@ -24,12 +24,14 @@ public final class HttpClientTransportStatusTests {
   private HttpClientTransportStatusTests() {}
 
   public static void main(final String[] args) {
-    waitForTransactionStatusResolvesOnCommit();
+    pipelineSuccessStatusIsNotConfigurable();
+    pipelineFailureClassificationIsFixed();
+    waitForTransactionStatusWaitsThroughCommitUntilApplied();
     waitForTransactionStatusTreatsNotFoundAsPending();
     waitForTransactionStatusIgnoresNoritoBodyOnNotFound();
     waitForTransactionStatusThrowsOnFailure();
-    waitForTransactionStatusFailureIncludesRejectionReason();
-    waitForTransactionStatusFailureUsesRejectedStatusContentReason();
+    waitForTransactionStatusRejectsRetiredFailureDetails();
+    waitForTransactionStatusFailureIsMetadataOnly();
     waitForTransactionStatusSurfacesUnexpectedHttpStatusDetails();
     waitForTransactionStatusUsesCompactJsonMessage();
     waitForTransactionStatusUsesNestedJsonErrorMessage();
@@ -37,16 +39,85 @@ public final class HttpClientTransportStatusTests {
     waitForTransactionStatusTruncatesOversizedErrorBody();
     waitForTransactionStatusMatchesSharedErrorMessageContractFixture();
     waitForTransactionStatusHonoursMaxAttempts();
+    waitForTransactionStatusSaturatesOverflowingDeadline();
     waitForTransactionStatusFailsOnInvalidPayload();
+    waitForTransactionStatusRejectsNonAuthoritativeTerminalPayloads();
+    waitForTransactionStatusTreatsNonStateTerminalHintsAsPending();
+    waitForTransactionStatusRejectsHttp202And204();
+    waitForTransactionStatusRejectsNoritoWhenJsonWasRequested();
+    waitForTransactionStatusRejectsNonCanonicalRequestHashes();
     submitTransactionProvidesCanonicalHashForPolling();
     submitTransactionPrefersAuthoritativeReceiptHashHeaderForPolling();
+    submitTransactionRejectsNonCanonicalReceiptHashHeaders();
     System.out.println("[IrohaAndroid] HTTP client status tests passed.");
   }
 
-  private static void waitForTransactionStatusResolvesOnCommit() {
+  private static void pipelineSuccessStatusIsNotConfigurable() {
+    for (final java.lang.reflect.Method method : PipelineStatusOptions.class.getMethods()) {
+      assert !"successStatuses".equals(method.getName())
+          : "success status override must not be exposed";
+    }
+    for (final java.lang.reflect.Method method :
+        PipelineStatusOptions.Builder.class.getMethods()) {
+      assert !"successStatuses".equals(method.getName())
+          : "success status builder override must not be exposed";
+    }
+  }
+
+  private static void pipelineFailureClassificationIsFixed() {
+    for (final Runnable builder :
+        List.<Runnable>of(
+            () -> PipelineStatusOptions.builder().intervalMillis(-1L),
+            () -> PipelineStatusOptions.builder().timeoutMillis(-1L))) {
+      try {
+        builder.run();
+        throw new AssertionError("negative polling bounds must be rejected, not clamped");
+      } catch (final IllegalArgumentException expected) {
+        // Expected.
+      }
+    }
+    for (final java.lang.reflect.Method method : PipelineStatusOptions.class.getMethods()) {
+      assert !"failureStatuses".equals(method.getName())
+          : "failure status override must not be exposed";
+    }
+    for (final java.lang.reflect.Method method :
+        PipelineStatusOptions.Builder.class.getMethods()) {
+      assert !"failureStatuses".equals(method.getName())
+          : "failure status builder override must not be exposed";
+    }
+
+    for (final String kind : List.of("Rejected", "Expired")) {
+      final String hash = canonicalHash("abd");
+      final HttpClientTransport transport =
+          HttpClientTransport.withExecutor(
+              request ->
+                  CompletableFuture.completedFuture(
+                      newResponse(200, statusPayload(hash, kind))),
+              ClientConfig.builder()
+                  .setBaseUri(URI.create("http://localhost:8080"))
+                  .build());
+      try {
+        transport
+            .waitForTransactionStatus(
+                hash,
+                PipelineStatusOptions.builder().intervalMillis(0L).maxAttempts(1).build())
+            .join();
+      } catch (final RuntimeException expected) {
+        final Throwable cause = expected.getCause() != null ? expected.getCause() : expected;
+        assert cause instanceof TransactionStatusException
+            : "Canonical " + kind + " must remain a failure";
+        continue;
+      }
+      throw new AssertionError("Canonical " + kind + " was suppressed");
+    }
+  }
+
+  private static void waitForTransactionStatusWaitsThroughCommitUntilApplied() {
+    final String hash = canonicalHash("deadbeef");
     final SequencedExecutor executor = new SequencedExecutor(
-        newResponse(202, statusPayload("Pending")),
-        newResponse(200, statusPayload("Committed")));
+        newResponse(200, statusPayload(hash, "Queued")),
+        newResponse(200, statusPayload(hash, "Committed")),
+        newResponse(200, statusPayload(hash, "Applied")));
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         executor,
         ClientConfig.builder()
@@ -64,20 +135,23 @@ public final class HttpClientTransportStatusTests {
             .build();
 
     final Map<String, Object> result =
-        transport.waitForTransactionStatus("deadbeef", options).join();
+        transport.waitForTransactionStatus(hash, options).join();
 
-    assert "Committed".equals(
+    assert "Applied".equals(
             PipelineStatusExtractor.extractStatusKind(result).orElse(null))
-        : "Expected committed status";
-    assert observed.toString().contains("Pending@1")
+        : "Expected Applied status";
+    assert observed.toString().contains("Queued@1")
         && observed.toString().contains("Committed@2")
-        : "Observer should capture pending and committed statuses";
+        && observed.toString().contains("Applied@3")
+        : "Observer should capture pending, committed, and Applied statuses";
   }
 
   private static void waitForTransactionStatusTreatsNotFoundAsPending() {
+    final String hash = canonicalHash("deadbeef");
     final SequencedExecutor executor = new SequencedExecutor(
         newResponse(404, new byte[0]),
-        newResponse(200, statusPayload("Committed")));
+        newResponse(200, statusPayload(hash, "Committed")),
+        newResponse(200, statusPayload(hash, "Applied")));
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         executor,
         ClientConfig.builder()
@@ -88,19 +162,21 @@ public final class HttpClientTransportStatusTests {
     final Map<String, Object> result =
         transport
             .waitForTransactionStatus(
-                "deadbeef", PipelineStatusOptions.builder().intervalMillis(0L).build())
+                hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
             .join();
 
-    assert "Committed".equals(
+    assert "Applied".equals(
             PipelineStatusExtractor.extractStatusKind(result).orElse(null))
-        : "Expected committed status after 404 retry";
+        : "Expected Applied status after 404 retry";
   }
 
   private static void waitForTransactionStatusIgnoresNoritoBodyOnNotFound() {
+    final String hash = canonicalHash("deadbeef");
     final byte[] noritoBody = new byte[] {'N', 'R', 'T', '0', 0x01};
     final SequencedExecutor executor = new SequencedExecutor(
         newResponse(404, noritoBody),
-        newResponse(200, statusPayload("Committed")));
+        newResponse(200, statusPayload(hash, "Committed")),
+        newResponse(200, statusPayload(hash, "Applied")));
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         executor,
         ClientConfig.builder()
@@ -111,25 +187,26 @@ public final class HttpClientTransportStatusTests {
     final Map<String, Object> result =
         transport
             .waitForTransactionStatus(
-                "deadbeef", PipelineStatusOptions.builder().intervalMillis(0L).build())
+                hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
             .join();
 
-    assert "Committed".equals(
+    assert "Applied".equals(
             PipelineStatusExtractor.extractStatusKind(result).orElse(null))
-        : "Expected committed status after Norito 404 retry";
+        : "Expected Applied status after Norito 404 retry";
   }
 
   private static void waitForTransactionStatusThrowsOnFailure() {
+    final String hash = canonicalHash("cafebabe");
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         request -> CompletableFuture.completedFuture(
-            newResponse(200, statusPayload("Rejected"))),
+            newResponse(200, statusPayload(hash, "Rejected"))),
         ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
 
     boolean threw = false;
     try {
       transport
           .waitForTransactionStatus(
-              "cafebabe", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -141,52 +218,56 @@ public final class HttpClientTransportStatusTests {
     assert threw : "Expected waitForTransactionStatus to throw on failure status";
   }
 
-  private static void waitForTransactionStatusFailureIncludesRejectionReason() {
+  private static void waitForTransactionStatusRejectsRetiredFailureDetails() {
     final String rejectionReason = "build_claim_missing";
+    final String hash = canonicalHash("cafed00d");
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         request -> CompletableFuture.completedFuture(
-            newResponse(200, statusPayloadWithRejectionReason("Rejected", rejectionReason))),
+            newResponse(200, statusPayloadWithRejectionReason(hash, rejectionReason))),
         ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
 
     boolean threw = false;
     try {
       transport
           .waitForTransactionStatus(
-              "cafed00d", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
       final Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-      assert cause instanceof TransactionStatusException : "Expected TransactionStatusException";
-      final TransactionStatusException statusError = (TransactionStatusException) cause;
-      assert rejectionReason.equals(statusError.rejectionReason().orElse(null))
-          : "Expected rejection reason to be surfaced";
-      assert statusError.getMessage().contains("reason=" + rejectionReason)
-          : "Expected rejection reason in exception message";
+      assert cause instanceof IllegalStateException
+          : "Retired public failure details must be rejected";
+      assert cause.getMessage().contains("retired or unsupported fields")
+          : "Expected closed public status fields";
     }
     assert threw : "Expected waitForTransactionStatus to throw on failure status";
   }
 
-  private static void waitForTransactionStatusFailureUsesRejectedStatusContentReason() {
+  private static void waitForTransactionStatusFailureIsMetadataOnly() {
     final String rejectionReason = "allowance_exceeded";
+    final String hash = canonicalHash("cafe0001");
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         request -> CompletableFuture.completedFuture(
-            newResponse(200, statusPayloadWithRejectedContent("Rejected", rejectionReason))),
+            newResponse(200, statusPayload(hash, "Rejected"))),
         ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
 
     boolean threw = false;
     try {
       transport
           .waitForTransactionStatus(
-              "cafe0001", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
       final Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
       assert cause instanceof TransactionStatusException : "Expected TransactionStatusException";
       final TransactionStatusException statusError = (TransactionStatusException) cause;
-      assert rejectionReason.equals(statusError.rejectionReason().orElse(null))
-          : "Expected content rejection reason to be surfaced";
+      assert !statusError.getMessage().contains(rejectionReason)
+          : "Public failure exception must not expose a rejection reason";
+      for (final java.lang.reflect.Method method : statusError.getClass().getMethods()) {
+        assert !"rejectionReason".equals(method.getName())
+            : "Retired rejectionReason API must stay absent";
+      }
     }
     assert threw : "Expected waitForTransactionStatus to throw on failure status";
   }
@@ -205,7 +286,7 @@ public final class HttpClientTransportStatusTests {
     try {
       transport
           .waitForTransactionStatus(
-              "abcd", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              canonicalHash("abcd"), PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -213,7 +294,7 @@ public final class HttpClientTransportStatusTests {
       assert cause instanceof TransactionStatusHttpException
           : "Expected TransactionStatusHttpException";
       final TransactionStatusHttpException statusError = (TransactionStatusHttpException) cause;
-      assert "abcd".equals(statusError.hashHex())
+      assert canonicalHash("abcd").equals(statusError.hashHex())
           : "Expected hash to propagate";
       assert statusError.statusCode() == 429
           : "Expected status code to propagate";
@@ -245,7 +326,7 @@ public final class HttpClientTransportStatusTests {
     try {
       transport
           .waitForTransactionStatus(
-              "feed", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              canonicalHash("feed"), PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -275,7 +356,7 @@ public final class HttpClientTransportStatusTests {
     try {
       transport
           .waitForTransactionStatus(
-              "face", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              canonicalHash("face"), PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -307,7 +388,7 @@ public final class HttpClientTransportStatusTests {
     try {
       transport
           .waitForTransactionStatus(
-              "bead", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              canonicalHash("bead"), PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -335,7 +416,7 @@ public final class HttpClientTransportStatusTests {
     try {
       transport
           .waitForTransactionStatus(
-              "beef", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              canonicalHash("beef"), PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -404,7 +485,7 @@ public final class HttpClientTransportStatusTests {
       try {
         transport
             .waitForTransactionStatus(
-                "babe", PipelineStatusOptions.builder().intervalMillis(0L).build())
+                canonicalHash("babe"), PipelineStatusOptions.builder().intervalMillis(0L).build())
             .join();
       } catch (final RuntimeException ex) {
         threw = true;
@@ -516,16 +597,17 @@ public final class HttpClientTransportStatusTests {
   }
 
   private static void waitForTransactionStatusHonoursMaxAttempts() {
+    final String hash = canonicalHash("feed");
     final HttpClientTransport transport = HttpClientTransport.withExecutor(
         request -> CompletableFuture.completedFuture(
-            newResponse(200, statusPayload("Pending"))),
+            newResponse(200, statusPayload(hash, "Queued"))),
         ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
 
     boolean threw = false;
     try {
       transport
           .waitForTransactionStatus(
-              "feed", PipelineStatusOptions.builder().intervalMillis(0L).maxAttempts(2).timeoutMillis(null).build())
+              hash, PipelineStatusOptions.builder().intervalMillis(0L).maxAttempts(2).timeoutMillis(null).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -534,6 +616,41 @@ public final class HttpClientTransportStatusTests {
       assert ((TransactionTimeoutException) cause).attempts() == 2 : "Expected two attempts";
     }
     assert threw : "Expected waitForTransactionStatus to time out";
+  }
+
+  private static void waitForTransactionStatusSaturatesOverflowingDeadline() {
+    final String hash = canonicalHash("feed");
+    final AtomicInteger requests = new AtomicInteger();
+    final HttpClientTransport transport =
+        HttpClientTransport.withExecutor(
+            request -> {
+              requests.incrementAndGet();
+              return CompletableFuture.completedFuture(
+                  newResponse(200, statusPayload(hash, "Queued")));
+            },
+            ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
+
+    boolean threw = false;
+    try {
+      transport
+          .waitForTransactionStatus(
+              hash,
+              PipelineStatusOptions.builder()
+                  .intervalMillis(0L)
+                  .maxAttempts(2)
+                  .timeoutMillis(Long.MAX_VALUE)
+                  .build())
+          .join();
+    } catch (final RuntimeException ex) {
+      threw = true;
+      final Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+      assert cause instanceof TransactionTimeoutException
+          : "Expected TransactionTimeoutException";
+      assert ((TransactionTimeoutException) cause).attempts() == 2
+          : "Expected two attempts";
+    }
+    assert threw : "Expected waitForTransactionStatus to reach maxAttempts";
+    assert requests.get() == 2 : "Overflowing timeout must not expire after one request";
   }
 
   private static void waitForTransactionStatusFailsOnInvalidPayload() {
@@ -546,7 +663,7 @@ public final class HttpClientTransportStatusTests {
     try {
       transport
           .waitForTransactionStatus(
-              "feedface", PipelineStatusOptions.builder().intervalMillis(0L).build())
+              canonicalHash("feedface"), PipelineStatusOptions.builder().intervalMillis(0L).build())
           .join();
     } catch (final RuntimeException ex) {
       threw = true;
@@ -555,6 +672,144 @@ public final class HttpClientTransportStatusTests {
           : "Expected parsing error to propagate";
     }
     assert threw : "Expected waitForTransactionStatus to fail on invalid payload";
+  }
+
+  private static void waitForTransactionStatusRejectsNonAuthoritativeTerminalPayloads() {
+    final String hash = canonicalHash("f00d");
+    final List<byte[]> invalidPayloads =
+        List.of(
+            statusPayload(canonicalHash("bad0"), "Applied"),
+            statusPayload(hash, "Applied", "local", "state", 7),
+            statusPayload(hash, "Applied", "global", "state", null),
+            statusPayload(hash, "Applied", "global", "state", 0),
+            statusPayload(hash, "Applied", "global", "state", -1),
+            statusPayload(hash, "Applied", "global", "state", 1.5));
+
+    for (final byte[] payload : invalidPayloads) {
+      final HttpClientTransport transport =
+          HttpClientTransport.withExecutor(
+              request -> CompletableFuture.completedFuture(newResponse(200, payload)),
+              ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
+      try {
+        transport
+            .waitForTransactionStatus(
+                hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
+            .join();
+      } catch (final RuntimeException expected) {
+        final Throwable cause = expected.getCause() != null ? expected.getCause() : expected;
+        assert cause instanceof IllegalStateException
+            : "Expected non-authoritative status to fail closed";
+        continue;
+      }
+      throw new AssertionError("Expected non-authoritative terminal payload rejection");
+    }
+  }
+
+  private static void waitForTransactionStatusTreatsNonStateTerminalHintsAsPending() {
+    final String hash = canonicalHash("f11e");
+    final List<byte[]> hints =
+        List.of(
+            statusPayload(hash, "Applied", "global", "cache", 7),
+            statusPayload(hash, "Rejected", "global", "cache", null),
+            statusPayload(hash, "Expired", "global", "queue", null));
+
+    for (final byte[] payload : hints) {
+      final HttpClientTransport transport =
+          HttpClientTransport.withExecutor(
+              request -> CompletableFuture.completedFuture(newResponse(200, payload)),
+              ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
+      try {
+        transport
+            .waitForTransactionStatus(
+                hash,
+                PipelineStatusOptions.builder()
+                    .intervalMillis(0L)
+                    .maxAttempts(1)
+                    .timeoutMillis(null)
+                    .build())
+            .join();
+      } catch (final RuntimeException expected) {
+        final Throwable cause = expected.getCause() != null ? expected.getCause() : expected;
+        assert cause instanceof TransactionTimeoutException
+            : "Non-state terminal hints must remain pending";
+        continue;
+      }
+      throw new AssertionError("Expected non-state terminal hint to remain pending");
+    }
+  }
+
+  private static void waitForTransactionStatusRejectsHttp202And204() {
+    final String hash = canonicalHash("57a7");
+    for (final int statusCode : List.of(202, 204)) {
+      final HttpClientTransport transport =
+          HttpClientTransport.withExecutor(
+              request -> CompletableFuture.completedFuture(newResponse(statusCode, new byte[0])),
+              ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
+      try {
+        transport
+            .waitForTransactionStatus(
+                hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
+            .join();
+      } catch (final RuntimeException expected) {
+        final Throwable cause = expected.getCause() != null ? expected.getCause() : expected;
+        assert cause instanceof TransactionStatusHttpException
+            : "Expected non-contract success code to fail closed";
+        assert ((TransactionStatusHttpException) cause).statusCode() == statusCode
+            : "Expected exact rejected status code";
+        continue;
+      }
+      throw new AssertionError("Expected HTTP " + statusCode + " status rejection");
+    }
+  }
+
+  private static void waitForTransactionStatusRejectsNoritoWhenJsonWasRequested() {
+    final String hash = canonicalHash("0bad");
+    final HttpClientTransport transport =
+        HttpClientTransport.withExecutor(
+            request ->
+                CompletableFuture.completedFuture(
+                    newResponse(200, new byte[] {'N', 'R', 'T', '0', 0x01})),
+            ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
+    try {
+      transport
+          .waitForTransactionStatus(
+              hash, PipelineStatusOptions.builder().intervalMillis(0L).build())
+          .join();
+    } catch (final RuntimeException expected) {
+      final Throwable cause = expected.getCause() != null ? expected.getCause() : expected;
+      assert cause instanceof IllegalStateException
+          : "Expected content negotiation mismatch to fail closed";
+      return;
+    }
+    throw new AssertionError("Expected non-JSON status payload rejection");
+  }
+
+  private static void waitForTransactionStatusRejectsNonCanonicalRequestHashes() {
+    final String hash = canonicalHash("abcd");
+    for (final String invalid :
+        List.of(
+            hash.toUpperCase(java.util.Locale.ROOT),
+            " " + hash,
+            hash + " ",
+            "0x" + hash,
+            hash.substring(0, hash.length() - 2),
+            hash.substring(0, hash.length() - 1) + "0")) {
+      final AtomicInteger dispatches = new AtomicInteger();
+      final HttpClientTransport transport =
+          HttpClientTransport.withExecutor(
+              request -> {
+                dispatches.incrementAndGet();
+                return CompletableFuture.completedFuture(newResponse(404, new byte[0]));
+              },
+              ClientConfig.builder().setBaseUri(URI.create("http://localhost:8080")).build());
+      try {
+        transport.waitForTransactionStatus(invalid, PipelineStatusOptions.builder().build());
+      } catch (final IllegalArgumentException expected) {
+        assert dispatches.get() == 0 : "Invalid hash must fail before network dispatch";
+        continue;
+      }
+      throw new AssertionError("Expected non-canonical request hash rejection: " + invalid);
+    }
   }
 
   private static void submitTransactionProvidesCanonicalHashForPolling() {
@@ -579,10 +834,10 @@ public final class HttpClientTransportStatusTests {
                 expectedHash, PipelineStatusOptions.builder().intervalMillis(0L).build())
             .join();
 
-    assert "Committed".equals(PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
-        : "Expected committed status after polling";
+    assert "Applied".equals(PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
+        : "Expected Applied status after polling";
     assert executor.observedExpectedHash()
-        : "Status polling must include canonical hash in request URI";
+        : "Status polling must include canonical hash and scope=global in request URI";
   }
 
   private static void submitTransactionPrefersAuthoritativeReceiptHashHeaderForPolling() {
@@ -591,7 +846,7 @@ public final class HttpClientTransportStatusTests {
     final String authoritativeHash =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     final TrackingExecutor executor =
-        new TrackingExecutor(authoritativeHash, authoritativeHash.toUpperCase(java.util.Locale.ROOT));
+        new TrackingExecutor(authoritativeHash, authoritativeHash);
     final HttpClientTransport transport =
         HttpClientTransport.withExecutor(
             executor,
@@ -616,39 +871,112 @@ public final class HttpClientTransportStatusTests {
         : "Status polling must use the authoritative receipt hash";
   }
 
+  private static void submitTransactionRejectsNonCanonicalReceiptHashHeaders() {
+    final SignedTransaction transaction = sampleTransaction((byte) 0x12);
+    final String localHash = SignedTransactionHasher.hashHex(transaction);
+    for (final String header :
+        List.of(
+            localHash.toUpperCase(java.util.Locale.ROOT),
+            " " + localHash,
+            localHash + " ",
+            "0x" + localHash,
+            localHash.substring(0, localHash.length() - 2),
+            localHash.substring(0, localHash.length() - 1) + "0")) {
+      final HttpClientTransport transport =
+          HttpClientTransport.withExecutor(
+              new TrackingExecutor(localHash, header),
+              ClientConfig.builder()
+                  .setBaseUri(URI.create("http://localhost:8080"))
+                  .setRequestTimeout(Duration.ofSeconds(1))
+                  .build());
+      try {
+        transport.submitTransaction(transaction).join();
+      } catch (final RuntimeException expected) {
+        final Throwable cause = expected.getCause() == null ? expected : expected.getCause();
+        assert cause instanceof IllegalStateException
+            : "Non-canonical receipt hash must fail closed: " + header;
+        continue;
+      }
+      throw new AssertionError("Expected non-canonical receipt hash rejection: " + header);
+    }
+  }
+
   private static TransportResponse newResponse(final int status, final byte[] body) {
-    return new TransportResponse(status, body, "", Map.of());
+    return new TransportResponse(status, body, "", Map.of(), null, false);
+  }
+
+  private static String canonicalHash(final String prefix) {
+    if (prefix == null || !prefix.matches("[0-9a-f]+") || prefix.length() > 63) {
+      throw new IllegalArgumentException("canonical hash prefix must be lowercase hexadecimal");
+    }
+    final StringBuilder hash = new StringBuilder(prefix);
+    while (hash.length() < 63) {
+      hash.append('0');
+    }
+    hash.append('1');
+    return hash.toString();
   }
 
   private static TransportResponse newResponse(
       final int status, final byte[] body, final Map<String, java.util.List<String>> headers) {
-    return new TransportResponse(status, body, "", headers);
+    return new TransportResponse(status, body, "", headers, null, false);
   }
 
-  private static byte[] statusPayload(final String kind) {
-    final String json = "{\"kind\":\"Transaction\",\"content\":{\"status\":{\"kind\":\""
-        + kind + "\"}}}";
+  private static byte[] statusPayload(final String hash, final String kind) {
+    final boolean terminal =
+        "Applied".equals(kind) || "Rejected".equals(kind) || "Expired".equals(kind);
+    return statusPayload(
+        hash,
+        kind,
+        "global",
+        terminal ? "state" : "cache",
+        "Applied".equals(kind) ? 7 : null);
+  }
+
+  private static byte[] statusPayload(
+      final String hash,
+      final String kind,
+      final String scope,
+      final String resolvedFrom,
+      final Number blockHeight) {
+    final String renderedBlockHeight =
+        blockHeight == null ? "" : ",\"block_height\":" + blockHeight;
+    final String json =
+        "{\"hash\":\""
+            + hash
+            + "\",\"status\":{\"kind\":\""
+            + kind
+            + "\""
+            + renderedBlockHeight
+            + "},\"scope\":\""
+            + scope
+            + "\",\"resolved_from\":\""
+            + resolvedFrom
+            + "\"}";
     return json.getBytes(StandardCharsets.UTF_8);
   }
 
   private static byte[] statusPayloadWithRejectionReason(
-      final String kind, final String rejectionReason) {
-    final String json = "{\"kind\":\"Transaction\",\"content\":{\"status\":{\"kind\":\""
-        + kind + "\",\"rejection_reason\":\"" + rejectionReason + "\"}}}";
-    return json.getBytes(StandardCharsets.UTF_8);
-  }
-
-  private static byte[] statusPayloadWithRejectedContent(
-      final String kind, final String statusContent) {
-    final String json = "{\"kind\":\"Transaction\",\"content\":{\"status\":{\"kind\":\""
-        + kind + "\",\"content\":\"" + statusContent + "\"}}}";
+      final String hash, final String rejectionReason) {
+    final String escaped = escapeJsonString(rejectionReason);
+    final String json =
+        "{\"hash\":\""
+            + hash
+            + "\",\"status\":{\"kind\":\"Rejected\"},\"summary\":\"Rejected: "
+            + escaped
+            + "\",\"diagnostics\":[{\"category\":\"validation\",\"message\":\""
+            + escaped
+            + "\",\"decoded_reason\":\""
+            + escaped
+            + "\"}],\"scope\":\"global\",\"resolved_from\":\"state\"}";
     return json.getBytes(StandardCharsets.UTF_8);
   }
 
   private static SignedTransaction sampleTransaction(final byte seed) {
     final TransactionPayload payload =
-        TransactionPayload.builder()
-            .setChainId(String.format("%08x", seed))
+        TransactionPayload.builder().setFeePayment(org.hyperledger.iroha.android.model.FeePaymentIntent.authority(java.util.Collections.emptyList(), 1L))
+            .setNetworkId(
+                org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed))
             .setAuthority(TestAccountIds.ed25519Authority(0x27))
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
@@ -656,7 +984,7 @@ public final class HttpClientTransportStatusTests {
             .setNonce((seed & 0xFF) + 1)
             .setMetadata(Map.of("note", "tx-" + seed))
             .build();
-    final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter();
+    final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT);
     final byte[] encoded;
     try {
       encoded = codec.encodeTransaction(payload);
@@ -704,25 +1032,46 @@ public final class HttpClientTransportStatusTests {
 
     @Override
     public CompletableFuture<TransportResponse> execute(final TransportRequest request) {
+      if (request.uri().getPath().endsWith("/v1/node/capabilities")) {
+        return CompletableFuture.completedFuture(
+            new TransportResponse(
+                200,
+                ("{\"data_model_version\":4,"
+                        + "\"signed_transaction_schema_hash_hex\":"
+                        + "\"7ab5ff9c572efb316deac478f19209c5\"}")
+                    .getBytes(StandardCharsets.UTF_8),
+                "",
+                Map.of(),
+                null,
+                false));
+      }
       if ("POST".equals(request.method())) {
         final Map<String, List<String>> headers =
             submitHeaderHash == null
                 ? Map.of()
-                : Map.of("x-iroha-transaction-hash", List.of(submitHeaderHash));
-        return CompletableFuture.completedFuture(new TransportResponse(202, new byte[0], "", headers));
+                : Map.of("x-iroha-entrypoint-hash", List.of(submitHeaderHash));
+        return CompletableFuture.completedFuture(
+            new TransportResponse(202, new byte[0], "", headers, null, false));
       }
       if ("GET".equals(request.method())) {
         final String query = request.uri().getQuery();
-        if (query != null && query.contains("hash=" + expectedHash)) {
+        if (("hash=" + expectedHash + "&scope=global").equals(query)) {
           observedExpectedHash = true;
         }
         final int count = pollCount.getAndIncrement();
         if (count == 0) {
           return CompletableFuture.completedFuture(
-              new TransportResponse(202, statusPayload("Pending"), "", Map.of()));
+              new TransportResponse(
+                  200, statusPayload(expectedHash, "Queued"), "", Map.of(), null, false));
+        }
+        if (count == 1) {
+          return CompletableFuture.completedFuture(
+              new TransportResponse(
+                  200, statusPayload(expectedHash, "Committed"), "", Map.of(), null, false));
         }
         return CompletableFuture.completedFuture(
-            new TransportResponse(200, statusPayload("Committed"), "", Map.of()));
+            new TransportResponse(
+                200, statusPayload(expectedHash, "Applied"), "", Map.of(), null, false));
       }
       throw new IllegalStateException("Unexpected HTTP method " + request.method());
     }

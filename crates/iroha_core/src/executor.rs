@@ -1,117 +1,1416 @@
-// Detached executor note: Keep this handler minimal and side‑effect free; only record
-// deltas. Prefer performing complex checks during merge in `StateBlock::merge_into`.
-// Extend cautiously when adding new ISIs (Peer, Parameters, ExecuteTrigger, etc.).
-//! Structures and impls related to processing Iroha Virtual Machine (IVM)
-//! runtime executors.
-
-use core::{convert::TryFrom, str::FromStr};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+// Detached executor note: Keep this handler minimal and side-effect free; record only deltas.
+// Perform complex checks during `StateBlock::merge_into`; extend cautiously for new ISIs.
+//! Structures and impls related to processing Iroha Virtual Machine (IVM) runtime executors.
+#[cfg(feature = "zk-preverify")]
+use crate::zk::PreverifyResult;
+use crate::{
+    gas as isi_gas,
+    smartcontracts::{
+        Execute as _, code,
+        ivm::cache::{ExecutableProgramSummary, IvmCache, ProgramSummary},
+    },
+    state::{
+        StateReadOnly, StateTransaction, WorldReadOnly, fee_sponsor_revision_safe_activation_height,
+    },
+    status::{self, NexusFeeEvent, NexusFeePayer},
 };
-
 use base64::Engine as _;
-use derive_more::Debug;
-use iroha_config::parameters::actual::{GasLiquidity, GasVolatility};
+#[cfg(test)]
+use core::str::FromStr;
+use core::{
+    convert::TryFrom,
+    ops::{Deref, DerefMut},
+};
+use iroha_config::parameters::actual::{ConfidentialGas, Pipeline};
+use iroha_crypto::Hash;
+use iroha_data_model::block::consensus::RootFeePolicy;
+#[cfg(test)]
+use iroha_data_model::nexus::{
+    VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX, VerifiedFeeSponsorVaultAllocation,
+};
+#[cfg(test)]
+use iroha_data_model::prelude::Domain;
+use iroha_data_model::smart_contract::manifest::{
+    ContractPermissionScopeV1, EntrypointAuthorizationV1,
+};
 use iroha_data_model::{
-    Identifiable as _, Registrable as _, ValidationFail,
-    account::{AccountId, address::AccountAddress},
+    Identifiable as _, ValidationFail,
+    account::AccountId,
     asset::{
-        AssetDefinition,
-        id::{AssetDefinitionId, AssetId},
+        AssetBalancePolicy, AssetDefinition, ResolvedAssetDefinitionAliasV1,
+        id::{AssetBalanceScope, AssetDefinitionId, AssetId},
         value::Asset,
     },
     block::BlockHeader,
     executor::{self as data_model_executor, ExecutorDataModel},
     isi::{
-        CustomInstruction, InstructionBox, InstructionBox as DMInstructionBox, RemoveKeyValueBox,
-        SetKeyValueBox, TransferBox, error::InstructionExecutionError, mint_burn::MintBox,
-        register::RegisterBox,
+        CustomInstruction, Grant, GrantBox, InstructionBox, InstructionBox as DMInstructionBox,
+        RemoveKeyValueBox, Revoke, RevokeBox, SetKeyValueBox, TransferBox, UnregisterBox,
+        error::InstructionExecutionError, mint_burn::MintBox, register::RegisterBox,
     },
-    metadata::Metadata,
-    nexus::DataSpaceId,
-    parameter::{CustomParameter, CustomParameterId},
+    nexus::{
+        FeeDebitSource, FeeRejectionCode, FeeSponsorBeneficiaryEpochBudgetWindow,
+        FeeSponsorBlockBudgetWindow, FeeSponsorBudgetCounter, FeeSponsorBudgetCounterKey,
+        FeeSponsorBudgetWindow, FeeSponsorEligibility, FeeSponsorEnrollmentKey,
+        FeeSponsorMultisigOperation, FeeSponsorProgramEpochBudgetWindow, FeeSponsorProgramId,
+        FeeSponsorProgramLifecycle, FeeSponsorProgramRevision, FeeSponsorProgramRevisionKey,
+        FeeSponsorRuleEffect, FeeSponsorRuleSelector, FeeSponsorVaultKey,
+    },
     permission::Permission,
-    prelude::{Account, Burn, Domain, DomainId, Register, Transfer, Trigger},
-    query::{AnyQueryBox, QueryRequest},
+    prelude::{Account, Burn, Mint, Register, Transfer, Trigger, Unregister},
+    query::{
+        self as data_model_query, AnyQueryBox, QueryItemKind, QueryRequest, QueryWithParams,
+        SingularQueryBox,
+    },
     role::{Role, RoleId},
     smart_contract::payloads::{ExecutorContext, Validate as ValidatePayload},
-    transaction::{Executable, SignedTransaction, executable::ContractInvocation},
+    transaction::{
+        Executable, ExecutableBatchItem, FeeChargeKind, FeeChargeLimit, FeePaymentIntent,
+        SignedTransaction, executable::ContractInvocation, fee_metered_bytes,
+        fee_metered_draft_bytes, signed::TransactionPayload,
+    },
+    trigger::TriggerId,
 };
 use iroha_executor_data_model::{
     isi::multisig::MultisigInstructionBox, permission as executor_permission,
 };
 use iroha_logger::{debug, trace, warn};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::state_path::StatePath;
+use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::{
     json::Json,
-    numeric::{Numeric, NumericSpec},
+    numeric::{Numeric, Quantity},
 };
 use ivm::runtime::IvmConfig;
-use ivm::{IVM, Memory, VMError};
+use ivm::{IVM, Memory, RuntimeTemplate, VMError};
+use ivm_abi::error::{VmDeferral, VmTrap};
 use mv::storage::StorageReadOnly;
 use norito::{
     codec::{Decode, Encode},
     json::{self, JsonDeserialize as JsonDeserializeTrait, JsonSerialize as JsonSerializeTrait},
-    to_bytes,
 };
-use rust_decimal::Decimal;
-use settlement_router::haircut::LiquidityProfile;
-
-#[cfg(feature = "zk-preverify")]
-use crate::zk::PreverifyResult;
-use crate::{
-    gas as isi_gas,
-    settlement::{PendingSettlement, QuoteError, VolatilityBucket},
-    smartcontracts::{Execute as _, code, ivm::cache::IvmCache},
-    state::{StateReadOnly, StateTransaction, WorldReadOnly},
-    sumeragi::status::{self as sumeragi_status, NexusFeeEvent, NexusFeePayer},
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
 };
-// NoritoDecode alias is unused; keep Decode via norito::codec where needed inline
-
+pub(crate) mod attachment_custody;
+mod attachment_direct;
+mod executable_source;
+#[path = "executor_execution_fee.rs"]
+mod execution_fee;
+mod fee_sponsor_multisig;
+mod generic_carrier;
+mod settlement_replay;
+/// Test-only observations of the original signed executor input.
 #[cfg(test)]
-const LITERAL_SECTION_MAGIC: [u8; 4] = *b"LTLB";
-const FIXTURE_LITERAL_SECTION_MAGIC: [u8; 4] = *b"LTLB";
-const EXECUTOR_ADDITIONAL_FUEL_KEY: &str = "additional_fuel";
-const SORA_V2_CLAIM_TX_HASH_METADATA_KEY: &str = "sora_v2_claim_tx_hash";
-const SORA_NEXUS_CLAIM_RECIPIENT_METADATA_KEY: &str = "sora_nexus_claim_recipient";
-const FIXTURE_SIMPLE_INSTRUCTION_FUEL_COST: u64 = 31_000_000;
-const FIXTURE_DOMAIN_LIMITS_PARAMETER_ID: &str = "DomainLimits";
-const FIXTURE_PERMISSION_CAN_CONTROL_DOMAIN_LIVES: &str = "CanControlDomainLives";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FixtureExecutorKind {
-    WithAdmin,
-    WithCustomPermission,
-    RemovePermission,
-    CustomInstructionsSimple,
-    CustomInstructionsComplex,
-    WithMigrationFail,
-    WithFuel,
-    WithCustomParameter,
+pub(crate) mod signed_source_observation;
+pub(crate) use settlement_replay::reject_committed_direct_payment;
+pub(crate) mod root_fees;
+/// Authenticated root scope for native and contract-generated instruction effects.
+pub(crate) mod root_scope;
+pub(crate) use execution_fee::{
+    ExecutionFeeExemption, ExecutionFeeMeter, ExecutionFeeSettlementError,
+};
+#[path = "executor_execution_effects.rs"]
+mod execution_effects;
+pub(crate) use execution_effects::ExecutionEffects;
+#[path = "executor_fastpq_rejection_tail.rs"]
+mod fastpq_rejection_tail;
+/// Signature-bound inputs already captured before executable dispatch.
+struct RawIvmTransactionInputs<'a> {
+    metadata: &'a Metadata,
+    gas_limit_md: Option<u64>,
+    gas_asset_opt: Option<String>,
+    fee_sponsor: Option<FeeSponsorProgramId>,
+    skip_nexus_fee: bool,
+    tx_bytes_len: usize,
 }
 
-impl FixtureExecutorKind {
-    const fn from_vector_length(vector_length: u8) -> Option<Self> {
-        match vector_length {
-            1 => Some(Self::WithAdmin),
-            2 => Some(Self::WithCustomPermission),
-            3 => Some(Self::RemovePermission),
-            4 => Some(Self::CustomInstructionsSimple),
-            5 => Some(Self::CustomInstructionsComplex),
-            6 => Some(Self::WithMigrationFail),
-            7 => Some(Self::WithFuel),
-            8 => Some(Self::WithCustomParameter),
-            _ => None,
+/// Borrow only the authored native instructions in one original mixed batch.
+/// Counting does not encode, clone or allocate; iteration preserves source order.
+#[derive(Clone)]
+struct AuthoredBatchInstructions<'a> {
+    items: core::slice::Iter<'a, ExecutableBatchItem>,
+    remaining: usize,
+}
+impl<'a> AuthoredBatchInstructions<'a> {
+    fn new(items: &'a [ExecutableBatchItem]) -> Self {
+        Self {
+            items: items.iter(),
+            remaining: items
+                .iter()
+                .filter(|item| matches!(item, ExecutableBatchItem::Instruction(_)))
+                .count(),
         }
     }
 }
+impl<'a> Iterator for AuthoredBatchInstructions<'a> {
+    type Item = &'a InstructionBox;
+    fn next(&mut self) -> Option<Self::Item> {
+        for item in self.items.by_ref() {
+            if let ExecutableBatchItem::Instruction(instruction) = item {
+                self.remaining -= 1;
+                return Some(instruction);
+            }
+        }
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+impl ExactSizeIterator for AuthoredBatchInstructions<'_> {}
 
-/// Execute a single instruction in a detached overlay, recording only the state deltas.
+/// One-shot proof that the executor debited one exact sponsored fee charge.
+pub(crate) struct VerifiedFeeSponsorCharge {
+    submitting_authority: AccountId,
+    program_id: FeeSponsorProgramId,
+    kind: FeeChargeKind,
+    source_id: AssetId,
+    destination: Option<AccountId>,
+    amount: Quantity,
+    // Retained only from the original executor invocation after its signed fee
+    // limit and sponsor debit checks. Test-only capability fixtures leave this
+    // absent and cannot establish quantity-source ownership.
+    quantity_source: Option<(Hash, Hash, u64)>,
+}
+impl VerifiedFeeSponsorCharge {
+    fn transfer(
+        submitting_authority: AccountId,
+        program_id: FeeSponsorProgramId,
+        kind: FeeChargeKind,
+        source_id: AssetId,
+        destination: AccountId,
+        amount: Quantity,
+        quantity_source: Option<(Hash, Hash, u64)>,
+    ) -> Self {
+        Self {
+            submitting_authority,
+            program_id,
+            kind,
+            source_id,
+            destination: Some(destination),
+            amount,
+            quantity_source,
+        }
+    }
+    fn burn(
+        submitting_authority: AccountId,
+        program_id: FeeSponsorProgramId,
+        kind: FeeChargeKind,
+        source_id: AssetId,
+        amount: Quantity,
+        quantity_source: Option<(Hash, Hash, u64)>,
+    ) -> Self {
+        Self {
+            submitting_authority,
+            program_id,
+            kind,
+            source_id,
+            destination: None,
+            amount,
+            quantity_source,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn transfer_for_test(
+        submitting_authority: AccountId,
+        program_id: FeeSponsorProgramId,
+        source_id: AssetId,
+        destination: AccountId,
+        amount: Quantity,
+    ) -> Self {
+        Self::transfer(
+            submitting_authority,
+            program_id,
+            FeeChargeKind::PipelineGas,
+            source_id,
+            destination,
+            amount,
+            None,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn burn_for_test(
+        submitting_authority: AccountId,
+        program_id: FeeSponsorProgramId,
+        source_id: AssetId,
+        amount: Quantity,
+    ) -> Self {
+        Self::burn(
+            submitting_authority,
+            program_id,
+            FeeChargeKind::Nexus,
+            source_id,
+            amount,
+            None,
+        )
+    }
+    pub(crate) fn into_parts(self) -> FeeSponsorPaymentParts {
+        (
+            self.submitting_authority,
+            self.program_id,
+            self.kind,
+            self.source_id,
+            self.destination,
+            self.amount,
+            self.quantity_source,
+        )
+    }
+}
+// NoritoDecode alias is unused; keep Decode via norito::codec where needed inline
+const EXECUTOR_LENGTH_PREFIX_BYTES: usize = 8;
+const EXECUTOR_LENGTH_PREFIX_BYTES_U64: u64 = 8;
+/// Maximum accepted size of one framed executor result, including its prefix.
 ///
-/// This helper is used by the parallel validator to pre-apply side-effect-free
-/// instructions without borrowing a live `StateBlock`. Unsupported instructions
-/// return `ValidationFail::InternalError` so the caller can conservatively fall back
-/// to sequential execution.
+/// Executor results conventionally share the VM's one-MiB heap window with their input. Keeping the
+/// host-side limit at that deterministic region size prevents a guest-controlled length prefix from
+/// requesting an unbounded host allocation, while retaining the entire addressable result envelope.
+const MAX_EXECUTOR_OUTPUT_BYTES: u64 = Memory::HEAP_MAX_SIZE;
+#[derive(Clone, PartialEq, Eq)]
+enum NativeQueryAccess {
+    /// Control-plane or public-definition data available to any registered account.
+    Registered,
+    /// Private data for one exact account.
+    Account(AccountId),
+    /// Exact account identity or direct permissions eligible for scoped DPN enrollment checks.
+    EnrollmentAccount(AccountId),
+    /// Private UID membership and aggregate activity for an exact asset's owner.
+    AssetUidOwner(AssetDefinitionId),
+    /// Exact current native owner and incarnation; general read grants never substitute.
+    AssetEscrowOwner(
+        AssetDefinitionId,
+        iroha_data_model::nexus::AxtAssetIncarnationV1,
+    ),
+    /// Exact asset owner or wallet owner; never global/public ledger read.
+    AssetFiOwner(AssetDefinitionId, AccountId),
+    /// Ledger-wide state requiring the genesis-issued read root.
+    AllLedger,
+}
+impl core::fmt::Debug for NativeQueryAccess {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Pretty tuple fields retain their own default flags; compact output forwards outer flags.
+        let pretty = formatter.alternate();
+        match self {
+            Self::Registered => formatter.write_str("Registered"),
+            Self::Account(account) => {
+                let mut tuple = formatter.debug_tuple("Account");
+                if pretty {
+                    tuple.field(&format_args!("{account:#?}"));
+                } else {
+                    tuple.field(account);
+                }
+                tuple.finish()
+            }
+            Self::EnrollmentAccount(account) => {
+                let mut tuple = formatter.debug_tuple("EnrollmentAccount");
+                if pretty {
+                    tuple.field(&format_args!("{account:#?}"));
+                } else {
+                    tuple.field(account);
+                }
+                tuple.finish()
+            }
+            Self::AssetUidOwner(asset) => {
+                let mut tuple = formatter.debug_tuple("AssetUidOwner");
+                if pretty {
+                    tuple.field(&format_args!("{asset:#?}"));
+                } else {
+                    tuple.field(asset);
+                }
+                tuple.finish()
+            }
+            Self::AssetEscrowOwner(asset, incarnation) => {
+                let mut tuple = formatter.debug_tuple("AssetEscrowOwner");
+                if pretty {
+                    tuple
+                        .field(&format_args!("{asset:#?}"))
+                        .field(&format_args!("{incarnation:#?}"));
+                } else {
+                    tuple.field(asset).field(incarnation);
+                }
+                tuple.finish()
+            }
+            Self::AssetFiOwner(asset, account) => {
+                let mut tuple = formatter.debug_tuple("AssetFiOwner");
+                if pretty {
+                    tuple
+                        .field(&format_args!("{asset:#?}"))
+                        .field(&format_args!("{account:#?}"));
+                } else {
+                    tuple.field(asset).field(account);
+                }
+                tuple.finish()
+            }
+            Self::AllLedger => formatter.write_str("AllLedger"),
+        }
+    }
+}
+fn decode_native_iterable_payload_exact<Q>(payload: &[u8]) -> Option<Q>
+where
+    Q: Decode + Encode,
+{
+    let mut input = payload;
+    let query = Q::decode(&mut input).ok()?;
+    (query.encode() == payload).then_some(query)
+}
+#[allow(clippy::too_many_lines)]
+fn native_singular_query_access(query: &SingularQueryBox) -> NativeQueryAccess {
+    match query {
+        SingularQueryBox::FindAccountById(query) => {
+            NativeQueryAccess::EnrollmentAccount(query.account_id().clone())
+        }
+        SingularQueryBox::FindAliasesByAccountId(query) => {
+            NativeQueryAccess::Account(query.account_id().clone())
+        }
+        SingularQueryBox::FindAssetById(query) => {
+            NativeQueryAccess::Account(query.asset_id().account().clone())
+        }
+        SingularQueryBox::FindFeeSponsorProgramById(query) => {
+            NativeQueryAccess::Account(query.id().sponsor.clone())
+        }
+        SingularQueryBox::FindSettlementReceiptById(query) => {
+            NativeQueryAccess::Account(query.id.owner().clone())
+        }
+        // Runtime/control-plane definitions and explicitly routed subsystem state do not expose
+        // the general account roster, balances, or transaction history. Alias reads still pass
+        // through their separate exact-scope gate below, and protected SoraFS records pass
+        // through the subsystem-specific gates.
+        SingularQueryBox::FindExecutorDataModel(_)
+        | SingularQueryBox::FindGameSessionById(_)
+        | SingularQueryBox::FindExecutionProofVerificationById(_)
+        | SingularQueryBox::FindParameters(_)
+        | SingularQueryBox::FindAccountRecoveryPolicyByAlias(_)
+        | SingularQueryBox::FindAccountRecoveryRequestByAlias(_)
+        | SingularQueryBox::FindContractManifestByArtifactId(_)
+        | SingularQueryBox::FindAbiVersion(_)
+        | SingularQueryBox::FindAssetDefinitionById(_)
+        | SingularQueryBox::FindAssetDefinitionDirectHome(_)
+        | SingularQueryBox::FindOracleFeedById(_)
+        | SingularQueryBox::FindDomainEndorsementPolicy(_)
+        | SingularQueryBox::FindDomainCommittee(_)
+        | SingularQueryBox::FindSorafsProviderOwner(_)
+        | SingularQueryBox::FindSorafsPinManifest(_)
+        | SingularQueryBox::FindSorafsPinManifests(_)
+        | SingularQueryBox::FindSorafsOrderbookPolicy(_)
+        | SingularQueryBox::FindSorafsOrderbookOrderById(_)
+        | SingularQueryBox::FindSorafsOrderbookCancellationByOrderId(_)
+        | SingularQueryBox::FindSorafsOrderbookReceiptById(_)
+        | SingularQueryBox::FindSorafsOrderbookTradeById(_)
+        | SingularQueryBox::FindSorafsOrderbookChannelById(_)
+        | SingularQueryBox::FindSorafsOrderbookStatus(_)
+        | SingularQueryBox::FindSorafsOrderbookOrders(_)
+        | SingularQueryBox::FindSorafsOrderbookReceipts(_)
+        | SingularQueryBox::FindSorafsOrderbookTrades(_)
+        | SingularQueryBox::FindSorafsOrderbookChannels(_)
+        | SingularQueryBox::FindSorafsOrderbookEvents(_)
+        | SingularQueryBox::FindSorafsReservePolicy(_)
+        | SingularQueryBox::FindSorafsReserveProviderById(_)
+        | SingularQueryBox::FindSorafsReserveMovementById(_)
+        | SingularQueryBox::FindSorafsReserveAppealById(_)
+        | SingularQueryBox::FindSorafsReserveProviders(_)
+        | SingularQueryBox::FindSorafsReserveMovements(_)
+        | SingularQueryBox::FindSorafsReserveAppeals(_)
+        | SingularQueryBox::FindSorafsReserveEvents(_)
+        | SingularQueryBox::FindSorafsPopIssuerPolicy(_)
+        | SingularQueryBox::FindSorafsPopCredentialCommitmentByDigest(_)
+        | SingularQueryBox::FindSorafsPopCommitmentRootByVersion(_)
+        | SingularQueryBox::FindSorafsPopRevocationPublicationByVersion(_)
+        | SingularQueryBox::FindSorafsPopRevocationByNonceCommitment(_)
+        | SingularQueryBox::FindSorafsPopAuditDigestBySequence(_)
+        | SingularQueryBox::FindSorafsPopRegistryStatus(_)
+        | SingularQueryBox::FindSorafsRepairTask(_)
+        | SingularQueryBox::FindSorafsRepairTasks(_)
+        | SingularQueryBox::FindSorafsRepairStatus(_)
+        | SingularQueryBox::FindSorafsRepairEvents(_)
+        | SingularQueryBox::FindSorafsProofOutcome(_)
+        | SingularQueryBox::FindSorafsProofOutcomeEvents(_)
+        | SingularQueryBox::FindSorafsReputationJournalAuthorityPolicy(_)
+        | SingularQueryBox::FindSorafsReputationJournalEventBySourceId(_)
+        | SingularQueryBox::FindSorafsReputationJournalEvents(_)
+        | SingularQueryBox::FindSorafsModerationPolicy(_)
+        | SingularQueryBox::FindSorafsModerationAppeal(_)
+        | SingularQueryBox::FindSorafsModerationJurorEligibility(_)
+        | SingularQueryBox::FindSorafsModerationCase(_)
+        | SingularQueryBox::FindSorafsModerationCommit(_)
+        | SingularQueryBox::FindSorafsModerationReveal(_)
+        | SingularQueryBox::FindSorafsModerationChallenge(_)
+        | SingularQueryBox::FindSorafsModerationOutcome(_)
+        | SingularQueryBox::FindSorafsModerationNoShow(_)
+        | SingularQueryBox::FindSorafsModerationStatus(_)
+        | SingularQueryBox::FindSorafsModerationSnapshot(_)
+        | SingularQueryBox::FindSorafsModerationEvents(_)
+        | SingularQueryBox::FindDataspaceNameOwnerById(_)
+        | SingularQueryBox::FindMusubiExactPackageV1(_)
+        | SingularQueryBox::FindMusubiExactReleaseV1(_)
+        | SingularQueryBox::FindMusubiProviderBundleAttestationV1(_)
+        | SingularQueryBox::FindMusubiResolverIndexV1(_)
+        | SingularQueryBox::FindMusubiVersionsV1(_)
+        | SingularQueryBox::FindMusubiMaintainersV1(_)
+        | SingularQueryBox::FindMusubiArchiveLocationsV1(_)
+        | SingularQueryBox::FindMusubiArchiveRetentionV1(_)
+        | SingularQueryBox::FindMusubiAliasV1(_)
+        | SingularQueryBox::FindMusubiAliasHistoryV1(_)
+        | SingularQueryBox::FindMusubiOrderedPrefixV1(_)
+        | SingularQueryBox::FindAccountByAlias(_)
+        | SingularQueryBox::FindDomainById(_) => NativeQueryAccess::Registered,
+        SingularQueryBox::FindProofRecordById(_)
+        | SingularQueryBox::FindAssetEscrowById(_)
+        | SingularQueryBox::FindBondById(_)
+        | SingularQueryBox::FindTriggerById(_)
+        | SingularQueryBox::FindTwitterBindingByHash(_)
+        | SingularQueryBox::FindOracleDisputeById(_)
+        | SingularQueryBox::FindOracleChangeById(_)
+        | SingularQueryBox::FindOracleProviderStatsByKey(_)
+        | SingularQueryBox::FindLatestDefiOracleAttestation(_)
+        | SingularQueryBox::FindDomainEndorsements(_)
+        | SingularQueryBox::FindDaPinIntentByTicket(_)
+        | SingularQueryBox::FindDaPinIntentByManifest(_)
+        | SingularQueryBox::FindDaPinIntentByAlias(_)
+        | SingularQueryBox::FindDaPinIntentByLaneEpochSequence(_)
+        | SingularQueryBox::FindFxCorridorPolicyRegistry(_)
+        | SingularQueryBox::FindFxCorridorPolicyById(_)
+        | SingularQueryBox::FindSorafsCitizenBondBySerialCommitment(_)
+        | SingularQueryBox::FindSorafsCitizenBondSnapshot(_)
+        | SingularQueryBox::FindNftById(_)
+        | SingularQueryBox::FindNftSaleOfferById(_) => NativeQueryAccess::AllLedger,
+    }
+}
+#[allow(clippy::too_many_lines)]
+fn native_iterable_query_access(
+    query: &QueryWithParams,
+) -> Result<NativeQueryAccess, ValidationFail> {
+    if query.item == QueryItemKind::AssetEscrowScopeOriginalV1 {
+        let query = decode_native_iterable_payload_exact::<
+            data_model_query::asset_escrow_scope::FindAssetEscrowsByAssetDefinitionV1,
+        >(&query.query_payload)
+        .ok_or_else(invalid_native_iterable_query)?;
+        return Ok(NativeQueryAccess::AssetEscrowOwner(
+            query.asset_definition_id,
+            query.expected_incarnation,
+        ));
+    }
+    if query.item == QueryItemKind::AssetUidPolicyViewV1 {
+        let query = decode_native_iterable_payload_exact::<
+            data_model_query::asset_uid::FindAssetUidPoliciesV1,
+        >(&query.query_payload)
+        .ok_or_else(invalid_native_iterable_query)?;
+        return Ok(NativeQueryAccess::AssetUidOwner(query.asset_definition_id));
+    }
+    if query.item == QueryItemKind::AssetFiContextSnapshotV1 {
+        let query = decode_native_iterable_payload_exact::<
+            data_model_query::asset_fi_context::FindAssetFiContextV1,
+        >(&query.query_payload)
+        .ok_or_else(invalid_native_iterable_query)?;
+        query
+            .expected_incarnation
+            .validate()
+            .map_err(|_| invalid_native_iterable_query())?;
+        if query.expected_uid == [0; 32] {
+            return Err(invalid_native_iterable_query());
+        }
+        let selected =
+            crate::smartcontracts::isi::asset_fi_context::target_selection(&query.target)
+                .map_err(|_| invalid_native_iterable_query())?;
+        return Ok(NativeQueryAccess::AssetUidOwner(
+            selected.asset_definition_id.clone(),
+        ));
+    }
+    if query.item == QueryItemKind::AssetFiTransferReceiptV1 {
+        let query = decode_native_iterable_payload_exact::<
+            data_model_query::asset_fi::FindAssetFiTransferReceiptV1,
+        >(&query.query_payload)
+        .ok_or_else(invalid_native_iterable_query)?;
+        query
+            .expected_incarnation
+            .validate()
+            .map_err(|_| invalid_native_iterable_query())?;
+        return Ok(NativeQueryAccess::AssetFiOwner(
+            query.asset_definition_id,
+            query.account_id,
+        ));
+    }
+    if query.item == QueryItemKind::AssetFiRelationshipViewV1 {
+        let query = decode_native_iterable_payload_exact::<
+            data_model_query::asset_fi::FindAssetFiLinkV1,
+        >(&query.query_payload)
+        .ok_or_else(invalid_native_iterable_query)?;
+        return Ok(NativeQueryAccess::AssetFiOwner(
+            query.asset_definition_id,
+            query.account_id,
+        ));
+    }
+    if query.item == QueryItemKind::AssetUidEnrollmentViewV1 {
+        let query = decode_native_iterable_payload_exact::<
+            data_model_query::asset_uid_enrollment::FindAssetUidEnrollmentV1,
+        >(&query.query_payload)
+        .ok_or_else(invalid_native_iterable_query)?;
+        return Ok(NativeQueryAccess::AssetUidOwner(query.asset_definition_id));
+    }
+    macro_rules! payload_for {
+        ($item:ty, $kind:ident) => {{ (query.item == QueryItemKind::$kind).then_some(query.query_payload.as_slice()) }};
+    }
+    macro_rules! any_exact {
+        ($payload:expr; $($query_ty:path),+ $(,)?) => {
+            false $(|| decode_native_iterable_payload_exact::<$query_ty>($payload).is_some())+
+        };
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::role::Role, Role) {
+        if any_exact!(payload; data_model_query::role::prelude::FindRoles) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(RoleId, RoleId) {
+        if any_exact!(payload; data_model_query::role::prelude::FindRoleIds) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::role::prelude::FindRolesByAccountId,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.account_id().clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(Permission, Permission) {
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::permission::prelude::FindPermissionsByAccountId,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::EnrollmentAccount(
+                query.account_id().clone(),
+            ));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(Account, Account) {
+        if any_exact!(
+            payload;
+            data_model_query::account::prelude::FindAccounts,
+            data_model_query::account::prelude::FindAccountsWithAsset,
+        ) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(AccountId, AccountId) {
+        if any_exact!(payload; data_model_query::account::prelude::FindAccountIds) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::asset::value::Asset, Asset) {
+        if any_exact!(payload; data_model_query::asset::prelude::FindAssets) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::asset::prelude::FindAssetsByAccountId,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.account_id().clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::asset::definition::AssetDefinition,
+        AssetDefinition
+    ) {
+        if any_exact!(payload; data_model_query::asset::prelude::FindAssetDefinitions) {
+            // Listing every definition would disclose privately homed definitions.
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::repo::RepoAgreement, RepoAgreement) {
+        if any_exact!(payload; data_model_query::repo::FindRepoAgreements) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    // Bond records carry every investor's record-date holdings.
+    if let Some(payload) = payload_for!(iroha_data_model::bond::BondRecord, BondRecord) {
+        if any_exact!(payload; data_model_query::bond::prelude::FindBonds) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::nft::Nft, Nft) {
+        if any_exact!(payload; data_model_query::nft::prelude::FindNfts) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::nft::prelude::FindNftsByAccountId,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.account_id().clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::rwa::Rwa, Rwa) {
+        if any_exact!(payload; data_model_query::rwa::prelude::FindRwas) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::domain::Domain, Domain) {
+        if any_exact!(payload; data_model_query::domain::prelude::FindDomains) {
+            return Ok(NativeQueryAccess::Registered);
+        }
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::domain::prelude::FindDomainsByAccountId,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.account_id().clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_model_base::peer::PeerId, PeerId) {
+        if any_exact!(payload; data_model_query::peer::prelude::FindPeers) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(TriggerId, TriggerId) {
+        if any_exact!(payload; data_model_query::trigger::prelude::FindActiveTriggerIds) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(Trigger, Trigger) {
+        if any_exact!(payload; data_model_query::trigger::prelude::FindTriggers) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) =
+        payload_for!(data_model_query::CommittedTransaction, CommittedTransaction)
+    {
+        if any_exact!(
+            payload;
+            data_model_query::transaction::prelude::FindTransactions
+        ) {
+            if let Ok(Some(authority)) = query.exact_transaction_read_authority_with_limits(
+                norito::canonical_decode_limits(query.predicate_bytes.len()),
+            ) {
+                return Ok(NativeQueryAccess::Account(authority));
+            }
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::block::SignedBlock, SignedBlock) {
+        if any_exact!(payload; data_model_query::block::prelude::FindBlocks) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(BlockHeader, BlockHeader) {
+        if any_exact!(payload; data_model_query::block::prelude::FindBlockHeaders) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::proof::ProofRecord, ProofRecord) {
+        if any_exact!(
+            payload;
+            data_model_query::proof::prelude::FindProofRecords,
+            data_model_query::proof::prelude::FindProofRecordsByBackend,
+            data_model_query::proof::prelude::FindProofRecordsByStatus,
+        ) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::nexus::FeeSponsorProgram,
+        FeeSponsorProgram
+    ) {
+        if any_exact!(payload; data_model_query::nexus::prelude::FindFeeSponsorPrograms) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::nexus::prelude::FindFeeSponsorProgramsBySponsor,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.sponsor().clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::nexus::FeeSponsorProgramId,
+        FeeSponsorProgramId
+    ) {
+        if any_exact!(payload; data_model_query::nexus::prelude::FindFeeSponsorProgramIds) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::oracle::FeedConfig, OracleFeedConfig) {
+        if any_exact!(payload; data_model_query::oracle::prelude::FindOracleFeeds) {
+            return Ok(NativeQueryAccess::Registered);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::events::data::oracle::FeedEventRecord,
+        OracleFeedEventRecord
+    ) {
+        if any_exact!(payload; data_model_query::oracle::prelude::FindOracleHistoryByFeedId) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::oracle::OracleProviderStatsRecord,
+        OracleProviderStatsRecord
+    ) {
+        if any_exact!(payload; data_model_query::oracle::prelude::FindOracleProviderStatsByFeedId) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(iroha_data_model::oracle::OracleDispute, OracleDispute) {
+        if any_exact!(
+            payload;
+            data_model_query::oracle::prelude::FindOracleDisputes,
+            data_model_query::oracle::prelude::FindOracleDisputesByFeedId,
+        ) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::oracle::OracleChangeProposal,
+        OracleChangeProposal
+    ) {
+        if any_exact!(payload; data_model_query::oracle::prelude::FindOracleChanges) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::oracle::TwitterBindingRecord,
+        TwitterBindingRecord
+    ) {
+        if any_exact!(payload; data_model_query::oracle::prelude::FindTwitterBindingsByUaid) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::oracle::DefiOracleAttestation,
+        DefiOracleAttestation
+    ) {
+        if any_exact!(payload; data_model_query::oracle::prelude::FindDefiOracleAttestationsByKey) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::escrow::AssetEscrowRecord,
+        AssetEscrowRecord
+    ) {
+        if any_exact!(payload; data_model_query::escrow::prelude::FindAssetEscrows) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::escrow::AssetEscrowRecord,
+        AssetEscrowsBySeller
+    ) {
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::escrow::prelude::FindAssetEscrowsBySeller,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.seller.clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::escrow::AssetEscrowRecord,
+        AssetEscrowsByBuyer
+    ) {
+        if let Some(query) = decode_native_iterable_payload_exact::<
+            data_model_query::escrow::prelude::FindAssetEscrowsByBuyer,
+        >(payload)
+        {
+            return Ok(NativeQueryAccess::Account(query.buyer.clone()));
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    if let Some(payload) = payload_for!(
+        iroha_data_model::escrow::AssetEscrowRecord,
+        AssetEscrowsByStatus
+    ) {
+        if any_exact!(payload; data_model_query::escrow::prelude::FindAssetEscrowsByStatus) {
+            return Ok(NativeQueryAccess::AllLedger);
+        }
+        return Err(invalid_native_iterable_query());
+    }
+    Err(invalid_native_iterable_query())
+}
+fn invalid_native_iterable_query() -> ValidationFail {
+    ValidationFail::NotPermitted(
+        "iterable query is malformed or is not part of the native authorization matrix".to_owned(),
+    )
+}
+/// Return whether one of the two exact native enrollment observations is permitted by a direct
+/// domain-scoped DPN capability and the target's current UAID/SNS binding.
+///
+/// This narrow predicate is also used by Torii route admission. It never authorizes balances,
+/// roster queries, alias lists, roles, or arbitrary reads from the same restricted dataspace.
+///
+/// # Errors
+/// Returns native state or permission decoding errors without treating malformed state as absent.
+pub fn can_observe_dpn_enrollment_query(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    query: &QueryRequest,
+    now_ms: u64,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let access = match query {
+        QueryRequest::Singular(query) => native_singular_query_access(query),
+        QueryRequest::Start(query) => native_iterable_query_access(query)?,
+        QueryRequest::Continue(_) => return Ok(false),
+    };
+    match access {
+        NativeQueryAccess::EnrollmentAccount(account) => {
+            authority_can_enroll_dpn_account(world, authority, &account, now_ms)
+        }
+        _ => Ok(false),
+    }
+}
+fn validate_builtin_native_query_permission(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    query: &QueryRequest,
+    now_ms: u64,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    world.account(authority).map_err(|_| {
+        ValidationFail::NotPermitted(format!(
+            "query authority `{authority}` is not a registered account"
+        ))
+    })?;
+    let access = match query {
+        QueryRequest::Singular(query) => native_singular_query_access(query),
+        QueryRequest::Start(query) => native_iterable_query_access(query)?,
+        // The store-aware continuation corridor revalidates the archived Start request before
+        // validating and advancing this cursor. Raw public validation cannot construct Continue.
+        QueryRequest::Continue(_) => return Ok(()),
+    };
+    let has_global = || authority_has_native_global_read_permission(world, authority);
+    let enrollment_query = matches!(&access, NativeQueryAccess::EnrollmentAccount(_));
+    match access {
+        NativeQueryAccess::Registered => Ok(()),
+        NativeQueryAccess::AssetFiOwner(definition, account) => {
+            let asset = world.asset_definition(&definition).map_err(|_| {
+                ValidationFail::NotPermitted("FI relationship asset is unavailable".into())
+            })?;
+            if authority == &account || asset.owned_by() == authority {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "only the exact wallet or asset owner may query FI relationships".into(),
+                )
+                .into())
+            }
+        }
+        NativeQueryAccess::AssetEscrowOwner(definition, incarnation) => {
+            let asset = world.asset_definition(&definition).map_err(|_| {
+                ValidationFail::NotPermitted("escrow scope asset is unavailable".into())
+            })?;
+            if asset.owned_by() == authority
+                && world.axt_asset_incarnations().get(&definition) == Some(&incarnation)
+            {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "escrow scope requires the exact current asset owner and live incarnation"
+                        .into(),
+                )
+                .into())
+            }
+        }
+        NativeQueryAccess::AssetUidOwner(definition) => {
+            let asset = world.asset_definitions().get(&definition).ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "UID policy asset is not available to the requester".into(),
+                )
+            })?;
+            if asset.owned_by() == authority {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "only the exact asset-definition owner may query UID policies".into(),
+                )
+                .into())
+            }
+        }
+        NativeQueryAccess::AllLedger => has_global()?
+            .then_some(())
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "CanReadAllLedgerData permission is required for this query".to_owned(),
+                )
+            })
+            .map_err(Into::into),
+        NativeQueryAccess::Account(account) | NativeQueryAccess::EnrollmentAccount(account) => {
+            if account == *authority || has_global()? {
+                return Ok(());
+            }
+            if enrollment_query
+                && authority_can_enroll_dpn_account(world, authority, &account, now_ms)?
+            {
+                return Ok(());
+            }
+            authority_has_native_account_read_permission(world, authority, &account)?
+                .then_some(())
+                .ok_or_else(|| {
+                    ValidationFail::NotPermitted(format!(
+                        "exact CanReadAccountData permission is required to read account `{account}`"
+                    ))
+                }).map_err(Into::into)
+        }
+    }
+}
+/// Borrow the exact parameterless grant without allocating a JSON token under a read budget.
+fn authority_has_native_global_read_permission(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+) -> Result<bool, ValidationFail> {
+    let exact = |permission: &Permission| {
+        permission.name() == "CanReadAllLedgerData" && permission.payload().get().as_str() == "null"
+    };
+    let permissions = world.account_permissions_iter(authority).map_err(|error| {
+        ValidationFail::InstructionFailed(InstructionExecutionError::Find(error))
+    })?;
+    Ok(permissions.into_iter().any(exact)
+        || world.account_roles_iter(authority).any(|role_id| {
+            world
+                .roles()
+                .get(role_id)
+                .is_some_and(|role| role.permissions().any(exact))
+        }))
+}
+
+/// Read the existing exact grant. `Json` has canonical lexical form; the strict
+/// one-field adapter and `AccountId`'s canonical-I105 decoder preserve exact token semantics.
+/// Unlike constructing a fresh token, inherited decoder refusal remains fallible here.
+fn authority_has_native_account_read_permission(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    target: &AccountId,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    #[derive(crate::json_macros::JsonDeserialize)]
+    #[norito(deny_unknown_fields)]
+    struct AccountReadGrant {
+        account: AccountId,
+    }
+    authority_has_borrowed_permission(world, authority, "CanReadAccountData", |permission| {
+        read_permission_payload::<AccountReadGrant>(permission)
+            .map(|grant| grant.is_some_and(|grant| grant.account == *target))
+    })
+}
+
+/// Decode only an existing exact-name grant; incomplete local inspection is not a denial.
+fn read_permission_payload<T: norito::json::JsonDeserialize>(
+    permission: &Permission,
+) -> Result<Option<T>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    match norito::json::from_str(permission.payload().get()) {
+        Ok(grant) => Ok(Some(grant)),
+        Err(
+            norito::json::Error::DecodeResourceLimit
+            | norito::json::Error::DecodeResource(
+                norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
+                | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
+                | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
+                | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
+                | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
+            ),
+        ) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
+            ))
+        }
+        Err(
+            norito::json::Error::AllocationFailed
+            | norito::json::Error::DecodeResource(
+                norito::core::DecodeResourceError::AllocationFailed { .. },
+            ),
+        ) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
+                ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
+            ))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Preserve account existence, direct grants and assigned-role authority while inspecting
+/// canonical stored payloads without constructing a second permission token.
+fn authority_has_borrowed_permission(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    name: &str,
+    inspect: impl Fn(
+        &Permission,
+    )
+        -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>>,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let permissions = world.account_permissions_iter(authority).map_err(|error| {
+        ValidationFail::InstructionFailed(InstructionExecutionError::Find(error))
+    })?;
+    for permission in permissions {
+        if permission.name() == name && inspect(permission)? {
+            return Ok(true);
+        }
+    }
+    for role_id in world.account_roles_iter(authority) {
+        if let Some(role) = world.roles().get(role_id) {
+            for permission in role.permissions() {
+                if permission.name() == name && inspect(permission)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn validate_builtin_account_alias_query_permission(
+    world: &impl WorldReadOnly,
+    latest_block: Option<&BlockHeader>,
+    authority: &AccountId,
+    query: &QueryRequest,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let deny = || {
+        ValidationFail::NotPermitted(
+            "exact CanResolveAccountAlias permission is required for this alias query".to_owned(),
+        )
+    };
+    let require_alias = |alias: &iroha_data_model::account::rekey::AccountAlias| -> Result<
+        (),
+        crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+    > {
+        crate::alias::authority_can_resolve_account_alias(world, authority, alias)
+            .map_err(|error| {
+                error.into_attempt_error(|error| ValidationFail::InternalError(error.to_string()))
+            })?
+            .then_some(())
+            .ok_or_else(|| deny().into())
+    };
+    let QueryRequest::Singular(query) = query else {
+        return Ok(());
+    };
+    match query {
+        SingularQueryBox::FindAccountByAlias(query) => require_alias(query.alias()),
+        SingularQueryBox::FindAccountRecoveryPolicyByAlias(query) => require_alias(query.alias()),
+        SingularQueryBox::FindAccountRecoveryRequestByAlias(query) => require_alias(query.alias()),
+        SingularQueryBox::FindAliasesByAccountId(query) => {
+            let catalog = world.dataspace_catalog();
+            let dataspace_filter = query
+                .dataspace()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|dataspace| {
+                    catalog
+                        .by_alias(dataspace)
+                        .map(|entry| entry.id)
+                        .ok_or_else(deny)
+                })
+                .transpose()?;
+            let domain_filter = query
+                .domain()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|domain| {
+                    domain
+                        .parse::<iroha_data_model::account::rekey::AccountAliasDomain>()
+                        .map_err(|_| deny())
+                })
+                .transpose()?;
+            if domain_filter.is_some() && dataspace_filter.is_none() {
+                return Err(deny().into());
+            }
+            if let Some(dataspace) = dataspace_filter {
+                let probe = iroha_data_model::account::rekey::AccountAlias::new(
+                    "lookup".parse().expect("static alias label"),
+                    domain_filter.clone(),
+                    dataspace,
+                );
+                require_alias(&probe)?;
+            }
+            let now_ms = latest_block.map_or(0, |header| {
+                u64::try_from(header.creation_time().as_millis()).unwrap_or(u64::MAX)
+            });
+            let labels = world
+                .account_aliases_by_account()
+                .get(query.account_id())
+                .cloned()
+                .unwrap_or_default();
+            for alias in labels {
+                let resolved =
+                    crate::sns::resolve_active_account_alias(world, catalog, &alias, now_ms)
+                        .map_err(|error| {
+                            error.into_attempt_error(|error| {
+                                ValidationFail::InternalError(error.to_string())
+                            })
+                        })?;
+                if dataspace_filter.is_some_and(|dataspace| alias.dataspace != dataspace)
+                    || domain_filter
+                        .as_ref()
+                        .is_some_and(|domain| alias.domain.as_ref() != Some(domain))
+                    || resolved.as_ref() != Some(query.account_id())
+                {
+                    continue;
+                }
+                require_alias(&alias)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+fn validate_builtin_subsystem_query_permission(
+    world: &impl WorldReadOnly,
+    latest_block: Option<&BlockHeader>,
+    authority: &AccountId,
+    query: &QueryRequest,
+) -> Result<(), ValidationFail> {
+    // Preserve the stricter SoraFS confidentiality gates independently of the
+    // mandatory native account/global read policy and the pluggable executor.
+    if latest_block.is_none_or(BlockHeader::is_genesis) {
+        return Ok(());
+    }
+    let QueryRequest::Singular(query) = query else {
+        return Ok(());
+    };
+    match query {
+        SingularQueryBox::FindSorafsOrderbookPolicy(_)
+        | SingularQueryBox::FindSorafsOrderbookOrderById(_)
+        | SingularQueryBox::FindSorafsOrderbookCancellationByOrderId(_)
+        | SingularQueryBox::FindSorafsOrderbookReceiptById(_)
+        | SingularQueryBox::FindSorafsOrderbookTradeById(_)
+        | SingularQueryBox::FindSorafsOrderbookChannelById(_)
+        | SingularQueryBox::FindSorafsOrderbookStatus(_)
+        | SingularQueryBox::FindSorafsOrderbookOrders(_)
+        | SingularQueryBox::FindSorafsOrderbookReceipts(_)
+        | SingularQueryBox::FindSorafsOrderbookTrades(_)
+        | SingularQueryBox::FindSorafsOrderbookChannels(_)
+        | SingularQueryBox::FindSorafsOrderbookEvents(_) => {
+            let can_set_pricing: Permission =
+                executor_permission::sorafs::CanSetSorafsPricing.into();
+            // Provider-scoped completion authority grants no global orderbook inventory.
+            if authority_has_permission(world, authority, &can_set_pricing)? {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "Can't read authoritative SoraFS orderbook state".to_owned(),
+                ))
+            }
+        }
+        SingularQueryBox::FindSorafsReservePolicy(_)
+        | SingularQueryBox::FindSorafsReserveProviderById(_)
+        | SingularQueryBox::FindSorafsReserveMovementById(_)
+        | SingularQueryBox::FindSorafsReserveAppealById(_)
+        | SingularQueryBox::FindSorafsReserveProviders(_)
+        | SingularQueryBox::FindSorafsReserveMovements(_)
+        | SingularQueryBox::FindSorafsReserveAppeals(_)
+        | SingularQueryBox::FindSorafsReserveEvents(_) => {
+            let can_set_reserve_policy: Permission =
+                executor_permission::sorafs::CanSetSorafsReservePolicy.into();
+            if authority_has_permission(world, authority, &can_set_reserve_policy)? {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "Can't read authoritative SoraFS reserve state".to_owned(),
+                ))
+            }
+        }
+        SingularQueryBox::FindSorafsReputationJournalAuthorityPolicy(_) => {
+            let can_manage_reputation_policy: Permission =
+                executor_permission::sorafs::CanManageSorafsReputationJournalPolicy.into();
+            let can_record_reputation: Permission =
+                executor_permission::sorafs::CanRecordSorafsReputationJournal.into();
+            let can_resolve_dispute: Permission =
+                executor_permission::sorafs::CanResolveSorafsCapacityDispute.into();
+            if authority_has_permission(world, authority, &can_manage_reputation_policy)?
+                || authority_has_permission(world, authority, &can_record_reputation)?
+                || authority_has_permission(world, authority, &can_resolve_dispute)?
+            {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "Can't read the active authoritative SoraFS reputation-journal authority policy"
+                        .to_owned(),
+                ))
+            }
+        }
+        SingularQueryBox::FindSorafsModerationJurorEligibility(query) => {
+            let can_manage_moderation: Permission =
+                executor_permission::sorafs::CanManageSorafsModeration.into();
+            if authority == &query.juror
+                || authority_has_permission(world, authority, &can_manage_moderation)?
+            {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "Can't read another juror's moderation PoP eligibility record".to_owned(),
+                ))
+            }
+        }
+        SingularQueryBox::FindSorafsModerationSnapshot(_) => {
+            let can_manage_moderation: Permission =
+                executor_permission::sorafs::CanManageSorafsModeration.into();
+            if authority_has_permission(world, authority, &can_manage_moderation)? {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "Can't read the complete authoritative SoraFS moderation snapshot".to_owned(),
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+fn encode_executor_input<T: Encode>(payload: &T) -> Result<Vec<u8>, ValidationFail> {
+    let payload_bytes = payload.encode();
+    let total_len = EXECUTOR_LENGTH_PREFIX_BYTES
+        .checked_add(payload_bytes.len())
+        .and_then(|len| u64::try_from(len).ok())
+        .ok_or_else(|| {
+            ValidationFail::InternalError(
+                "executor input length exceeds the fixed u64 framing domain".to_owned(),
+            )
+        })?;
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(total_len).expect("executor input length originated as usize"),
+    );
+    bytes.extend_from_slice(&total_len.to_le_bytes());
+    bytes.extend_from_slice(&payload_bytes);
+    Ok(bytes)
+}
+fn executor_output_payload<'ivm>(
+    ivm: &'ivm IVM,
+    ret_ptr: u64,
+    output_kind: &str,
+) -> Result<&'ivm [u8], crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let returned_len = ivm.memory.load_u64(ret_ptr).map_err(|error| {
+        crate::execution_attempt::vm_attempt_error(error, |error| {
+            ValidationFail::InternalError(format!(
+                "executor {output_kind} length prefix is not readable: {error}"
+            ))
+        })
+    })?;
+    if returned_len < EXECUTOR_LENGTH_PREFIX_BYTES_U64 {
+        return Err(ValidationFail::InternalError(format!(
+            "executor {output_kind} is shorter than its fixed u64 length prefix"
+        ))
+        .into());
+    }
+    if returned_len > MAX_EXECUTOR_OUTPUT_BYTES {
+        return Err(ValidationFail::InternalError(format!(
+            "executor {output_kind} length exceeds the {MAX_EXECUTOR_OUTPUT_BYTES}-byte limit"
+        ))
+        .into());
+    }
+    let framed = ivm
+        .memory
+        .load_region(ret_ptr, returned_len)
+        .map_err(|error| {
+            crate::execution_attempt::vm_attempt_error(error, |error| {
+                ValidationFail::InternalError(format!(
+                    "executor {output_kind} is not fully readable: {error}"
+                ))
+            })
+        })?;
+    Ok(&framed[EXECUTOR_LENGTH_PREFIX_BYTES..])
+}
+
+#[cfg(test)]
+pub(crate) fn build_program_from_encoded_result(result_bytes: &[u8]) -> Vec<u8> {
+    ivm::prebuilt_fixtures::build_encoded_result_program(result_bytes)
+}
+#[cfg(test)]
+mod encoded_result_program_tests {
+    use super::*;
+    #[test]
+    fn encoded_result_program_is_admitted_and_copies_exact_bytes() {
+        let result = [0xde, 0xad, 0xbe, 0xef, 0x42];
+        let program = build_program_from_encoded_result(&result);
+        let parsed =
+            crate::ivm_test_support::parse_declared(&program).expect("program metadata parses");
+        assert!(
+            parsed
+                .literal_section
+                .is_some_and(|literals| literals.count > 0),
+            "encoded bytes must live in authenticated typed literals"
+        );
+        let mut vm = ivm::IVM::new(1_000_000);
+        vm.load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
+        .expect("encoded-result program passes strict admission");
+        vm.set_register(10, ivm::Memory::OUTPUT_START);
+        vm.run().expect("encoded-result program runs");
+        let output = vm.read_output_used();
+        assert_eq!(
+            u64::from_le_bytes(output[..8].try_into().expect("fixed u64 prefix")),
+            8 + u64::try_from(result.len()).expect("bounded result length")
+        );
+        assert_eq!(&output[8..8 + result.len()], result);
+    }
+    #[test]
+    fn executor_input_framing_uses_a_fixed_u64_prefix() {
+        let payload = 42_u64;
+        let payload_bytes = payload.encode();
+        let framed = encode_executor_input(&payload).expect("frame executor input");
+        assert_eq!(EXECUTOR_LENGTH_PREFIX_BYTES, 8);
+        assert_eq!(
+            u64::from_le_bytes(framed[..8].try_into().expect("fixed u64 prefix")),
+            u64::try_from(8 + payload_bytes.len()).expect("bounded framed length")
+        );
+        assert_eq!(&framed[8..], payload_bytes);
+    }
+}
+#[cfg(test)]
+fn generate_verdict_program(verdict: &Result<(), ValidationFail>) -> Vec<u8> {
+    let verdict_bytes = verdict.encode();
+    build_program_from_encoded_result(&verdict_bytes)
+}
+/// Build a user executor that rejects every validation request with a stable message.
+#[cfg(test)]
+pub(crate) fn denying_executor_for_testing(message: &str) -> Executor {
+    let verdict = Err(ValidationFail::NotPermitted(message.to_owned()));
+    let bytecode = generate_verdict_program(&verdict);
+    let raw = data_model_executor::Executor::new(
+        iroha_data_model::transaction::executable::IvmBytecode::from_compiled(bytecode),
+    );
+    Executor::UserProvided(LoadedExecutor::load(raw).expect("load deny-all test executor"))
+}
+/// Build an installed test executor whose actual VM returns an accepting verdict.
+/// This fixture grants no production permission or native proof authority.
+#[cfg(test)]
+pub(crate) fn allowing_executor_for_testing() -> Executor {
+    let bytecode = generate_verdict_program(&Ok(()));
+    let raw = data_model_executor::Executor::new(
+        iroha_data_model::transaction::executable::IvmBytecode::from_compiled(bytecode),
+    );
+    Executor::UserProvided(LoadedExecutor::load(raw).expect("load accepting test executor"))
+}
+const SORA_V2_CLAIM_TX_HASH_METADATA_KEY: &str = "sora_v2_claim_tx_hash";
+const SORA_NEXUS_CLAIM_RECIPIENT_METADATA_KEY: &str = "sora_nexus_claim_recipient";
+#[cfg(test)]
+/// Execute a single instruction in a detached overlay for delta regression tests.
+///
+/// This regression-test helper pre-applies side-effect-free instructions without
+/// borrowing a live `StateBlock`. Unsupported instructions return `ValidationFail::InternalError`
+/// to preserve the reference fallback boundary exercised by the tests.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn execute_instruction_detached(
     authority: &AccountId,
@@ -122,221 +1421,165 @@ pub(crate) fn execute_instruction_detached(
         BurnBox, GrantBox, MintBox, RegisterBox, RemoveKeyValueBox, RevokeBox, SetKeyValueBox,
         TransferBox, UnregisterBox,
     };
-
+    if mutates_contract_deployment_permission(instruction) {
+        return Err(ValidationFail::InternalError(
+            "detached: CanManageSmartContractCode permission mutation requires the sequential consensus gate"
+                .to_owned(),
+        ));
+    }
     let any = instruction.as_any();
-
-    // SetKeyValue
-    if let Some(kv) = any.downcast_ref::<SetKeyValueBox>() {
-        match kv {
-            SetKeyValueBox::Account(s) => {
-                delta.set_account_kv(s.object.clone(), s.key.clone(), s.value.clone());
-            }
-            SetKeyValueBox::Domain(s) => {
-                delta.set_domain_kv(s.object.clone(), s.key.clone(), s.value.clone());
-            }
-            SetKeyValueBox::AssetDefinition(s) => {
-                delta.set_asset_def_kv(s.object.clone(), s.key.clone(), s.value.clone());
-            }
-            SetKeyValueBox::Nft(s) => {
-                delta.set_nft_kv(s.object.clone(), s.key.clone(), s.value.clone());
-            }
-            SetKeyValueBox::Trigger(_) => {
-                return Err(ValidationFail::InternalError(
-                    "detached: unsupported SetKeyValue<Trigger>".to_owned(),
-                ));
-            }
-        }
-        return Ok(());
+    // These mutations all depend on live ownership, permission, reserved-key, or
+    // trigger state. A detached delta has no authoritative world view, so recording
+    // them here would bypass the Initial executor's consensus authorization. Force
+    // the caller onto the sequential path instead.
+    if any.downcast_ref::<SetKeyValueBox>().is_some()
+        || any.downcast_ref::<RemoveKeyValueBox>().is_some()
+        || any.downcast_ref::<MintBox>().is_some()
+        || any.downcast_ref::<BurnBox>().is_some()
+        || any
+            .downcast_ref::<iroha_data_model::isi::SetParameter>()
+            .is_some()
+        || any
+            .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+            .is_some()
+    {
+        return Err(ValidationFail::InternalError(
+            "detached: live authorization requires sequential execution".to_owned(),
+        ));
     }
-
-    // RemoveKeyValue
-    if let Some(rm) = any.downcast_ref::<RemoveKeyValueBox>() {
-        match rm {
-            RemoveKeyValueBox::Account(r) => {
-                delta.remove_account_kv(r.object.clone(), r.key.clone())
-            }
-            RemoveKeyValueBox::Domain(r) => delta.remove_domain_kv(r.object.clone(), r.key.clone()),
-            RemoveKeyValueBox::AssetDefinition(r) => {
-                delta.remove_asset_def_kv(r.object.clone(), r.key.clone())
-            }
-            RemoveKeyValueBox::Nft(r) => {
-                delta.remove_nft_kv(r.object.clone(), r.key.clone());
-            }
-            RemoveKeyValueBox::Trigger(_) => {
-                return Err(ValidationFail::InternalError(
-                    "detached: unsupported RemoveKeyValue<Trigger>".to_owned(),
-                ));
-            }
-        }
-        return Ok(());
-    }
-
-    // Mint / Burn
-    if let Some(mb) = any.downcast_ref::<MintBox>() {
-        match mb {
-            MintBox::Asset(m) => {
-                let asset_id = m.destination.clone();
-                let qty = m.object.clone();
-                // Record per-account balance increase and total supply increase
-                delta.add_asset_add(asset_id.clone(), qty.clone());
-                delta.add_total_add(asset_id.definition().clone(), qty);
-                // Track mintability usage so block application can update the definition.
-                delta.record_mint_consumption(asset_id.definition().clone(), 1);
-            }
-            MintBox::TriggerRepetitions(_) => {
-                return Err(ValidationFail::InternalError(
-                    "detached: unsupported Mint<Trigger>".to_owned(),
-                ));
-            }
-        }
-        return Ok(());
-    }
-    if let Some(bb) = any.downcast_ref::<BurnBox>() {
-        match bb {
-            BurnBox::Asset(b) => {
-                let asset_id = b.destination.clone();
-                let qty = b.object.clone();
-                // Record per-account balance decrease and total supply decrease
-                delta.add_asset_sub(asset_id.clone(), qty.clone());
-                delta.add_total_sub(asset_id.definition().clone(), qty);
-            }
-            BurnBox::TriggerRepetitions(_) => {
-                return Err(ValidationFail::InternalError(
-                    "detached: unsupported Burn<Trigger>".to_owned(),
-                ));
-            }
-        }
-        return Ok(());
-    }
-
-    // SetParameter
-    if let Some(sp) = any.downcast_ref::<iroha_data_model::isi::SetParameter>() {
-        delta.set_parameter(sp.inner().clone());
-        return Ok(());
-    }
-
-    // ExecuteTrigger (by-call)
-    if let Some(et) = any.downcast_ref::<iroha_data_model::isi::ExecuteTrigger>() {
-        let evt = iroha_data_model::events::execute_trigger::ExecuteTriggerEvent {
-            trigger_id: et.trigger.clone(),
-            authority: authority.clone(),
-            args: et.args.clone(),
-        };
-        delta.execute_trigger_by_call(evt);
-        return Ok(());
-    }
-
     // Transfers
     if let Some(tb) = any.downcast_ref::<TransferBox>() {
         match tb {
             TransferBox::Asset(t) => {
+                if t.source.account() != authority {
+                    return Err(ValidationFail::InternalError(
+                        "detached: delegated asset transfer requires sequential authorization"
+                            .to_owned(),
+                    ));
+                }
                 let src = t.source.clone();
                 let qty = t.object.clone();
-                let dst = iroha_data_model::asset::AssetId::of(
-                    src.definition().clone(),
-                    t.destination.clone(),
-                );
-                delta.add_asset_sub(src, qty.clone());
-                delta.add_asset_add(dst, qty);
+                delta.transfer_asset(src, t.destination.clone(), qty);
             }
-            TransferBox::Domain(t) => {
-                delta.transfer_domain(t.object.clone(), t.source.clone(), t.destination.clone());
-            }
-            TransferBox::AssetDefinition(t) => {
-                delta.transfer_asset_def(t.object.clone(), t.source.clone(), t.destination.clone());
-            }
-            TransferBox::Nft(t) => {
-                delta.transfer_nft(t.object.clone(), t.source.clone(), t.destination.clone());
+            TransferBox::Domain(_) | TransferBox::AssetDefinition(_) | TransferBox::Nft(_) => {
+                return Err(ValidationFail::InternalError(
+                    "detached: ownership transfer requires sequential authorization".to_owned(),
+                ));
             }
         }
         return Ok(());
     }
-
-    // Register / Unregister: record peer changes directly so peer management works
-    // even when the runtime executor is not yet upgraded.
+    // Registration and removal depend on live ownership and permission state.
+    if any
+        .downcast_ref::<iroha_data_model::isi::register::RegisterCommitteePeerWithPop>()
+        .is_some()
+    {
+        return Err(ValidationFail::InternalError(
+            "detached: registration requires sequential authorization".to_owned(),
+        ));
+    }
     if let Some(rb) = any.downcast_ref::<RegisterBox>() {
         match rb {
-            RegisterBox::Nft(r) => {
-                let nft = r.object.clone().build(authority);
-                delta.register_nft(nft);
-            }
-            RegisterBox::Peer(_r) => {
-                return Err(ValidationFail::InternalError(
-                    "detached: peer management requires sequential path".to_owned(),
-                ));
-            }
-            _ => {
-                return Err(ValidationFail::InternalError(
-                    "detached: unsupported Register".to_owned(),
-                ));
-            }
+            RegisterBox::Peer(_)
+            | RegisterBox::Domain(_)
+            | RegisterBox::Account(_)
+            | RegisterBox::AssetDefinition(_)
+            | RegisterBox::Nft(_)
+            | RegisterBox::Role(_)
+            | RegisterBox::Trigger(_) => {}
         }
-        return Ok(());
+        return Err(ValidationFail::InternalError(
+            "detached: registration requires sequential authorization".to_owned(),
+        ));
     }
     if let Some(ub) = any.downcast_ref::<UnregisterBox>() {
         match ub {
-            UnregisterBox::Nft(u) => delta.unregister_nft(u.object.clone()),
-            UnregisterBox::Peer(_u) => {
-                return Err(ValidationFail::InternalError(
-                    "detached: peer management requires sequential path".to_owned(),
-                ));
-            }
-            _ => {
-                return Err(ValidationFail::InternalError(
-                    "detached: unsupported Unregister".to_owned(),
-                ));
-            }
+            UnregisterBox::Peer(_)
+            | UnregisterBox::Domain(_)
+            | UnregisterBox::Account(_)
+            | UnregisterBox::AssetDefinition(_)
+            | UnregisterBox::Nft(_)
+            | UnregisterBox::Role(_)
+            | UnregisterBox::Trigger(_) => {}
         }
-        return Ok(());
+        return Err(ValidationFail::InternalError(
+            "detached: removal requires sequential authorization".to_owned(),
+        ));
     }
-
-    // Grant / Revoke on accounts
-    if let Some(gb) = any.downcast_ref::<GrantBox>() {
-        match gb {
-            GrantBox::Permission(g) => {
-                delta.grant_permission(g.destination.clone(), g.object.clone());
-            }
-            GrantBox::Role(g) => {
-                delta.grant_role(g.destination.clone(), g.object.clone());
-            }
-            GrantBox::RolePermission(g) => {
-                delta.grant_role_permission(g.destination.clone(), g.object.clone());
-            }
-        }
-        return Ok(());
+    // Permission and role mutation depends on live authority, ownership, and role state.
+    // Never pre-apply it to a detached delta: force the sequential executor path so the
+    // same consensus authorization is evaluated for every scheduling profile.
+    if any.downcast_ref::<GrantBox>().is_some() || any.downcast_ref::<RevokeBox>().is_some() {
+        return Err(ValidationFail::InternalError(
+            "detached: permission and role mutation requires sequential authorization".to_owned(),
+        ));
     }
-    if let Some(rb) = any.downcast_ref::<RevokeBox>() {
-        match rb {
-            RevokeBox::Permission(r) => {
-                delta.revoke_permission(r.destination.clone(), r.object.clone());
-            }
-            RevokeBox::Role(r) => {
-                delta.revoke_role(r.destination.clone(), r.object.clone());
-            }
-            RevokeBox::RolePermission(r) => {
-                delta.revoke_role_permission(r.destination.clone(), r.object.clone());
-            }
-        }
-        return Ok(());
-    }
-
     // Unknown instruction kind – signal fallback
     Err(ValidationFail::InternalError(
         "detached: unsupported instruction".to_owned(),
     ))
 }
-
 /// Executor that verifies that operation is valid and executes it.
 ///
 /// Executing is done in order to verify dependent instructions in transaction.
 /// Can be upgraded with [`Upgrade`](iroha_data_model::isi::Upgrade) instruction.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub enum Executor {
     /// Initial executor with minimal built-in permission checks for critical instructions.
     #[default]
     Initial,
     /// User-provided executor with arbitrary logic.
     UserProvided(LoadedExecutor),
+}
+impl core::fmt::Debug for Executor {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let pretty = formatter.alternate();
+        match self {
+            Self::Initial => formatter.write_str("Initial"),
+            Self::UserProvided(executor) => {
+                let mut tuple = formatter.debug_tuple("UserProvided");
+                if pretty {
+                    tuple.field(&format_args!("{executor:#?}"));
+                } else {
+                    tuple.field(executor);
+                }
+                tuple.finish()
+            }
+        }
+    }
+}
+/// Migration outcome at the State-owning instruction boundary.
+#[derive(thiserror::Error)]
+pub enum ExecutorMigrationError {
+    /// A completed migration error retains its original VM fields.
+    #[error("executor migration rejected: {0}")]
+    Rejected(#[source] VMError),
+    /// A live obligation (escrow or lock custody, or an AMX participation) still depends on the
+    /// installed executor's authorization.
+    #[error("executor migration would strand live obligations")]
+    LiveCustody,
+    /// The transaction retains the first local refusal. This notice owns no cause and cannot
+    /// become a completed rejection; the outer State terminal must export the original once.
+    #[error("local executor migration did not complete; original refusal retained in State")]
+    LocalRefusalRetained,
+}
+impl core::fmt::Debug for ExecutorMigrationError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let pretty = formatter.alternate();
+        match self {
+            Self::Rejected(error) => {
+                let mut tuple = formatter.debug_tuple("Rejected");
+                if pretty {
+                    tuple.field(&format_args!("{error:#?}"));
+                } else {
+                    tuple.field(error);
+                }
+                tuple.finish()
+            }
+            Self::LiveCustody => formatter.write_str("LiveCustody"),
+            Self::LocalRefusalRetained => formatter.write_str("LocalRefusalRetained"),
+        }
+    }
 }
 
 /// Execution profile applied when running native ISIs.
@@ -348,7 +1591,6 @@ pub enum InstructionExecutionProfile {
     /// Lightweight execution for benchmarks/tests lacking a global logger.
     Bench,
 }
-
 impl JsonSerializeTrait for Executor {
     fn json_serialize(&self, out: &mut String) {
         let bytes =
@@ -360,15 +1602,21 @@ impl JsonSerializeTrait for Executor {
         json::write_json_string(&encoded, out);
         out.push('}');
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.push_str("{\"norito\":")?;
+        executor_norito::write_json_frame_to(self, out)?;
+        out.push('}')
+    }
 }
-
 impl JsonDeserializeTrait for Executor {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = json::Value::json_deserialize(parser)?;
         parse_executor_value(value)
     }
 }
-
 fn parse_executor_value(value: json::Value) -> Result<Executor, json::Error> {
     match value {
         json::Value::Object(mut map) => {
@@ -376,7 +1624,6 @@ fn parse_executor_value(value: json::Value) -> Result<Executor, json::Error> {
                 let bytes = decode_executor_bytes(inner, "norito")?;
                 return executor_norito::from_bytes(&bytes).map_err(json::Error::Message);
             }
-
             if !map.is_empty() {
                 for key in map.keys() {
                     trace!(target: "executor::deserialize", field = %key, "ignoring unknown executor field");
@@ -397,7 +1644,6 @@ fn parse_executor_value(value: json::Value) -> Result<Executor, json::Error> {
         ))),
     }
 }
-
 fn decode_executor_bytes(value: json::Value, context: &str) -> Result<Vec<u8>, json::Error> {
     match value {
         json::Value::String(s) => {
@@ -411,11 +1657,14 @@ fn decode_executor_bytes(value: json::Value, context: &str) -> Result<Vec<u8>, j
         json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for v in arr {
-                let byte = v.as_u64().ok_or_else(|| json::Error::InvalidField {
-                    field: context.into(),
-                    message: "expected byte (u64)".into(),
-                })?;
-                out.push((byte & 0xFF) as u8);
+                let byte = v
+                    .as_u64()
+                    .and_then(|byte| u8::try_from(byte).ok())
+                    .ok_or_else(|| json::Error::InvalidField {
+                        field: context.into(),
+                        message: "expected byte in range 0..=255".into(),
+                    })?;
+                out.push(byte);
             }
             Ok(out)
         }
@@ -425,266 +1674,2570 @@ fn decode_executor_bytes(value: json::Value, context: &str) -> Result<Vec<u8>, j
         }),
     }
 }
-
-fn convert_volatility_bucket(volatility: GasVolatility) -> VolatilityBucket {
-    match volatility {
-        GasVolatility::Stable => VolatilityBucket::Stable,
-        GasVolatility::Elevated => VolatilityBucket::Elevated,
-        GasVolatility::Dislocated => VolatilityBucket::Dislocated,
+fn execute_system_fee_instruction(
+    instr: DMInstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Result<(), InstructionExecutionError> {
+    let previous_tx_dataspace_id = state_transaction.current_dataspace_id;
+    let previous_world_dataspace_id = state_transaction.world.current_dataspace_id;
+    state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    state_transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    let result = instr.execute(authority, state_transaction);
+    state_transaction.current_dataspace_id = previous_tx_dataspace_id;
+    state_transaction.world.current_dataspace_id = previous_world_dataspace_id;
+    result
+}
+fn execute_gas_fee_transfer_instruction(
+    definition: &AssetDefinition,
+    instr: DMInstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Result<(), InstructionExecutionError> {
+    if definition.balance_scope_policy() == AssetBalancePolicy::Global {
+        execute_system_fee_instruction(instr, authority, state_transaction)
+    } else {
+        instr.execute(authority, state_transaction)
     }
 }
-
-fn parse_fee_sponsor(
-    world: &impl WorldReadOnly,
-    dataspace_catalog: &iroha_data_model::nexus::DataSpaceCatalog,
+fn metadata_string(
     metadata: &Metadata,
-) -> Result<Option<AccountId>, ValidationFail> {
-    let Some(raw) = metadata.get("fee_sponsor") else {
+    key: &str,
+) -> Result<Option<String>, crate::execution_attempt::ExecutionDeferred> {
+    let Some(raw) = metadata.get(key) else {
         return Ok(None);
     };
-    match raw.try_into_any_norito::<AccountId>() {
-        Ok(sponsor) => Ok(Some(sponsor)),
-        Err(err) => {
-            if let Ok(literal) = raw.try_into_any_norito::<String>()
-                && let Some(sponsor) = crate::block::parse_account_literal_with_world(
-                    world,
-                    dataspace_catalog,
-                    &literal,
-                )
-            {
-                return Ok(Some(sponsor));
+    let mut value = match norito::json::from_str::<String>(raw.get()) {
+        Ok(value) => value,
+        Err(error) => match crate::execution_attempt::json_decode_attempt_error(error, |_| ()) {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                return Err(reason);
             }
-            Err(ValidationFail::NotPermitted(format!(
-                "invalid fee_sponsor metadata: expected canonical I105 account id or on-chain alias ({err})"
-            )))
-        }
-    }
+            crate::execution_attempt::ExecutionAttemptError::Rejected(()) => return Ok(None),
+        },
+    };
+    // Trim in the original decoded String; no second unreserved metadata allocation.
+    let start = value.len() - value.trim_start().len();
+    let end = start + value.trim().len();
+    value.truncate(end);
+    value.drain(..start);
+    Ok((!value.is_empty()).then_some(value))
 }
-
-fn metadata_string(metadata: &Metadata, key: &str) -> Option<String> {
-    metadata
-        .get(key)
-        .and_then(|raw| raw.try_into_any_norito::<String>().ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+fn should_charge_pipeline_gas_asset(
+    skip_nexus_fee: bool,
+    nexus_fees: &RootFeePolicy,
+    gas_asset_opt: Option<&str>,
+) -> bool {
+    !skip_nexus_fee && gas_asset_opt.is_some() && nexus_fees.per_gas_unit_fee.is_zero()
 }
-
 fn is_sora_v2_tx_hash_literal(value: &str) -> bool {
     let hex = value.strip_prefix("0x").unwrap_or(value);
     hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-
-fn account_literal_matches(
-    world: &impl WorldReadOnly,
-    dataspace_catalog: &iroha_data_model::nexus::DataSpaceCatalog,
-    literal: &str,
-    expected: &AccountId,
-) -> bool {
-    if let Ok(canonical) = AccountId::canonicalize(literal)
-        && expected
-            .canonical_i105()
-            .ok()
-            .as_deref()
-            .is_some_and(|expected| expected == canonical)
-    {
-        return true;
-    }
-
-    crate::block::parse_account_literal_with_world(world, dataspace_catalog, literal)
-        .as_ref()
-        .is_some_and(|account| account == expected)
+fn successful_claim_fee_authority_allowed(fees: &RootFeePolicy, authority: &AccountId) -> bool {
+    fees.successful_claim_fee_exempt_authorities
+        .contains(authority)
 }
-
-fn successful_claim_fee_authority_allowed(
-    world: &impl WorldReadOnly,
-    nexus: &iroha_config::parameters::actual::Nexus,
-    authority: &AccountId,
-) -> bool {
-    nexus
-        .fees
-        .successful_claim_fee_exempt_authorities
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|literal| !literal.is_empty())
-        .any(|literal| {
-            account_literal_matches(world, world.dataspace_catalog(), literal, authority)
-        })
-}
-
 fn successful_claim_fee_exempt_instructions(
     world: &impl WorldReadOnly,
-    nexus: &iroha_config::parameters::actual::Nexus,
+    fees: &RootFeePolicy,
     authority: &AccountId,
     metadata: &Metadata,
     instructions: &[InstructionBox],
     observation_time_ms: u64,
-) -> bool {
-    if !successful_claim_fee_authority_allowed(world, nexus, authority) {
-        return false;
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+    if !successful_claim_fee_authority_allowed(fees, authority) {
+        return Ok(false);
     }
-
-    let Some(claim_tx_hash) = metadata_string(metadata, SORA_V2_CLAIM_TX_HASH_METADATA_KEY) else {
-        return false;
+    let Some(claim_tx_hash) = metadata_string(metadata, SORA_V2_CLAIM_TX_HASH_METADATA_KEY)? else {
+        return Ok(false);
     };
     if !is_sora_v2_tx_hash_literal(&claim_tx_hash) {
-        return false;
+        return Ok(false);
     }
-
-    let Some(recipient) = metadata_string(metadata, SORA_NEXUS_CLAIM_RECIPIENT_METADATA_KEY)
-        .and_then(|literal| parse_account_id_literal(world, world.dataspace_catalog(), &literal))
+    let Some(recipient_literal) =
+        metadata_string(metadata, SORA_NEXUS_CLAIM_RECIPIENT_METADATA_KEY)?
     else {
-        return false;
+        return Ok(false);
     };
-
-    let Some(asset_def) = crate::block::parse_asset_definition_literal_with_world(
+    let recipient = match parse_account_id_literal(
         world,
-        &nexus.fees.fee_asset_id,
+        world.dataspace_catalog(),
+        &recipient_literal,
         observation_time_ms,
-    ) else {
-        return false;
+    ) {
+        Ok(Some(recipient)) => recipient,
+        Err(crate::sns::SnsError::Deferred(reason)) => return Err(reason),
+        Ok(None) | Err(_) => return Ok(false),
     };
-
+    let Some(asset_def) = crate::block::resolve_network_xor_asset_definition(
+        world,
+        &fees.fee_asset_id.canonical_address(),
+        observation_time_ms,
+    )?
+    else {
+        return Ok(false);
+    };
     let [instruction] = instructions else {
-        return false;
+        return Ok(false);
     };
-
     let Some(mint) = instruction.as_any().downcast_ref::<MintBox>() else {
-        return false;
+        return Ok(false);
     };
-
-    match mint {
+    Ok(match mint {
         MintBox::Asset(mint) => {
             mint.destination.account() == &recipient
                 && mint.destination.definition() == &asset_def
-                && mint.object.clone() > Numeric::zero()
+                && !mint.object.is_zero()
         }
         MintBox::TriggerRepetitions(_) => false,
-    }
+    })
 }
-
 fn successful_claim_fee_exempt_transaction(
     world: &impl WorldReadOnly,
-    nexus: &iroha_config::parameters::actual::Nexus,
+    fees: &RootFeePolicy,
     transaction: &SignedTransaction,
     observation_time_ms: u64,
-) -> bool {
-    let Executable::Instructions(instructions) = transaction.instructions() else {
-        return false;
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+    successful_claim_fee_exempt_payload(world, fees, transaction.payload(), observation_time_ms)
+}
+fn successful_claim_fee_exempt_payload(
+    world: &impl WorldReadOnly,
+    fees: &RootFeePolicy,
+    payload: &TransactionPayload,
+    observation_time_ms: u64,
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+    let Executable::Instructions(instructions) = &payload.instructions else {
+        return Ok(false);
     };
-    successful_claim_fee_exempt_instructions(
+    let result = successful_claim_fee_exempt_instructions(
         world,
-        nexus,
-        transaction.authority(),
-        transaction.metadata(),
+        fees,
+        &payload.authority,
+        &payload.metadata,
         instructions.as_ref(),
         observation_time_ms,
+    );
+    if cfg!(all(test, sumeragi_core_mutation = "HC36")) && result.is_err() {
+        return Ok(false);
+    }
+    result
+}
+fn fee_exempt_payload(
+    world: &impl WorldReadOnly,
+    fees: &RootFeePolicy,
+    payload: &TransactionPayload,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+    Ok(root_fees::permits_public_exemption(world)?
+        && (successful_claim_fee_exempt_payload(world, fees, payload, observation_time_ms)?
+            || crate::smartcontracts::isi::sccp::fees::exempt_on_success(
+                world,
+                payload,
+                sccp_committed_time_ms,
+                next_block_height,
+            )))
+}
+/// Return whether `transaction` skips the Nexus fee when it succeeds, judged against the
+/// committed `world` the next block executes on (queue admission). Execution uses
+/// [`transaction_fee_exemption`], which also says whether a failure is charged.
+fn fee_exempt_transaction(
+    world: &impl WorldReadOnly,
+    fees: &RootFeePolicy,
+    transaction: &SignedTransaction,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+    // `world` is the committed parent World, the one SCCP eligibility is judged against.
+    Ok(root_fees::permits_public_exemption(world)?
+        && (successful_claim_fee_exempt_transaction(
+            world,
+            fees,
+            transaction,
+            observation_time_ms,
+        )? || crate::smartcontracts::isi::sccp::fees::exempt_on_success(
+            world,
+            transaction.payload(),
+            sccp_committed_time_ms,
+            next_block_height,
+        )))
+}
+/// Return how the Nexus fee applies to `transaction` executing in `state_transaction`, with
+/// its SCCP exempt class when it has one.
+///
+/// Successful-claim exemptions are judged against the executing World and hold whatever the
+/// outcome. SCCP exemptions are judged against the committed parent World of the
+/// executing block, exactly like queue admission, fee quoting and the per-block exempt cap,
+/// and hold on success only: a failure is charged the ordinary fee (`specs/sccp.md` §4.19).
+fn transaction_fee_exemption(
+    state_transaction: &StateTransaction<'_, '_>,
+    transaction: &SignedTransaction,
+) -> Result<
+    (
+        ExecutionFeeExemption,
+        Option<crate::smartcontracts::isi::sccp::admission::SccpExemptClassV1>,
+    ),
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    let world = &state_transaction.world;
+    if !root_fees::permits_public_exemption(world)
+        .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    {
+        return Ok((ExecutionFeeExemption::Charged, None));
+    }
+    if successful_claim_fee_exempt_transaction(
+        world,
+        root_fees::execution_policy(state_transaction).map_err(|reason| {
+            crate::execution_attempt::ExecutionAttemptError::Rejected(
+                ValidationFail::InternalError(reason.into()),
+            )
+        })?,
+        transaction,
+        state_transaction.block_unix_timestamp_ms(),
+    )
+    .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    {
+        return Ok((ExecutionFeeExemption::Exempt, None));
+    }
+    Ok(
+        crate::smartcontracts::isi::sccp::fees::exempt_class_in_block(
+            state_transaction,
+            transaction.payload(),
+        )
+        .map_err(|error| {
+            crate::execution_attempt::ExecutionAttemptError::Rejected(
+                ValidationFail::InternalError(error.to_string()),
+            )
+        })?
+        .map_or((ExecutionFeeExemption::Charged, None), |class| {
+            (ExecutionFeeExemption::ExemptOnSuccess, Some(class))
+        }),
     )
 }
-
+#[derive(Clone, Copy)]
+enum PermissionOrRoleMutation<'a> {
+    AccountPermission {
+        permission: &'a Permission,
+        destination: &'a AccountId,
+        is_revoke: bool,
+    },
+    AccountRole {
+        role: &'a RoleId,
+        is_revoke: bool,
+    },
+    RolePermission {
+        permission: &'a Permission,
+        role: &'a RoleId,
+        is_revoke: bool,
+    },
+}
+fn extract_permission_or_role_mutation(
+    instruction: &InstructionBox,
+) -> Option<PermissionOrRoleMutation<'_>> {
+    fn from_grant(grant: &GrantBox) -> PermissionOrRoleMutation<'_> {
+        match grant {
+            GrantBox::Permission(grant) => PermissionOrRoleMutation::AccountPermission {
+                permission: grant.object(),
+                destination: grant.destination(),
+                is_revoke: false,
+            },
+            GrantBox::Role(grant) => PermissionOrRoleMutation::AccountRole {
+                role: grant.object(),
+                is_revoke: false,
+            },
+            GrantBox::RolePermission(grant) => PermissionOrRoleMutation::RolePermission {
+                permission: grant.object(),
+                role: grant.destination(),
+                is_revoke: false,
+            },
+        }
+    }
+    fn from_revoke(revoke: &RevokeBox) -> PermissionOrRoleMutation<'_> {
+        match revoke {
+            RevokeBox::Permission(revoke) => PermissionOrRoleMutation::AccountPermission {
+                permission: revoke.object(),
+                destination: revoke.destination(),
+                is_revoke: true,
+            },
+            RevokeBox::Role(revoke) => PermissionOrRoleMutation::AccountRole {
+                role: revoke.object(),
+                is_revoke: true,
+            },
+            RevokeBox::RolePermission(revoke) => PermissionOrRoleMutation::RolePermission {
+                permission: revoke.object(),
+                role: revoke.destination(),
+                is_revoke: true,
+            },
+        }
+    }
+    let any = instruction.as_any();
+    if let Some(grant) = any.downcast_ref::<GrantBox>() {
+        return Some(from_grant(grant));
+    }
+    if let Some(revoke) = any.downcast_ref::<RevokeBox>() {
+        return Some(from_revoke(revoke));
+    }
+    if let Some(grant) = any.downcast_ref::<Grant<Permission, Account>>() {
+        return Some(PermissionOrRoleMutation::AccountPermission {
+            permission: grant.object(),
+            destination: grant.destination(),
+            is_revoke: false,
+        });
+    }
+    if let Some(revoke) = any.downcast_ref::<Revoke<Permission, Account>>() {
+        return Some(PermissionOrRoleMutation::AccountPermission {
+            permission: revoke.object(),
+            destination: revoke.destination(),
+            is_revoke: true,
+        });
+    }
+    if let Some(grant) = any.downcast_ref::<Grant<RoleId, Account>>() {
+        return Some(PermissionOrRoleMutation::AccountRole {
+            role: grant.object(),
+            is_revoke: false,
+        });
+    }
+    if let Some(revoke) = any.downcast_ref::<Revoke<RoleId, Account>>() {
+        return Some(PermissionOrRoleMutation::AccountRole {
+            role: revoke.object(),
+            is_revoke: true,
+        });
+    }
+    if let Some(grant) = any.downcast_ref::<Grant<Permission, Role>>() {
+        return Some(PermissionOrRoleMutation::RolePermission {
+            permission: grant.object(),
+            role: grant.destination(),
+            is_revoke: false,
+        });
+    }
+    any.downcast_ref::<Revoke<Permission, Role>>()
+        .map(|revoke| PermissionOrRoleMutation::RolePermission {
+            permission: revoke.object(),
+            role: revoke.destination(),
+            is_revoke: true,
+        })
+}
+#[cfg(test)]
+fn mutates_contract_deployment_permission(instruction: &InstructionBox) -> bool {
+    matches!(
+        extract_permission_or_role_mutation(instruction),
+        Some(
+            PermissionOrRoleMutation::AccountPermission { permission, .. }
+                | PermissionOrRoleMutation::RolePermission { permission, .. }
+        ) if matches!(permission.name(), "CanManageSmartContractCode" | "CanGrantSmartContractCodeManagement")
+    )
+}
+fn ensure_contract_code_management_permission_lifecycle(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    permission: &Permission,
+) -> Result<(), ValidationFail> {
+    let is_genesis = is_initial_genesis_context(state_transaction);
+    match permission.name() {
+        "CanGrantSmartContractCodeManagement" => {
+            executor_permission::smart_contract::CanGrantSmartContractCodeManagement::try_from(
+                permission,
+            )
+            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            if is_genesis {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "CanGrantSmartContractCodeManagement is only granted or revoked in genesis"
+                        .to_owned(),
+                ))
+            }
+        }
+        "CanManageSmartContractCode" => {
+            executor_permission::smart_contract::CanManageSmartContractCode::try_from(permission)
+                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            let manager: Permission =
+                executor_permission::smart_contract::CanGrantSmartContractCodeManagement.into();
+            if is_genesis
+                || authority_has_permission(&state_transaction.world, authority, &manager)?
+            {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted(
+                    "granting or revoking CanManageSmartContractCode requires CanGrantSmartContractCodeManagement".to_owned(),
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+fn ensure_contract_deployment_permission_mutation_allowed(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+) -> Result<(), ValidationFail> {
+    let validate = |permission: &Permission| {
+        ensure_contract_code_management_permission_lifecycle(
+            state_transaction,
+            authority,
+            permission,
+        )
+    };
+    if let Some(register) = extract_register_role(instruction) {
+        for permission in register.object().inner().permissions() {
+            validate(permission)?;
+        }
+    }
+    let role_id = match extract_permission_or_role_mutation(instruction) {
+        Some(
+            PermissionOrRoleMutation::AccountPermission { permission, .. }
+            | PermissionOrRoleMutation::RolePermission { permission, .. },
+        ) => {
+            return validate(permission);
+        }
+        Some(PermissionOrRoleMutation::AccountRole { role, .. }) => Some(role.clone()),
+        None => extract_unregister_role(instruction).map(|unregister| unregister.object().clone()),
+    };
+    if let Some(role_id) = role_id
+        && let Some(role) = state_transaction.world.roles().get(&role_id)
+    {
+        for permission in role.permissions() {
+            validate(permission)?;
+        }
+    }
+    Ok(())
+}
+/// Enforce exact entrypoint delegation before any executor can approve a mutation.
+/// This boundary also receives instructions emitted by IVM hosts and triggers.
+fn ensure_contract_entrypoint_authorization_mutation_allowed(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+) -> Result<(), ValidationFail> {
+    let validate = |permission: &Permission| {
+        if permission.name() == "CanUseContractPermission" {
+            return if contract_permission_delegation_allowed(
+                state_transaction,
+                authority,
+                permission,
+            )? {
+                Ok(())
+            } else {
+                Err(ValidationFail::NotPermitted("only an exact holder or the current account lifecycle owner may grant or revoke a declared instance permission".to_owned()))
+            };
+        }
+        if permission.name() != "CanInvokeContractEntrypoint" {
+            return Ok(());
+        }
+        if contract_entrypoint_authorization_delegation_allowed(
+            state_transaction,
+            authority,
+            permission,
+        )? {
+            return Ok(());
+        }
+        Err(ValidationFail::NotPermitted(
+            "only genesis, an exact holder, a smart-contract code manager, or the current account lifecycle owner may grant or revoke an exact contract entrypoint permission".to_owned(),
+        ))
+    };
+    if let Some(register) = extract_register_role(instruction) {
+        for permission in register.object().inner().permissions() {
+            validate(permission)?;
+        }
+    }
+    let role_id = match extract_permission_or_role_mutation(instruction) {
+        Some(
+            PermissionOrRoleMutation::AccountPermission { permission, .. }
+            | PermissionOrRoleMutation::RolePermission { permission, .. },
+        ) => return validate(permission),
+        Some(PermissionOrRoleMutation::AccountRole { role, .. }) => Some(role.clone()),
+        None => extract_unregister_role(instruction).map(|unregister| unregister.object().clone()),
+    };
+    if let Some(role_id) = role_id
+        && let Some(role) = state_transaction.world.roles().get(&role_id)
+    {
+        for permission in role.permissions() {
+            validate(permission)?;
+        }
+    }
+    Ok(())
+}
+fn ensure_contract_runtime_permission_mutation_allowed(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+    contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+) -> Result<(), ValidationFail> {
+    let Some(context) = contract_runtime_context else {
+        return Ok(());
+    };
+    let mutation = extract_permission_or_role_mutation(instruction);
+    let mutates_role = extract_register_role(instruction).is_some()
+        || extract_unregister_role(instruction).is_some()
+        || matches!(
+            mutation,
+            Some(
+                PermissionOrRoleMutation::AccountRole { .. }
+                    | PermissionOrRoleMutation::RolePermission { .. }
+            )
+        );
+    if mutates_role {
+        return Err(ValidationFail::NotPermitted(
+            "deployed contracts may not register, unregister, or mutate role membership or role permissions"
+                .to_owned(),
+        ));
+    }
+    let Some(PermissionOrRoleMutation::AccountPermission { permission, .. }) = mutation else {
+        return Ok(());
+    };
+    if authority != &context.contract_subject
+        || context.contract_address.subject_id() != context.contract_subject
+    {
+        return Err(ValidationFail::NotPermitted(
+            "deployed contract permission mutation must be bound to its immutable subject and address"
+                .to_owned(),
+        ));
+    }
+    if let Ok(scoped) =
+        executor_permission::smart_contract::CanUseContractPermission::try_from(permission)
+    {
+        if scoped.contract == context.contract_address {
+            return Ok(());
+        }
+    } else if let Ok(transfer) = executor_permission::asset::CanTransferAsset::try_from(permission)
+    {
+        // A contract can delegate custody of one exact balance that it owns.
+        // Possessing a caller's transfer token never permits redelegating it.
+        // The normal executor still validates the native token and grant/revoke.
+        if transfer.asset.account() == &context.contract_subject
+            && valid_contract_runtime_subject(world, authority, Some(context))
+        {
+            return Ok(());
+        }
+    }
+    let trigger = executor_permission::trigger::CanModifyTriggerMetadata::try_from(permission)
+        .map(|token| token.trigger)
+        .or_else(|_| {
+            executor_permission::trigger::CanExecuteTrigger::try_from(permission)
+                .map(|token| token.trigger)
+        });
+    if let Ok(trigger) = trigger {
+        if valid_contract_runtime_subject(world, authority, Some(context))
+            && crate::smartcontracts::isi::triggers::isi::trigger_belongs_to(
+                world, &trigger, authority,
+            ) == Some(true)
+        {
+            return Ok(());
+        }
+    }
+    Err(ValidationFail::NotPermitted(
+        "deployed contracts may grant or revoke only exact own-instance CanUseContractPermission, own-source CanTransferAsset, or own-trigger CanModifyTriggerMetadata/CanExecuteTrigger tokens"
+            .to_owned(),
+    ))
+}
 fn parse_account_id_literal(
     world: &impl WorldReadOnly,
     dataspace_catalog: &iroha_data_model::nexus::DataSpaceCatalog,
     literal: &str,
-) -> Option<AccountId> {
-    crate::block::parse_account_literal_with_world(world, dataspace_catalog, literal)
+    now_ms: u64,
+) -> Result<Option<AccountId>, crate::sns::SnsError> {
+    crate::block::parse_account_literal_with_world(world, dataspace_catalog, literal, now_ms)
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NexusFeeAdmissionError {
-    Rejected(String),
+/// Deterministic reason a Nexus fee quote or admission check failed.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NexusFeeAdmissionError {
+    /// The selected fee payer cannot satisfy deterministic admission.
+    Rejected {
+        /// Stable machine-readable rejection code.
+        code: FeeRejectionCode,
+        /// Human-readable diagnostic detail.
+        reason: String,
+    },
+    /// Node or persisted fee configuration is invalid.
     ConfigInvalid(String),
 }
-
+impl core::fmt::Debug for NexusFeeAdmissionError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let pretty = formatter.alternate();
+        match self {
+            Self::Rejected { code, reason } => formatter
+                .debug_struct("Rejected")
+                .field("code", code)
+                .field("reason", reason)
+                .finish(),
+            Self::ConfigInvalid(reason) => {
+                let mut tuple = formatter.debug_tuple("ConfigInvalid");
+                if pretty {
+                    tuple.field(&format_args!("{reason:#?}"));
+                } else {
+                    tuple.field(reason);
+                }
+                tuple.finish()
+            }
+        }
+    }
+}
+impl core::fmt::Display for NexusFeeAdmissionError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+impl std::error::Error for NexusFeeAdmissionError {}
+impl NexusFeeAdmissionError {
+    fn rejected(code: FeeRejectionCode, reason: impl Into<String>) -> Self {
+        Self::Rejected {
+            code,
+            reason: reason.into(),
+        }
+    }
+    fn sponsor(code: FeeRejectionCode, reason: impl Into<String>) -> Self {
+        Self::rejected(code, reason)
+    }
+    /// Stable fee-admission denial code.
+    pub const fn code(&self) -> FeeRejectionCode {
+        match self {
+            Self::Rejected { code, .. } => *code,
+            Self::ConfigInvalid(_) => FeeRejectionCode::InvalidProgramConfiguration,
+        }
+    }
+    /// Human-readable detail suitable for authorized diagnostics.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Rejected { reason, .. } | Self::ConfigInvalid(reason) => reason,
+        }
+    }
+}
+#[cfg(test)]
+fn smart_contract_state_name(
+    raw: &str,
+    context: &'static str,
+) -> Result<StatePath, NexusFeeAdmissionError> {
+    StatePath::from_str(raw).map_err(|_| {
+        NexusFeeAdmissionError::ConfigInvalid(format!(
+            "invalid smart-contract state key: {context}"
+        ))
+    })
+}
+#[cfg(test)]
+fn decode_verified_fee_sponsor_vault_allocation_state(
+    payload: &[u8],
+) -> Result<VerifiedFeeSponsorVaultAllocation, NexusFeeAdmissionError> {
+    let json: Json = norito::decode_from_bytes(payload).map_err(|err| {
+        NexusFeeAdmissionError::ConfigInvalid(format!(
+            "verified fee sponsor vault allocation state decode failed: {err}"
+        ))
+    })?;
+    norito::json::from_slice(json.get().as_bytes()).map_err(|err| {
+        NexusFeeAdmissionError::ConfigInvalid(format!(
+            "verified fee sponsor vault allocation JSON decode failed: {err}"
+        ))
+    })
+}
+#[cfg(test)]
+fn fee_sponsor_vault_allocation_usage_state_key(
+    lease_id: &iroha_crypto::Hash,
+) -> Result<StatePath, NexusFeeAdmissionError> {
+    smart_contract_state_name(
+        &(VerifiedFeeSponsorVaultAllocation::usage_state_key_for(lease_id)),
+        "verified fee sponsor vault allocation usage",
+    )
+}
+#[cfg(test)]
+fn fee_sponsor_vault_allocation_settled_usage_state_key(
+    lease_id: &iroha_crypto::Hash,
+) -> Result<StatePath, NexusFeeAdmissionError> {
+    smart_contract_state_name(
+        &(VerifiedFeeSponsorVaultAllocation::settled_usage_state_key_for(lease_id)),
+        "settled verified fee sponsor vault allocation usage",
+    )
+}
+#[cfg(test)]
+fn fee_sponsor_vault_allocation_quantity_at(
+    world: &impl WorldReadOnly,
+    key: &StatePath,
+) -> Result<Quantity, NexusFeeAdmissionError> {
+    world.smart_contract_state().get(key).map_or_else(
+        || Ok(Quantity::zero()),
+        |payload| {
+            norito::decode_from_bytes(payload).map_err(|err| {
+                NexusFeeAdmissionError::ConfigInvalid(format!(
+                    "verified fee sponsor vault allocation usage decode failed: {err}"
+                ))
+            })
+        },
+    )
+}
+#[cfg(test)]
+fn fee_sponsor_vault_allocation_spent(
+    world: &impl WorldReadOnly,
+    lease_id: &iroha_crypto::Hash,
+) -> Result<Quantity, NexusFeeAdmissionError> {
+    let executed_key = fee_sponsor_vault_allocation_usage_state_key(lease_id)?;
+    let settled_key = fee_sponsor_vault_allocation_settled_usage_state_key(lease_id)?;
+    let executed = fee_sponsor_vault_allocation_quantity_at(world, &executed_key)?;
+    let settled = fee_sponsor_vault_allocation_quantity_at(world, &settled_key)?;
+    Ok(core::cmp::max(executed, settled))
+}
+#[cfg(test)]
+fn select_fee_sponsor_relay_lease(
+    world: &impl WorldReadOnly,
+    program_id: &FeeSponsorProgramId,
+    program_revision: u64,
+    asset_definition_id: &AssetDefinitionId,
+    route_dataspace_id: Option<DataSpaceId>,
+    admission_height: u64,
+    required: &Quantity,
+) -> Result<(VerifiedFeeSponsorVaultAllocation, Quantity), NexusFeeAdmissionError> {
+    let source_dataspace_id = route_dataspace_id.unwrap_or(DataSpaceId::UNIVERSAL);
+    let mut candidates = Vec::new();
+    for (key, payload) in crate::state::verified_fee_sponsor_vault_allocation_rows(world) {
+        let record = decode_verified_fee_sponsor_vault_allocation_state(payload)?;
+        let canonical_key = VerifiedFeeSponsorVaultAllocation::state_key_for(
+            &record.program_id,
+            &record.asset_definition_id,
+            &record.lease_id,
+        );
+        if key.as_ref() != canonical_key {
+            return Err(NexusFeeAdmissionError::ConfigInvalid(format!(
+                "verified fee sponsor vault allocation `{}` is stored under a non-canonical key",
+                record.lease_id
+            )));
+        }
+        if &record.program_id != program_id
+            || record.program_revision != program_revision
+            || &record.asset_definition_id != asset_definition_id
+            || record.source_dataspace_id != source_dataspace_id
+            || record.source_height > admission_height
+            || record.verified_at_height > admission_height
+            || record.expires_at_height < admission_height
+        {
+            continue;
+        }
+        let spent = fee_sponsor_vault_allocation_spent(world, &record.lease_id)?;
+        let remaining = record
+            .verified_allocation
+            .checked_sub(&spent)
+            .map_err(|_| {
+                NexusFeeAdmissionError::ConfigInvalid(format!(
+                    "verified fee sponsor vault allocation `{}` is overspent",
+                    record.lease_id
+                ))
+            })?;
+        if remaining >= *required {
+            candidates.push((record, remaining));
+        }
+    }
+    candidates.sort_by(|(left, _), (right, _)| left.lease_id.as_ref().cmp(right.lease_id.as_ref()));
+    candidates.into_iter().next().ok_or_else(|| {
+        NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::RelayCapacityUnavailable,
+            format!(
+                "no unexpired verified spend lease covers sponsor program `{program_id}` revision {program_revision}, route dataspace {}, asset `{asset_definition_id}`, and charge {required}",
+                source_dataspace_id.as_u64(),
+            ),
+        )
+    })
+}
+#[cfg(test)]
+fn select_fee_sponsor_relay_leases(
+    world: &impl WorldReadOnly,
+    program_id: &FeeSponsorProgramId,
+    program_revision: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+    admission_height: u64,
+    charges: &[FeeChargeBound],
+) -> Result<BTreeMap<AssetDefinitionId, FeeSponsorRelayLeaseCapacity>, NexusFeeAdmissionError> {
+    let mut required_by_asset = BTreeMap::<AssetDefinitionId, Quantity>::new();
+    for charge in charges {
+        let current = required_by_asset
+            .get(&charge.asset_definition_id)
+            .cloned()
+            .unwrap_or_else(Quantity::zero);
+        required_by_asset.insert(
+            charge.asset_definition_id.clone(),
+            checked_quantity_add(&current, &charge.max_bound, "relay spend-lease charge")?,
+        );
+    }
+    let mut selections = BTreeMap::new();
+    for (asset_definition_id, required) in required_by_asset {
+        let (record, remaining) = select_fee_sponsor_relay_lease(
+            world,
+            program_id,
+            program_revision,
+            &asset_definition_id,
+            route_dataspace_id,
+            admission_height,
+            &required,
+        )?;
+        selections.insert(
+            asset_definition_id,
+            FeeSponsorRelayLeaseCapacity {
+                lease_id: record.lease_id,
+                remaining,
+            },
+        );
+    }
+    Ok(selections)
+}
 fn validation_fail_to_nexus_fee_admission_error(err: ValidationFail) -> NexusFeeAdmissionError {
     match err {
         ValidationFail::InternalError(reason) => NexusFeeAdmissionError::ConfigInvalid(reason),
-        other => NexusFeeAdmissionError::Rejected(other.to_string()),
+        other => {
+            NexusFeeAdmissionError::rejected(FeeRejectionCode::InvalidFeeIntent, other.to_string())
+        }
     }
 }
-
-pub(crate) fn can_use_fee_sponsor_read_only(
-    world: &impl WorldReadOnly,
-    caller: &AccountId,
-    sponsor: &AccountId,
-) -> bool {
-    let dataspace_catalog = world.dataspace_catalog();
-    let permission_allows_sponsor = |permission: &Permission| {
-        crate::state::permission_allows_fee_sponsor(world, dataspace_catalog, permission, sponsor)
-    };
-
-    if world
-        .account_permissions()
-        .get(caller)
-        .is_some_and(|permissions| permissions.iter().any(permission_allows_sponsor))
-    {
-        return true;
+fn nexus_fee_admission_error_to_validation_fail(err: NexusFeeAdmissionError) -> ValidationFail {
+    match err {
+        NexusFeeAdmissionError::Rejected { reason, .. } => ValidationFail::NotPermitted(reason),
+        NexusFeeAdmissionError::ConfigInvalid(reason) => ValidationFail::InternalError(reason),
     }
-
-    world
-        .account_roles_iter(caller)
-        .filter_map(|role_id| world.roles().get(role_id))
-        .any(|role| role.permissions.iter().any(permission_allows_sponsor))
 }
-
-/// Parse optional `gas_limit` from transaction metadata.
-pub(crate) fn parse_gas_limit(metadata: &Metadata) -> Result<Option<u64>, ValidationFail> {
-    iroha_data_model::transaction::parse_transaction_gas_limit(metadata)
-        .map_err(|err| ValidationFail::NotPermitted(err.to_string()))
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FeeSponsorOperation {
+    NativeInstruction {
+        wire_id: String,
+        asset_definition_id: Option<AssetDefinitionId>,
+    },
+    Multisig {
+        operation: FeeSponsorMultisigOperation,
+        account_id: AccountId,
+    },
+    ContractCall {
+        contract_address: iroha_data_model::smart_contract::ContractAddress,
+        code_hash: iroha_crypto::Hash,
+        entrypoint: String,
+    },
+    Ivm {
+        code_hash: iroha_crypto::Hash,
+        proved: bool,
+    },
 }
-
+/// One deterministic fee component quoted by Core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeChargeBound {
+    /// Fee component represented by this bound.
+    pub kind: FeeChargeKind,
+    /// Canonical asset in which the component is charged.
+    pub asset_definition_id: AssetDefinitionId,
+    /// Deterministic maximum charge for the supplied payload and state.
+    pub max_bound: Quantity,
+}
+/// Remaining capacity for one program asset at the observed state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeSponsorCapacity {
+    /// Current isolated program-vault balance.
+    pub vault_balance: Quantity,
+    /// Balance that must remain after the charge.
+    pub reserve_floor: Quantity,
+    /// Capacity remaining in the observed block window before this quote.
+    pub block_remaining: Quantity,
+    /// Capacity remaining in the observed program epoch before this quote.
+    pub program_epoch_remaining: Quantity,
+    /// Capacity remaining for this beneficiary epoch before this quote.
+    pub beneficiary_epoch_remaining: Quantity,
+}
+/// Exact proof-bound spend lease selected for one sponsored fee asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeSponsorRelayLeaseCapacity {
+    /// Canonical lease selected for the program revision, asset, and route.
+    pub lease_id: iroha_crypto::Hash,
+    /// Remaining verified allocation on the lease before this quote.
+    pub remaining: Quantity,
+}
+/// Read-only deterministic fee quote shared by queue admission and Torii.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeAdmissionQuote {
+    /// Deterministic charge bounds, canonically ordered by component.
+    pub charges: Vec<FeeChargeBound>,
+    /// Exact account or isolated program vault selected by the payload.
+    pub debit_source: FeeDebitSource,
+    /// Active immutable sponsor revision, when sponsored.
+    pub program_revision: Option<u64>,
+    /// Canonically selected proof-bound spend lease for each sponsored fee asset.
+    ///
+    /// This map is populated only for receipt-lane settlement. All charge components using the same
+    /// asset share one selection and consume its aggregate maximum.
+    pub relay_leases: BTreeMap<AssetDefinitionId, FeeSponsorRelayLeaseCapacity>,
+    /// Per-asset sponsor capacity snapshot, empty for authority payment.
+    pub capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
+    /// Exact authority balance buckets observed for account-paid charges.
+    ///
+    /// Keys include global versus dataspace-restricted scope so queue
+    /// reservations cannot overbook two components against the same bucket.
+    pub authority_balances: BTreeMap<AssetId, Quantity>,
+    /// Exact authority balance bucket selected for each charge component.
+    pub authority_charge_assets: BTreeMap<FeeChargeKind, AssetId>,
+}
+/// Unsigned quote result with the exact fee intent that should be signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeAdmissionDraftQuote {
+    /// Admission result for the returned signature-bound intent.
+    pub quote: FeeAdmissionQuote,
+    /// Exact payer selection, revision, gas limit, assets, and charge maxima to sign.
+    pub recommended_intent: FeePaymentIntent,
+}
 #[derive(Clone, Debug)]
-pub(crate) struct ContractRuntimeExecutionContext {
-    #[allow(dead_code)]
+struct ResolvedSponsorProgram {
+    id: FeeSponsorProgramId,
+    revision: FeeSponsorProgramRevision,
+}
+fn fee_sponsor_asset_transfer_definition_id(
+    instruction: &InstructionBox,
+) -> Option<AssetDefinitionId> {
+    let any = instruction.as_any();
+    if let Some(transfer) = any.downcast_ref::<TransferBox>() {
+        return match transfer {
+            TransferBox::Asset(transfer) => Some(transfer.source.definition().clone()),
+            TransferBox::Domain(_) | TransferBox::AssetDefinition(_) | TransferBox::Nft(_) => None,
+        };
+    }
+    any.downcast_ref::<Transfer<Asset, Quantity, Account>>()
+        .map(|transfer| transfer.source.definition().clone())
+}
+fn fee_sponsor_instruction_operation(
+    instruction: &InstructionBox,
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+) -> Result<
+    FeeSponsorOperation,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    use crate::execution_attempt::ExecutionAttemptError;
+    let multisig =
+        match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
+                    error,
+                    |_| (),
+                ) {
+                    ExecutionAttemptError::Deferred(reason) => {
+                        return Err(ExecutionAttemptError::Deferred(reason));
+                    }
+                    ExecutionAttemptError::Rejected(()) => None,
+                }
+            }
+        };
+    if let Some(multisig) = multisig {
+        let (operation, account_id) = match multisig {
+            MultisigInstructionBox::Propose(propose) => {
+                (FeeSponsorMultisigOperation::Propose, propose.account)
+            }
+            MultisigInstructionBox::Approve(approve) => {
+                (FeeSponsorMultisigOperation::Approve, approve.account)
+            }
+            MultisigInstructionBox::Cancel(cancel) => {
+                (FeeSponsorMultisigOperation::Cancel, cancel.account)
+            }
+            MultisigInstructionBox::InvalidateOutstanding(invalidate) => {
+                (FeeSponsorMultisigOperation::Cancel, invalidate.account)
+            }
+            MultisigInstructionBox::Register(register) => {
+                (FeeSponsorMultisigOperation::Register, register.account)
+            }
+        };
+        return Ok(FeeSponsorOperation::Multisig {
+            operation,
+            account_id,
+        });
+    }
+    let wire_id = iroha_data_model::isi::instruction_wire_id(instruction)
+        .ok_or_else(|| {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::InvalidProgramConfiguration,
+                "fee sponsor program could not resolve native instruction wire id",
+            )
+        })?
+        .to_owned();
+    Ok(FeeSponsorOperation::NativeInstruction {
+        wire_id,
+        asset_definition_id: fee_sponsor_asset_transfer_definition_id(instruction),
+    })
+}
+fn fee_sponsor_operations(
+    executable: &Executable,
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+) -> Result<
+    Vec<FeeSponsorOperation>,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    match executable {
+        Executable::Instructions(instructions) => instructions
+            .iter()
+            .map(|instruction| fee_sponsor_instruction_operation(instruction, selection))
+            .collect(),
+        Executable::ContractCall(invocation) => Ok(vec![FeeSponsorOperation::ContractCall {
+            contract_address: invocation.contract_address.clone(),
+            code_hash: invocation.expected_code_hash,
+            entrypoint: invocation.entrypoint.clone(),
+        }]),
+        Executable::Batch(items) => items
+            .iter()
+            .map(|item| match item {
+                ExecutableBatchItem::Instruction(instruction) => {
+                    fee_sponsor_instruction_operation(instruction, selection)
+                }
+                ExecutableBatchItem::ContractCall(invocation) => {
+                    Ok(FeeSponsorOperation::ContractCall {
+                        contract_address: invocation.contract_address.clone(),
+                        code_hash: invocation.expected_code_hash,
+                        entrypoint: invocation.entrypoint.clone(),
+                    })
+                }
+            })
+            .collect(),
+        Executable::Ivm(bytecode) => Ok(vec![FeeSponsorOperation::Ivm {
+            code_hash: iroha_crypto::Hash::new(bytecode.as_ref()),
+            proved: false,
+        }]),
+        Executable::IvmProved(proved) => Ok(vec![FeeSponsorOperation::Ivm {
+            code_hash: iroha_crypto::Hash::new(proved.bytecode.as_ref()),
+            proved: true,
+        }]),
+    }
+}
+fn fee_sponsor_selector_matches_operation(
+    selector: &FeeSponsorRuleSelector,
+    operation: &FeeSponsorOperation,
+) -> bool {
+    match (selector, operation) {
+        (
+            FeeSponsorRuleSelector::NativeInstruction(selector),
+            FeeSponsorOperation::NativeInstruction {
+                wire_id,
+                asset_definition_id,
+            },
+        ) => {
+            selector.wire_id == *wire_id
+                && selector
+                    .asset_definition_id
+                    .as_ref()
+                    .is_none_or(|selected| asset_definition_id.as_ref() == Some(selected))
+        }
+        (
+            FeeSponsorRuleSelector::Multisig(selector),
+            FeeSponsorOperation::Multisig {
+                operation,
+                account_id,
+            },
+        ) => {
+            selector.operations.binary_search(operation).is_ok()
+                && selector.account_ids.binary_search(account_id).is_ok()
+        }
+        (
+            FeeSponsorRuleSelector::ContractCall(selector),
+            FeeSponsorOperation::ContractCall {
+                contract_address,
+                code_hash,
+                entrypoint,
+            },
+        ) => {
+            selector.contract_address == *contract_address
+                && selector.code_hash == *code_hash
+                && (selector.entrypoints.is_empty() || selector.entrypoints.contains(entrypoint))
+        }
+        (
+            FeeSponsorRuleSelector::Ivm(selector),
+            FeeSponsorOperation::Ivm {
+                code_hash,
+                proved: false,
+            },
+        )
+        | (
+            FeeSponsorRuleSelector::IvmProved(selector),
+            FeeSponsorOperation::Ivm {
+                code_hash,
+                proved: true,
+            },
+        ) => selector.code_hash == *code_hash,
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod ironwood_classifier_tests {
+    use super::*;
+
+    #[test]
+    fn ironwood_opaque_custom_keeps_predecessor_sponsor_classification() {
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let instruction = crate::runtime::ironwood::admission::tests::opaque_proposal(
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1,
+        );
+        assert!(matches!(
+            fee_sponsor_instruction_operation(&instruction, &catalog.baseline).unwrap(),
+            FeeSponsorOperation::NativeInstruction { .. }
+        ));
+        assert!(matches!(
+            fee_sponsor_instruction_operation(
+                &instruction,
+                &catalog.ironwood.as_ref().unwrap().selection
+            )
+            .unwrap(),
+            FeeSponsorOperation::Multisig {
+                operation: FeeSponsorMultisigOperation::Propose,
+                ..
+            }
+        ));
+    }
+}
+
+fn validate_fee_sponsor_rules(
+    world: &impl WorldReadOnly,
+    revision: &FeeSponsorProgramRevision,
+    beneficiary: &AccountId,
+    payload: &TransactionPayload,
+    context: fee_sponsor_multisig::RuleContext,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
+    let operations = fee_sponsor_operations(&payload.instructions, world.runtime_selection())?;
+    if operations.is_empty() {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::OperationNotAllowed,
+            "fee sponsor program cannot authorize an empty executable",
+        )
+        .into());
+    }
+    for (index, operation) in operations.iter().enumerate() {
+        let mut allowed = false;
+        // Evaluate every matching deny before accepting an allow. Typed resource
+        // deferral must never become a non-match that silently skips a deny.
+        for effect in [FeeSponsorRuleEffect::Deny, FeeSponsorRuleEffect::Allow] {
+            for rule in revision.rules.iter().filter(|rule| rule.effect == effect) {
+                for selector in &rule.selectors {
+                    let matches = match selector {
+                        FeeSponsorRuleSelector::EnrolledMultisigContractCall(selector) => {
+                            fee_sponsor_multisig::selector_matches(
+                                world,
+                                &revision.program_id,
+                                beneficiary,
+                                selector,
+                                payload,
+                                index,
+                                context,
+                            )?
+                        }
+                        _ => fee_sponsor_selector_matches_operation(selector, operation),
+                    };
+                    if matches {
+                        if effect == FeeSponsorRuleEffect::Deny {
+                            return Err(NexusFeeAdmissionError::sponsor(
+                                FeeRejectionCode::OperationDenied,
+                                "signed operation matches an explicit fee sponsor deny rule",
+                            )
+                            .into());
+                        }
+                        allowed = true;
+                    }
+                }
+            }
+        }
+        if !allowed {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::OperationNotAllowed,
+                "signed operation is not covered by a fee sponsor allow rule",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+fn resolve_fee_sponsor_program(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    (program_id, signed_revision): (&FeeSponsorProgramId, u64),
+    beneficiary: &AccountId,
+    payload: &TransactionPayload,
+    (route_dataspace_id, block_height): (Option<DataSpaceId>, u64),
+    context: fee_sponsor_multisig::RuleContext,
+) -> Result<
+    ResolvedSponsorProgram,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let program = world
+        .fee_sponsor_programs()
+        .get(program_id)
+        .ok_or_else(|| {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::ProgramNotFound,
+                format!("fee sponsor program `{program_id}` does not exist"),
+            )
+        })?;
+    let due_revision = program
+        .scheduled_activation
+        .filter(|activation| activation.activate_at_height <= block_height)
+        .map(|activation| {
+            fee_sponsor_revision_safe_activation_height(
+                world,
+                program_id,
+                activation.revision,
+                block_height,
+                block_height,
+            )
+            .map(|safe_height| (safe_height == block_height).then_some(activation.revision))
+            .map_err(NexusFeeAdmissionError::ConfigInvalid)
+        })
+        .transpose()?
+        .flatten();
+    let effective_revision = due_revision.or(program.active_revision);
+    let lifecycle_accepts = program.lifecycle == FeeSponsorProgramLifecycle::Active
+        || (due_revision.is_some()
+            && !matches!(
+                program.lifecycle,
+                FeeSponsorProgramLifecycle::Closing | FeeSponsorProgramLifecycle::Closed
+            ));
+    if !lifecycle_accepts {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::ProgramNotActive,
+            format!(
+                "fee sponsor program `{program_id}` is {:?}",
+                program.lifecycle
+            ),
+        )
+        .into());
+    }
+    if effective_revision != Some(signed_revision) {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::RevisionNotActive,
+            format!(
+                "fee sponsor program `{program_id}` active revision is {effective_revision:?}; transaction selected {signed_revision}"
+            ),
+        ).into());
+    }
+    let revision = world
+        .fee_sponsor_program_revisions()
+        .get(&FeeSponsorProgramRevisionKey::new(
+            program_id.clone(),
+            signed_revision,
+        ))
+        .cloned()
+        .ok_or_else(|| {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::RevisionNotFound,
+                format!("fee sponsor program `{program_id}` revision {signed_revision} is missing"),
+            )
+        })?;
+    if revision.program_id != *program_id {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::InvalidProgramConfiguration,
+            "fee sponsor revision key does not match its embedded program id",
+        )
+        .into());
+    }
+    let enrollment_key = FeeSponsorEnrollmentKey {
+        program_id: program_id.clone(),
+        beneficiary: beneficiary.clone(),
+    };
+    let enrolled = world
+        .fee_sponsor_enrollments()
+        .get(&enrollment_key)
+        .is_some();
+    let exact_route_default = route_dataspace_id.is_some_and(|dataspace| {
+        nexus.dataspace_fee_sponsor_program_ids.get(&dataspace) == Some(program_id)
+    });
+    let eligible = enrolled
+        || (revision.eligibility == FeeSponsorEligibility::EnrolledOrRouteDefault
+            && exact_route_default);
+    if !eligible {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::BeneficiaryNotEligible,
+            format!(
+                "beneficiary `{beneficiary}` is not enrolled and `{program_id}` is not the eligible exact route default"
+            ),
+        ).into());
+    }
+    validate_fee_sponsor_rules(world, &revision, beneficiary, payload, context)?;
+    Ok(ResolvedSponsorProgram {
+        id: program_id.clone(),
+        revision,
+    })
+}
+fn checked_quantity_add(
+    lhs: &Quantity,
+    rhs: &Quantity,
+    context: &'static str,
+) -> Result<Quantity, NexusFeeAdmissionError> {
+    lhs.checked_add(rhs).map_err(|_| {
+        NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::InvalidProgramConfiguration,
+            format!("fee sponsor {context} arithmetic overflow"),
+        )
+    })
+}
+fn counter_spent(world: &impl WorldReadOnly, key: &FeeSponsorBudgetCounterKey) -> Quantity {
+    world
+        .fee_sponsor_budget_counters()
+        .get(key)
+        .map_or_else(Quantity::zero, |counter| counter.spent.clone())
+}
+fn remaining_capacity(limit: &Quantity, spent: &Quantity) -> Quantity {
+    limit
+        .checked_sub(spent)
+        .unwrap_or_else(|_| Quantity::zero())
+}
+fn evaluate_fee_sponsor_capacity(
+    world: &impl WorldReadOnly,
+    resolved: &ResolvedSponsorProgram,
+    beneficiary: &AccountId,
+    block_height: u64,
+    charges: &[FeeChargeBound],
+) -> Result<BTreeMap<AssetDefinitionId, FeeSponsorCapacity>, NexusFeeAdmissionError> {
+    let mut totals = BTreeMap::<AssetDefinitionId, Quantity>::new();
+    for charge in charges {
+        let total = totals
+            .get(&charge.asset_definition_id)
+            .cloned()
+            .unwrap_or_else(Quantity::zero);
+        totals.insert(
+            charge.asset_definition_id.clone(),
+            checked_quantity_add(&total, &charge.max_bound, "per-transaction charge")?,
+        );
+    }
+    let mut capacities = BTreeMap::new();
+    for (asset_definition_id, amount) in totals {
+        let definition = world.asset_definition(&asset_definition_id).map_err(|_| {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::InvalidProgramConfiguration,
+                format!("fee sponsor asset `{asset_definition_id}` is not registered"),
+            )
+        })?;
+        if definition.balance_scope_policy() != AssetBalancePolicy::Global {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::InvalidProgramConfiguration,
+                format!("fee sponsor asset `{asset_definition_id}` must use Global balance scope"),
+            ));
+        }
+        let budget = resolved
+            .revision
+            .asset_budgets
+            .iter()
+            .find(|budget| budget.asset_definition_id == asset_definition_id)
+            .ok_or_else(|| {
+                NexusFeeAdmissionError::sponsor(
+                    FeeRejectionCode::FeeAssetNotCovered,
+                    format!(
+                        "fee sponsor revision {} does not cover asset `{asset_definition_id}`",
+                        resolved.revision.revision
+                    ),
+                )
+            })?;
+        if amount > budget.per_transaction {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::ProgramTransactionLimitExceeded,
+                format!(
+                    "fee sponsor per-transaction budget for `{asset_definition_id}` is {}; requires {amount}",
+                    budget.per_transaction
+                ),
+            ));
+        }
+        let epoch = block_height.saturating_sub(1) / budget.epoch_length_blocks.get();
+        let block_key = FeeSponsorBudgetCounterKey {
+            program_id: resolved.id.clone(),
+            asset_definition_id: asset_definition_id.clone(),
+            window: FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow {
+                height: block_height,
+            }),
+        };
+        let program_epoch_key = FeeSponsorBudgetCounterKey {
+            program_id: resolved.id.clone(),
+            asset_definition_id: asset_definition_id.clone(),
+            window: FeeSponsorBudgetWindow::ProgramEpoch(FeeSponsorProgramEpochBudgetWindow {
+                epoch,
+            }),
+        };
+        let beneficiary_epoch_key = FeeSponsorBudgetCounterKey {
+            program_id: resolved.id.clone(),
+            asset_definition_id: asset_definition_id.clone(),
+            window: FeeSponsorBudgetWindow::BeneficiaryEpoch(
+                FeeSponsorBeneficiaryEpochBudgetWindow {
+                    epoch,
+                    beneficiary: beneficiary.clone(),
+                },
+            ),
+        };
+        let block_spent = counter_spent(world, &block_key);
+        let program_spent = counter_spent(world, &program_epoch_key);
+        let beneficiary_spent = counter_spent(world, &beneficiary_epoch_key);
+        let block_after = checked_quantity_add(&block_spent, &amount, "block budget")?;
+        if block_after > budget.per_block {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::ProgramBlockBudgetExhausted,
+                format!("fee sponsor block budget for `{asset_definition_id}` is exhausted"),
+            ));
+        }
+        let program_after = checked_quantity_add(&program_spent, &amount, "program epoch budget")?;
+        if program_after > budget.per_program_epoch {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::ProgramEpochBudgetExhausted,
+                format!(
+                    "fee sponsor program epoch budget for `{asset_definition_id}` is exhausted"
+                ),
+            ));
+        }
+        let beneficiary_after =
+            checked_quantity_add(&beneficiary_spent, &amount, "beneficiary epoch budget")?;
+        if beneficiary_after > budget.per_beneficiary_epoch {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::BeneficiaryEpochBudgetExhausted,
+                format!(
+                    "fee sponsor beneficiary epoch budget for `{asset_definition_id}` is exhausted"
+                ),
+            ));
+        }
+        let vault_key = FeeSponsorVaultKey {
+            program_id: resolved.id.clone(),
+            asset_definition_id: asset_definition_id.clone(),
+        };
+        let vault_balance = world
+            .fee_sponsor_vaults()
+            .get(&vault_key)
+            .map_or_else(Quantity::zero, |vault| vault.balance.clone());
+        let required = checked_quantity_add(&amount, &budget.reserve_floor, "vault reserve")?;
+        if vault_balance < required {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::VaultInsufficient,
+                format!(
+                    "fee sponsor vault for `{asset_definition_id}` requires {required}; available {vault_balance}"
+                ),
+            ));
+        }
+        capacities.insert(
+            asset_definition_id,
+            FeeSponsorCapacity {
+                vault_balance,
+                reserve_floor: budget.reserve_floor.clone(),
+                block_remaining: remaining_capacity(&budget.per_block, &block_spent),
+                program_epoch_remaining: remaining_capacity(
+                    &budget.per_program_epoch,
+                    &program_spent,
+                ),
+                beneficiary_epoch_remaining: remaining_capacity(
+                    &budget.per_beneficiary_epoch,
+                    &beneficiary_spent,
+                ),
+            },
+        );
+    }
+    Ok(capacities)
+}
+fn validate_signed_charge_limits(
+    intent: &FeePaymentIntent,
+    charges: &[FeeChargeBound],
+) -> Result<(), NexusFeeAdmissionError> {
+    for charge in charges {
+        let limit = intent
+            .charge_limits()
+            .iter()
+            .find(|limit| limit.kind == charge.kind)
+            .ok_or_else(|| {
+                NexusFeeAdmissionError::sponsor(
+                    FeeRejectionCode::InvalidFeeIntent,
+                    format!(
+                        "signed fee intent is missing {:?} charge limit",
+                        charge.kind
+                    ),
+                )
+            })?;
+        if limit.asset_definition_id != charge.asset_definition_id {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::FeeAssetNotCovered,
+                format!(
+                    "signed {:?} fee asset `{}` does not match required `{}`",
+                    charge.kind, limit.asset_definition_id, charge.asset_definition_id
+                ),
+            ));
+        }
+        if limit.max_amount < charge.max_bound {
+            return Err(NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::SignedLimitExceeded,
+                format!(
+                    "computed {:?} fee {} exceeds signed maximum {}",
+                    charge.kind, charge.max_bound, limit.max_amount
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+/// Return the explicit signature-bound executable gas limit.
+pub(crate) fn transaction_gas_limit(transaction: &SignedTransaction) -> Option<u64> {
+    transaction
+        .fee_payment_intent()
+        .gas_limit()
+        .map(core::num::NonZeroU64::get)
+}
+/// Committed per-transaction gas cap of a quarantine-lane transaction.
+///
+/// `pipeline.quarantine_tx_max_gas` (0 = no cap) applies only to a transaction that opted into
+/// the quarantine lane. Gas is the only execution budget, so the root runs under
+/// `min(signed gas limit, cap)`; every VM segment, nested call and replay of the root draws from
+/// that one allowance. Every executable that runs VM work signs a gas limit; a native-instruction
+/// root that signs none is metered statically and bounded by the block's remaining gas.
+fn quarantine_gas_cap(
+    state_transaction: &StateTransaction<'_, '_>,
+    transaction: &SignedTransaction,
+) -> Option<u64> {
+    let cap = state_transaction.pipeline.quarantine_tx_max_gas;
+    (cap != 0 && crate::tx::is_quarantine_transaction(transaction)).then_some(cap)
+}
+/// Narrow a root gas limit by an optional per-transaction cap: `min(limit, cap)`.
+const fn cap_gas_limit(limit: u64, cap: Option<u64>) -> u64 {
+    match cap {
+        Some(cap) if cap < limit => cap,
+        _ => limit,
+    }
+}
+fn overlay_build_error_to_attempt_validation_fail(
+    state: &mut StateTransaction<'_, '_>,
+    error: crate::pipeline::overlay::OverlayBuildError,
+) -> ValidationFail {
+    match error.into_execution_deferral() {
+        Ok(reason) => state.defer_execution(reason),
+        Err(error) => overlay_build_error_to_validation_fail(error),
+    }
+}
+fn overlay_build_error_to_validation_fail(
+    error: crate::pipeline::overlay::OverlayBuildError,
+) -> ValidationFail {
+    match error {
+        crate::pipeline::overlay::OverlayBuildError::ExecutionOwner(message) => {
+            ValidationFail::InternalError(message)
+        }
+        crate::pipeline::overlay::OverlayBuildError::HeaderPolicy(error) => {
+            ValidationFail::IvmAdmission(error)
+        }
+        crate::pipeline::overlay::OverlayBuildError::AxtReject(context) => {
+            ValidationFail::AxtReject(context)
+        }
+        crate::pipeline::overlay::OverlayBuildError::InvalidAxtPolicySnapshot(error) => {
+            ValidationFail::InternalError(format!("invalid AXT policy snapshot: {error}"))
+        }
+        other => ValidationFail::NotPermitted(other.to_string()),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedIvmZkAvailability {
+    RequireLocalBackend,
+    GovernedProof,
+}
+fn validate_prepared_ivm_execution_policy_with_availability<R: StateReadOnly>(
+    state: &R,
+    profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
+    metadata: &ivm::ProgramMetadata,
+    zk_availability: PreparedIvmZkAvailability,
+) -> Result<Option<std::num::NonZeroU64>, ValidationFail> {
+    crate::pipeline::overlay::validate_header_policy_for(profile.engine(), metadata)
+        .map_err(ValidationFail::IvmAdmission)?;
+    if zk_availability == PreparedIvmZkAvailability::RequireLocalBackend
+        && metadata.mode & ivm::ivm_mode::ZK != 0
+        && !(state.zk().pipa_r.enabled || state.zk().stark.enabled)
+    {
+        return Err(ValidationFail::IvmAdmission(
+            iroha_data_model::executor::IvmAdmissionError::UnsupportedFeatureBits(
+                ivm::ivm_mode::ZK,
+            ),
+        ));
+    }
+    // The anchor's order: governance fuel and the ceiling yield the baseline budget, then the
+    // ceiling is applied again as node pre-execution policy.
+    let effective_cycles = crate::smartcontracts::ivm::execution_cycle_budget_for(
+        profile.engine(),
+        metadata,
+        state.pipeline().ivm_max_cycles_upper_bound,
+        state.world().parameters().smart_contract().fuel(),
+    )
+    .map_err(ValidationFail::IvmAdmission)?;
+    crate::pipeline::overlay::enforce_pre_execution_policy_for(
+        profile.engine(),
+        state.pipeline().ivm_max_cycles_upper_bound,
+        metadata,
+    )
+    .map_err(overlay_build_error_to_validation_fail)?;
+    Ok(effective_cycles)
+}
+/// Apply the admission policy of `profile` to a program already prepared under it.
+///
+/// Preparation authenticates and predecodes the image, while this check applies the header and
+/// cycle rules of the profile's engine and requires a locally enabled backend for ZK-mode
+/// execution. The metadata-only interface prevents warm dispatch from rewalking authenticated
+/// opcode bytes.
+///
+/// Returns the header-derived cycle budget of a baseline program (the anchor's
+/// `validate_cycle_limits`): the caller sets it as the run's cycle limit and, where the anchor did,
+/// bounds the gas limit by [`crate::smartcontracts::ivm::gas_limit_for_cycles`]. A C10 program has
+/// no cycle budget; gas, owned by the caller, is its only budget.
+pub(crate) fn validate_prepared_ivm_execution_policy_for_profile<R: StateReadOnly>(
+    state: &R,
+    profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
+    metadata: &ivm::ProgramMetadata,
+) -> Result<Option<std::num::NonZeroU64>, ValidationFail> {
+    validate_prepared_ivm_execution_policy_with_availability(
+        state,
+        profile,
+        metadata,
+        PreparedIvmZkAvailability::RequireLocalBackend,
+    )
+}
+// Proof-carrying execution uses the same deterministic header/resource limits, while native
+// verification is selected by the governed on-chain verifier record rather than local proving
+// availability toggles. `verify_ivm_proved_execution` performs that governed verification.
+fn validate_governed_ivm_proved_execution_policy<R: StateReadOnly>(
+    state: &R,
+    profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
+    metadata: &ivm::ProgramMetadata,
+) -> Result<Option<std::num::NonZeroU64>, ValidationFail> {
+    validate_prepared_ivm_execution_policy_with_availability(
+        state,
+        profile,
+        metadata,
+        PreparedIvmZkAvailability::GovernedProof,
+    )
+}
+/// Fee inputs fixed before metered instruction execution starts.
+struct InstructionFeeContext {
+    tx_bytes_len: usize,
+    gas_limit_md: Option<u64>,
+    require_gas_limit: bool,
+    gas_asset_opt: Option<String>,
+    fee_sponsor: Option<FeeSponsorProgramId>,
+    skip_nexus_fee: bool,
+}
+
+type FeeSponsorPaymentParts = (
+    AccountId,
+    FeeSponsorProgramId,
+    FeeChargeKind,
+    AssetId,
+    Option<AccountId>,
+    Quantity,
+    Option<(Hash, Hash, u64)>,
+);
+
+/// Canonical contract provenance passed through the public query adapter interface.
+/// Core constructs this opaque context only after resolving the invocation against ledger state.
+#[derive(Clone, Debug)]
+pub struct ContractRuntimeExecutionContext {
     pub(crate) contract_address: iroha_data_model::smart_contract::ContractAddress,
     pub(crate) contract_subject: AccountId,
+    // Retained as canonical provenance for queued/nested calls. Authorization must never branch
+    // on this value; caller metadata is canonicalized against WSV before this context is built.
     pub(crate) contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
     pub(crate) entrypoint: String,
 }
-
-impl ContractRuntimeExecutionContext {
-    fn allows_benefit_runtime_asset_transfer_bypass(&self) -> bool {
-        self.contract_alias.as_ref().is_some_and(|contract_alias| {
-            contract_alias.name_segment() == "benefit"
-                && contract_alias.dataspace_segment() == "benefit"
-        }) && matches!(self.entrypoint.as_str(), "spend_to_merchant" | "spend_many")
+/// Add a borrowed metadata clone layout without allocating.
+pub(crate) fn add_clone_bytes(total: &mut usize, bytes: usize) -> Result<(), ivm::VMError> {
+    *total =
+        total
+            .checked_add(bytes)
+            .ok_or(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(
+                iroha_allocation::AllocationRefusal::DemandOverflow,
+            )))?;
+    Ok(())
+}
+/// Add the account owner's exact key and member clone layouts.
+pub(crate) fn add_account_clone_bytes(
+    total: &mut usize,
+    account: &AccountId,
+) -> Result<(), ivm::VMError> {
+    let mut result = Ok(());
+    account
+        .for_each_admission_clone_layout(|layout| {
+            if result.is_ok() {
+                result = add_clone_bytes(total, layout.size());
+            }
+        })
+        .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+    result
+}
+/// Immutable authorization selected before a contract invocation is decoded or executed.
+///
+/// This snapshot deliberately carries the permission name chosen from the validated artifact.
+/// Apply paths must validate this exact value and must not derive a replacement from mutable
+/// world state after the VM has queued effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContractEntrypointAuthorizationSnapshot {
+    pub(crate) lifecycle_revision: u64,
+    pub(crate) authority: AccountId,
+    pub(crate) entrypoint: String,
+    pub(crate) authorization: EntrypointAuthorizationV1,
+    pub(crate) contract_address: iroha_data_model::smart_contract::ContractAddress,
+    pub(crate) contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
+    pub(crate) contract_alias_binding: Option<crate::state::ContractAliasBindingRecord>,
+    pub(crate) code_hash: iroha_crypto::Hash,
+    parent: Option<Box<ContractEntrypointAuthorizationSnapshot>>,
+}
+impl ContractEntrypointAuthorizationSnapshot {
+    /// Bound the retained metadata clone from its actual borrowed authorization chain.
+    /// Account key/member layouts and parent boxes are exact; string lengths
+    /// conservatively include inline strings, which require no heap allocation.
+    pub(crate) fn queued_clone_bytes(&self) -> Result<usize, ivm::VMError> {
+        let mut bytes = 0usize;
+        let mut current = Some(self);
+        while let Some(node) = current {
+            add_account_clone_bytes(&mut bytes, &node.authority)?;
+            for len in [
+                node.entrypoint.len(),
+                node.contract_address.as_str().len(),
+                node.contract_alias
+                    .as_ref()
+                    .map_or(0, |alias| AsRef::<str>::as_ref(alias).len()),
+                node.contract_alias_binding
+                    .as_ref()
+                    .map_or(0, |binding| AsRef::<str>::as_ref(&binding.alias).len()),
+            ] {
+                add_clone_bytes(&mut bytes, len)?;
+            }
+            if let EntrypointAuthorizationV1::Permission(name) = &node.authorization {
+                add_clone_bytes(&mut bytes, AsRef::<str>::as_ref(name).len())?;
+            }
+            current = node.parent.as_deref();
+            if current.is_some() {
+                add_clone_bytes(&mut bytes, std::mem::size_of::<Self>())?;
+            }
+        }
+        Ok(bytes)
+    }
+    /// Capture the exact live identity and selected artifact permission at dispatch time.
+    pub(crate) fn new(
+        authority: AccountId,
+        entrypoint: String,
+        authorization: EntrypointAuthorizationV1,
+        identity: &code::BoundContractIdentity,
+    ) -> Self {
+        Self {
+            lifecycle_revision: identity.lifecycle_revision,
+            authority,
+            entrypoint,
+            authorization,
+            contract_address: identity.contract_address.clone(),
+            contract_alias: identity.contract_alias.clone(),
+            contract_alias_binding: identity.contract_alias_binding.clone(),
+            code_hash: identity.code_hash,
+            parent: None,
+        }
+    }
+    /// Attach the complete caller authorization chain for a nested invocation.
+    #[must_use]
+    pub(crate) fn with_parent(
+        mut self,
+        parent: Option<ContractEntrypointAuthorizationSnapshot>,
+    ) -> Self {
+        self.parent = parent.map(Box::new);
+        self
+    }
+    /// Return whether this snapshot is the root or retains it in its caller chain.
+    pub(crate) fn descends_from(&self, root: &Self) -> bool {
+        self == root
+            || self
+                .parent
+                .as_deref()
+                .is_some_and(|parent| parent.descends_from(root))
+    }
+    /// Return whether this snapshot represents a top-level invocation.
+    pub(crate) fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+    /// Return whether `path` is owned by the exact contract instance captured by this snapshot.
+    ///
+    /// Durable contract state is namespaced by the immutable contract address rather than by a
+    /// movable alias. Lifecycle markers use the same address digest in their reserved namespace.
+    /// Keeping this check on the snapshot prevents a valid permission for one contract from being
+    /// attached to a durable write targeting another contract's namespace.
+    pub(crate) fn owns_durable_state_path(&self, path: &StatePath) -> bool {
+        let address = self.contract_address.to_string();
+        let digest = hex::encode(iroha_crypto::Hash::new(address.as_bytes()).as_ref());
+        let path: &str = path.as_ref();
+        path.strip_prefix("sc/")
+            .and_then(|suffix| suffix.strip_prefix(&digest))
+            .is_some_and(|suffix| suffix.starts_with('/'))
+            || path == code::contract_lifecycle_state_key(&self.contract_address).as_ref()
+    }
+    /// Validate the immutable caller relationship between every adjacent invocation.
+    ///
+    /// A nested contract executes as the subject account derived from its immediate caller's
+    /// address. Merely retaining an arbitrary ancestor is insufficient: without this adjacency
+    /// check a forged leaf could borrow an unrelated caller's permission while still embedding a
+    /// valid root snapshot somewhere in its chain.
+    pub(crate) fn validate_chain_structure(
+        &self,
+        world: &impl WorldReadOnly,
+    ) -> Result<(), ValidationFail> {
+        let Some(parent) = self.parent.as_deref() else {
+            return Ok(());
+        };
+        parent.validate_chain_structure(world)?;
+        let parent_subject = world
+            .contract_subject_bindings()
+            .get(&parent.contract_address)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(format!(
+                    "parent contract instance `{}` has no subject binding",
+                    parent.contract_address
+                ))
+            })?;
+        parent_subject
+            .validate_for(&parent.contract_address)
+            .map_err(ValidationFail::NotPermitted)?;
+        if self.authority != parent_subject.subject {
+            return Err(ValidationFail::NotPermitted(
+                "nested contract authorization caller does not match its immediate parent contract"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    /// Revalidate the captured caller permission and the exact forward/reverse live binding.
+    pub(crate) fn validate(
+        &self,
+        world: &impl WorldReadOnly,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        self.validate_chain_structure(world)?;
+        self.validate_live(world)
+    }
+    /// Revalidate the snapshot and require every captured invocation to be executable now.
+    pub(crate) fn validate_at_height(
+        &self,
+        world: &impl WorldReadOnly,
+        execution_height: u64,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        self.validate(world)?;
+        self.validate_execution_allowed(world, execution_height)
+            .map_err(Into::into)
+    }
+    fn validate_execution_allowed(
+        &self,
+        world: &impl WorldReadOnly,
+        execution_height: u64,
+    ) -> Result<(), ValidationFail> {
+        if let Some(parent) = self.parent.as_deref() {
+            parent.validate_execution_allowed(world, execution_height)?;
+        }
+        code::ensure_contract_execution_allowed(world, &self.contract_address, execution_height)
+            .map_err(ValidationFail::NotPermitted)
+    }
+    fn validate_live(
+        &self,
+        world: &impl WorldReadOnly,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        root_scope::ensure_committed_contract_scope(world, &self.contract_address)?;
+        if let Some(parent) = self.parent.as_deref() {
+            parent.validate_live(world)?;
+        }
+        let live_code_hash = world
+            .contract_instances()
+            .get(&self.contract_address)
+            .copied()
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(format!(
+                    "contract instance `{}` is no longer active",
+                    self.contract_address
+                ))
+            })?;
+        if live_code_hash != self.code_hash {
+            return Err(ValidationFail::NotPermitted(format!(
+                "contract instance `{}` changed code binding while its call was prepared: captured `{}`, live `{}`",
+                self.contract_address, self.code_hash, live_code_hash
+            )).into());
+        }
+        let binding = world
+            .contract_subject_bindings()
+            .get(&self.contract_address)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "contract lifecycle binding disappeared during execution".to_owned(),
+                )
+            })?;
+        binding
+            .validate_for(&self.contract_address)
+            .map_err(ValidationFail::NotPermitted)?;
+        if binding.lifecycle.revision != self.lifecycle_revision {
+            return Err(ValidationFail::NotPermitted(format!(
+                "contract instance `{}` changed lifecycle revision while its call was prepared",
+                self.contract_address
+            ))
+            .into());
+        }
+        let live_alias_binding = world
+            .contract_alias_bindings()
+            .get(&self.contract_address)
+            .cloned();
+        if live_alias_binding != self.contract_alias_binding {
+            return Err(ValidationFail::NotPermitted(format!(
+                "contract instance `{}` changed alias binding while its call was prepared",
+                self.contract_address
+            ))
+            .into());
+        }
+        let reverse_alias = live_alias_binding
+            .as_ref()
+            .map(|binding| binding.alias.clone());
+        if reverse_alias != self.contract_alias {
+            return Err(ValidationFail::NotPermitted(format!(
+                "contract instance `{}` has inconsistent captured alias binding metadata",
+                self.contract_address
+            ))
+            .into());
+        }
+        if let Some(alias) = self.contract_alias.as_ref()
+            && world.contract_aliases().get(alias) != Some(&self.contract_address)
+        {
+            return Err(ValidationFail::NotPermitted(format!(
+                "contract instance `{}` has an inconsistent live alias binding",
+                self.contract_address
+            ))
+            .into());
+        }
+        if world.contract_aliases().iter().any(|(alias, address)| {
+            address == &self.contract_address && Some(alias) != self.contract_alias.as_ref()
+        }) {
+            return Err(ValidationFail::NotPermitted(format!(
+                "contract instance `{}` has a non-canonical forward alias binding",
+                self.contract_address
+            ))
+            .into());
+        }
+        enforce_named_contract_entrypoint_authorization(
+            world,
+            &self.authority,
+            &self.contract_address,
+            &self.entrypoint,
+            &self.authorization,
+        )
+    }
+    /// Validate the snapshot and require the apply-time caller to be the captured caller.
+    pub(crate) fn validate_for_authority(
+        &self,
+        world: &impl WorldReadOnly,
+        authority: &AccountId,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        if authority != &self.authority {
+            return Err(ValidationFail::NotPermitted(
+                "prepared contract authorization caller changed before apply".to_owned(),
+            )
+            .into());
+        }
+        self.validate(world)
+    }
+    /// Validate the apply-time caller and require the captured invocation chain to be executable.
+    pub(crate) fn validate_for_authority_at_height(
+        &self,
+        world: &impl WorldReadOnly,
+        authority: &AccountId,
+        execution_height: u64,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        if authority != &self.authority {
+            return Err(ValidationFail::NotPermitted(
+                "prepared contract authorization caller changed before apply".to_owned(),
+            )
+            .into());
+        }
+        self.validate_at_height(world, execution_height)
     }
 }
-
-#[derive(Clone, Debug)]
-pub(crate) struct ContractCallExecutionContext {
-    contract_address: Option<iroha_data_model::smart_contract::ContractAddress>,
-    contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
-    entrypoint: Option<String>,
-    entrypoint_pc: Option<u64>,
-    args: Json,
+/// Reject binding mutations emitted from a lifecycle hook before executor dispatch.
+///
+/// This guard runs ahead of both initial and user-provided executors and is shared by owned and
+/// borrowed overlay paths. Without it, a hook could deactivate/reactivate its address and let the
+/// completion tombstone erase the newly staged lifecycle record.
+pub(crate) fn ensure_lifecycle_hook_cannot_mutate_contract_binding(
+    context: Option<&ContractRuntimeExecutionContext>,
+    instruction: &InstructionBox,
+) -> Result<(), ValidationFail> {
+    let Some(context) = context else {
+        return Ok(());
+    };
+    if !matches!(
+        context.entrypoint.as_str(),
+        "hajimari" | "始まり" | "kaizen" | "改善"
+    ) {
+        return Ok(());
+    }
+    let instruction = instruction.as_any();
+    if instruction
+        .downcast_ref::<iroha_data_model::isi::smart_contract_code::ActivateContractInstance>()
+        .is_none()
+        && instruction
+            .downcast_ref::<iroha_data_model::isi::smart_contract_code::CommitContractDeployment>()
+            .is_none()
+        && instruction
+            .downcast_ref::<iroha_data_model::isi::smart_contract_code::DeactivateContractInstance>(
+            )
+            .is_none()
+    {
+        return Ok(());
+    }
+    Err(ValidationFail::NotPermitted(format!(
+        "lifecycle entrypoint `{}` cannot activate or deactivate contract bindings",
+        context.entrypoint
+    )))
 }
-
+#[derive(Clone, Debug)]
+/// Parsed contract dispatch metadata used to configure IVM execution.
+pub struct ContractCallExecutionContext {
+    pub(crate) contract_address: Option<iroha_data_model::smart_contract::ContractAddress>,
+    pub(crate) contract_subject: Option<AccountId>,
+    pub(crate) contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
+    pub(crate) entrypoint: Option<String>,
+    pub(crate) entrypoint_pc: Option<u64>,
+    pub(crate) entrypoint_authorization: EntrypointAuthorizationV1,
+    pub(crate) args: Json,
+    pub(crate) argument_record: Option<ivm::PreparedArgumentRecord>,
+}
+/// Cache-independent inputs resolved for one deployed-contract invocation.
+///
+/// Keeping the prepared summary owned lets trigger execution release the outer IVM cache mutex
+/// before guest-emitted instructions are applied and potentially invoke another VM-backed trigger.
+#[derive(Debug)]
+pub(crate) struct ResolvedContractInvocation {
+    identity: code::BoundContractIdentity,
+    contract_subject: AccountId,
+    summary: ProgramSummary,
+}
+/// Effects and metering information returned by one deployed-contract invocation.
+#[derive(Debug)]
+pub(crate) struct ContractInvocationOutcome {
+    /// Gas consumed by the VM, including execution that ended in a later artifact error.
+    pub(crate) gas_used: u64,
+    /// Guest-emitted instructions that were successfully applied.
+    pub(crate) executed_instructions: crate::smartcontracts::ivm::host::ExecutedHostInstructions,
+    /// Trigger-local NFT sequence after successful guest execution.
+    pub(crate) next_nft_sequence: Option<u64>,
+}
 impl ContractCallExecutionContext {
     pub(crate) fn runtime_context(&self) -> Option<ContractRuntimeExecutionContext> {
         let contract_address = self.contract_address.clone()?;
+        let contract_subject = self.contract_subject.clone()?;
         Some(ContractRuntimeExecutionContext {
-            contract_subject: contract_address.subject_id(),
+            contract_subject,
             contract_address,
             contract_alias: self.contract_alias.clone(),
             entrypoint: self.entrypoint.clone()?,
         })
     }
-
+    pub(crate) fn bind_runtime_identity(
+        &mut self,
+        identity: code::BoundContractIdentity,
+        contract_subject: AccountId,
+    ) {
+        self.contract_address = Some(identity.contract_address);
+        self.contract_subject = Some(contract_subject);
+        self.contract_alias = identity.contract_alias;
+    }
     pub(crate) fn entrypoint_pc(&self) -> Option<u64> {
         self.entrypoint_pc
     }
-
+    pub(crate) fn entrypoint_authorization(&self) -> &EntrypointAuthorizationV1 {
+        &self.entrypoint_authorization
+    }
     pub(crate) fn args(&self) -> &Json {
         &self.args
     }
+    #[cfg(test)]
+    pub(crate) fn argument_record(&self) -> Option<&[u8]> {
+        self.argument_record
+            .as_ref()
+            .map(ivm::PreparedArgumentRecord::canonical_bytes)
+    }
+    pub(crate) fn prepared_argument_record(&self) -> Option<&ivm::PreparedArgumentRecord> {
+        self.argument_record.as_ref()
+    }
 }
-
+pub(crate) fn encode_contract_argument_record(
+    schema: Option<&ivm::EntrypointArgumentSchemaV1>,
+    payload: Option<&Json>,
+) -> Result<Option<Vec<u8>>, ValidationFail> {
+    match (schema, payload) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ValidationFail::NotPermitted(
+            "zero-parameter entrypoint must not receive a payload".to_owned(),
+        )),
+        (Some(_), None) => Err(ValidationFail::NotPermitted(
+            "parameterized entrypoint requires a payload".to_owned(),
+        )),
+        (Some(schema), Some(payload)) => {
+            ivm_abi::arguments::encode_argument_record_from_json(schema, payload)
+                .map(Some)
+                .map_err(|error| {
+                    ValidationFail::NotPermitted(format!(
+                        "contract payload does not match the entrypoint argument schema: {error}"
+                    ))
+                })
+        }
+    }
+}
+fn prepare_contract_argument_record_from_json(
+    schema: Option<&ivm::EntrypointArgumentSchemaV1>,
+    payload: Option<&Json>,
+    gas_limit: u64,
+) -> Result<
+    Option<ivm::PreparedArgumentRecord>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    let canonical = encode_contract_argument_record(schema, payload)?;
+    match (schema, canonical) {
+        (None, None) => Ok(None),
+        (Some(schema), Some(canonical)) => {
+            ivm::prepare_argument_record_with_gas_limit(schema, Arc::from(canonical), gas_limit)
+                .map(Some)
+                .map_err(|error| {
+                    crate::execution_attempt::vm_attempt_error(error, |error| {
+                        ValidationFail::NotPermitted(format!(
+                            "failed to prepare canonical contract arguments: {error}"
+                        ))
+                    })
+                })
+        }
+        _ => Err(ValidationFail::InternalError(
+            "contract argument schema and canonical record diverged".to_owned(),
+        )
+        .into()),
+    }
+}
+fn prepare_validated_contract_argument_record(
+    schema: Option<&ivm::EntrypointArgumentSchemaV1>,
+    arguments: Option<&[u8]>,
+    gas_limit: u64,
+) -> Result<
+    Option<ivm::PreparedArgumentRecord>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    match (schema, arguments) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ValidationFail::NotPermitted(
+            "zero-parameter entrypoint must not carry an argument record".to_owned(),
+        )
+        .into()),
+        (Some(_), None) => Err(ValidationFail::NotPermitted(
+            "parameterized entrypoint requires an argument record".to_owned(),
+        )
+        .into()),
+        (Some(schema), Some(arguments)) => ivm::prepare_argument_record_with_gas_limit(
+            schema,
+            Arc::<[u8]>::from(arguments),
+            gas_limit,
+        )
+        .map(Some)
+        .map_err(|error| {
+            crate::execution_attempt::vm_attempt_error(error, |error| {
+                ValidationFail::NotPermitted(format!("invalid contract argument record: {error}"))
+            })
+        }),
+    }
+}
+type ResolvedContractEntrypoint = (
+    u64,
+    EntrypointAuthorizationV1,
+    Option<ivm::EntrypointArgumentSchemaV1>,
+);
+#[cfg(test)]
+fn resolve_callable_contract_entrypoint(
+    bytecode: &[u8],
+    selector: &str,
+    interface_required_message: &'static str,
+) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+    let parsed = crate::ivm_test_support::parse_declared(bytecode).map_err(|err| {
+        ValidationFail::NotPermitted(format!(
+            "invalid contract artifact for contract call dispatch: {err}"
+        ))
+    })?;
+    let prefix_len = parsed.prefix_len() as u64;
+    let contract_interface = parsed
+        .contract_interface
+        .as_ref()
+        .ok_or_else(|| ValidationFail::NotPermitted(interface_required_message.to_owned()))?;
+    let descriptor = contract_interface
+        .entrypoints
+        .iter()
+        .find(|candidate| candidate.name == selector)
+        .ok_or_else(|| {
+            ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
+        })?;
+    let permission = callable_contract_entrypoint_authorization(descriptor, selector)?;
+    Ok((
+        prefix_len + descriptor.entry_pc,
+        permission,
+        descriptor.argument_schema.clone(),
+    ))
+}
+fn resolve_raw_contract_entrypoint_for_profile(
+    bytecode: &[u8],
+    selector: &str,
+    interface_required_message: &'static str,
+    profile: ivm::IvmProfileId,
+) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+    let parsed = ivm::ProgramMetadata::parse_for_profile(bytecode, profile).map_err(|err| {
+        ValidationFail::NotPermitted(format!(
+            "invalid contract artifact for contract call dispatch: {err}"
+        ))
+    })?;
+    let prefix_len = parsed.prefix_len() as u64;
+    let contract_interface = parsed
+        .contract_interface
+        .as_ref()
+        .ok_or_else(|| ValidationFail::NotPermitted(interface_required_message.to_owned()))?;
+    let descriptor = contract_interface
+        .entrypoints
+        .iter()
+        .find(|candidate| candidate.name == selector)
+        .ok_or_else(|| {
+            ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
+        })?;
+    let permission = raw_contract_entrypoint_authorization(descriptor, selector)?;
+    Ok((
+        prefix_len + descriptor.entry_pc,
+        permission,
+        descriptor.argument_schema.clone(),
+    ))
+}
+fn resolve_prepared_contract_entrypoint(
+    contract: &ivm::PreparedContract,
+    selector: &str,
+) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+    let descriptor = contract.entrypoint_descriptor(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
+    })?;
+    let entrypoint_pc = contract.entrypoint_pc(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!(
+            "contract entrypoint `{selector}` has no validated program counter"
+        ))
+    })?;
+    reject_unavailable_private_input_entrypoint(contract, selector)?;
+    let permission = callable_contract_entrypoint_authorization(descriptor, selector)?;
+    Ok((
+        entrypoint_pc,
+        permission,
+        descriptor.argument_schema.clone(),
+    ))
+}
+fn resolve_prepared_contract_view_entrypoint(
+    contract: &ivm::PreparedContract,
+    selector: &str,
+) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+    use iroha_data_model::smart_contract::manifest::EntryPointKind;
+    let descriptor = contract.entrypoint_descriptor(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
+    })?;
+    if descriptor.kind != EntryPointKind::View {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract entrypoint `{selector}` is not a read-only view"
+        )));
+    }
+    let entrypoint_pc = contract.entrypoint_pc(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!(
+            "contract entrypoint `{selector}` has no validated program counter"
+        ))
+    })?;
+    reject_unavailable_private_input_entrypoint(contract, selector)?;
+    Ok((
+        entrypoint_pc,
+        descriptor.authorization.clone(),
+        descriptor.argument_schema.clone(),
+    ))
+}
+fn resolve_prepared_raw_contract_entrypoint(
+    contract: &ivm::PreparedContract,
+    selector: &str,
+) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+    let descriptor = contract.entrypoint_descriptor(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
+    })?;
+    let entrypoint_pc = contract.entrypoint_pc(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!(
+            "contract entrypoint `{selector}` has no validated program counter"
+        ))
+    })?;
+    reject_unavailable_private_input_entrypoint(contract, selector)?;
+    let permission = raw_contract_entrypoint_authorization(descriptor, selector)?;
+    Ok((
+        entrypoint_pc,
+        permission,
+        descriptor.argument_schema.clone(),
+    ))
+}
+fn reject_unavailable_private_input_entrypoint(
+    contract: &ivm::PreparedContract,
+    selector: &str,
+) -> Result<(), ValidationFail> {
+    // ABI V1 deliberately has no consensus transport for private witnesses.
+    // Any future proof-carrying invocation ABI must bind the seiyaku address
+    // and code hash, selector, public arguments, authority and chain, state
+    // root and exact read/write sets, outputs and events, gas schedule and
+    // ceiling, and circuit and verifier-key versions. Raw private witnesses
+    // must never enter signed transport or deterministic validator replay.
+    match contract.entrypoint_requires_private_inputs(selector) {
+        Some(false) => Ok(()),
+        Some(true) => Err(ValidationFail::NotPermitted(format!(
+            "seiyaku declaration `{selector}` reads Secret<T> private witnesses; ABI V1 consensus execution rejects raw witness transport until a complete proof-carrying invocation statement replaces deterministic replay"
+        ))),
+        None => Err(ValidationFail::InternalError(format!(
+            "validated seiyaku selector `{selector}` is missing its bytecode-derived private-input policy"
+        ))),
+    }
+}
+/// Resolve authorization for a top-level deployed-contract transaction entrypoint.
+pub(crate) fn callable_contract_entrypoint_authorization(
+    descriptor: &ivm::EmbeddedEntrypointDescriptor,
+    selector: &str,
+) -> Result<EntrypointAuthorizationV1, ValidationFail> {
+    use iroha_data_model::smart_contract::manifest::EntryPointKind;
+    match descriptor.kind {
+        EntryPointKind::Kotoage => Ok(descriptor.authorization.clone()),
+        EntryPointKind::View => Err(ValidationFail::NotPermitted(format!(
+            "contract entrypoint `{selector}` is read-only and cannot be invoked as a transaction"
+        ))),
+        EntryPointKind::Hajimari | EntryPointKind::Kaizen => {
+            Ok(EntrypointAuthorizationV1::RuntimeLifecycle)
+        }
+    }
+}
+/// Resolve authorization for raw-IVM source dispatch.
+///
+/// Lifecycle hooks require a consensus-bound deployed-instance transition and therefore can only
+/// be selected through `Executable::ContractCall`.
+pub(crate) fn raw_contract_entrypoint_authorization(
+    descriptor: &ivm::EmbeddedEntrypointDescriptor,
+    selector: &str,
+) -> Result<EntrypointAuthorizationV1, ValidationFail> {
+    use iroha_data_model::smart_contract::manifest::EntryPointKind;
+    match descriptor.kind {
+        EntryPointKind::Kotoage => Ok(descriptor.authorization.clone()),
+        EntryPointKind::View => Err(ValidationFail::NotPermitted(format!(
+            "contract entrypoint `{selector}` is read-only and cannot be invoked as a transaction"
+        ))),
+        EntryPointKind::Hajimari | EntryPointKind::Kaizen => {
+            Err(ValidationFail::NotPermitted(format!(
+                "`{selector}` is a hajimari/始まり or kaizen/改善 entrypoint and requires a top-level deployed ContractCall"
+            )))
+        }
+    }
+}
+/// Resolve authorization for an ordinary nested contract call.
+///
+/// Nested calls may invoke `kotoage`/`言挙げ` and `view` entrypoints, but lifecycle
+/// hooks remain reserved for the deployment and `kaizen`/`改善` state machine.
+pub(crate) fn nested_contract_entrypoint_authorization(
+    descriptor: &ivm::EmbeddedEntrypointDescriptor,
+    selector: &str,
+) -> Result<EntrypointAuthorizationV1, ValidationFail> {
+    use iroha_data_model::smart_contract::manifest::EntryPointKind;
+    match descriptor.kind {
+        EntryPointKind::Kotoage | EntryPointKind::View => Ok(descriptor.authorization.clone()),
+        EntryPointKind::Hajimari | EntryPointKind::Kaizen => {
+            Err(ValidationFail::NotPermitted(format!(
+                "`{selector}` is a hajimari/始まり or kaizen/改善 entrypoint and cannot be invoked by a nested call"
+            )))
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum ContractDispatchSource<'a> {
+    Bytecode(&'a [u8], ivm::IvmProfileId),
+    Prepared(&'a ivm::PreparedContract),
+}
+impl ContractDispatchSource<'_> {
+    fn resolve(
+        &self,
+        selector: &str,
+        interface_required_message: &'static str,
+    ) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+        match self {
+            Self::Bytecode(bytecode, profile) => resolve_raw_contract_entrypoint_for_profile(
+                bytecode,
+                selector,
+                interface_required_message,
+                *profile,
+            ),
+            Self::Prepared(contract) => {
+                resolve_prepared_raw_contract_entrypoint(contract, selector)
+            }
+        }
+    }
+    fn is_self_describing(&self) -> bool {
+        match self {
+            Self::Bytecode(bytecode, profile) => {
+                ivm::ProgramMetadata::parse_for_profile(bytecode, *profile)
+                    .ok()
+                    .and_then(|parsed| parsed.contract_interface)
+                    .is_some()
+            }
+            Self::Prepared(_) => true,
+        }
+    }
+}
+#[cfg(test)]
 pub(crate) fn parse_contract_call_execution_context(
     metadata: &Metadata,
     bytecode: &[u8],
-) -> Result<Option<ContractCallExecutionContext>, ValidationFail> {
-    let contract_address = metadata
+) -> Result<
+    Option<ContractCallExecutionContext>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    parse_contract_call_execution_context_from_source(
+        metadata,
+        ContractDispatchSource::Bytecode(
+            bytecode,
+            crate::smartcontracts::ivm::profile::interface_profile_id(),
+        ),
+        ContractArgumentSource::Metadata,
+        u64::MAX,
+    )
+}
+pub(crate) fn parse_prepared_contract_call_execution_context(
+    metadata: &Metadata,
+    contract: &ivm::PreparedContract,
+    gas_limit: u64,
+) -> Result<
+    Option<ContractCallExecutionContext>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    parse_contract_call_execution_context_from_source(
+        metadata,
+        ContractDispatchSource::Prepared(contract),
+        ContractArgumentSource::Metadata,
+        gas_limit,
+    )
+}
+/// Read and normalize the explicitly selected contract entrypoint.
+///
+/// Callers use this cheap metadata-only step to authorize a selector before
+/// argument records are decoded or materialized.
+pub(crate) fn requested_contract_entrypoint(
+    metadata: &Metadata,
+) -> Result<Option<String>, ValidationFail> {
+    let entrypoint = metadata
+        .get("contract_entrypoint")
+        .map(|raw| {
+            raw.try_into_any_norito::<String>().map_err(|err| {
+                ValidationFail::NotPermitted(format!("invalid contract_entrypoint metadata: {err}"))
+            })
+        })
+        .transpose()?
+        .map(|value| value.trim().to_owned());
+    if entrypoint.as_deref().is_some_and(str::is_empty) {
+        return Err(ValidationFail::NotPermitted(
+            "contract_entrypoint must not be empty".to_owned(),
+        ));
+    }
+    Ok(entrypoint)
+}
+/// Require a by-reference invocation to match the exact live code binding authorized by its signer.
+pub(crate) fn ensure_contract_invocation_code_hash(
+    invocation: &ContractInvocation,
+    actual_code_hash: iroha_crypto::Hash,
+) -> Result<(), ValidationFail> {
+    if invocation.expected_code_hash != actual_code_hash {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract instance `{}` is bound to code `{actual_code_hash}`, not signed expected code `{}`",
+            invocation.contract_address, invocation.expected_code_hash
+        )));
+    }
+    Ok(())
+}
+/// Bind a top-level by-reference contract invocation to the exact human-reviewable
+/// transaction metadata carried by the same signed payload.
+///
+/// Wallets can validate canonical JSON metadata without embedding a Kotodama ABI
+/// encoder. Consensus therefore reconstructs the schema-bound argument record
+/// from that metadata and refuses any executable whose opaque argument bytes
+/// encode a different payload. A `contract_alias` entry must name the address's
+/// `live_alias`, so indexers can attribute the call to that alias.
+///
+/// Metadata that carries any of these keys must carry the full identity binding
+/// (address, code hash, entrypoint). Other keys, such as `contract_module` or
+/// `contract_event_*`, are never checked and must not be trusted by readers.
+fn ensure_contract_invocation_metadata_binding(
+    invocation: &ContractInvocation,
+    metadata: &Metadata,
+    contract: &ivm::PreparedContract,
+    live_alias: Option<&iroha_data_model::smart_contract::ContractAlias>,
+) -> Result<(), ValidationFail> {
+    let carries_reviewable_binding = [
+        "contract_address",
+        "contract_alias",
+        "contract_code_hash",
+        "contract_entrypoint",
+        "contract_payload",
+    ]
+    .iter()
+    .any(|key| metadata.get(*key).is_some());
+    if !carries_reviewable_binding {
+        return Ok(());
+    }
+    let metadata_address = requested_contract_address(metadata)?.ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "top-level ContractCall requires contract_address metadata".to_owned(),
+        )
+    })?;
+    if metadata_address != invocation.contract_address {
+        return Err(ValidationFail::NotPermitted(
+            "top-level ContractCall address differs from contract_address metadata".to_owned(),
+        ));
+    }
+    if let Some(metadata_alias) = requested_contract_alias(metadata)?
+        && live_alias != Some(&metadata_alias)
+    {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract_alias metadata `{metadata_alias}` is not the live alias of `{}`",
+            invocation.contract_address
+        )));
+    }
+    let code_hash_literal = metadata
+        .get("contract_code_hash")
+        .ok_or_else(|| {
+            ValidationFail::NotPermitted(
+                "top-level ContractCall requires contract_code_hash metadata".to_owned(),
+            )
+        })?
+        .try_into_any_norito::<String>()
+        .map_err(|error| {
+            ValidationFail::NotPermitted(format!("invalid contract_code_hash metadata: {error}"))
+        })?;
+    if code_hash_literal.trim() != code_hash_literal {
+        return Err(ValidationFail::NotPermitted(
+            "contract_code_hash metadata must use canonical spelling".to_owned(),
+        ));
+    }
+    let metadata_code_hash = code_hash_literal
+        .parse::<iroha_crypto::Hash>()
+        .map_err(|error| {
+            ValidationFail::NotPermitted(format!(
+                "invalid contract_code_hash metadata literal `{code_hash_literal}`: {error}"
+            ))
+        })?;
+    if metadata_code_hash != invocation.expected_code_hash {
+        return Err(ValidationFail::NotPermitted(
+            "top-level ContractCall code hash differs from contract_code_hash metadata".to_owned(),
+        ));
+    }
+    let metadata_entrypoint = requested_contract_entrypoint(metadata)?.ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "top-level ContractCall requires contract_entrypoint metadata".to_owned(),
+        )
+    })?;
+    if metadata_entrypoint != invocation.entrypoint {
+        return Err(ValidationFail::NotPermitted(
+            "top-level ContractCall entrypoint differs from contract_entrypoint metadata"
+                .to_owned(),
+        ));
+    }
+    let descriptor = contract
+        .entrypoint_descriptor(&metadata_entrypoint)
+        .ok_or_else(|| {
+            ValidationFail::NotPermitted(format!(
+                "unknown contract entrypoint `{metadata_entrypoint}`"
+            ))
+        })?;
+    let payload = metadata.get("contract_payload");
+    let canonical_arguments =
+        encode_contract_argument_record(descriptor.argument_schema.as_ref(), payload)?;
+    if canonical_arguments.as_deref() != invocation.arguments.as_deref() {
+        return Err(ValidationFail::NotPermitted(
+            "top-level ContractCall arguments differ from the canonical contract_payload metadata"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn requested_contract_address(
+    metadata: &Metadata,
+) -> Result<Option<iroha_data_model::smart_contract::ContractAddress>, ValidationFail> {
+    metadata
         .get("contract_address")
         .map(|raw| {
             raw.try_into_any_norito::<String>().map_err(|err| {
@@ -705,9 +4258,12 @@ pub(crate) fn parse_contract_call_execution_context(
                 ))
             })
         })
-        .transpose()?;
-
-    let contract_alias = metadata
+        .transpose()
+}
+fn requested_contract_alias(
+    metadata: &Metadata,
+) -> Result<Option<iroha_data_model::smart_contract::ContractAlias>, ValidationFail> {
+    metadata
         .get("contract_alias")
         .map(|raw| {
             raw.try_into_any_norito::<String>().map_err(|err| {
@@ -728,133 +4284,374 @@ pub(crate) fn parse_contract_call_execution_context(
                 ))
             })
         })
-        .transpose()?;
-
-    let entrypoint = metadata
-        .get("contract_entrypoint")
-        .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
-                ValidationFail::NotPermitted(format!("invalid contract_entrypoint metadata: {err}"))
+        .transpose()
+}
+/// Resolve raw-IVM identity metadata exclusively through live world-state bindings.
+///
+/// User metadata selects an identity; it never supplies the trusted alias or
+/// contract subject used by runtime authorization exceptions and state scope.
+pub(crate) fn resolve_raw_contract_runtime_identity(
+    world: &impl WorldReadOnly,
+    code_hash: iroha_crypto::Hash,
+    metadata: &Metadata,
+) -> Result<Option<code::BoundContractIdentity>, ValidationFail> {
+    let requested_address = requested_contract_address(metadata)?;
+    let requested_alias = requested_contract_alias(metadata)?;
+    let alias_address = requested_alias
+        .as_ref()
+        .map(|alias| {
+            world.contract_aliases().get(alias).cloned().ok_or_else(|| {
+                ValidationFail::NotPermitted(format!(
+                    "contract alias `{alias}` is not bound in live state"
+                ))
             })
         })
-        .transpose()?
-        .map(|value| value.trim().to_owned());
-    if entrypoint.as_deref().is_some_and(str::is_empty) {
-        return Err(ValidationFail::NotPermitted(
-            "contract_entrypoint must not be empty".to_owned(),
-        ));
+        .transpose()?;
+    if let (Some(requested), Some(resolved)) = (&requested_address, &alias_address)
+        && requested != resolved
+    {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract alias metadata resolves to `{resolved}`, not requested address `{requested}`"
+        )));
     }
-
-    let payload = metadata.get("contract_payload").cloned();
-    if entrypoint.is_none() && payload.is_none() {
+    let Some(contract_address) = requested_address.or(alias_address) else {
         return Ok(None);
-    }
-
-    let entrypoint_pc = if let Some(selector) = entrypoint.as_deref() {
-        let parsed = ivm::ProgramMetadata::parse(bytecode).map_err(|err| {
+    };
+    let bound_code_hash = world
+        .contract_instances()
+        .get(&contract_address)
+        .copied()
+        .ok_or_else(|| {
             ValidationFail::NotPermitted(format!(
-                "invalid contract artifact for contract call dispatch: {err}"
+                "contract instance `{contract_address}` not found in live state"
             ))
         })?;
-        let prefix_len = parsed.prefix_len() as u64;
-        let contract_interface = parsed.contract_interface.as_ref().ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "contract call entrypoint metadata requires a self-describing contract artifact"
+    if bound_code_hash != code_hash {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract instance `{contract_address}` is bound to code `{bound_code_hash}`, not executing code `{code_hash}`"
+        )));
+    }
+    let live_alias_binding = world
+        .contract_alias_bindings()
+        .get(&contract_address)
+        .cloned();
+    let live_alias = live_alias_binding
+        .as_ref()
+        .map(|binding| binding.alias.clone());
+    if let Some(alias) = live_alias.as_ref()
+        && world.contract_aliases().get(alias) != Some(&contract_address)
+    {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract instance `{contract_address}` has an inconsistent live alias binding"
+        )));
+    }
+    if requested_alias.as_ref().is_some_and(|requested| {
+        live_alias.as_ref() != Some(requested)
+            || world.contract_aliases().get(requested) != Some(&contract_address)
+    }) {
+        return Err(ValidationFail::NotPermitted(format!(
+            "contract alias metadata does not match the live alias for `{contract_address}`"
+        )));
+    }
+    Ok(Some(code::BoundContractIdentity {
+        lifecycle_revision: world
+            .contract_subject_bindings()
+            .get(&contract_address)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "contract instance has no lifecycle binding".to_owned(),
+                )
+            })?
+            .lifecycle
+            .revision,
+        contract_address,
+        contract_alias: live_alias,
+        contract_alias_binding: live_alias_binding,
+        code_hash,
+    }))
+}
+/// Resolve the mandatory live identity for a selected raw-IVM contract entrypoint.
+///
+/// A selected entrypoint is contract dispatch, even when its descriptor has no named
+/// permission. It therefore cannot execute with an anonymous/state-free runtime identity.
+pub(crate) fn require_raw_contract_runtime_identity(
+    world: &impl WorldReadOnly,
+    code_hash: iroha_crypto::Hash,
+    metadata: &Metadata,
+) -> Result<code::BoundContractIdentity, ValidationFail> {
+    resolve_raw_contract_runtime_identity(world, code_hash, metadata)?.ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "raw-IVM contract entrypoint dispatch requires a live contract_address or contract_alias binding"
+                .to_owned(),
+        )
+    })
+}
+#[derive(Clone, Copy)]
+enum ContractArgumentSource<'a> {
+    Metadata,
+    TriggerEvent(&'a Json),
+    SchemaOnly,
+}
+/// Resolve a self-describing IVM trigger callback and bind the current event
+/// arguments to its compiler-emitted schema.
+///
+/// Trigger actions select the callback with `contract_entrypoint` metadata, but their payload is
+/// supplied by the event that fired the trigger. The payload is converted here, once, into the same
+/// schema-bound canonical Norito record used by ordinary contract calls. A fixed `contract_payload`
+/// in trigger metadata is rejected so it cannot shadow the signed event arguments.
+pub(crate) fn parse_prepared_trigger_call_execution_context(
+    metadata: &Metadata,
+    contract: &ivm::PreparedContract,
+    event_args: &Json,
+    gas_limit: u64,
+) -> Result<
+    ContractCallExecutionContext,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    parse_contract_call_execution_context_from_source(
+        metadata,
+        ContractDispatchSource::Prepared(contract),
+        ContractArgumentSource::TriggerEvent(event_args),
+        gas_limit,
+    )?
+    .ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "self-describing IVM trigger action did not resolve a callback".to_owned(),
+        )
+    })
+    .map_err(Into::into)
+}
+/// Bind a deployed trigger callback to its firing event using the signed schema.
+///
+/// A registered callback cannot shadow event arguments with a fixed call record.
+/// Zero-argument callbacks still receive the event through `context::trigger_event`.
+pub(crate) fn parse_prepared_trigger_invocation_execution_context(
+    invocation: &ContractInvocation,
+    contract: &ivm::PreparedContract,
+    contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
+    contract_subject: AccountId,
+    event_args: &Json,
+    gas_limit: u64,
+) -> Result<
+    ContractCallExecutionContext,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    if invocation.arguments.is_some() {
+        return Err(ValidationFail::NotPermitted(
+            "trigger callbacks must take arguments from the firing event, not a fixed call record"
+                .to_owned(),
+        )
+        .into());
+    }
+    let selector = invocation.entrypoint.as_str();
+    let (entrypoint_pc, entrypoint_authorization, argument_schema) =
+        resolve_prepared_raw_contract_entrypoint(contract, selector)?;
+    let argument_record = prepare_contract_argument_record_from_json(
+        argument_schema.as_ref(),
+        argument_schema.as_ref().map(|_| event_args),
+        gas_limit,
+    )?;
+    Ok(ContractCallExecutionContext {
+        contract_address: Some(invocation.contract_address.clone()),
+        contract_subject: Some(contract_subject),
+        contract_alias,
+        entrypoint: Some(selector.to_owned()),
+        entrypoint_pc: Some(entrypoint_pc),
+        entrypoint_authorization,
+        args: event_args.clone(),
+        argument_record,
+    })
+}
+/// Validate trigger callback selection at registration, under the exact profile resolved by the
+/// registration root, without fabricating an event payload for a parameterized callback.
+pub(crate) fn validate_trigger_call_execution_context_for_profile(
+    metadata: &Metadata,
+    bytecode: &[u8],
+    profile: ivm::IvmProfileId,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    parse_contract_call_execution_context_from_source(
+        metadata,
+        ContractDispatchSource::Bytecode(bytecode, profile),
+        ContractArgumentSource::SchemaOnly,
+        u64::MAX,
+    )?
+    .ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "self-describing IVM trigger action did not resolve a callback".to_owned(),
+        )
+    })?;
+    Ok(())
+}
+fn parse_contract_call_execution_context_from_source(
+    metadata: &Metadata,
+    source: ContractDispatchSource<'_>,
+    argument_source: ContractArgumentSource<'_>,
+    gas_limit: u64,
+) -> Result<
+    Option<ContractCallExecutionContext>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    let contract_address = requested_contract_address(metadata)?;
+    let contract_alias = requested_contract_alias(metadata)?;
+    let entrypoint = requested_contract_entrypoint(metadata)?;
+    let metadata_payload = metadata.get("contract_payload").cloned();
+    if !matches!(argument_source, ContractArgumentSource::Metadata) && metadata_payload.is_some() {
+        return Err(ValidationFail::NotPermitted(
+            "IVM trigger actions must take arguments from the triggering event, not contract_payload metadata"
+                .to_owned(),
+        ).into());
+    }
+    let (entrypoint, entrypoint_pc, entrypoint_authorization, argument_schema) =
+        if let Some(selector) = entrypoint.as_deref() {
+            let (entrypoint_pc, entrypoint_authorization, argument_schema) = source.resolve(
+                selector,
+                "contract call entrypoint metadata requires a self-describing contract artifact",
+            )?;
+            (
+                Some(selector.to_owned()),
+                Some(entrypoint_pc),
+                entrypoint_authorization,
+                argument_schema,
+            )
+        } else if source.is_self_describing() {
+            return Err(ValidationFail::NotPermitted(
+                "self-describing contract calls require explicit contract_entrypoint metadata"
                     .to_owned(),
             )
-        })?;
-        let descriptor = contract_interface
-            .entrypoints
-            .iter()
-            .find(|candidate| candidate.name == selector)
-            .ok_or_else(|| {
-                ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
-            })?;
-        if !matches!(
-            descriptor.kind,
-            iroha_data_model::smart_contract::manifest::EntryPointKind::Public
-        ) {
-            return Err(ValidationFail::NotPermitted(format!(
-                "contract entrypoint `{selector}` is not public"
-            )));
+            .into());
+        } else if metadata_payload.is_none() {
+            return Ok(None);
+        } else {
+            (None, None, EntrypointAuthorizationV1::Anyone, None)
+        };
+    let payload = match argument_source {
+        ContractArgumentSource::Metadata => metadata_payload,
+        ContractArgumentSource::TriggerEvent(event_args) => {
+            argument_schema.as_ref().map(|_| event_args.clone())
         }
-        Some(prefix_len + descriptor.entry_pc)
-    } else {
-        None
+        ContractArgumentSource::SchemaOnly => None,
     };
-
+    let argument_record = if matches!(argument_source, ContractArgumentSource::SchemaOnly) {
+        None
+    } else {
+        prepare_contract_argument_record_from_json(
+            argument_schema.as_ref(),
+            payload.as_ref(),
+            gas_limit,
+        )?
+    };
+    let args = match argument_source {
+        ContractArgumentSource::TriggerEvent(event_args) => event_args.clone(),
+        ContractArgumentSource::Metadata | ContractArgumentSource::SchemaOnly => {
+            payload.unwrap_or_default()
+        }
+    };
     Ok(Some(ContractCallExecutionContext {
         contract_address,
+        contract_subject: None,
         contract_alias,
         entrypoint,
         entrypoint_pc,
-        args: payload.unwrap_or_default(),
+        entrypoint_authorization,
+        args,
+        argument_record,
     }))
 }
-
+#[cfg(test)]
 pub(crate) fn parse_contract_invocation_execution_context(
     invocation: &ContractInvocation,
     bytecode: &[u8],
     contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
-) -> Result<ContractCallExecutionContext, ValidationFail> {
+    contract_subject: AccountId,
+) -> Result<
+    ContractCallExecutionContext,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     let selector = invocation.entrypoint.trim();
     if selector.is_empty() {
         return Err(ValidationFail::NotPermitted(
             "contract entrypoint must not be empty".to_owned(),
-        ));
-    }
-
-    let parsed = ivm::ProgramMetadata::parse(bytecode).map_err(|err| {
-        ValidationFail::NotPermitted(format!(
-            "invalid contract artifact for contract call dispatch: {err}"
-        ))
-    })?;
-    let prefix_len = parsed.prefix_len() as u64;
-    let contract_interface = parsed.contract_interface.as_ref().ok_or_else(|| {
-        ValidationFail::NotPermitted(
-            "contract call requires a self-describing contract artifact".to_owned(),
         )
-    })?;
-    let descriptor = contract_interface
-        .entrypoints
-        .iter()
-        .find(|candidate| candidate.name == selector)
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
-        })?;
-    if !matches!(
-        descriptor.kind,
-        iroha_data_model::smart_contract::manifest::EntryPointKind::Public
-    ) {
-        return Err(ValidationFail::NotPermitted(format!(
-            "contract entrypoint `{selector}` is not public"
-        )));
+        .into());
     }
-
+    let (entrypoint_pc, entrypoint_authorization, argument_schema) =
+        resolve_callable_contract_entrypoint(
+            bytecode,
+            selector,
+            "contract call requires a self-describing contract artifact",
+        )?;
+    let args = Json::default();
+    let argument_record = prepare_validated_contract_argument_record(
+        argument_schema.as_ref(),
+        invocation.arguments.as_deref(),
+        u64::MAX,
+    )?;
     Ok(ContractCallExecutionContext {
         contract_address: Some(invocation.contract_address.clone()),
+        contract_subject: Some(contract_subject),
         contract_alias,
         entrypoint: Some(selector.to_owned()),
-        entrypoint_pc: Some(prefix_len + descriptor.entry_pc),
-        args: invocation.payload.clone().unwrap_or_default(),
+        entrypoint_pc: Some(entrypoint_pc),
+        entrypoint_authorization,
+        args,
+        argument_record,
     })
 }
-
-fn parse_executor_additional_fuel(metadata: &Metadata) -> Result<u64, ValidationFail> {
-    let Some(raw) = metadata.get(EXECUTOR_ADDITIONAL_FUEL_KEY) else {
-        return Ok(0);
-    };
-    raw.try_into_any_norito::<u64>().map_err(|err| {
-        ValidationFail::NotPermitted(format!("invalid additional_fuel metadata: {err}"))
+pub(crate) fn parse_prepared_contract_invocation_execution_context(
+    invocation: &ContractInvocation,
+    contract: &ivm::PreparedContract,
+    contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
+    contract_subject: AccountId,
+    gas_limit: u64,
+) -> Result<
+    ContractCallExecutionContext,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    let selector = invocation.entrypoint.trim();
+    if selector.is_empty() {
+        return Err(ValidationFail::NotPermitted(
+            "contract entrypoint must not be empty".to_owned(),
+        )
+        .into());
+    }
+    let (entrypoint_pc, entrypoint_authorization, argument_schema) =
+        resolve_prepared_contract_entrypoint(contract, selector)?;
+    let args = Json::default();
+    let argument_record = prepare_validated_contract_argument_record(
+        argument_schema.as_ref(),
+        invocation.arguments.as_deref(),
+        gas_limit,
+    )?;
+    Ok(ContractCallExecutionContext {
+        contract_address: Some(invocation.contract_address.clone()),
+        contract_subject: Some(contract_subject),
+        contract_alias,
+        entrypoint: Some(selector.to_owned()),
+        entrypoint_pc: Some(entrypoint_pc),
+        entrypoint_authorization,
+        args,
+        argument_record,
     })
 }
-
+/// Validate a top-level deployed entrypoint against the instance lifecycle state.
+pub(crate) fn validate_prepared_contract_lifecycle_call(
+    world: &impl WorldReadOnly,
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+    code_hash: iroha_crypto::Hash,
+    contract: &ivm::PreparedContract,
+    selector: &str,
+) -> Result<Option<code::PendingContractLifecycle>, ValidationFail> {
+    let descriptor = contract.entrypoint_descriptor(selector).ok_or_else(|| {
+        ValidationFail::NotPermitted(format!("unknown contract entrypoint `{selector}`"))
+    })?;
+    code::validate_contract_lifecycle_call(world, contract_address, code_hash, descriptor.kind)
+}
 pub(crate) fn compute_nexus_fee_amount(
-    cfg: &iroha_config::parameters::actual::NexusFees,
+    cfg: &iroha_data_model::block::consensus::RootFeePolicy,
     tx_bytes_len: usize,
     instruction_count: usize,
     gas_used: u64,
-) -> Result<Numeric, ValidationFail> {
+) -> Result<Quantity, ValidationFail> {
     let tx_bytes_u64 = u64::try_from(tx_bytes_len).map_err(|_| {
         ValidationFail::InternalError("transaction too large for fee accounting".to_owned())
     })?;
@@ -862,239 +4659,811 @@ pub(crate) fn compute_nexus_fee_amount(
         ValidationFail::InternalError("instruction count too large for fee accounting".to_owned())
     })?;
     let mut fee = cfg.base_fee.clone();
-    fee = Executor::checked_numeric_add(
-        fee,
-        Executor::checked_numeric_mul_u64(&cfg.per_byte_fee, tx_bytes_u64, "fee amount")?,
-        "fee amount",
-    )?;
-    fee = Executor::checked_numeric_add(
-        fee,
-        Executor::checked_numeric_mul_u64(&cfg.per_instruction_fee, instr_u64, "fee amount")?,
-        "fee amount",
-    )?;
-    Executor::checked_numeric_add(
-        fee,
-        Executor::checked_numeric_mul_u64(&cfg.per_gas_unit_fee, gas_used, "fee amount")?,
-        "fee amount",
-    )
-    .map(Numeric::trim_trailing_zeros)
-}
-
-fn fee_bound_for_admission(
-    transaction: &SignedTransaction,
-) -> Result<(usize, usize, u64), NexusFeeAdmissionError> {
-    let tx_bytes_len = to_bytes(transaction)
-        .map(|bytes| bytes.len())
-        .map_err(|err| {
-            NexusFeeAdmissionError::ConfigInvalid(format!(
-                "failed to encode transaction for fee metering: {err}"
-            ))
+    for (unit, count) in [
+        (&cfg.per_byte_fee, tx_bytes_u64),
+        (&cfg.per_instruction_fee, instr_u64),
+        (&cfg.per_gas_unit_fee, gas_used),
+    ] {
+        let delta = unit.try_mul_decimal(&Numeric::from(count)).map_err(|_| {
+            ValidationFail::NotPermitted("fee amount exceeds supported numeric bounds".to_owned())
         })?;
-
-    let metadata = transaction.metadata();
-    let (instruction_count, gas_used) = match transaction.instructions() {
+        fee = fee.checked_add(&delta).map_err(|_| {
+            ValidationFail::NotPermitted("fee amount exceeds supported numeric bounds".to_owned())
+        })?;
+    }
+    Ok(fee)
+}
+/// The transaction a Nexus fee quote measures.
+#[derive(Clone, Copy)]
+pub(crate) enum FeeQuoteSubject<'a> {
+    /// A signed transaction, billed per byte by [`fee_metered_bytes`].
+    Signed(&'a SignedTransaction),
+    /// An unsigned draft payload, quoted before it is signed.
+    Draft(&'a TransactionPayload),
+}
+impl<'a> FeeQuoteSubject<'a> {
+    /// The payload whose instructions, fee intent and authority the quote reads.
+    pub(crate) fn payload(self) -> &'a TransactionPayload {
+        match self {
+            Self::Signed(transaction) => transaction.payload(),
+            Self::Draft(payload) => payload,
+        }
+    }
+    /// The per-byte fee basis, from its one owner in the data model: [`fee_metered_bytes`] of a
+    /// signed transaction and [`fee_metered_draft_bytes`] of a draft, which bill the same bytes
+    /// (`specs/account_id_commitment.md` section 5.8).
+    ///
+    /// TODO(account-id cutover): a draft carries no witness. At the flip
+    /// [`fee_metered_draft_bytes`] takes the witness the signer will attach, so `Draft` carries
+    /// it (supplied by the caller, with no default); otherwise strict admission would refuse a
+    /// transaction whose charge limits were quoted from its draft.
+    pub(crate) fn metered_bytes(self) -> Result<usize, norito::Error> {
+        match self {
+            Self::Signed(transaction) => fee_metered_bytes(transaction),
+            Self::Draft(payload) => fee_metered_draft_bytes(payload),
+        }
+    }
+}
+fn fee_bound_for_admission_payload(
+    subject: FeeQuoteSubject<'_>,
+    zk_gas: &ConfidentialGas,
+) -> Result<
+    (usize, usize, u64),
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let payload = subject.payload();
+    let tx_bytes_len = subject.metered_bytes().map_err(|err| {
+        NexusFeeAdmissionError::ConfigInvalid(format!(
+            "failed to encode transaction for fee metering: {err}"
+        ))
+    })?;
+    let (instruction_count, gas_used) = match &payload.instructions {
         Executable::Instructions(instructions) => (
             instructions.len(),
-            isi_gas::meter_instructions(instructions.as_ref()),
+            isi_gas::meter_instructions(instructions.as_ref(), zk_gas).map_err(|original| {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+            })?,
         ),
         Executable::ContractCall(_) | Executable::Ivm(_) => {
-            let gas_limit = parse_gas_limit(metadata)
-                .map_err(validation_fail_to_nexus_fee_admission_error)?
+            let gas_limit = payload
+                .fee_payment
+                .gas_limit()
+                .map(core::num::NonZeroU64::get)
                 .ok_or_else(|| {
-                    NexusFeeAdmissionError::Rejected(
-                        "missing gas_limit in transaction metadata".to_owned(),
+                    NexusFeeAdmissionError::rejected(
+                        FeeRejectionCode::InvalidGasLimit,
+                        "missing gas limit in fee payment intent",
                     )
                 })?;
             (0, gas_limit)
         }
-        Executable::IvmProved(proved) => (
-            proved.overlay.len(),
-            isi_gas::meter_instructions(proved.overlay.as_ref()),
-        ),
+        Executable::IvmProved(proved) => {
+            let gas_limit = payload
+                .fee_payment
+                .gas_limit()
+                .map(core::num::NonZeroU64::get)
+                .ok_or_else(|| {
+                    NexusFeeAdmissionError::rejected(
+                        FeeRejectionCode::InvalidGasLimit,
+                        "missing gas limit in fee payment intent",
+                    )
+                })?;
+            (proved.overlay.len(), gas_limit)
+        }
+        Executable::Batch(items) => {
+            let instructions: Vec<_> = items
+                .iter()
+                .filter_map(|item| match item {
+                    ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
+                    ExecutableBatchItem::ContractCall(_) => None,
+                })
+                .collect();
+            let contains_contract_call = items
+                .iter()
+                .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_)));
+            let gas_used = if contains_contract_call {
+                payload
+                    .fee_payment
+                    .gas_limit()
+                    .map(core::num::NonZeroU64::get)
+                    .ok_or_else(|| {
+                        NexusFeeAdmissionError::rejected(
+                            FeeRejectionCode::InvalidGasLimit,
+                            "missing gas limit in fee payment intent",
+                        )
+                    })?
+            } else {
+                isi_gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                })?
+            };
+            (instructions.len(), gas_used)
+        }
     };
-
     Ok((tx_bytes_len, instruction_count, gas_used))
 }
-
-pub(crate) fn check_external_nexus_fee_admission(
+fn fee_bound_for_admission(
     world: &impl WorldReadOnly,
-    nexus: &iroha_config::parameters::actual::Nexus,
     transaction: &SignedTransaction,
-    observation_time_ms: u64,
-    _route_dataspace_id: Option<DataSpaceId>,
-) -> Result<(), NexusFeeAdmissionError> {
-    if !nexus.enabled {
-        return Ok(());
-    }
-    if successful_claim_fee_exempt_transaction(world, nexus, transaction, observation_time_ms) {
-        return Ok(());
-    }
-
-    let metadata = transaction.metadata();
-    let fee_sponsor = parse_fee_sponsor(world, world.dataspace_catalog(), metadata)
-        .map_err(validation_fail_to_nexus_fee_admission_error)?;
-    let externally_settled_sponsored_fee =
-        fee_sponsor.is_some() && nexus.fees.external_settlement_enabled;
-    let (tx_bytes_len, instruction_count, gas_used) = fee_bound_for_admission(transaction)?;
-    let fee = compute_nexus_fee_amount(&nexus.fees, tx_bytes_len, instruction_count, gas_used)
-        .map_err(validation_fail_to_nexus_fee_admission_error)?;
-
-    if fee <= Numeric::zero() {
-        return Ok(());
-    }
-
-    let payer = if let Some(sponsor) = fee_sponsor {
-        if !nexus.fees.sponsorship_enabled {
-            return Err(NexusFeeAdmissionError::Rejected(
-                "fee sponsorship is disabled".to_owned(),
-            ));
-        }
-        if !can_use_fee_sponsor_read_only(world, transaction.authority(), &sponsor) {
-            return Err(NexusFeeAdmissionError::Rejected(
-                "fee sponsor is not authorized".to_owned(),
-            ));
-        }
-        if nexus.fees.sponsor_max_fee > Numeric::zero() && fee > nexus.fees.sponsor_max_fee {
-            return Err(NexusFeeAdmissionError::Rejected(
-                "fee exceeds sponsor_max_fee".to_owned(),
-            ));
-        }
-        sponsor
-    } else {
-        transaction.authority().clone()
-    };
-
-    if externally_settled_sponsored_fee {
-        return Ok(());
-    }
-
-    if observation_time_ms < nexus.fees.burn_from_unix_timestamp_ms {
-        let sink_account = crate::block::parse_account_literal_with_world(
-            world,
-            world.dataspace_catalog(),
-            &nexus.fees.fee_sink_account_id,
-        )
-        .ok_or_else(|| {
-            NexusFeeAdmissionError::ConfigInvalid(
-                "invalid nexus fee sink account id; expected canonical I105 account id or on-chain alias"
-                    .to_owned(),
-            )
-        })?;
-        if payer == sink_account {
-            return Ok(());
-        }
-    }
-
-    let asset_def = crate::block::parse_asset_definition_literal_with_world(
-        world,
-        &nexus.fees.fee_asset_id,
-        observation_time_ms,
-    )
-    .ok_or_else(|| {
-        NexusFeeAdmissionError::ConfigInvalid(
-            "invalid nexus fee asset id; expected canonical Base58 asset definition id or active asset alias"
-                .to_owned(),
-        )
-    })?;
-
-    let payer_asset = AssetId::new(asset_def, payer.clone());
-    let Some(balance) = world.assets().get(&payer_asset) else {
-        return Err(NexusFeeAdmissionError::Rejected(format!(
-            "fee asset `{}` is missing for payer `{payer}`",
-            payer_asset.definition()
-        )));
-    };
-
-    let available = (**balance).clone();
-    if available < fee {
-        return Err(NexusFeeAdmissionError::Rejected(format!(
-            "fee balance for payer `{payer}` is insufficient: requires {fee}, available {available}"
-        )));
-    }
-
-    Ok(())
+    zk_gas: &ConfidentialGas,
+) -> Result<
+    (usize, usize, u64),
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    generic_carrier::fee_bound(world, FeeQuoteSubject::Signed(transaction), zk_gas)
 }
-
-pub(crate) fn configure_executor_fuel_budget(
-    executor: &Executor,
-    state_transaction: &mut StateTransaction<'_, '_>,
-    metadata: &Metadata,
-) -> Result<(), ValidationFail> {
-    if matches!(executor, Executor::UserProvided(_)) {
-        let base_fuel = state_transaction
-            .world
-            .parameters
-            .get()
-            .executor()
-            .fuel
-            .get();
-        let additional_fuel = parse_executor_additional_fuel(metadata)?;
-        state_transaction.executor_fuel_remaining = Some(base_fuel.saturating_add(additional_fuel));
-    }
-    Ok(())
+fn pipeline_gas_component_enabled(fees: &RootFeePolicy, pipeline: &Pipeline) -> bool {
+    !pipeline.gas.accepted_assets.is_empty() && fees.per_gas_unit_fee.is_zero()
 }
-
-/// Charge gas and Nexus fees for a transaction that was applied via overlay execution paths.
-///
-/// Overlay execution bypasses `Executor::execute_transaction`, so this helper mirrors the
-/// fee-accounting behavior that `execute_transaction` performs for each committed transaction.
-pub(crate) fn charge_fees_for_applied_overlay(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    authority: &AccountId,
-    transaction: &SignedTransaction,
-    overlay: &crate::pipeline::overlay::TxOverlay,
-) -> Result<(), ValidationFail> {
-    // Genesis transactions are bootstrap operations and must remain fee-free.
-    if state_transaction._curr_block.is_genesis() && state_transaction.block_hashes.is_empty() {
-        return Ok(());
-    }
-
-    let tx_bytes_len = to_bytes(transaction)
-        .map(|bytes| bytes.len())
-        .map_err(|err| {
-            ValidationFail::InternalError(format!(
-                "failed to encode transaction for fee metering: {err}"
-            ))
-        })?;
-
-    let md = transaction.metadata();
-    let fee_sponsor = parse_fee_sponsor(
-        &state_transaction.world,
-        &state_transaction.nexus.dataspace_catalog,
-        md,
-    )?;
-    let skip_nexus_fee = successful_claim_fee_exempt_instructions(
-        &state_transaction.world,
-        &state_transaction.nexus,
-        authority,
-        md,
-        overlay.instruction_slice(),
-        state_transaction.block_unix_timestamp_ms(),
-    );
-
-    // Keep gas policy snapshots aligned with governance/custom parameter updates.
-    Executor::refresh_gas_from_parameters(state_transaction);
-
-    let gas_asset_opt = md.get("gas_asset_id").map(|j| j.as_ref().to_string());
-    let gas_limit_md = parse_gas_limit(md)?;
-    let pipeline_gas = &state_transaction.pipeline.gas;
-    if !pipeline_gas.accepted_assets.is_empty() {
-        let Some(ref gas_asset_id_str) = gas_asset_opt else {
-            return Err(ValidationFail::NotPermitted(
-                "missing gas_asset_id in transaction metadata".to_owned(),
-            ));
-        };
-        if !pipeline_gas
+fn resolve_pipeline_gas_quote_asset(
+    world: &impl WorldReadOnly,
+    pipeline: &Pipeline,
+    payload: &TransactionPayload,
+    validate_charge_limits: bool,
+) -> Result<(AssetDefinitionId, AssetDefinition, u64), NexusFeeAdmissionError> {
+    let requested = payload
+        .fee_payment
+        .charge_limits()
+        .iter()
+        .find(|limit| limit.kind == FeeChargeKind::PipelineGas)
+        .map(|limit| limit.asset_definition_id.canonical_address());
+    let requested_is_accepted = requested.as_ref().is_some_and(|requested| {
+        pipeline
+            .gas
             .accepted_assets
             .iter()
-            .any(|a| a == gas_asset_id_str)
-        {
-            return Err(ValidationFail::NotPermitted(format!(
-                "gas asset `{gas_asset_id_str}` is not accepted by node policy"
-            )));
+            .any(|accepted| accepted == requested)
+    });
+    let sponsor_revision =
+        payload
+            .fee_payment
+            .sponsor_program()
+            .and_then(|(program_id, revision)| {
+                world
+                    .fee_sponsor_program_revisions()
+                    .get(&FeeSponsorProgramRevisionKey::new(
+                        program_id.clone(),
+                        revision,
+                    ))
+            });
+    let sponsor_covers = |asset: &str| {
+        sponsor_revision.is_none_or(|revision| {
+            revision
+                .asset_budgets
+                .iter()
+                .any(|budget| budget.asset_definition_id.canonical_address() == asset)
+        })
+    };
+    let selected = if validate_charge_limits {
+        let requested = requested.ok_or_else(|| {
+            NexusFeeAdmissionError::rejected(
+                FeeRejectionCode::InvalidFeeIntent,
+                "signed fee intent is missing PipelineGas charge limit",
+            )
+        })?;
+        if !requested_is_accepted {
+            return Err(NexusFeeAdmissionError::rejected(
+                FeeRejectionCode::FeeAssetNotCovered,
+                format!("pipeline gas asset `{requested}` is not accepted by committed policy"),
+            ));
+        }
+        requested
+    } else if requested_is_accepted && requested.as_deref().is_some_and(sponsor_covers) {
+        requested.expect("accepted requested pipeline gas asset exists")
+    } else {
+        pipeline
+            .gas
+            .accepted_assets
+            .iter()
+            .find(|asset| sponsor_covers(asset))
+            .cloned()
+            .ok_or_else(|| {
+                NexusFeeAdmissionError::ConfigInvalid(
+                    "pipeline gas is enabled without an accepted asset".to_owned(),
+                )
+            })?
+    };
+    let rate = pipeline
+        .gas
+        .units_per_gas
+        .iter()
+        .find(|rate| rate.asset == selected)
+        .ok_or_else(|| {
+            NexusFeeAdmissionError::ConfigInvalid(format!(
+                "missing pipeline gas units_per_gas mapping for `{selected}`"
+            ))
+        })?;
+    if rate.units_per_gas == 0 {
+        return Err(NexusFeeAdmissionError::ConfigInvalid(format!(
+            "pipeline gas units_per_gas mapping for `{selected}` must be positive"
+        )));
+    }
+    let parsed = AssetDefinitionId::parse_address_literal(&selected).map_err(|_| {
+        NexusFeeAdmissionError::ConfigInvalid(format!(
+            "invalid pipeline gas asset `{selected}`; expected a canonical asset definition address"
+        ))
+    })?;
+    let (asset_definition_id, definition) = if let Ok(definition) = world.asset_definition(&parsed)
+    {
+        (definition.id().clone(), definition)
+    } else {
+        world
+            .asset_definitions()
+            .iter()
+            .find(|(id, _)| id.canonical_address() == selected)
+            .map(|(id, definition)| (id.clone(), definition.clone()))
+            .ok_or_else(|| {
+                NexusFeeAdmissionError::ConfigInvalid(format!(
+                    "pipeline gas asset `{selected}` is not registered"
+                ))
+            })?
+    };
+    Ok((asset_definition_id, definition, rate.units_per_gas))
+}
+fn authority_fee_asset_id(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    route_dataspace_id: Option<DataSpaceId>,
+    private_fee_scope: Option<DataSpaceId>,
+    charge: &FeeChargeBound,
+) -> Result<AssetId, crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
+    if charge.kind == FeeChargeKind::Nexus {
+        let scope =
+            private_fee_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace);
+        return Ok(AssetId::with_scope(
+            charge.asset_definition_id.clone(),
+            authority.clone(),
+            scope,
+        ));
+    }
+    let definition = world
+        .asset_definition(&charge.asset_definition_id)
+        .map_err(|_| {
+            NexusFeeAdmissionError::ConfigInvalid(format!(
+                "quoted fee asset `{}` disappeared before authority balance evaluation",
+                charge.asset_definition_id
+            ))
+        })?;
+    let scope = match definition.balance_scope_policy() {
+        AssetBalancePolicy::Global => AssetBalanceScope::Global,
+        AssetBalancePolicy::DataspaceRestricted => {
+            AssetBalanceScope::Dataspace(route_dataspace_id.unwrap_or(DataSpaceId::UNIVERSAL))
+        }
+    };
+    Ok(AssetId::with_scope(
+        charge.asset_definition_id.clone(),
+        authority.clone(),
+        scope,
+    ))
+}
+#[allow(clippy::too_many_arguments)]
+fn evaluate_nexus_fee_admission_payload(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    captured_fees: &RootFeePolicy,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    subject: FeeQuoteSubject<'_>,
+    observation_time_ms: u64,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+    validate_charge_limits: bool,
+) -> Result<
+    FeeAdmissionQuote,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let payload = subject.payload();
+    let fees = root_fees::effective(world, captured_fees)?;
+    let private_fee_scope = fees.private_scope(route_dataspace_id)?;
+    // TODO: Private sponsorship needs vaults with exact dataspace custody. Public
+    // sponsor-program identifiers alone cannot authorize a private monetary debit.
+    if private_fee_scope.is_some() && payload.fee_payment.sponsor_program().is_some() {
+        return Err(NexusFeeAdmissionError::ConfigInvalid(
+            "private-root fee sponsors require a scoped vault owner".into(),
+        )
+        .into());
+    }
+    let (tx_bytes_len, instruction_count, gas_used) =
+        generic_carrier::fee_bound(world, subject, zk_gas)?;
+    let mut charges = Vec::with_capacity(2);
+    let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
+        .map_err(validation_fail_to_nexus_fee_admission_error)?;
+    let asset_definition_id = fees.currency()?;
+    if !fee.is_zero() {
+        charges.push(FeeChargeBound {
+            kind: FeeChargeKind::Nexus,
+            asset_definition_id,
+            max_bound: fee,
+        });
+    }
+    if !pipeline.gas.accepted_assets.is_empty()
+        && captured_fees.per_gas_unit_fee.is_zero()
+        && gas_used > 0
+    {
+        let (asset_definition_id, _definition, units_per_gas) =
+            resolve_pipeline_gas_quote_asset(world, pipeline, payload, validate_charge_limits)?;
+        let max_bound = Quantity::from(u128::from(gas_used) * u128::from(units_per_gas));
+        if !max_bound.is_zero() {
+            charges.push(FeeChargeBound {
+                kind: FeeChargeKind::PipelineGas,
+                asset_definition_id,
+                max_bound,
+            });
         }
     }
+    charges.sort_by_key(|charge| charge.kind);
+    let intent = &payload.fee_payment;
+    if validate_charge_limits {
+        validate_signed_charge_limits(intent, &charges)?;
+    }
+    match intent.sponsor_program() {
+        None => {
+            let mut required_by_asset = BTreeMap::<AssetId, Quantity>::new();
+            let mut authority_charge_assets = BTreeMap::new();
+            for charge in &charges {
+                let payer_asset = authority_fee_asset_id(
+                    world,
+                    &payload.authority,
+                    route_dataspace_id,
+                    private_fee_scope,
+                    charge,
+                )?;
+                authority_charge_assets.insert(charge.kind, payer_asset.clone());
+                let current = required_by_asset
+                    .get(&payer_asset)
+                    .cloned()
+                    .unwrap_or_else(Quantity::zero);
+                required_by_asset.insert(
+                    payer_asset,
+                    checked_quantity_add(&current, &charge.max_bound, "authority charge")?,
+                );
+            }
+            let mut authority_balances = BTreeMap::new();
+            for (payer_asset, required) in required_by_asset {
+                let available = world
+                    .assets()
+                    .get(&payer_asset)
+                    .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
+                if available < required {
+                    return Err(NexusFeeAdmissionError::rejected(
+                        FeeRejectionCode::AuthorityPayerInsufficient,
+                        format!(
+                            "fee balance `{payer_asset}` for authority `{}` is insufficient: requires {required}, available {available}",
+                            payload.authority
+                        ),
+                    ).into());
+                }
+                authority_balances.insert(payer_asset, available);
+            }
+            Ok(FeeAdmissionQuote {
+                charges,
+                debit_source: FeeDebitSource::Account(payload.authority.clone()),
+                program_revision: None,
+                relay_leases: BTreeMap::new(),
+                capacities: BTreeMap::new(),
+                authority_balances,
+                authority_charge_assets,
+            })
+        }
+        Some((program_id, program_revision)) => {
+            let resolved = resolve_fee_sponsor_program(
+                world,
+                nexus,
+                (program_id, program_revision),
+                &payload.authority,
+                payload,
+                (route_dataspace_id, next_block_height),
+                fee_sponsor_multisig::RuleContext::admission(observation_time_ms),
+            )?;
+            let capacities = evaluate_fee_sponsor_capacity(
+                world,
+                &resolved,
+                &payload.authority,
+                next_block_height,
+                &charges,
+            )?;
+            Ok(FeeAdmissionQuote {
+                charges,
+                debit_source: FeeDebitSource::SponsorProgram(program_id.clone()),
+                program_revision: Some(program_revision),
+                relay_leases: BTreeMap::new(),
+                capacities,
+                authority_balances: BTreeMap::new(),
+                authority_charge_assets: BTreeMap::new(),
+            })
+        }
+    }
+}
+/// Quote and validate the exact fee funding source for a canonical unsigned draft.
+///
+/// The fee byte component is [`fee_metered_draft_bytes`] of the payload, which equals
+/// [`fee_metered_bytes`] of the signed transaction, so this result remains identical after the
+/// payload is signed. The supplied intent must already
+/// contain adequate signature-bound charge limits. Protocol and successful-claim exemptions return
+/// an accepted zero-component quote because execution skips the same exact signed payloads.
+/// `sccp_committed_time_ms` must come from the same original committed source as `world`
+/// ([`crate::smartcontracts::isi::sccp::hold::committed_time_ms`]); it is distinct from the
+/// fee observation horizon. `None` represents an empty predecessor and cannot expire a pause.
+#[allow(clippy::too_many_arguments)] // Separate fee horizon and original SCCP ledger time.
+///
+/// # Errors
+/// Returns a rejection for unsupported settlement configuration, invalid gas
+/// or signed charge limits, unresolved fee policy or assets, insufficient
+/// funding, or invalid sponsor authorization/capacity. Original local policy
+/// and exemption-read refusals remain `Deferred`.
+pub fn quote_nexus_fee_admission_payload(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    payload: &TransactionPayload,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+) -> Result<
+    FeeAdmissionQuote,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    quote_nexus_fee_admission_subject(
+        world,
+        nexus,
+        pipeline,
+        zk_gas,
+        FeeQuoteSubject::Draft(payload),
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+        route_dataspace_id,
+    )
+}
+/// Strict fee quote of a draft or signed transaction: the body of
+/// [`quote_nexus_fee_admission_payload`] and [`quote_nexus_fee_admission`].
+#[allow(clippy::too_many_arguments)] // Separate fee horizon and original SCCP ledger time.
+fn quote_nexus_fee_admission_subject(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    subject: FeeQuoteSubject<'_>,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+) -> Result<
+    FeeAdmissionQuote,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let payload = subject.payload();
+    let fees = root_fees::quote_policy(world)?;
+    if fee_exempt_payload(
+        world,
+        fees,
+        payload,
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+    )
+    .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    {
+        return Ok(fee_exempt_admission_quote(payload));
+    }
+    evaluate_nexus_fee_admission_payload(
+        world,
+        nexus,
+        fees,
+        pipeline,
+        zk_gas,
+        subject,
+        observation_time_ms,
+        next_block_height,
+        route_dataspace_id,
+        true,
+    )
+}
+fn fee_intent_with_exact_bounds(
+    template: &FeePaymentIntent,
+    charges: &[FeeChargeBound],
+) -> FeePaymentIntent {
+    let limits = charges
+        .iter()
+        .map(|charge| {
+            FeeChargeLimit::new(
+                charge.kind,
+                charge.asset_definition_id.clone(),
+                charge.max_bound.clone(),
+            )
+        })
+        .collect();
+    match template {
+        FeePaymentIntent::Authority(payment) => {
+            FeePaymentIntent::authority(limits, payment.gas_limit)
+        }
+        FeePaymentIntent::Sponsor(payment) => FeePaymentIntent::sponsor(
+            payment.program_id.clone(),
+            payment.program_revision,
+            limits,
+            payment.gas_limit,
+        ),
+    }
+}
+fn fee_exempt_admission_quote(payload: &TransactionPayload) -> FeeAdmissionQuote {
+    let (debit_source, program_revision) = payload.fee_payment.sponsor_program().map_or_else(
+        || (FeeDebitSource::Account(payload.authority.clone()), None),
+        |(program_id, revision)| {
+            (
+                FeeDebitSource::SponsorProgram(program_id.clone()),
+                Some(revision),
+            )
+        },
+    );
+    FeeAdmissionQuote {
+        charges: Vec::new(),
+        debit_source,
+        program_revision,
+        relay_leases: BTreeMap::new(),
+        capacities: BTreeMap::new(),
+        authority_balances: BTreeMap::new(),
+        authority_charge_assets: BTreeMap::new(),
+    }
+}
+/// Discover the exact charge limits for an unsigned transaction draft.
+///
+/// Callers may supply empty or stale limits. Core deterministically reaches a fixed point because
+/// the limits themselves contribute to the canonical byte fee, then returns the exact
+/// [`FeePaymentIntent`] to place in the payload before signing. Exempt payloads canonicalize
+/// directly to empty charge limits. Queue admission intentionally uses the strict quote API.
+/// Supply the original parent's SCCP time separately from the fee observation horizon, as
+/// required by [`quote_nexus_fee_admission_payload`].
+#[allow(clippy::too_many_arguments)] // Separate fee horizon and original SCCP ledger time.
+///
+/// # Errors
+/// Returns the same policy, gas, asset and funding errors as strict fee quoting,
+/// or a configuration error if canonical charge limits do not converge within
+/// 32 iterations. Original local read refusals remain `Deferred`.
+pub fn quote_nexus_fee_admission_draft(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    payload: &TransactionPayload,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+) -> Result<
+    FeeAdmissionDraftQuote,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let fees = root_fees::quote_policy(world)?;
+    if fee_exempt_payload(
+        world,
+        fees,
+        payload,
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+    )
+    .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    {
+        // TODO(ws31): an SCCP payload is exempt on success only, and a failure is charged
+        // only within its signed limits (`specs/sccp.md` §4.19). Recommend the ordinary
+        // limits for such payloads (without requiring the payer to hold the fee asset now),
+        // so a funded signer of an eligible SCCP transaction makes its failure chargeable.
+        return Ok(FeeAdmissionDraftQuote {
+            quote: fee_exempt_admission_quote(payload),
+            recommended_intent: fee_intent_with_exact_bounds(&payload.fee_payment, &[]),
+        });
+    }
+    let mut candidate = payload.clone();
+    // Canonical numeric and sequence encodings settle after only a few boundary
+    // crossings. Keep a hard deterministic guard against malformed schedules.
+    for _ in 0..32 {
+        let quote = evaluate_nexus_fee_admission_payload(
+            world,
+            nexus,
+            fees,
+            pipeline,
+            zk_gas,
+            FeeQuoteSubject::Draft(&candidate),
+            observation_time_ms,
+            next_block_height,
+            route_dataspace_id,
+            false,
+        )?;
+        let recommended_intent =
+            fee_intent_with_exact_bounds(&candidate.fee_payment, &quote.charges);
+        if candidate.fee_payment == recommended_intent {
+            let quote = evaluate_nexus_fee_admission_payload(
+                world,
+                nexus,
+                fees,
+                pipeline,
+                zk_gas,
+                FeeQuoteSubject::Draft(&candidate),
+                observation_time_ms,
+                next_block_height,
+                route_dataspace_id,
+                true,
+            )?;
+            return Ok(FeeAdmissionDraftQuote {
+                quote,
+                recommended_intent,
+            });
+        }
+        candidate.fee_payment = recommended_intent;
+    }
+    Err(NexusFeeAdmissionError::ConfigInvalid(
+        "fee quote did not converge to a canonical charge-limit fixed point".to_owned(),
+    )
+    .into())
+}
+/// Quote and validate the fee funding source selected by a signed transaction.
+///
+/// This is the queue/admission form of [`quote_nexus_fee_admission_payload`]: the same checks on
+/// the transaction payload, with the fee byte component billed by [`fee_metered_bytes`].
+/// Signatures do not affect fee bytes.
+#[allow(clippy::too_many_arguments)] // Separate fee horizon and original SCCP ledger time.
+///
+/// # Errors
+/// Propagates the signed-limit, policy, funding and local-read errors from
+/// [`quote_nexus_fee_admission_payload`] for the transaction payload.
+pub fn quote_nexus_fee_admission(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    transaction: &SignedTransaction,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+) -> Result<
+    FeeAdmissionQuote,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    quote_nexus_fee_admission_subject(
+        world,
+        nexus,
+        pipeline,
+        zk_gas,
+        FeeQuoteSubject::Signed(transaction),
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+        route_dataspace_id,
+    )
+}
+#[cfg(test)]
+pub(crate) mod sorafs_admission_hash_probe {
+    //! Per-thread observation of the actual initializer helper's outer hash call.
+    use std::cell::Cell;
 
+    thread_local! {
+        static HASHES: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Observe the next original outer hash only while this thread has an active probe.
+    pub fn note_outer_hash() {
+        HASHES.with(|hashes| {
+            if let Some(count) = hashes.get() {
+                hashes.set(Some(count + 1));
+            }
+        });
+    }
+
+    /// Count actual helper hashes in one lexical call, restoring prior state even on unwind.
+    pub fn count<R>(body: impl FnOnce() -> R) -> (R, usize) {
+        struct Restore(Option<usize>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HASHES.with(|hashes| hashes.set(self.0));
+            }
+        }
+        let restore = Restore(HASHES.with(|hashes| hashes.replace(Some(0))));
+        let result = body();
+        let count = HASHES.with(|hashes| hashes.get().expect("active hash observation"));
+        drop(restore);
+        (result, count)
+    }
+}
+
+/// Return whether execution is running inside the chain's initial genesis block.
+///
+/// The empty committed-block history keeps a genesis-shaped header replayed against live state
+/// outside every bootstrap-only permission and fee exception.
+pub(crate) fn is_initial_genesis_context(state_transaction: &StateTransaction<'_, '_>) -> bool {
+    state_transaction._curr_block.is_genesis() && state_transaction.block_hashes.is_empty()
+}
+#[allow(clippy::too_many_arguments)] // Preserve the same explicit quote inputs.
+pub(crate) fn quote_external_nexus_fee_admission(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    transaction: &SignedTransaction,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+) -> Result<
+    Option<FeeAdmissionQuote>,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let fees = root_fees::quote_policy(world)?;
+    if fee_exempt_transaction(
+        world,
+        fees,
+        transaction,
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+    )
+    .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    {
+        return Ok(None);
+    }
+    quote_nexus_fee_admission(
+        world,
+        nexus,
+        pipeline,
+        zk_gas,
+        transaction,
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+        route_dataspace_id,
+    )
+    .map(|quote| (!quote.charges.is_empty()).then_some(quote))
+}
+/// Revalidate the exact signed fee intent against the state used for block execution.
+///
+/// Queue reservations are an availability optimization, not consensus authority. Except for the
+/// authentic initial genesis bootstrap, every execution path, including overlay application, must
+/// run this check before applying business effects so a block producer cannot bypass signed maxima,
+/// sponsor rules, budgets, or payer balance checks.
+pub(crate) fn validate_transaction_fee_admission(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    transaction: &SignedTransaction,
+) -> Result<(), ValidationFail> {
+    if is_initial_genesis_context(state_transaction) {
+        return Ok(());
+    }
+    Executor::validate_root_fee_policy(state_transaction)?;
+    if transaction_fee_exemption(state_transaction, transaction)
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+        .0
+        .skips_fee_on_success()
+    {
+        return Ok(());
+    }
+    evaluate_nexus_fee_admission_payload(
+        &state_transaction.world,
+        &state_transaction.nexus,
+        root_fees::execution_policy(state_transaction)
+            .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+        &state_transaction.pipeline,
+        &state_transaction.zk.gas,
+        FeeQuoteSubject::Signed(transaction),
+        state_transaction.block_unix_timestamp_ms(),
+        state_transaction.block_height(),
+        state_transaction.current_dataspace_id,
+        true,
+    )
+    .map_err(|error| {
+        state_transaction.attempt_error_to_validation_fail(
+            error.map_rejection(nexus_fee_admission_error_to_validation_fail),
+        )
+    })?;
+    Ok(())
+}
+#[cfg(test)]
+fn applied_overlay_base_gas(
+    transaction: &SignedTransaction,
+    overlay: &crate::pipeline::overlay::TxOverlay,
+    zk_gas: &ConfidentialGas,
+) -> Result<(u64, usize), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let gas_limit = transaction_gas_limit(transaction);
     let (gas_used, instruction_count, require_gas_limit) = match transaction.instructions() {
         Executable::ContractCall(_) | Executable::Ivm(_) => (
             overlay.ivm_gas_used().ok_or_else(|| {
@@ -1106,266 +5475,625 @@ pub(crate) fn charge_fees_for_applied_overlay(
             true,
         ),
         Executable::Instructions(_) => (
-            isi_gas::meter_instructions(overlay.instruction_slice()),
+            overlay
+                .instructions()
+                .try_fold(0_u64, |gas, instruction| {
+                    isi_gas::meter_instruction(instruction, zk_gas)
+                        .map(|cost| gas.saturating_add(cost))
+                })
+                .map_err(|original| {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                })?,
             overlay.instruction_count(),
             false,
         ),
         Executable::IvmProved(_) => (
-            isi_gas::meter_instructions(overlay.instruction_slice()),
+            overlay.ivm_gas_used().ok_or_else(|| {
+                ValidationFail::InternalError(
+                    "missing replayed IVM gas usage metadata for proved overlay transaction"
+                        .to_owned(),
+                )
+            })?,
             overlay.instruction_count(),
             true,
         ),
+        Executable::Batch(_) => {
+            return Err(ValidationFail::InternalError(
+                "mixed batch reached overlay fee settlement".to_owned(),
+            )
+            .into());
+        }
     };
-
-    if require_gas_limit && gas_limit_md.is_none() {
+    if require_gas_limit && gas_limit.is_none() {
         return Err(ValidationFail::NotPermitted(
-            "missing gas_limit in transaction metadata".to_owned(),
-        ));
+            "missing gas limit in fee payment intent".to_owned(),
+        )
+        .into());
     }
-    if let Some(limit) = gas_limit_md
+    if let Some(limit) = gas_limit
         && gas_used > limit
     {
         return Err(ValidationFail::NotPermitted(format!(
             "out of gas: used {gas_used} > limit {limit}"
-        )));
+        ))
+        .into());
     }
+    Ok((gas_used, instruction_count))
+}
 
-    let confidential_delta = overlay
-        .instruction_slice()
+#[cfg(test)]
+/// Reference gas and SORA Nexus fee settlement for overlay regression tests.
+///
+/// The caller snapshots metering before consuming the overlay, then settles against
+/// the pre-effect fee policy after applying its owned effects.
+fn charge_fees_for_applied_overlay(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    transaction: &SignedTransaction,
+    gas_used: u64,
+    instruction_count: usize,
+) -> Result<(), ValidationFail> {
+    // Genesis transactions are bootstrap operations and must remain fee-free.
+    if is_initial_genesis_context(state_transaction) {
+        return Ok(());
+    }
+    let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
+        ValidationFail::InternalError(format!(
+            "failed to encode transaction payload for fee metering: {err}"
+        ))
+    })?;
+    let fee_sponsor = transaction
+        .fee_payment_intent()
+        .sponsor_program()
+        .map(|(program_id, _)| program_id.clone());
+    let skip_nexus_fee = transaction_fee_exemption(state_transaction, transaction)
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+        .0
+        .skips_fee_on_success();
+    // Admission captured the governed gas policy before business effects were applied.
+    // Keep that immutable snapshot for settlement so this transaction cannot alter its
+    // own fee asset, rate, or destination account through the overlay.
+    let gas_asset_opt = transaction
+        .fee_payment_intent()
+        .charge_limits()
         .iter()
-        .map(crate::gas::confidential_gas_cost)
-        .sum::<u64>();
-    if confidential_delta > 0 {
-        state_transaction.record_confidential_gas_delta(confidential_delta);
-    }
-    state_transaction.last_tx_gas_used = gas_used;
-
-    let tx_hash = transaction.hash();
-    let settlement_source_id = {
-        let mut bytes = [0u8; iroha_crypto::Hash::LENGTH];
-        bytes.copy_from_slice(tx_hash.as_ref());
-        bytes
-    };
-
-    if let Some(gas_asset_id_str) = gas_asset_opt {
-        let (units_per_gas, twap_local_per_xor, volatility_bucket, liquidity_profile) = {
-            let gas_rate = state_transaction
-                .pipeline
-                .gas
-                .units_per_gas
-                .iter()
-                .find(|r| r.asset == gas_asset_id_str)
-                .ok_or_else(|| {
-                    ValidationFail::NotPermitted(format!(
-                        "missing units_per_gas mapping for `{gas_asset_id_str}`"
-                    ))
-                })?;
-            let volatility_bucket = convert_volatility_bucket(gas_rate.volatility);
-            let liquidity_profile = match gas_rate.liquidity {
-                GasLiquidity::Tier1 => LiquidityProfile::Tier1,
-                GasLiquidity::Tier2 => LiquidityProfile::Tier2,
-                GasLiquidity::Tier3 => LiquidityProfile::Tier3,
-            };
-            (
-                gas_rate.units_per_gas,
-                gas_rate.twap_local_per_xor,
-                volatility_bucket,
-                liquidity_profile,
-            )
+        .find(|limit| limit.kind == FeeChargeKind::PipelineGas)
+        .map(|limit| limit.asset_definition_id.canonical_address());
+    let pipeline_gas_bound = fee_bound_for_admission(
+        &state_transaction.world,
+        transaction,
+        &state_transaction.zk.gas,
+    )
+    .map_err(|attempt| {
+        state_transaction.attempt_error_to_validation_fail(
+            attempt.map_rejection(nexus_fee_admission_error_to_validation_fail),
+        )
+    })?
+    .2;
+    let pipeline_gas = &state_transaction.pipeline.gas;
+    if !skip_nexus_fee
+        && pipeline_gas_component_enabled(
+            root_fees::execution_policy(state_transaction)
+                .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+            &state_transaction.pipeline,
+        )
+        && pipeline_gas_bound > 0
+    {
+        let Some(ref gas_asset_id_str) = gas_asset_opt else {
+            return Err(ValidationFail::NotPermitted(
+                "missing pipeline gas charge limit in fee payment intent".to_owned(),
+            ));
         };
-
-        if gas_used > 0 && units_per_gas > 0 {
-            let tech_account: AccountId = parse_account_id_literal(
-                &state_transaction.world,
-                &state_transaction.nexus.dataspace_catalog,
-                &state_transaction.pipeline.gas.tech_account_id,
-            )
-            .ok_or_else(|| {
-                ValidationFail::InternalError(
-                    "invalid pipeline.gas.tech_account_id; expected canonical I105 account id or on-chain alias"
-                        .to_owned(),
-                )
-            })?;
-
-            let asset_def =
-                AssetDefinitionId::parse_address_literal(&gas_asset_id_str).map_err(|_| {
-                    ValidationFail::NotPermitted(
-                        "invalid gas_asset_id; expected an unprefixed Base58 asset definition id"
-                            .to_owned(),
-                    )
-                })?;
-
-            let fee_u128 = u128::from(gas_used).saturating_mul(u128::from(units_per_gas));
-            if fee_u128 > 0 {
-                let payer = if let Some(sponsor) =
-                    fee_sponsor.as_ref().filter(|sponsor| *sponsor != authority)
-                {
-                    if !state_transaction.nexus.fees.sponsorship_enabled {
-                        return Err(ValidationFail::NotPermitted(
-                            "fee sponsorship is disabled".to_owned(),
-                        ));
-                    }
-                    if !state_transaction.can_use_fee_sponsor(authority, sponsor) {
-                        return Err(ValidationFail::NotPermitted(
-                            "fee sponsor is not authorized".to_owned(),
-                        ));
-                    }
-                    sponsor.clone()
-                } else {
-                    authority.clone()
-                };
-                let payer_asset = AssetId::new(asset_def.clone(), payer.clone());
-                let qty = Numeric::try_new(fee_u128, 0).map_err(|_| {
-                    ValidationFail::NotPermitted(
-                        "fee amount exceeds supported numeric bounds".to_owned(),
-                    )
-                })?;
-                let transfer = iroha_data_model::isi::Transfer::<
-                    Asset,
-                    Numeric,
-                    iroha_data_model::account::Account,
-                >::asset_numeric(payer_asset, qty, tech_account);
-                let instr: DMInstructionBox = transfer.into();
-                instr.execute(authority, state_transaction).map_err(|err| {
-                    iroha_logger::debug!(
-                        ?err,
-                        authority = %authority,
-                        "gas fee transfer failed to apply"
-                    );
-                    ValidationFail::from(err)
-                })?;
-                #[cfg(feature = "telemetry")]
-                {
-                    let delta =
-                        u64::try_from(fee_u128.min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
-                    state_transaction.stage_block_fee_amount(Numeric::from(delta));
-                }
-
-                let block_timestamp_ms_u128 =
-                    state_transaction._curr_block.creation_time().as_millis();
-                let block_timestamp_ms = u64::try_from(block_timestamp_ms_u128).unwrap_or(u64::MAX);
-                let quote = state_transaction
-                    .settlement_engine()
-                    .quote(
-                        settlement_source_id,
-                        fee_u128,
-                        twap_local_per_xor,
-                        liquidity_profile,
-                        volatility_bucket,
-                        block_timestamp_ms,
-                    )
-                    .map_err(|err| match err {
-                        QuoteError::LocalAmountOverflow(amount) => ValidationFail::NotPermitted(
-                            format!("local gas amount {amount} exceeds Decimal range"),
-                        ),
-                        QuoteError::ZeroTwap => {
-                            ValidationFail::NotPermitted("gas TWAP must be non-zero".to_owned())
-                        }
-                    })?;
-                let config_snapshot = state_transaction.settlement_engine().config();
-                let twap_window_seconds = config_snapshot.twap_window.whole_seconds().max(0);
-                let twap_window_seconds = u32::try_from(twap_window_seconds).unwrap_or(u32::MAX);
-                let xor_due_micro =
-                    Executor::decimal_to_micro_u128(*quote.receipt.xor_due, "xor_due amount")?;
-                let xor_after_haircut_micro = Executor::decimal_to_micro_u128(
-                    *quote.receipt.xor_with_haircut,
-                    "xor_after_haircut amount",
-                )?;
-                let xor_variance_micro = xor_due_micro.saturating_sub(xor_after_haircut_micro);
-                let pending = PendingSettlement {
-                    source_id: settlement_source_id,
-                    asset_definition_id: asset_def,
-                    local_amount_micro: quote.receipt.local_amount_micro,
-                    xor_due_micro,
-                    xor_after_haircut_micro,
-                    xor_variance_micro,
-                    timestamp_ms: block_timestamp_ms,
-                    liquidity_profile,
-                    volatility_bucket,
-                    twap_local_per_xor,
-                    epsilon_bps: quote.effective_epsilon_bps,
-                    twap_window_seconds,
-                    oracle_timestamp_ms: block_timestamp_ms,
-                };
-                state_transaction.record_settlement_receipt(tx_hash, pending);
-            }
+        if !pipeline_gas
+            .accepted_assets
+            .iter()
+            .any(|a| a == gas_asset_id_str)
+        {
+            return Err(ValidationFail::NotPermitted(format!(
+                "gas asset `{gas_asset_id_str}` is not accepted by committed policy"
+            )));
         }
     }
-
+    state_transaction.last_tx_gas_used =
+        state_transaction.last_tx_gas_used.saturating_add(gas_used);
+    Executor::enforce_transaction_gas_fits_block(
+        state_transaction,
+        state_transaction.last_tx_gas_used,
+    )?;
+    if !skip_nexus_fee
+        && should_charge_pipeline_gas_asset(
+            skip_nexus_fee,
+            root_fees::execution_policy(state_transaction)
+                .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+            gas_asset_opt.as_deref(),
+        )
+        && let Some(gas_asset_id_str) = gas_asset_opt
+    {
+        Executor::charge_pipeline_gas_asset_fee(
+            state_transaction,
+            authority,
+            transaction,
+            &gas_asset_id_str,
+            gas_used,
+            fee_sponsor.as_ref(),
+        )?;
+    }
     if !skip_nexus_fee {
         Executor::charge_nexus_fees(
             state_transaction,
             authority,
-            fee_sponsor,
+            transaction,
+            fee_sponsor.as_ref(),
             tx_bytes_len,
             instruction_count,
             gas_used,
         )?;
     }
-
     Ok(())
 }
-
+#[cfg(test)]
+fn live_batch_overlay_byte_size(instructions: &[InstructionBox]) -> u64 {
+    instructions.iter().fold(0_u64, |total, instruction| {
+        total.saturating_add(u64::try_from(instruction.encode().len()).unwrap_or(u64::MAX))
+    })
+}
+fn live_batch_contract_execution_limit(
+    signed_gas_limit: Option<u64>,
+    direct_gas_used: u64,
+    block_remaining_at_start: u64,
+    accountable_gas_used: u64,
+) -> u64 {
+    signed_gas_limit
+        .unwrap_or(u64::MAX)
+        .saturating_sub(direct_gas_used)
+        .min(block_remaining_at_start.saturating_sub(accountable_gas_used))
+}
+fn is_reserved_multisig_role_id(role_id: &RoleId) -> bool {
+    const MULTISIG_SIGNATORY_NAMESPACE: &str = "MULTISIG_SIGNATORY";
+    let name = role_id.name().as_ref();
+    name == MULTISIG_SIGNATORY_NAMESPACE
+        || name
+            .strip_prefix(MULTISIG_SIGNATORY_NAMESPACE)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
 impl Executor {
-    fn decimal_to_micro_u128(
-        value: Decimal,
-        context: &'static str,
-    ) -> Result<u128, ValidationFail> {
-        if !value.fract().is_zero() {
-            return Err(ValidationFail::InternalError(format!(
-                "{context} must be an integral micro-XOR amount"
-            )));
+    fn resolve_pipeline_gas_asset_definition(
+        state_transaction: &StateTransaction<'_, '_>,
+        gas_asset_id_str: &str,
+    ) -> Result<(AssetDefinitionId, AssetDefinition), ValidationFail> {
+        let parsed = AssetDefinitionId::parse_address_literal(gas_asset_id_str).map_err(|_| {
+            ValidationFail::NotPermitted(
+                "invalid gas_asset_id; expected an unprefixed Base58 asset definition id"
+                    .to_owned(),
+            )
+        })?;
+        if let Ok(definition) = state_transaction.world.asset_definition(&parsed) {
+            return Ok((definition.id().clone(), definition));
         }
-        let truncated = value.trunc();
-        if truncated.is_sign_negative() {
-            return Err(ValidationFail::InternalError(format!(
-                "{context} must be non-negative"
-            )));
-        }
-        let mantissa = truncated.mantissa();
-        u128::try_from(mantissa)
-            .map_err(|_| ValidationFail::InternalError(format!("{context} exceeds u128 bounds")))
-    }
-
-    fn checked_numeric_add(
-        lhs: Numeric,
-        rhs: Numeric,
-        context: &'static str,
-    ) -> Result<Numeric, ValidationFail> {
-        lhs.checked_add(rhs).ok_or_else(|| {
-            ValidationFail::NotPermitted(format!("{context} exceeds supported numeric bounds"))
-        })
-    }
-
-    fn checked_numeric_mul_u64(
-        value: &Numeric,
-        multiplier: u64,
-        context: &'static str,
-    ) -> Result<Numeric, ValidationFail> {
-        value
-            .clone()
-            .checked_mul(Numeric::from(multiplier), NumericSpec::unconstrained())
+        state_transaction
+            .world
+            .asset_definitions()
+            .iter()
+            .find(|(id, _)| id.canonical_address() == gas_asset_id_str)
+            .map(|(id, definition)| (id.clone(), definition.clone()))
             .ok_or_else(|| {
-                ValidationFail::NotPermitted(format!("{context} exceeds supported numeric bounds"))
+                ValidationFail::NotPermitted(format!(
+                    "gas asset `{gas_asset_id_str}` is not registered"
+                ))
             })
     }
+    fn enforce_transaction_gas_fits_block(
+        state_transaction: &StateTransaction<'_, '_>,
+        gas_used: u64,
+    ) -> Result<(), ValidationFail> {
+        let limit = state_transaction.gas_limit_per_block;
+        let used_in_block = state_transaction.gas_used_in_block_so_far;
+        if !crate::gas::gas_components_fit_block_limit(limit, [used_in_block, gas_used]) {
+            let total = u128::from(used_in_block) + u128::from(gas_used);
+            return Err(ValidationFail::NotPermitted(format!(
+                "block gas limit exceeded: {total} > {limit}"
+            )));
+        }
+        Ok(())
+    }
 
+    #[cfg(test)]
+    fn consume_fee_sponsor_relay_lease(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        program_id: &FeeSponsorProgramId,
+        program_revision: u64,
+        asset_definition_id: &AssetDefinitionId,
+        amount: &Quantity,
+        directly_settled: bool,
+    ) -> Result<iroha_crypto::Hash, ValidationFail> {
+        let (record, _) = select_fee_sponsor_relay_lease(
+            &state_transaction.world,
+            program_id,
+            program_revision,
+            asset_definition_id,
+            state_transaction.current_dataspace_id,
+            state_transaction.block_height(),
+            amount,
+        )
+        .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let executed_key = fee_sponsor_vault_allocation_usage_state_key(&record.lease_id)
+            .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let settled_key = fee_sponsor_vault_allocation_settled_usage_state_key(&record.lease_id)
+            .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let executed =
+            fee_sponsor_vault_allocation_quantity_at(&state_transaction.world, &executed_key)
+                .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let settled =
+            fee_sponsor_vault_allocation_quantity_at(&state_transaction.world, &settled_key)
+                .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let spent = core::cmp::max(executed, settled.clone());
+        let updated_executed = spent.checked_add(amount).map_err(|_| {
+            ValidationFail::InternalError(
+                "verified fee sponsor vault allocation usage overflow".to_owned(),
+            )
+        })?;
+        if updated_executed > record.verified_allocation {
+            return Err(ValidationFail::NotPermitted(format!(
+                "verified fee sponsor spend lease `{}` is insufficient",
+                record.lease_id
+            )));
+        }
+        let encoded = norito::to_bytes(&updated_executed).map_err(|err| {
+            ValidationFail::InternalError(format!(
+                "failed to encode verified fee sponsor vault allocation usage: {err}"
+            ))
+        })?;
+        state_transaction
+            .world
+            .smart_contract_state
+            .insert(executed_key, encoded);
+        if directly_settled {
+            let updated_settled = settled.checked_add(amount).map_err(|_| {
+                ValidationFail::InternalError(
+                    "settled verified fee sponsor vault allocation usage overflow".to_owned(),
+                )
+            })?;
+            let settled_encoded = norito::to_bytes(&updated_settled).map_err(|err| {
+                ValidationFail::InternalError(format!(
+                    "failed to encode settled verified fee sponsor vault allocation usage: {err}"
+                ))
+            })?;
+            state_transaction
+                .world
+                .smart_contract_state
+                .insert(settled_key, settled_encoded);
+        }
+        Ok(record.lease_id)
+    }
+    fn increment_fee_sponsor_counter(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        key: FeeSponsorBudgetCounterKey,
+        amount: &Quantity,
+    ) -> Result<(), ValidationFail> {
+        let spent = state_transaction
+            .world
+            .fee_sponsor_budget_counters
+            .get(&key)
+            .map_or_else(Quantity::zero, |counter| counter.spent.clone())
+            .checked_add(amount)
+            .map_err(|_| {
+                ValidationFail::InternalError(
+                    "fee sponsor budget counter arithmetic overflow".to_owned(),
+                )
+            })?;
+        state_transaction
+            .world
+            .fee_sponsor_budget_counters
+            .insert(key.clone(), FeeSponsorBudgetCounter { key, spent });
+        Ok(())
+    }
+    fn debit_fee_sponsor_program(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        transaction: &SignedTransaction,
+        program_id: &FeeSponsorProgramId,
+        kind: FeeChargeKind,
+        asset_definition_id: &AssetDefinitionId,
+        amount: &Quantity,
+    ) -> Result<(), ValidationFail> {
+        let Some((selected_program, program_revision)) =
+            transaction.fee_payment_intent().sponsor_program()
+        else {
+            return Err(ValidationFail::InternalError(
+                "sponsor-program debit requested for an authority-paid transaction".to_owned(),
+            ));
+        };
+        if selected_program != program_id {
+            return Err(ValidationFail::InternalError(
+                "sponsor-program debit does not match the signed fee intent".to_owned(),
+            ));
+        }
+        let entrypoint_hash = transaction.try_hash_as_entrypoint().map_err(|error| {
+            state_transaction.attempt_error_to_validation_fail(
+                crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
+                    error,
+                    |error| {
+                        ValidationFail::InternalError(format!("fee settlement entrypoint: {error}"))
+                    },
+                ),
+            )
+        })?;
+        let authenticated_entrypoint = (state_transaction.tx_call_hash
+            == Some(Hash::from(entrypoint_hash)))
+        .then_some(*entrypoint_hash.as_ref());
+        let observation_time_ms = state_transaction
+            ._curr_block
+            .creation_time()
+            .as_millis()
+            .try_into()
+            .map_err(|_| {
+                ValidationFail::InternalError(
+                    "fee settlement block timestamp exceeds u64".to_owned(),
+                )
+            })?;
+        let resolved = resolve_fee_sponsor_program(
+            &state_transaction.world,
+            &state_transaction.nexus,
+            (program_id, program_revision),
+            authority,
+            transaction.payload(),
+            (
+                state_transaction.current_dataspace_id,
+                state_transaction.block_height(),
+            ),
+            fee_sponsor_multisig::RuleContext::settlement(
+                observation_time_ms,
+                authenticated_entrypoint,
+                state_transaction.block_height(),
+            ),
+        )
+        .map_err(|error| {
+            state_transaction.attempt_error_to_validation_fail(
+                error.map_rejection(nexus_fee_admission_error_to_validation_fail),
+            )
+        })?;
+        let charge = FeeChargeBound {
+            kind,
+            asset_definition_id: asset_definition_id.clone(),
+            max_bound: amount.clone(),
+        };
+        validate_signed_charge_limits(
+            transaction.fee_payment_intent(),
+            core::slice::from_ref(&charge),
+        )
+        .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        evaluate_fee_sponsor_capacity(
+            &state_transaction.world,
+            &resolved,
+            authority,
+            state_transaction.block_height(),
+            core::slice::from_ref(&charge),
+        )
+        .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let budget = resolved
+            .revision
+            .asset_budgets
+            .iter()
+            .find(|budget| &budget.asset_definition_id == asset_definition_id)
+            .ok_or_else(|| {
+                ValidationFail::InternalError(
+                    "validated fee sponsor budget disappeared before debit".to_owned(),
+                )
+            })?;
+        let vault_key = FeeSponsorVaultKey {
+            program_id: program_id.clone(),
+            asset_definition_id: asset_definition_id.clone(),
+        };
+        let mut vault = state_transaction
+            .world
+            .fee_sponsor_vaults
+            .get(&vault_key)
+            .cloned()
+            .ok_or_else(|| {
+                ValidationFail::InternalError(
+                    "validated fee sponsor vault disappeared before debit".to_owned(),
+                )
+            })?;
+        vault.balance = vault.balance.checked_sub(amount).map_err(|_| {
+            ValidationFail::InternalError(
+                "validated fee sponsor vault became insufficient before debit".to_owned(),
+            )
+        })?;
+        state_transaction
+            .world
+            .fee_sponsor_vaults
+            .insert(vault_key, vault);
+        let epoch =
+            state_transaction.block_height().saturating_sub(1) / budget.epoch_length_blocks.get();
+        for window in [
+            FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow {
+                height: state_transaction.block_height(),
+            }),
+            FeeSponsorBudgetWindow::ProgramEpoch(FeeSponsorProgramEpochBudgetWindow { epoch }),
+            FeeSponsorBudgetWindow::BeneficiaryEpoch(FeeSponsorBeneficiaryEpochBudgetWindow {
+                epoch,
+                beneficiary: authority.clone(),
+            }),
+        ] {
+            Self::increment_fee_sponsor_counter(
+                state_transaction,
+                FeeSponsorBudgetCounterKey {
+                    program_id: program_id.clone(),
+                    asset_definition_id: asset_definition_id.clone(),
+                    window,
+                },
+                amount,
+            )?;
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn charge_pipeline_gas_asset_fee(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        transaction: &SignedTransaction,
+        gas_asset_id_str: &str,
+        gas_used: u64,
+        fee_sponsor: Option<&FeeSponsorProgramId>,
+    ) -> Result<(), ValidationFail> {
+        Self::validate_root_fee_policy(state_transaction)?;
+        let gas_rate = state_transaction
+            .pipeline
+            .gas
+            .units_per_gas
+            .iter()
+            .find(|rate| rate.asset == gas_asset_id_str)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(format!(
+                    "missing units_per_gas mapping for `{gas_asset_id_str}`"
+                ))
+            })?;
+        let units_per_gas = gas_rate.units_per_gas;
+        if gas_used == 0 || units_per_gas == 0 {
+            return Ok(());
+        }
+        let tech_account = crate::pipeline_gas_policy::receiver_id(
+            &state_transaction.pipeline.gas.tech_account_id,
+        )
+        .map_err(|error| {
+            state_transaction.attempt_error_to_validation_fail(
+                crate::execution_attempt::norito_decode_attempt_error(error, |error| {
+                    ValidationFail::InternalError(format!(
+                        "invalid committed pipeline gas receiver: {error}"
+                    ))
+                }),
+            )
+        })?;
+        let (asset_definition_id, definition) =
+            Self::resolve_pipeline_gas_asset_definition(state_transaction, gas_asset_id_str)?;
+        // The product of two `u64` values is always exactly representable in
+        // `u128`; keep fee consensus arithmetic exact instead of silently
+        // selecting a saturation policy that can never be reached here.
+        let fee_u128 = u128::from(gas_used) * u128::from(units_per_gas);
+        if fee_u128 == 0 {
+            return Ok(());
+        }
+        let qty = Quantity::from(fee_u128);
+        let actual_charge = FeeChargeBound {
+            kind: FeeChargeKind::PipelineGas,
+            asset_definition_id: asset_definition_id.clone(),
+            max_bound: qty.clone(),
+        };
+        validate_signed_charge_limits(
+            transaction.fee_payment_intent(),
+            core::slice::from_ref(&actual_charge),
+        )
+        .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let payer = if let Some(program_id) = fee_sponsor {
+            Self::debit_fee_sponsor_program(
+                state_transaction,
+                authority,
+                transaction,
+                program_id,
+                FeeChargeKind::PipelineGas,
+                &asset_definition_id,
+                &qty,
+            )?;
+            root_fees::execution_policy(state_transaction)
+                .map_err(|reason| ValidationFail::InternalError(reason.into()))?
+                .sponsor_vault_custody_account_id
+                .clone()
+        } else {
+            authority.clone()
+        };
+        let payer_scope = match definition.balance_scope_policy() {
+            AssetBalancePolicy::Global => AssetBalanceScope::Global,
+            AssetBalancePolicy::DataspaceRestricted => AssetBalanceScope::Dataspace(
+                state_transaction
+                    .current_dataspace_id
+                    .unwrap_or(DataSpaceId::UNIVERSAL),
+            ),
+        };
+        let payer_asset = AssetId::with_scope(asset_definition_id.clone(), payer, payer_scope);
+        let transfer_result = if let Some(program_id) = fee_sponsor {
+            let charge = VerifiedFeeSponsorCharge::transfer(
+                authority.clone(),
+                program_id.clone(),
+                FeeChargeKind::PipelineGas,
+                payer_asset,
+                tech_account,
+                qty.clone(),
+                state_transaction.tx_call_hash.and_then(|entry| {
+                    transaction
+                        .fee_payment_intent()
+                        .sponsor_program()
+                        .map(|(_, revision)| (entry, Hash::from(transaction.hash()), revision))
+                }),
+            );
+            crate::smartcontracts::isi::asset::isi::execute_verified_fee_sponsor_charge(
+                state_transaction,
+                charge,
+            )
+        } else {
+            let transfer = iroha_data_model::isi::Transfer::<
+                Asset,
+                Quantity,
+                iroha_data_model::account::Account,
+            >::asset_quantity(payer_asset, qty.clone(), tech_account);
+            let instr: DMInstructionBox = transfer.into();
+            execute_gas_fee_transfer_instruction(&definition, instr, authority, state_transaction)
+        };
+        transfer_result.map_err(|err| {
+            iroha_logger::debug!(
+                ?err,
+                authority = %authority,
+                "gas fee transfer failed to apply"
+            );
+            ValidationFail::from(err)
+        })?;
+        #[cfg(feature = "telemetry")]
+        {
+            let delta = u64::try_from(fee_u128.min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
+            state_transaction.stage_block_fee_amount(&(Quantity::from(delta)));
+        }
+        // This actual scoped transfer is the fee settlement. No synthetic XOR
+        // conversion quote or lane-relay receipt can stand in for a balance effect.
+        Ok(())
+    }
     #[allow(clippy::too_many_lines)]
     fn charge_nexus_fees(
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        sponsor: Option<AccountId>,
+        transaction: &SignedTransaction,
+        sponsor: Option<&FeeSponsorProgramId>,
         tx_bytes_len: usize,
         instruction_count: usize,
         gas_used: u64,
     ) -> Result<(), ValidationFail> {
-        if !state_transaction.nexus.enabled {
-            return Ok(());
+        let original_parameters = root_fees::execution_parameters(state_transaction).clone();
+        let cfg = root_fees::captured_execution_policy(
+            &original_parameters,
+            &state_transaction.nexus.fees,
+        )
+        .map_err(|reason| ValidationFail::InternalError(reason.into()))?;
+        let fees = match root_fees::effective(&state_transaction.world, cfg) {
+            Ok(fees) => fees,
+            Err(error) => {
+                return Err(match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                        state_transaction.defer_execution(reason)
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                        nexus_fee_admission_error_to_validation_fail(error)
+                    }
+                });
+            }
+        };
+        let private_scope = fees
+            .private_scope(state_transaction.current_dataspace_id)
+            .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        if private_scope.is_some() && sponsor.is_some() {
+            return Err(ValidationFail::NotPermitted(
+                "private-root fee sponsors require a scoped vault owner".into(),
+            ));
         }
-        let cfg = state_transaction.nexus.fees.clone();
-        let fee = compute_nexus_fee_amount(&cfg, tx_bytes_len, instruction_count, gas_used)?;
-
-        if fee <= Numeric::zero() {
+        let fee = compute_nexus_fee_amount(cfg, tx_bytes_len, instruction_count, gas_used)?;
+        if fee.is_zero() {
             return Ok(());
         }
         let payer_kind = if sponsor.is_some() {
@@ -1373,178 +6101,117 @@ impl Executor {
         } else {
             NexusFeePayer::Payer
         };
-        let payer = if let Some(sponsor) = sponsor {
-            if !cfg.sponsorship_enabled {
-                let payer_id = sponsor.to_string();
-                sumeragi_status::record_nexus_fee_event(NexusFeeEvent::SponsorDisabled {
-                    payer_id: payer_id.clone(),
+        let asset_def = match fees.currency() {
+            Ok(asset) => asset,
+            Err(error) => {
+                return Err(match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                        state_transaction.defer_execution(reason)
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                        nexus_fee_admission_error_to_validation_fail(error)
+                    }
                 });
-                warn!(
-                    target: "economics",
-                    payer = %payer_id,
-                    fee_amount = %fee,
-                    "nexus fee sponsor rejected: sponsorship disabled"
-                );
-                return Err(ValidationFail::NotPermitted(
-                    "fee sponsorship is disabled".to_owned(),
-                ));
             }
-            if !state_transaction.can_use_fee_sponsor(authority, &sponsor) {
-                let sponsor_id = sponsor.to_string();
-                let authority_id = authority.to_string();
-                sumeragi_status::record_nexus_fee_event(NexusFeeEvent::SponsorUnauthorized {
-                    sponsor_id: sponsor_id.clone(),
-                    authority_id: authority_id.clone(),
-                });
-                warn!(
-                    target: "economics",
-                    sponsor = %sponsor_id,
-                    authority = %authority_id,
-                    fee_amount = %fee,
-                    "nexus fee sponsor rejected: missing permission"
-                );
-                return Err(ValidationFail::NotPermitted(
-                    "fee sponsor is not authorized".to_owned(),
-                ));
-            }
-            if cfg.sponsor_max_fee > Numeric::zero() && fee > cfg.sponsor_max_fee {
-                let payer_id = sponsor.to_string();
-                sumeragi_status::record_nexus_fee_event(NexusFeeEvent::SponsorCapExceeded {
-                    payer_id: payer_id.clone(),
-                    max_fee: cfg.sponsor_max_fee.clone(),
-                    attempted_fee: fee.clone(),
-                });
-                warn!(
-                    target: "economics",
-                    payer = %payer_id,
-                    fee_amount = %fee,
-                    max_fee = %cfg.sponsor_max_fee,
-                    "nexus fee sponsor rejected: exceeds sponsor_max_fee"
-                );
-                return Err(ValidationFail::NotPermitted(
-                    "fee exceeds sponsor_max_fee".to_owned(),
-                ));
-            }
-            sponsor
-        } else {
-            authority.clone()
         };
-
-        let asset_def = crate::block::parse_asset_definition_literal_with_world(
-            &state_transaction.world,
-            &cfg.fee_asset_id,
-            state_transaction.block_unix_timestamp_ms(),
+        let actual_charge = FeeChargeBound {
+            kind: FeeChargeKind::Nexus,
+            asset_definition_id: asset_def.clone(),
+            max_bound: fee.clone(),
+        };
+        validate_signed_charge_limits(
+            transaction.fee_payment_intent(),
+            core::slice::from_ref(&actual_charge),
         )
-        .ok_or_else(|| {
-            let reason =
-                "invalid nexus fee asset id; expected canonical Base58 asset definition id or active asset alias"
-                    .to_owned();
-            sumeragi_status::record_nexus_fee_event(NexusFeeEvent::ConfigInvalid {
-                reason: reason.clone(),
-            });
-            warn!(target: "economics", "nexus fee rejected: {reason}");
-            ValidationFail::NotPermitted(reason)
-        })?;
-
-        let payer_asset = AssetId::new(asset_def, payer.clone());
+        .map_err(nexus_fee_admission_error_to_validation_fail)?;
+        let receipt = state_transaction.prepare_actual_nexus_fee_receipt(
+            authority,
+            transaction,
+            sponsor,
+            &asset_def,
+            &fee,
+            cfg,
+            tx_bytes_len,
+            instruction_count,
+            gas_used,
+        )?;
+        let (payer, payer_id, program_revision) = if let Some(program_id) = sponsor {
+            let program_revision = transaction
+                .fee_payment_intent()
+                .sponsor_program()
+                .map(|(_, revision)| revision)
+                .ok_or_else(|| {
+                    ValidationFail::InternalError(
+                        "sponsored Nexus fee is missing its signed program revision".to_owned(),
+                    )
+                })?;
+            Self::debit_fee_sponsor_program(
+                state_transaction,
+                authority,
+                transaction,
+                program_id,
+                FeeChargeKind::Nexus,
+                &asset_def,
+                &fee,
+            )?;
+            (
+                root_fees::execution_policy(state_transaction)
+                    .map_err(|reason| ValidationFail::InternalError(reason.into()))?
+                    .sponsor_vault_custody_account_id
+                    .clone(),
+                program_id.to_string(),
+                Some(program_revision),
+            )
+        } else {
+            (authority.clone(), authority.to_string(), None)
+        };
         let payer_kind_label = match payer_kind {
             NexusFeePayer::Payer => "payer",
             NexusFeePayer::Sponsor => "sponsor",
         };
-        let payer_id = payer.to_string();
+        let payer_asset = AssetId::with_scope(
+            asset_def,
+            payer.clone(),
+            private_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace),
+        );
         let asset_label = payer_asset.definition().to_string();
-        if matches!(payer_kind, NexusFeePayer::Sponsor) && cfg.external_settlement_enabled {
-            state_transaction.stage_nexus_fee_event(NexusFeeEvent::Charged {
-                payer_kind,
-                payer_id,
-                amount: fee,
-                asset_id: asset_label,
-            });
-            return Ok(());
-        }
-
-        if state_transaction.block_unix_timestamp_ms() < cfg.burn_from_unix_timestamp_ms {
-            let sink_account = crate::block::parse_account_literal_with_world(
-                &state_transaction.world,
-                &state_transaction.nexus.dataspace_catalog,
-                &cfg.fee_sink_account_id,
-            )
-            .ok_or_else(|| {
-                let reason =
-                    "invalid nexus fee sink account id; expected canonical I105 account id or on-chain alias"
-                        .to_owned();
-                sumeragi_status::record_nexus_fee_event(NexusFeeEvent::ConfigInvalid {
-                    reason: reason.clone(),
-                });
-                warn!(target: "economics", "nexus fee rejected: {reason}");
-                ValidationFail::NotPermitted(reason)
-            })?;
-            let sink_label = sink_account.to_string();
-            if payer == sink_account {
-                state_transaction.stage_nexus_fee_event(NexusFeeEvent::Charged {
-                    payer_kind,
-                    payer_id,
-                    amount: fee,
-                    asset_id: asset_label,
-                });
-                return Ok(());
-            }
-            let transfer = iroha_data_model::isi::Transfer::<
-                Asset,
-                Numeric,
-                iroha_data_model::account::Account,
-            >::asset_numeric(payer_asset, fee.clone(), sink_account);
-            let instr: DMInstructionBox = transfer.into();
-            let previous_tx_dataspace_id = state_transaction.current_dataspace_id;
-            let previous_world_dataspace_id = state_transaction.world.current_dataspace_id;
-            state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
-            state_transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
-            let fee_transfer_result = instr.execute(authority, state_transaction);
-            state_transaction.current_dataspace_id = previous_tx_dataspace_id;
-            state_transaction.world.current_dataspace_id = previous_world_dataspace_id;
-            fee_transfer_result.map_err(|err| {
-                let reason = format!("nexus fee transfer failed to apply: {err}");
-                sumeragi_status::record_nexus_fee_event(NexusFeeEvent::TransferFailed {
-                    payer_kind,
-                    payer_id: payer_id.clone(),
-                    amount: fee.clone(),
-                    asset_id: asset_label.clone(),
-                    reason: reason.clone(),
-                });
-                warn!(
-                    target: "economics",
-                    ?err,
-                    payer = %payer_id,
-                    payer_kind = payer_kind_label,
-                    fee_amount = %fee,
-                    asset = %asset_label,
-                    sink = %sink_label,
-                    "nexus fee transfer failed"
-                );
-                ValidationFail::from(err)
-            })?;
-
-            state_transaction.stage_nexus_fee_event(NexusFeeEvent::Charged {
-                payer_kind,
-                payer_id,
-                amount: fee,
-                asset_id: asset_label,
-            });
-            return Ok(());
-        }
-
-        let burn = Burn::asset_numeric(fee.clone(), payer_asset);
-        let instr: DMInstructionBox = burn.into();
         let previous_tx_dataspace_id = state_transaction.current_dataspace_id;
         let previous_world_dataspace_id = state_transaction.world.current_dataspace_id;
-        state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
-        state_transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
-        let fee_burn_result = instr.execute(authority, state_transaction);
+        state_transaction.current_dataspace_id =
+            Some(private_scope.unwrap_or(DataSpaceId::UNIVERSAL));
+        state_transaction.world.current_dataspace_id =
+            Some(private_scope.unwrap_or(DataSpaceId::UNIVERSAL));
+        let fee_burn_result = if matches!(payer_kind, NexusFeePayer::Sponsor) {
+            let program_id = sponsor.cloned().ok_or_else(|| {
+                ValidationFail::InternalError(
+                    "sponsored Nexus burn lost its verified program id".to_owned(),
+                )
+            })?;
+            let charge = VerifiedFeeSponsorCharge::burn(
+                authority.clone(),
+                program_id,
+                FeeChargeKind::Nexus,
+                payer_asset,
+                fee.clone(),
+                state_transaction.tx_call_hash.and_then(|entry| {
+                    program_revision
+                        .map(|revision| (entry, Hash::from(transaction.hash()), revision))
+                }),
+            );
+            crate::smartcontracts::isi::asset::isi::execute_verified_fee_sponsor_charge(
+                state_transaction,
+                charge,
+            )
+        } else {
+            let burn = Burn::asset_quantity(fee.clone(), payer_asset);
+            let instr: DMInstructionBox = burn.into();
+            instr.execute(authority, state_transaction)
+        };
         state_transaction.current_dataspace_id = previous_tx_dataspace_id;
         state_transaction.world.current_dataspace_id = previous_world_dataspace_id;
         fee_burn_result.map_err(|err| {
             let reason = format!("nexus fee burn failed to apply: {err}");
-            sumeragi_status::record_nexus_fee_event(NexusFeeEvent::TransferFailed {
+            status::record_nexus_fee_event(NexusFeeEvent::TransferFailed {
                 payer_kind,
                 payer_id: payer_id.clone(),
                 amount: fee.clone(),
@@ -1562,7 +6229,7 @@ impl Executor {
             );
             ValidationFail::from(err)
         })?;
-
+        state_transaction.pending_nexus_fee_receipt = Some(receipt);
         // Stage the charged event so rejected transactions don't report successful debits.
         state_transaction.stage_nexus_fee_event(NexusFeeEvent::Charged {
             payer_kind,
@@ -1572,111 +6239,418 @@ impl Executor {
         });
         Ok(())
     }
-
-    /// Refresh pipeline.gas snapshot from on-chain custom parameters (genesis/governance updatable).
-    fn refresh_gas_from_parameters(state_transaction: &mut StateTransaction<'_, '_>) {
-        #[derive(crate::json_macros::JsonDeserialize)]
-        struct GasRateSerde {
-            asset: String,
-            units_per_gas: u64,
-            twap_local_per_xor: Option<String>,
-            liquidity_profile: Option<String>,
-            volatility_class: Option<String>,
-        }
-
-        let params = state_transaction.world.parameters.get();
-        // Helper to update from a CustomParameter if present and decodable
-        // 1) Tech account id (string)
-        if let Ok(name) = core::str::FromStr::from_str("ivm_gas_tech_account_id")
-            && let Some(custom) = params.custom().get(&CustomParameterId(name))
-            && let Ok(s) = custom.payload().try_into_any_norito::<String>()
-        {
-            state_transaction.pipeline.gas.tech_account_id = s;
-        }
-        // 2) Accepted assets (Vec<String>)
-        if let Ok(name) = core::str::FromStr::from_str("ivm_gas_accepted_assets")
-            && let Some(custom) = params.custom().get(&CustomParameterId(name))
-            && let Ok(v) = custom.payload().try_into_any_norito::<Vec<String>>()
-        {
-            state_transaction.pipeline.gas.accepted_assets = v;
-        }
-        // 3) Units per gas (Vec<{asset, units_per_gas}>)
-        if let Ok(name) = core::str::FromStr::from_str("ivm_gas_units_per_gas")
-            && let Some(custom) = params.custom().get(&CustomParameterId(name))
-            && let Ok(v) = custom.payload().try_into_any_norito::<Vec<GasRateSerde>>()
-        {
-            state_transaction.pipeline.gas.units_per_gas = v
-                .into_iter()
-                .map(|r| {
-                    let asset = r.asset;
-                    let twap = r
-                        .twap_local_per_xor
-                        .as_deref()
-                        .map_or(Decimal::ONE, |value| {
-                            Decimal::from_str(value).unwrap_or_else(|error| {
-                                panic!(
-                                    "invalid ivm_gas_units_per_gas twap `{value}` for asset `{asset}`: {error}"
-                                )
-                            })
-                        });
-                    let liquidity = r.liquidity_profile.as_deref().map_or_else(
-                        iroha_config::parameters::actual::GasLiquidity::default,
-                        |value| {
-                            iroha_config::parameters::actual::GasLiquidity::from_str(value)
-                                .unwrap_or_else(|()| {
-                                    panic!(
-                                        "invalid ivm_gas_units_per_gas liquidity `{value}` for asset `{asset}`"
-                                    )
-                                })
-                        },
-                    );
-                    let volatility = r.volatility_class.as_deref().map_or_else(
-                        iroha_config::parameters::actual::GasVolatility::default,
-                        |value| {
-                            iroha_config::parameters::actual::GasVolatility::from_str(value)
-                                .unwrap_or_else(|()| {
-                                    panic!(
-                                        "invalid ivm_gas_units_per_gas volatility `{value}` for asset `{asset}`"
-                                    )
-                                })
-                        },
-                    );
-                    iroha_config::parameters::actual::GasRate {
-                        asset,
-                        units_per_gas: r.units_per_gas,
-                        twap_local_per_xor: twap,
-                        liquidity,
-                        volatility,
+    /// Validate the predecessor's complete monetary policy before any fee exemption.
+    /// Neither `SetParameter` nor other transaction-local changes refresh this snapshot.
+    fn validate_root_fee_policy(
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), ValidationFail> {
+        if !is_initial_genesis_context(state_transaction) {
+            let original_parameters = root_fees::execution_parameters(state_transaction).clone();
+            let original_fees = root_fees::captured_execution_policy(
+                &original_parameters,
+                &state_transaction.nexus.fees,
+            )
+            .map_err(|reason| ValidationFail::InternalError(reason.into()))?;
+            root_fees::effective(&state_transaction.world, original_fees)
+                .map(|_| ())
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                        state_transaction.defer_execution(reason)
                     }
-                })
-                .collect();
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                        nexus_fee_admission_error_to_validation_fail(error)
+                    }
+                })?;
         }
+        Ok(())
     }
-
-    #[allow(clippy::too_many_lines)]
+    /// Identify a role-11 instruction in the exact outer signed Network entry.
+    ///
+    /// Sealed reveals use an inner execution call hash, while their output proof names the
+    /// distinct outer entry. Contract-emitted instructions have no direct signed ordinal.
+    pub(crate) fn direct_stream_token_instruction_index(
+        state_transaction: &StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+        instruction: &InstructionBox,
+        index: usize,
+        direct_body: bool,
+    ) -> Result<Option<u32>, ValidationFail> {
+        use iroha_data_model::isi::sorafs::MutateSorafsStreamTokenAuthority;
+        if !direct_body {
+            return Ok(None);
+        }
+        let submitted = match transaction.instructions() {
+            Executable::Instructions(instructions) => instructions.get(index),
+            Executable::Batch(items) => items.get(index).and_then(|item| match item {
+                ExecutableBatchItem::Instruction(instruction) => Some(instruction),
+                ExecutableBatchItem::ContractCall(_) => None,
+            }),
+            Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => None,
+        };
+        let expected = submitted.and_then(|item| {
+            item.as_any()
+                .downcast_ref::<MutateSorafsStreamTokenAuthority>()
+        });
+        let actual = instruction
+            .as_any()
+            .downcast_ref::<MutateSorafsStreamTokenAuthority>();
+        if expected.is_none() || expected != actual {
+            return Ok(None);
+        }
+        let signed_entry_hash = transaction.hash_as_entrypoint();
+        if state_transaction.current_network_entrypoint_hash != Some(signed_entry_hash)
+            || state_transaction.tx_call_hash != Some(iroha_crypto::Hash::from(signed_entry_hash))
+            || state_transaction.current_tx_hash != Some(transaction.hash())
+            || state_transaction
+                .current_entrypoint_index
+                .and_then(|value| u32::try_from(value).ok())
+                .is_none()
+        {
+            return Ok(None);
+        }
+        u32::try_from(index).map(Some).map_err(|_| {
+            ValidationFail::NotPermitted("signed stream-token instruction index exceeds u32".into())
+        })
+    }
+    /// Identify a gateway instruction in the exact outer signed Network entry.
+    ///
+    /// Sealed reveals use an inner execution call hash, while their output proof names the
+    /// distinct outer entry. Contract-emitted instructions have no direct signed ordinal.
+    pub(crate) fn direct_stream_token_gateway_instruction_index(
+        state_transaction: &StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+        instruction: &InstructionBox,
+        index: usize,
+        direct_body: bool,
+    ) -> Result<Option<u32>, ValidationFail> {
+        use iroha_data_model::isi::sorafs::MutateSorafsStreamTokenGateway;
+        if !direct_body || transaction.network_id() != Some(state_transaction.network_id()) {
+            return Ok(None);
+        }
+        let submitted = match transaction.instructions() {
+            Executable::Instructions(instructions) => instructions.get(index),
+            Executable::Batch(items) => items.get(index).and_then(|item| match item {
+                ExecutableBatchItem::Instruction(instruction) => Some(instruction),
+                ExecutableBatchItem::ContractCall(_) => None,
+            }),
+            Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => None,
+        };
+        let expected = submitted.and_then(|item| {
+            item.as_any()
+                .downcast_ref::<MutateSorafsStreamTokenGateway>()
+        });
+        let actual = instruction
+            .as_any()
+            .downcast_ref::<MutateSorafsStreamTokenGateway>();
+        if expected.is_none() || expected != actual {
+            return Ok(None);
+        }
+        // Governance cancellation is one complete signed operation; it cannot borrow a
+        // manager's authority from an enclosing batch or accompanying instruction.
+        if actual.is_some_and(|instruction| matches!(instruction.request.action,
+            iroha_data_model::sorafs::stream_token_gateway::native::StreamTokenGatewayActionV1::CancelReputationDelivery { .. }))
+            && !matches!(transaction.instructions(), Executable::Instructions(items)
+                if items.len() == 1 && index == 0)
+        {
+            return Ok(None);
+        }
+        let signed_entry_hash = transaction.hash_as_entrypoint();
+        if state_transaction.current_network_entrypoint_hash != Some(signed_entry_hash)
+            || state_transaction.tx_call_hash != Some(iroha_crypto::Hash::from(signed_entry_hash))
+            || state_transaction.current_tx_hash != Some(transaction.hash())
+            || state_transaction
+                .current_entrypoint_index
+                .and_then(|value| u32::try_from(value).ok())
+                .is_none()
+        {
+            return Ok(None);
+        }
+        u32::try_from(index).map(Some).map_err(|_| {
+            ValidationFail::NotPermitted(
+                "signed stream-token gateway instruction index exceeds u32".into(),
+            )
+        })
+    }
+    /// Capture the exact original signed `SetPolicy`; genesis requires its opaque source owner.
+    pub(crate) fn direct_reputation_policy_origin(
+        state: &StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+        instruction: &InstructionBox,
+        index: usize,
+        direct_body: bool,
+    ) -> Option<iroha_data_model::sorafs::reputation::ReputationJournalPolicyOriginV1> {
+        use iroha_data_model::{
+            isi::sorafs::SetSorafsReputationJournalAuthorityPolicy,
+            sorafs::{
+                reputation::ReputationJournalPolicyOriginV1 as Origin,
+                stream_token_gateway::native::StreamTokenGatewayExecutionV1 as Execution,
+            },
+        };
+        if !direct_body
+            || !instruction
+                .as_any()
+                .is::<SetSorafsReputationJournalAuthorityPolicy>()
+        {
+            return None;
+        }
+        let Executable::Instructions(items) = transaction.instructions() else {
+            return None;
+        };
+        if items.get(index) != Some(instruction)
+            || state.current_network_entrypoint_hash != Some(transaction.hash_as_entrypoint())
+            || state.tx_call_hash
+                != Some(iroha_crypto::Hash::from(transaction.hash_as_entrypoint()))
+            || state.current_tx_hash != Some(transaction.hash())
+        {
+            return None;
+        }
+        let execution = Execution {
+            height: state._curr_block.height().get(),
+            transaction_hash: *transaction.hash_as_entrypoint().as_ref(),
+            entry_index: u32::try_from(state.current_entrypoint_index?).ok()?,
+            instruction_index: u32::try_from(index).ok()?,
+            recorded_at_unix_ms: state.block_unix_timestamp_ms(),
+            authority: transaction.authority().clone(),
+        };
+        let origin = if is_initial_genesis_context(state)
+            && transaction.network_id().is_none()
+            && state
+                .genesis_execution_scope
+                .as_ref()
+                .and_then(|scope| scope.for_transaction(state))
+                .is_some()
+        {
+            Origin::Genesis(execution)
+        } else if !is_initial_genesis_context(state)
+            && transaction.network_id() == Some(state.network_id())
+            && items.len() == 1
+            && index == 0
+        {
+            Origin::Network(execution)
+        } else {
+            return None;
+        };
+        origin.validate().ok()?;
+        Some(origin)
+    }
+    /// Whether `authority` is a single-key Ed25519 account, read from its class and clear curve
+    /// without reading a key.
+    fn is_single_ed25519_authority(authority: &AccountId) -> bool {
+        authority.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
+    }
+    /// Bind only the sole exact external stream-token reputation append, including all signed fields.
+    pub(crate) fn direct_stream_token_reputation_payload(
+        state_transaction: &StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+        instruction: &InstructionBox,
+        direct_body: bool,
+    ) -> Option<iroha_data_model::transaction::TransactionPayload> {
+        use iroha_data_model::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry;
+        let Executable::Instructions(items) = transaction.instructions() else {
+            return None;
+        };
+        if !direct_body
+            || items.len() != 1
+            || items.first() != Some(instruction)
+            || !instruction
+                .as_any()
+                .is::<AppendSorafsStreamTokenReputationJournalEntry>()
+            || transaction.network_id() != Some(state_transaction.network_id())
+            // The authority class, never the unsigned bundle (`specs/account_id_commitment.md`
+            // section 5.2): step W2b admits a bundle only on a multisig authority, which this
+            // single-key check excludes.
+            || !Self::is_single_ed25519_authority(transaction.authority())
+            || state_transaction.current_network_entrypoint_hash
+                != Some(transaction.hash_as_entrypoint())
+            || state_transaction.tx_call_hash
+                != Some(iroha_crypto::Hash::from(transaction.hash_as_entrypoint()))
+            || state_transaction.current_tx_hash != Some(transaction.hash())
+            || state_transaction.current_entrypoint_index.is_none()
+        {
+            return None;
+        }
+        Some(transaction.payload().clone())
+    }
+    /// Recognize only the exact direct instruction in the original signed genesis transaction.
+    pub(crate) fn direct_sorafs_admission_initialization(
+        state_transaction: &StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+        instruction: &InstructionBox,
+        index: usize,
+        direct_body: bool,
+    ) -> bool {
+        use iroha_data_model::isi::sorafs::InitializeSorafsProviderAdmissionV1;
+        if !direct_body
+            || !is_initial_genesis_context(state_transaction)
+            || !instruction
+                .as_any()
+                .is::<InitializeSorafsProviderAdmissionV1>()
+        {
+            return false;
+        }
+        let Executable::Instructions(instructions) = transaction.instructions() else {
+            return false;
+        };
+        if instructions.get(index) != Some(instruction) {
+            return false;
+        }
+        // Authenticate the complete signed intent only for its exact initializer. This helper
+        // is called for every genesis instruction, including unrelated instructions.
+        #[cfg(test)]
+        sorafs_admission_hash_probe::note_outer_hash();
+        let outer = transaction.hash_as_entrypoint();
+        state_transaction.current_network_entrypoint_hash == Some(outer)
+            && state_transaction.tx_call_hash == Some(iroha_crypto::Hash::from(outer))
+            && state_transaction.current_tx_hash == Some(transaction.hash())
+            && state_transaction.current_entrypoint_index.is_some()
+            && transaction.network_id().is_none()
+    }
+    /// Bind one role-15 operation to its sole direct signed External Network entry.
+    ///
+    /// Contract, IVM, sealed-reveal and mixed-batch effects cannot acquire this token.
+    /// Local allocation refusals retain their first nonwire retry owner and cannot become a
+    /// completed source rejection, fee, or output.
+    pub(crate) fn direct_final_promotion_operation_origin(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+        instruction: &InstructionBox,
+        direct_body: bool,
+    ) -> Result<
+        Option<
+            iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationOriginV1,
+        >,
+        ValidationFail,
+    > {
+        use crate::execution_attempt::{ExecutionAttemptError, norito_decode_attempt_error};
+        use iroha_data_model::{
+            isi::sorafs::MutateSorafsFinalPromotionAuthority,
+            sorafs::final_promotion_authority::{
+                FinalPromotionAuthorityActionV1, FinalPromotionOperationOriginV1,
+            },
+        };
+        state_transaction.current_direct_final_promotion_operation_origin = None;
+        if !direct_body {
+            return Ok(None);
+        }
+        let Executable::Instructions(instructions) = transaction.instructions() else {
+            return Ok(None);
+        };
+        if instructions.len() != 1 || instructions.first() != Some(instruction) {
+            return Ok(None);
+        }
+        let Some(native) = instruction
+            .as_any()
+            .downcast_ref::<MutateSorafsFinalPromotionAuthority>()
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            &native.action,
+            FinalPromotionAuthorityActionV1::Reserve(_)
+                | FinalPromotionAuthorityActionV1::Complete(_)
+        ) {
+            return Ok(None);
+        }
+        let outer = transaction.try_hash_as_entrypoint().map_err(|error| {
+            state_transaction.attempt_error_to_validation_fail(norito_decode_attempt_error(
+                error,
+                |_| {
+                    ValidationFail::NotPermitted("invalid final-promotion original encoding".into())
+                },
+            ))
+        })?;
+        let signed_hash =
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(outer));
+        if state_transaction.current_network_entrypoint_hash != Some(outer)
+            || state_transaction.tx_call_hash != Some(iroha_crypto::Hash::from(outer))
+            || state_transaction.current_tx_hash != Some(signed_hash)
+            || transaction.network_id() != Some(&state_transaction.network_id)
+        {
+            return Ok(None);
+        }
+        match crate::query::signer_check::native_signed_transaction_frame_attempt_v1(transaction) {
+            Ok(_) => {}
+            Err(ExecutionAttemptError::Rejected(_)) => return Ok(None),
+            Err(ExecutionAttemptError::Deferred(reason)) => {
+                return Err(state_transaction.defer_execution(reason));
+            }
+        }
+        let Some(entry_index) = state_transaction
+            .current_entrypoint_index
+            .and_then(|index| u32::try_from(index).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(FinalPromotionOperationOriginV1 {
+            entry_hash: *outer.as_ref(),
+            entry_index,
+        }))
+    }
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn execute_metered_instructions(
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        instructions: Vec<InstructionBox>,
-        tx_bytes_len: usize,
-        settlement_source_id: [u8; iroha_crypto::Hash::LENGTH],
-        tx_hash: iroha_crypto::HashOf<SignedTransaction>,
-        gas_limit_md: Option<u64>,
-        require_gas_limit: bool,
-        gas_asset_opt: Option<String>,
-        fee_sponsor: Option<AccountId>,
-        skip_nexus_fee: bool,
+        transaction: &SignedTransaction,
+        instructions: &[InstructionBox],
+        (ivm_proved_replay, contract_runtime_context, entrypoint_authorization): (
+            Option<crate::pipeline::overlay::IvmProvedReplay>,
+            Option<&ContractRuntimeExecutionContext>,
+            Option<&ContractEntrypointAuthorizationSnapshot>,
+        ),
+        InstructionFeeContext {
+            tx_bytes_len,
+            gas_limit_md,
+            require_gas_limit,
+            gas_asset_opt,
+            fee_sponsor,
+            skip_nexus_fee,
+        }: InstructionFeeContext,
+        mut attachment_custody: Option<&mut attachment_custody::AttachmentCustody<'_>>,
     ) -> Result<(), ValidationFail> {
+        state_transaction.current_direct_privacy_instruction_index = None;
+        state_transaction.clear_direct_parliament_candidate_testing();
+        state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.current_direct_sccp_forgery = false;
+        state_transaction.clear_direct_sccp_pause();
+        state_transaction.current_direct_kagemusha_load_instruction_index = None;
+        state_transaction.current_direct_amx_instruction_index = None;
         if require_gas_limit && gas_limit_md.is_none() {
             return Err(ValidationFail::NotPermitted(
-                "missing gas_limit in transaction metadata".to_owned(),
+                "missing gas limit in fee payment intent".to_owned(),
             ));
         }
-
-        // 1) Deterministically meter the instruction batch.
-        let used = isi_gas::meter_instructions(&instructions);
-
+        if let Some(replay) = ivm_proved_replay.as_ref() {
+            if state_transaction.last_tx_gas_used != replay.gas_used {
+                return Err(ValidationFail::InternalError(
+                    "proved replay lost its retained execution work".into(),
+                ));
+            }
+            crate::validation_fee::enforce_ivm_proved_completed_axt_admission(
+                replay.completed_axt.len(),
+                state_transaction,
+            )?;
+        }
+        // 1) Deterministically meter the instruction batch. Proved IVM transactions retain the
+        // verified replay gas because the plain overlay does not account for VM execution cost.
+        let used = match ivm_proved_replay.as_ref() {
+            Some(replay) => replay.gas_used,
+            None => isi_gas::meter_instructions(instructions, &state_transaction.zk.gas).map_err(
+                |original| {
+                    state_transaction.defer_execution(
+                        crate::execution_attempt::ExecutionDeferred::from(original),
+                    )
+                },
+            )?,
+        };
+        // Finish both fallible measurements before publishing an authored effect or fee basis.
+        let confidential_delta =
+            crate::gas::sum_confidential_gas_costs(instructions.iter(), &state_transaction.zk.gas)
+                .map_err(|original| {
+                    state_transaction.defer_execution(
+                        crate::execution_attempt::ExecutionDeferred::from(original),
+                    )
+                })?;
         // 2) Enforce optional payer-provided gas limit (caps fee exposure).
         if let Some(limit) = gas_limit_md
             && used > limit
@@ -1685,284 +6659,1400 @@ impl Executor {
                 "out of gas: used {used} > limit {limit}"
             )));
         }
-
-        let instruction_count = instructions.len();
-        let confidential_delta = instructions
-            .iter()
-            .map(crate::gas::confidential_gas_cost)
-            .sum::<u64>();
-
-        // 3) Execute ISIs in order.
-        for isi in instructions {
-            self.execute_instruction(state_transaction, authority, isi)?;
+        Self::enforce_transaction_gas_fits_block(state_transaction, used)?;
+        if ivm_proved_replay.as_ref().is_some_and(|replay| {
+            replay.queued.iter().any(|effect| {
+                matches!(
+                    &effect.payload,
+                    crate::smartcontracts::ivm::host::QueuedEffectPayload::AttachedX509(_)
+                )
+            })
+        }) {
+            // TODO(I.3): proved overlays need their own original signed invocation
+            // binding; they cannot import an ordinary contract's custody owner.
+            return Err(ValidationFail::NotPermitted(
+                "X.509 attached effects are unsupported in proved-overlay roots".into(),
+            ));
         }
-
-        // Track confidential gas after successful execution.
+        // Preserve deterministic work accounting even if an instruction later
+        // rejects. The block corridor decides whether the rejected live
+        // transaction is fee-eligible and carries these counters forward.
+        if ivm_proved_replay.is_some() {
+            // The verifier's actual run already transferred its work, before
+            // any AXT, gas or effect admission below could reject the replay.
+            state_transaction.admit_replayed_execution_effects(instructions.iter())?;
+        } else {
+            // A refused authored set never starts, so it creates no work/fee basis.
+            state_transaction.admit_authored_execution_effects(instructions.iter())?;
+            state_transaction.last_tx_gas_used = used;
+            state_transaction.record_execution_fee_instructions(instructions.len(), used)?;
+        }
+        if let Some(replay) = ivm_proved_replay.as_ref() {
+            if entrypoint_authorization.is_none()
+                && replay.queued.iter().any(|effect| {
+                    effect.contract_runtime_context.is_some()
+                        || effect.entrypoint_authorization.is_some()
+                })
+            {
+                return Err(ValidationFail::NotPermitted(
+                    "proved contract effects are missing their root authorization snapshot".into(),
+                ));
+            }
+            crate::deferred_authority::reject_opaque_instruction_authority(
+                replay
+                    .queued
+                    .iter()
+                    .filter_map(|queued| queued.instruction()),
+                state_transaction,
+            )
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        }
         if confidential_delta > 0 {
             state_transaction.record_confidential_gas_delta(confidential_delta);
         }
-
-        // 4) Record gas used for block-level budget enforcement.
-        state_transaction.last_tx_gas_used = used;
-
-        // 5) Charge gas fees when configured and the transaction specified a gas asset.
-        if let Some(gas_asset_id_str) = gas_asset_opt {
-            // Determine rate; require explicit mapping for determinism
-            let gas_rate = state_transaction
-                .pipeline
-                .gas
-                .units_per_gas
-                .iter()
-                .find(|r| r.asset == gas_asset_id_str)
-                .ok_or_else(|| {
-                    ValidationFail::NotPermitted(format!(
-                        "missing units_per_gas mapping for `{gas_asset_id_str}`"
-                    ))
-                })?;
-
-            let units_per_gas = gas_rate.units_per_gas;
-            let twap_local_per_xor = gas_rate.twap_local_per_xor;
-            let volatility_bucket = convert_volatility_bucket(gas_rate.volatility);
-            let liquidity_profile = match gas_rate.liquidity {
-                GasLiquidity::Tier1 => LiquidityProfile::Tier1,
-                GasLiquidity::Tier2 => LiquidityProfile::Tier2,
-                GasLiquidity::Tier3 => LiquidityProfile::Tier3,
-            };
-
-            if used > 0 && units_per_gas > 0 {
-                // Parse tech account id
-                let tech_account: AccountId = parse_account_id_literal(
-                    &state_transaction.world,
-                    &state_transaction.nexus.dataspace_catalog,
-                    &state_transaction.pipeline.gas.tech_account_id,
+        match (contract_runtime_context, entrypoint_authorization) {
+            (Some(context), Some(authorization)) => {
+                if !authorization.is_root() {
+                    return Err(ValidationFail::NotPermitted(
+                        "proved overlay root authorization contains a parent invocation".to_owned(),
+                    ));
+                }
+                let live_subject = code::fetch_bound_contract_subject(
+                    state_transaction,
+                    &context.contract_address,
                 )
                 .ok_or_else(|| {
-                    ValidationFail::InternalError(
-                        "invalid pipeline.gas.tech_account_id; expected canonical I105 account id or on-chain alias"
-                            .to_owned(),
-                    )
+                    ValidationFail::NotPermitted(format!(
+                        "contract instance `{}` has no valid subject binding",
+                        context.contract_address
+                    ))
                 })?;
-
-                // Parse gas asset definition id
-                let asset_def = AssetDefinitionId::parse_address_literal(&gas_asset_id_str)
-                    .map_err(|_| {
-                        ValidationFail::NotPermitted(
-                        "invalid gas_asset_id; expected an unprefixed Base58 asset definition id"
+                if context.contract_subject != live_subject
+                    || context.contract_address != authorization.contract_address
+                    || context.contract_alias != authorization.contract_alias
+                    || context.entrypoint != authorization.entrypoint
+                {
+                    return Err(ValidationFail::NotPermitted(
+                        "proved overlay runtime context does not match its immutable authorization snapshot"
                             .to_owned(),
-                    )
-                    })?;
-
-                // Compute fee amount deterministically and guard Numeric bounds
-                let fee_u128 = u128::from(used).saturating_mul(u128::from(units_per_gas));
-                if fee_u128 > 0 {
-                    // Build payer asset id and transfer instruction
-                    let payer = if let Some(sponsor) =
-                        fee_sponsor.as_ref().filter(|sponsor| *sponsor != authority)
-                    {
-                        if !state_transaction.nexus.fees.sponsorship_enabled {
-                            return Err(ValidationFail::NotPermitted(
-                                "fee sponsorship is disabled".to_owned(),
-                            ));
-                        }
-                        if !state_transaction.can_use_fee_sponsor(authority, sponsor) {
-                            return Err(ValidationFail::NotPermitted(
-                                "fee sponsor is not authorized".to_owned(),
-                            ));
-                        }
-                        sponsor.clone()
-                    } else {
-                        authority.clone()
-                    };
-                    let payer_asset = AssetId::new(asset_def.clone(), payer.clone());
-                    let qty = Numeric::try_new(fee_u128, 0).map_err(|_| {
-                        ValidationFail::NotPermitted(
-                            "fee amount exceeds supported numeric bounds".to_owned(),
-                        )
-                    })?;
-                    let transfer =
-                        iroha_data_model::isi::Transfer::<
-                            Asset,
-                            Numeric,
-                            iroha_data_model::account::Account,
-                        >::asset_numeric(payer_asset, qty, tech_account);
-                    let instr: DMInstructionBox = transfer.into();
-                    instr.execute(authority, state_transaction).map_err(|err| {
-                        iroha_logger::debug!(
-                            ?err,
-                            authority = %authority,
-                            "gas fee transfer failed to apply"
-                        );
-                        ValidationFail::from(err)
-                    })?;
-                    #[cfg(feature = "telemetry")]
-                    {
-                        let delta =
-                            u64::try_from(fee_u128.min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
-                        state_transaction.stage_block_fee_amount(Numeric::from(delta));
-                    }
-
-                    // Capture deterministic settlement receipt once the transfer succeeds.
-                    let source_id = settlement_source_id;
-                    let block_timestamp_ms_u128 =
-                        state_transaction._curr_block.creation_time().as_millis();
-                    let block_timestamp_ms =
-                        u64::try_from(block_timestamp_ms_u128).unwrap_or(u64::MAX);
-                    let quote = state_transaction
-                        .settlement_engine()
-                        .quote(
-                            source_id,
-                            fee_u128,
-                            twap_local_per_xor,
-                            liquidity_profile,
-                            volatility_bucket,
-                            block_timestamp_ms,
-                        )
-                        .map_err(|err| match err {
-                            QuoteError::LocalAmountOverflow(amount) => {
+                    ));
+                }
+                authorization
+                    .validate_for_authority(&state_transaction.world, authority)
+                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+            }
+            (Some(_), None) => {
+                return Err(ValidationFail::NotPermitted(
+                    "proved contract overlay is missing its immutable authorization snapshot"
+                        .to_owned(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(ValidationFail::InternalError(
+                    "proved entrypoint authorization has no contract runtime context".to_owned(),
+                ));
+            }
+            (None, None) => {}
+        }
+        if let Some(replay) = ivm_proved_replay.as_ref()
+            && !replay.durable_state_overlay.is_empty()
+        {
+            let root = entrypoint_authorization.ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "proved durable-state replay is missing its root authorization snapshot"
+                        .to_owned(),
+                )
+            })?;
+            crate::pipeline::overlay::validate_ivm_proved_durable_authorizations(
+                &state_transaction.world,
+                &replay.durable_state_overlay,
+                &replay.durable_state_authorizations,
+                root,
+            )
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        }
+        let instruction_count = instructions.len();
+        // 3) Execute ISIs in order.
+        let execution_result = (|| -> Result<(), ValidationFail> {
+            if let Some(replay) = ivm_proved_replay {
+                for queued in replay.queued {
+                    match (
+                        queued.contract_runtime_context.as_ref(),
+                        queued.entrypoint_authorization.as_ref(),
+                    ) {
+                        (Some(context), Some(authorization)) => {
+                            if let Some(root) = entrypoint_authorization
+                                && !authorization.descends_from(root)
+                            {
+                                return Err(ValidationFail::NotPermitted(
+                                    "proved overlay effect authorization does not descend from its root invocation"
+                                        .to_owned(),
+                                ));
+                            }
+                            let live_subject = code::fetch_bound_contract_subject(
+                                state_transaction,
+                                &context.contract_address,
+                            )
+                            .ok_or_else(|| {
                                 ValidationFail::NotPermitted(format!(
-                                    "local gas amount {amount} exceeds Decimal range"
+                                    "contract instance `{}` has no valid subject binding",
+                                    context.contract_address
                                 ))
+                            })?;
+                            if context.contract_subject != live_subject
+                                || context.contract_address != authorization.contract_address
+                                || context.contract_alias != authorization.contract_alias
+                                || context.entrypoint != authorization.entrypoint
+                                || queued.authority != context.contract_subject
+                            {
+                                return Err(ValidationFail::NotPermitted(
+                                    "proved overlay effect runtime context does not match its immutable authorization snapshot"
+                                        .to_owned(),
+                                ));
                             }
-                            QuoteError::ZeroTwap => {
-                                ValidationFail::NotPermitted("gas TWAP must be non-zero".to_owned())
-                            }
+                            authorization
+                                .validate(&state_transaction.world)
+                                .map_err(|error| {
+                                    state_transaction.attempt_error_to_validation_fail(error)
+                                })?;
+                        }
+                        (Some(_), None) => {
+                            return Err(ValidationFail::NotPermitted(
+                                "proved contract effect is missing its immutable authorization snapshot"
+                                    .to_owned(),
+                            ));
+                        }
+                        (None, Some(_)) => {
+                            return Err(ValidationFail::InternalError(
+                                "proved effect authorization has no contract runtime context"
+                                    .to_owned(),
+                            ));
+                        }
+                        (None, None) => {}
+                    }
+                    match queued.payload {
+                        crate::smartcontracts::ivm::host::QueuedEffectPayload::AttachedX509(_) => {
+                            return Err(ValidationFail::NotPermitted(
+                                "X.509 attached effects are unsupported in proved-overlay roots"
+                                    .into(),
+                            ));
+                        }
+                        crate::smartcontracts::ivm::host::QueuedEffectPayload::CarrierWrite(_) => {
+                            return Err(ValidationFail::NotPermitted("generic carrier effects require their original native instruction invocation".into()));
+                        }
+                        crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
+                            instruction,
+                        ) => {
+                            self.execute_instruction_with_contract_runtime_context(
+                                state_transaction,
+                                &queued.authority,
+                                &instruction,
+                                queued.contract_runtime_context.as_ref(),
+                            )?;
+                        }
+                        crate::smartcontracts::ivm::host::QueuedEffectPayload::Emission(
+                            emission,
+                        ) => {
+                            crate::smartcontracts::ivm::host::HostExecutionArtifacts::validate_emission_provenance(
+                                &state_transaction.world, &emission.value, queued.contract_runtime_context.as_ref(), queued.entrypoint_authorization.as_ref(),
+                            )?;
+                            state_transaction.record_contract_emission(emission)?;
+                        }
+                    }
+                    if let Some(root) = entrypoint_authorization {
+                        root.validate_for_authority(&state_transaction.world, authority)
+                            .map_err(|error| {
+                                state_transaction.attempt_error_to_validation_fail(error)
+                            })?;
+                    }
+                    if let Some(authorization) = queued.entrypoint_authorization.as_ref() {
+                        authorization
+                            .validate(&state_transaction.world)
+                            .map_err(|error| {
+                                state_transaction.attempt_error_to_validation_fail(error)
+                            })?;
+                    }
+                }
+                if !replay.durable_state_overlay.is_empty() {
+                    let root = entrypoint_authorization.ok_or_else(|| {
+                        ValidationFail::NotPermitted(
+                            "proved durable-state replay is missing its root authorization snapshot"
+                                .to_owned(),
+                        )
+                    })?;
+                    root.validate_for_authority(&state_transaction.world, authority)
+                        .map_err(|error| {
+                            state_transaction.attempt_error_to_validation_fail(error)
                         })?;
-                    let config_snapshot = state_transaction.settlement_engine().config();
-                    let twap_window_seconds = config_snapshot.twap_window.whole_seconds().max(0);
-                    let twap_window_seconds =
-                        u32::try_from(twap_window_seconds).unwrap_or(u32::MAX);
-                    let xor_due_micro =
-                        Self::decimal_to_micro_u128(*quote.receipt.xor_due, "xor_due amount")?;
-                    let xor_after_haircut_micro = Self::decimal_to_micro_u128(
-                        *quote.receipt.xor_with_haircut,
-                        "xor_after_haircut amount",
+                    // A queued instruction can revoke the selected permission or replace a live
+                    // contract binding. Validate the complete set before recording any replay
+                    // artifact or writing the first durable key, so rejection remains atomic.
+                    crate::pipeline::overlay::validate_ivm_proved_durable_authorizations(
+                        &state_transaction.world,
+                        &replay.durable_state_overlay,
+                        &replay.durable_state_authorizations,
+                        root,
+                    )
+                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+                }
+                crate::smartcontracts::ivm::host::HostExecutionArtifacts::record_completed_axt_states(
+                    state_transaction,
+                    replay.completed_axt,
+                )?;
+                for (path, value) in replay.durable_state_overlay {
+                    let authorization = replay
+                        .durable_state_authorizations
+                        .get(&path)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| {
+                            ValidationFail::InternalError(format!(
+                                "proved durable state path `{path}` lost its authorization snapshot before apply"
+                            ))
+                        })?;
+                    authorization
+                        .validate(&state_transaction.world)
+                        .map_err(|error| {
+                            state_transaction.attempt_error_to_validation_fail(error)
+                        })?;
+                    if !authorization.owns_durable_state_path(&path) {
+                        return Err(ValidationFail::NotPermitted(format!(
+                            "proved durable state path `{path}` does not belong to its contract authorization snapshot"
+                        )));
+                    }
+                    if let Some(stored) = value {
+                        state_transaction
+                            .world
+                            .smart_contract_state
+                            .insert(path, stored);
+                    } else {
+                        state_transaction.world.smart_contract_state.remove(path);
+                    }
+                }
+            } else {
+                for (index, isi) in instructions.iter().enumerate() {
+                    if let Some(authorization) = entrypoint_authorization {
+                        authorization
+                            .validate_for_authority(&state_transaction.world, authority)
+                            .map_err(|error| {
+                                state_transaction.attempt_error_to_validation_fail(error)
+                            })?;
+                    }
+                    let direct_index = Self::direct_stream_token_instruction_index(
+                        state_transaction,
+                        transaction,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
                     )?;
-                    let xor_variance_micro = xor_due_micro.saturating_sub(xor_after_haircut_micro);
-                    let pending = PendingSettlement {
-                        source_id,
-                        asset_definition_id: asset_def,
-                        local_amount_micro: quote.receipt.local_amount_micro,
-                        xor_due_micro,
-                        xor_after_haircut_micro,
-                        xor_variance_micro,
-                        timestamp_ms: block_timestamp_ms,
-                        liquidity_profile,
-                        volatility_bucket,
-                        twap_local_per_xor,
-                        epsilon_bps: quote.effective_epsilon_bps,
-                        twap_window_seconds,
-                        oracle_timestamp_ms: block_timestamp_ms,
-                    };
-                    state_transaction.record_settlement_receipt(tx_hash, pending);
+                    state_transaction.current_direct_stream_token_instruction_index = direct_index;
+                    state_transaction.current_direct_reputation_policy_origin =
+                        Self::direct_reputation_policy_origin(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            index,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        );
+                    state_transaction.current_direct_stream_token_reputation_payload =
+                        Self::direct_stream_token_reputation_payload(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        );
+                    state_transaction.current_direct_stream_token_gateway_instruction_index =
+                        Self::direct_stream_token_gateway_instruction_index(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            index,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        )?;
+                    state_transaction.current_direct_sorafs_admission_initialization =
+                        Self::direct_sorafs_admission_initialization(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            index,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        );
+                    state_transaction.current_direct_final_promotion_operation_origin =
+                        Self::direct_final_promotion_operation_origin(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        )?;
+                    state_transaction.current_direct_musubi_pin_outbox_origin =
+                        crate::smartcontracts::isi::musubi::capture_pin_outbox_operation_origin(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        )?;
+                    state_transaction.arm_direct_sccp_forgery(
+                        transaction,
+                        authority,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
+                    );
+                    state_transaction.child_runtime_admin_entrypoint =
+                        crate::runtime::child_admin::capture_direct(
+                            state_transaction,
+                            transaction,
+                            authority,
+                            isi,
+                            index,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        )?;
+                    state_transaction.arm_direct_parliament_candidate_testing(
+                        transaction,
+                        authority,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
+                    );
+                    state_transaction.arm_direct_parliament_runtime(
+                        transaction,
+                        authority,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
+                    );
+                    state_transaction.arm_direct_parliament_registration(
+                        transaction,
+                        authority,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
+                    );
+                    state_transaction.current_direct_kagemusha_load_instruction_index =
+                        (contract_runtime_context.is_none() && entrypoint_authorization.is_none())
+                            .then_some(index);
+                    state_transaction.current_direct_amx_instruction_index =
+                        (contract_runtime_context.is_none()
+                            && entrypoint_authorization.is_none()
+                            && isi
+                                .as_any()
+                                .downcast_ref::<iroha_data_model::isi::sumeragi_amx::PrepareAmxV1>()
+                                .is_some())
+                        .then_some(index);
+                    state_transaction.arm_direct_privacy_instruction_v1(
+                        transaction,
+                        authority,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
+                    );
+                    let lifecycle_origin = state_transaction.direct_trigger_lifecycle_origin(
+                        transaction,
+                        isi,
+                        index,
+                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
+                    );
+                    let result = state_transaction.with_trigger_lifecycle_origin(
+                        lifecycle_origin,
+                        |state_transaction| {
+                            if contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none()
+                                && attachment_custody.is_some()
+                            {
+                                self.execute_original_direct_instruction(
+                                    state_transaction,
+                                    authority,
+                                    isi,
+                                    index,
+                                    attachment_custody.as_deref_mut(),
+                                )
+                            } else {
+                                self.execute_instruction_with_profile_and_contract_runtime_context(
+                                    state_transaction,
+                                    authority,
+                                    isi,
+                                    InstructionExecutionProfile::Runtime,
+                                    contract_runtime_context,
+                                )
+                            }
+                        },
+                    );
+                    state_transaction.current_direct_privacy_instruction_index = None;
+                    state_transaction.clear_direct_parliament_candidate_testing();
+                    state_transaction.child_runtime_admin_entrypoint = None;
+                    state_transaction.current_direct_sccp_forgery = false;
+                    state_transaction.clear_direct_sccp_pause();
+                    state_transaction.current_direct_kagemusha_load_instruction_index = None;
+                    state_transaction.current_direct_amx_instruction_index = None;
+                    state_transaction.current_direct_stream_token_instruction_index = None;
+                    state_transaction.current_direct_stream_token_gateway_instruction_index = None;
+                    state_transaction.current_direct_stream_token_reputation_payload = None;
+                    state_transaction.current_direct_reputation_policy_origin = None;
+                    state_transaction.current_direct_sorafs_admission_initialization = false;
+                    state_transaction.current_direct_final_promotion_operation_origin = None;
+                    state_transaction.current_direct_musubi_pin_outbox_origin = None;
+                    result?;
+                    if let Some(authorization) = entrypoint_authorization {
+                        authorization
+                            .validate_for_authority(&state_transaction.world, authority)
+                            .map_err(|error| {
+                                state_transaction.attempt_error_to_validation_fail(error)
+                            })?;
+                    }
                 }
             }
+            if let Some(authorization) = entrypoint_authorization {
+                authorization
+                    .validate_for_authority(&state_transaction.world, authority)
+                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+            }
+            Ok(())
+        })();
+        execution_result?;
+        // 4) Charge gas fees when configured and the transaction specified a gas asset.
+        if !skip_nexus_fee
+            && should_charge_pipeline_gas_asset(
+                skip_nexus_fee,
+                root_fees::execution_policy(state_transaction)
+                    .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                gas_asset_opt.as_deref(),
+            )
+            && let Some(gas_asset_id_str) = gas_asset_opt
+        {
+            Self::charge_pipeline_gas_asset_fee(
+                state_transaction,
+                authority,
+                transaction,
+                &gas_asset_id_str,
+                used,
+                fee_sponsor.as_ref(),
+            )?;
         }
-
         if !skip_nexus_fee {
             Self::charge_nexus_fees(
                 state_transaction,
                 authority,
-                fee_sponsor,
+                transaction,
+                fee_sponsor.as_ref(),
                 tx_bytes_len,
                 instruction_count,
                 used,
             )?;
         }
-
         Ok(())
     }
-    /// Execute [`SignedTransaction`].
+    /// Resolve the cache-bound inputs for one deployed-contract invocation.
     ///
-    /// # Errors
-    ///
-    /// - Failed to prepare the IVM runtime;
-    /// - Failed to execute the entrypoint of the IVM bytecode;
-    /// - Executor denied the operation.
-    #[allow(clippy::too_many_lines)]
-    pub fn execute_transaction(
-        &self,
+    /// The returned value owns its prepared-program handle and can therefore be executed after
+    /// the caller releases any mutex guard used to access `ivm_cache`.
+    pub(crate) fn resolve_contract_invocation(
         state_transaction: &mut StateTransaction<'_, '_>,
-        authority: &AccountId,
-        transaction: SignedTransaction,
+        call: &ContractInvocation,
         ivm_cache: &mut IvmCache,
-    ) -> Result<(), ValidationFail> {
-        trace!("Running transaction execution");
-        let tx_bytes_len = to_bytes(&transaction)
-            .map(|bytes| bytes.len())
-            .map_err(|err| {
-                ValidationFail::InternalError(format!(
-                    "failed to encode transaction for fee metering: {err}"
+    ) -> Result<ResolvedContractInvocation, ValidationFail> {
+        root_scope::ensure_contract_scope(state_transaction, &call.contract_address)?;
+        code::ensure_contract_execution_allowed(
+            &state_transaction.world,
+            &call.contract_address,
+            state_transaction.block_height(),
+        )
+        .map_err(ValidationFail::NotPermitted)?;
+        let identity =
+            code::fetch_bound_contract_identity(state_transaction, &call.contract_address)
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+                .ok_or_else(|| {
+                    ValidationFail::NotPermitted(format!(
+                        "contract instance `{}` not found in WSV",
+                        call.contract_address
+                    ))
+                })?;
+        ensure_contract_invocation_code_hash(call, identity.code_hash)?;
+        let contract_subject =
+            code::fetch_bound_contract_subject(state_transaction, &identity.contract_address)
+                .ok_or_else(|| {
+                    ValidationFail::NotPermitted(format!(
+                        "contract instance `{}` has no valid subject binding",
+                        identity.contract_address
+                    ))
+                })?;
+        let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(
+            &identity.contract_address,
+            identity.code_hash,
+        )
+        .map_err(|_| ValidationFail::NotPermitted("invalid contract dataspace".into()))?;
+        let c10 = code::registered_manifest::RegisteredManifest::captured_c10(
+            &state_transaction.world,
+            &artifact_id,
+        )?;
+        if c10 {
+            if crate::runtime::catalog::ivm_c10::selected(
+                state_transaction.world.runtime_selection(),
+            ) {
+                state_transaction.mark_c10_execution();
+            }
+            crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
+                state_transaction,
+                ivm::IvmProfileId::C10_ABI_V1,
+            )?;
+        }
+        let code_bytes = state_transaction
+            .world
+            .contract_code()
+            .get(&artifact_id)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(format!(
+                    "contract bytecode `{}` not found in WSV",
+                    identity.code_hash
                 ))
             })?;
-        let fee_sponsor = parse_fee_sponsor(
-            &state_transaction.world,
-            &state_transaction.nexus.dataspace_catalog,
-            transaction.metadata(),
-        )?;
-        // Bind the transaction call_hash for ISI event emitters to use in audit fields
-        let call_hash = transaction.hash_as_entrypoint();
-        state_transaction.tx_call_hash = Some(iroha_crypto::Hash::from(call_hash));
-        let tx_hash = transaction.hash();
-        state_transaction.current_tx_hash = Some(tx_hash.clone());
-        let settlement_source_id = {
-            let mut bytes = [0u8; iroha_crypto::Hash::LENGTH];
-            bytes.copy_from_slice(tx_hash.as_ref());
-            bytes
+        let profile = if c10 {
+            ivm::IvmProfileId::C10_ABI_V1
+        } else {
+            crate::smartcontracts::ivm::profile::resolve_raw_artifact(
+                &state_transaction.world,
+                code_bytes,
+            )
+            .id()
         };
-        // Disallow direct signing with multisig accounts; only explicit multisig
-        // proposal/approval envelopes with bundled multisig signatures are allowed.
+        let prepared = ivm_cache.summarize_program_with_hash_for_profile(
+            identity.code_hash,
+            code_bytes,
+            profile,
+        );
+        let summary = match prepared {
+            Ok(summary) => summary,
+            Err(error) => {
+                if profile == ivm::IvmProfileId::C10_ABI_V1 {
+                    state_transaction.mark_c10_execution();
+                    state_transaction.record_c10_admission_error(&error);
+                    return Err(state_transaction.vm_error_to_validation_fail(
+                        error,
+                        crate::smartcontracts::ivm::program_admission_error,
+                    ));
+                }
+                return Err(state_transaction.vm_error_to_validation_fail(error, |e| {
+                    ValidationFail::InternalError(e.to_string())
+                }));
+            }
+        };
+        if summary.prepared_contract().artifact() != code_bytes.as_slice() {
+            return Err(ValidationFail::NotPermitted(format!(
+                "cached contract bytecode `{}` does not match live WSV",
+                identity.code_hash
+            )));
+        }
+        Ok(ResolvedContractInvocation {
+            identity,
+            contract_subject,
+            summary,
+        })
+    }
+    /// Execute one deployed-contract invocation against the current transaction view.
+    ///
+    /// Fee settlement and block-gas accounting deliberately remain with the enclosing
+    /// executable. This lets a mixed batch invoke this helper multiple times while sharing one
+    /// signed gas limit and settling exactly once.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn execute_contract_invocation(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        call: &ContractInvocation,
+        ivm_cache: &mut IvmCache,
+        (effective_limit, logical_time_ms): (u64, u64),
+        trigger_context: Option<(&TriggerId, u64)>,
+        attachment_frame: Option<attachment_custody::ContractCustody<'_, '_>>,
+    ) -> Result<ContractInvocationOutcome, ValidationFail> {
+        // A contract frame cannot inherit a native instruction's signed ordinal.
+        state_transaction.current_direct_privacy_instruction_index = None;
+        state_transaction.clear_direct_parliament_candidate_testing();
+        state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.current_direct_sccp_forgery = false;
+        state_transaction.clear_direct_sccp_pause();
+        state_transaction.current_direct_kagemusha_load_instruction_index = None;
+        state_transaction.current_direct_amx_instruction_index = None;
+        state_transaction.current_direct_stream_token_gateway_instruction_index = None;
+        state_transaction.current_direct_stream_token_reputation_payload = None;
+        state_transaction.current_direct_reputation_policy_origin = None;
+        state_transaction.current_direct_musubi_pin_outbox_origin = None;
+        let resolved = Self::resolve_contract_invocation(state_transaction, call, ivm_cache)?;
+        Self::execute_resolved_contract_invocation(
+            state_transaction,
+            authority,
+            call,
+            resolved,
+            (effective_limit, logical_time_ms),
+            trigger_context,
+            attachment_frame,
+        )
+    }
+    /// Execute a previously resolved deployed-contract invocation without accessing `IvmCache`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn execute_resolved_contract_invocation(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        call: &ContractInvocation,
+        resolved: ResolvedContractInvocation,
+        (effective_limit, logical_time_ms): (u64, u64),
+        trigger_context: Option<(&TriggerId, u64)>,
+        mut attachment_frame: Option<attachment_custody::ContractCustody<'_, '_>>,
+    ) -> Result<ContractInvocationOutcome, ValidationFail> {
+        // A contract frame cannot inherit a native instruction's signed ordinal.
+        use crate::smartcontracts::ivm::host::CoreHostImpl as CoreCoreHost;
+        if let Some(frame) = attachment_frame.as_mut() {
+            frame.require_original_call(call).map_err(|error| {
+                attachment_direct::custody_validation_error(state_transaction, error)
+            })?;
+        }
+        state_transaction.current_direct_privacy_instruction_index = None;
+        state_transaction.clear_direct_parliament_candidate_testing();
+        state_transaction.child_runtime_admin_entrypoint = None;
+        state_transaction.current_direct_sccp_forgery = false;
+        state_transaction.clear_direct_sccp_pause();
+        state_transaction.current_direct_kagemusha_load_instruction_index = None;
+        state_transaction.current_direct_amx_instruction_index = None;
+        state_transaction.current_direct_stream_token_gateway_instruction_index = None;
+        state_transaction.current_direct_stream_token_reputation_payload = None;
+        state_transaction.current_direct_reputation_policy_origin = None;
+        state_transaction.current_direct_musubi_pin_outbox_origin = None;
+        root_scope::ensure_contract_scope(state_transaction, &call.contract_address)?;
+        let ResolvedContractInvocation {
+            identity,
+            contract_subject,
+            summary,
+        } = resolved;
+        crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
+            state_transaction,
+            summary.prepared_contract().profile_id(),
+        )?;
+        if summary.prepared_contract().profile_id() == ivm::IvmProfileId::C10_ABI_V1 {
+            state_transaction.mark_c10_execution();
+        }
+        let effective_cycles = validate_prepared_ivm_execution_policy_for_profile(
+            state_transaction,
+            summary.profile(),
+            &summary.metadata,
+        )?;
+        // A baseline contract's gas is bounded by its header cycle budget, as the anchor
+        // bounded it; a C10 contract has no cycle budget.
+        let effective_limit = effective_cycles.map_or(effective_limit, |cycles| {
+            effective_limit.min(crate::smartcontracts::ivm::gas_limit_for_cycles(cycles))
+        });
+        let manifest = crate::smartcontracts::code::registered_manifest::RegisteredManifest::get(
+            &state_transaction.world,
+            &iroha_data_model::smart_contract::ContractArtifactId::new(
+                identity.contract_address.dataspace_id().map_err(|_| {
+                    ValidationFail::NotPermitted("invalid contract dataspace".into())
+                })?,
+                identity.code_hash,
+            ),
+        )
+        .ok_or_else(|| {
+            ValidationFail::NotPermitted(format!(
+                "contract instance `{}` has no manifest",
+                identity.contract_address
+            ))
+        })?;
+        crate::smartcontracts::ivm::validate_manifest_hash_fields(
+            manifest.hashes(),
+            summary.code_hash,
+            summary.abi_hash,
+        )
+        .map_err(ValidationFail::IvmAdmission)?;
+        let lifecycle_transition = validate_prepared_contract_lifecycle_call(
+            &state_transaction.world,
+            &call.contract_address,
+            identity.code_hash,
+            summary.prepared_contract(),
+            &call.entrypoint,
+        )?;
+        let entrypoint_authorization = authorize_prepared_contract_selector(
+            &state_transaction.world,
+            authority,
+            summary.prepared_contract(),
+            &call.entrypoint,
+            &identity,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        let contract_call_context = parse_prepared_contract_invocation_execution_context(
+            call,
+            summary.prepared_contract(),
+            identity.contract_alias.clone(),
+            contract_subject,
+            effective_limit,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        let heap_limit = state_transaction
+            .world
+            .parameters
+            .get()
+            .smart_contract()
+            .memory()
+            .get();
+        let mut runtime = summary
+            .checkout_runtime(effective_limit, heap_limit)
+            .map_err(|error| {
+                state_transaction.vm_error_to_validation_fail(error, |error| {
+                    ValidationFail::InternalError(error.to_string())
+                })
+            })?;
+        if let Some(cycles) = effective_cycles {
+            runtime.set_max_cycles(cycles.get());
+        }
+        runtime.set_gas_limit(effective_limit);
+        if let Some(entrypoint_pc) = contract_call_context.entrypoint_pc {
+            let code_len = runtime.memory.code_len();
+            runtime.set_register(1, code_len);
+            runtime.set_program_counter(entrypoint_pc).map_err(|err| {
+                let selector = contract_call_context
+                    .entrypoint
+                    .as_deref()
+                    .unwrap_or("main");
+                ValidationFail::NotPermitted(format!(
+                    "contract entrypoint `{selector}` resolved to invalid pc: {err}"
+                ))
+            })?;
+        }
+        let precharge_result = contract_call_context
+            .argument_record
+            .as_ref()
+            .map_or(Ok(()), |record| record.precharge_vm(&mut runtime));
+        if let Err(error) = &precharge_result {
+            runtime.record_boundary_fault(
+                error,
+                iroha_data_model::executor::fault::IvmFaultPositionV1::Initialization,
+            );
+        }
+        let contract_runtime_context = contract_call_context.runtime_context();
+        let accounts = state_transaction.accounts_snapshot();
+        let mut host = CoreCoreHost::with_accounts_and_argument_record(
+            authority.clone(),
+            Arc::clone(&accounts),
+            contract_call_context.argument_record,
+        );
+        host.set_output_limits_from_parameters(
+            state_transaction.world.parameters.get().smart_contract(),
+        );
+        host.set_prepared_contract_cache(summary.prepared_contract_cache());
+        host.hydrate_axt_state(state_transaction).map_err(|error| {
+            ValidationFail::InternalError(format!("invalid AXT policy snapshot: {error}"))
+        })?;
+        // User contract calls execute before the enclosing block has a finalized creation
+        // timestamp, so their caller supplies the deterministic logical time. Trigger callers
+        // additionally bind the trigger id and deterministic NFT sequence base.
+        host.set_block_time_ms(logical_time_ms);
+        if let Some((trigger_id, nft_seq_base)) = trigger_context {
+            host.set_trigger_id(trigger_id.clone());
+            host.set_nft_seq_base(nft_seq_base);
+        }
+        host.set_crypto_config(Arc::clone(&state_transaction.crypto));
+        host.set_zk_config(&state_transaction.zk);
+        host.set_public_inputs_from_parameters(state_transaction.world.parameters.get());
+        let vrf_epoch_length =
+            crate::smartcontracts::ivm::host::vrf_epoch_length_from_state(state_transaction)
+                .map_err(|error| {
+                    state_transaction.attempt_error_to_validation_fail(
+                        error.map_rejection(ValidationFail::InternalError),
+                    )
+                })?;
+        state_transaction.hydrate_zk_snapshots_for_execution(&mut host)?;
+        host.set_contract_runtime_context(contract_runtime_context.clone());
+        host.set_contract_entrypoint_authorization(Some(entrypoint_authorization));
+        if let Some(frame) = attachment_frame {
+            host.bind_attachment_custody(frame).map_err(|error| {
+                attachment_direct::custody_validation_error(state_transaction, error)
+            })?;
+        }
+        host.set_query_state_with_vrf_epoch_seeds(state_transaction, vrf_epoch_length);
+        if let Some(pending) = lifecycle_transition {
+            host.set_contract_lifecycle_transition(&call.contract_address, pending);
+        }
+        host.set_chain_id(&state_transaction.chain_id);
+        #[cfg(feature = "telemetry")]
+        host.set_telemetry(state_transaction.telemetry.clone());
+
+        let run_result = precharge_result
+            .and_then(|()| runtime.run_with_host(&mut host))
+            .and_then(|()| host.finish_contract_result(&runtime));
+        let gas_used = effective_limit.saturating_sub(runtime.remaining_gas());
+        if let Err(err) = run_result {
+            drop(host);
+            state_transaction.record_vm_execution(&runtime, &err);
+            let attempt =
+                crate::smartcontracts::ivm::map_vm_error_with_context_to_validation(&runtime, err);
+            let error = match attempt {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    return Err(state_transaction.defer_execution(reason));
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+            };
+            // Retain attempted VM work even when the guest traps. Live-batch rejection discards
+            // business state but uses this counter for block budgeting and rejected fees.
+            state_transaction.last_tx_gas_used =
+                state_transaction.last_tx_gas_used.saturating_add(gas_used);
+            if trigger_context.is_none() {
+                state_transaction.record_execution_fee_vm_work(gas_used)?;
+            }
+            return Err(error);
+        }
+        let returned_error = matches!(run_result, Ok(true));
+        let lifecycle_transition = lifecycle_transition.filter(|_| !returned_error);
+        let next_nft_sequence = trigger_context.map(|(_, initial_sequence)| {
+            if returned_error {
+                initial_sequence
+            } else {
+                host.next_nft_sequence()
+            }
+        });
+        let runtime_origin = contract_runtime_context.as_ref().map(|context| {
+            crate::validation_fee::OpaqueDeferredRuntimeOrigin::new(
+                context,
+                summary.prepared_contract().artifact(),
+            )
+        });
+        let artifacts = host.into_execution_artifacts(contract_runtime_context.clone());
+        let artifacts = match artifacts {
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original)) => {
+                return Err(state_transaction.defer_execution(original));
+            }
+            completed => completed,
+        };
+        // Retain completed VM work even when artifact validation or application later fails.
+        state_transaction.last_tx_gas_used =
+            state_transaction.last_tx_gas_used.saturating_add(gas_used);
+        if trigger_context.is_none() {
+            state_transaction.record_execution_fee_vm_work(gas_used)?;
+        }
+        let artifacts = artifacts
+            .map_err(|attempt| state_transaction.attempt_error_to_validation_fail(attempt))?;
+        let validation_outcome = crate::validation_fee::enforce_opaque_deferred_instruction_views(
+            artifacts.queued_instruction_views(),
+            artifacts.queued_instruction_authority_count(),
+            &artifacts.queued_instruction_views(),
+            state_transaction,
+            runtime_origin,
+        )
+        .map_err(|rejection| match rejection {
+            crate::tx::TransactionRejectionReason::Validation(fail) => fail,
+            other => ValidationFail::NotPermitted(format!(
+                "validation-fee policy resolution failed during deployed contract execution: {other:?}"
+            )),
+        })?;
+        if validation_outcome == crate::validation_fee::OpaqueDeferredValidationOutcome::NoOp {
+            return Ok(ContractInvocationOutcome {
+                gas_used,
+                executed_instructions:
+                    crate::smartcontracts::ivm::host::ExecutedHostInstructions::default(),
+                next_nft_sequence,
+            });
+        }
+        if let Some(pending) = lifecycle_transition {
+            code::validate_contract_lifecycle_completion(
+                &state_transaction.world,
+                &call.contract_address,
+                pending,
+            )?;
+        }
+        let executed = artifacts.apply_to_transaction_with_lifecycle(
+            state_transaction,
+            authority,
+            lifecycle_transition.map(|pending| (&call.contract_address, pending)),
+        )?;
+        Ok(ContractInvocationOutcome {
+            gas_used,
+            executed_instructions: executed,
+            next_nft_sequence,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn settle_live_transaction_fees(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        transaction: &SignedTransaction,
+        direct_gas_used: u64,
+        instruction_count: usize,
+        tx_bytes_len: usize,
+        gas_asset_opt: Option<String>,
+        fee_sponsor: Option<&FeeSponsorProgramId>,
+        skip_nexus_fee: bool,
+    ) -> Result<(), ValidationFail> {
+        if state_transaction.last_tx_gas_used < direct_gas_used {
+            return Err(ValidationFail::InternalError(
+                "live fee settlement lost staged direct gas".to_owned(),
+            ));
+        }
+        let accountable_gas_used = state_transaction.last_tx_gas_used;
+        Self::enforce_transaction_gas_fits_block(state_transaction, accountable_gas_used)?;
+        if !skip_nexus_fee
+            && should_charge_pipeline_gas_asset(
+                skip_nexus_fee,
+                root_fees::execution_policy(state_transaction)
+                    .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                gas_asset_opt.as_deref(),
+            )
+            && let Some(gas_asset_id_str) = gas_asset_opt
         {
-            if let Ok(account) = state_transaction.world.account(authority) {
-                if account.id().controller().multisig_policy().is_some() {
-                    let only_custom_instruction_envelopes = matches!(
-                        transaction.instructions(),
-                        Executable::Instructions(items)
-                            if !items.is_empty()
-                                && items.iter().all(|instruction| {
-                                    instruction
-                                        .as_any()
-                                        .downcast_ref::<CustomInstruction>()
-                                        .is_some()
-                                })
-                    );
-                    if only_custom_instruction_envelopes {
-                        // Allowed: custom instruction envelopes are validated by their respective
-                        // runtime handlers (including multisig propose/approve/register paths).
+            Self::charge_pipeline_gas_asset_fee(
+                state_transaction,
+                authority,
+                transaction,
+                &gas_asset_id_str,
+                direct_gas_used,
+                fee_sponsor,
+            )?;
+        }
+        if !skip_nexus_fee {
+            Self::charge_nexus_fees(
+                state_transaction,
+                authority,
+                transaction,
+                fee_sponsor,
+                tx_bytes_len,
+                instruction_count,
+                direct_gas_used,
+            )?;
+        }
+        Ok(())
+    }
+    /// Check bounded proof attachments against native registry metadata and block dedup state.
+    ///
+    /// This performs the same preliminary check used by transaction execution. It neither
+    /// verifies a complete operation relation nor grants execution or publication authority.
+    ///
+    /// # Errors
+    /// Returns the original structural, registry, activity, namespace, budget or duplicate error.
+    #[cfg(feature = "zk-preverify")]
+    pub fn preverify_attachments(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        transaction: &SignedTransaction,
+    ) -> Result<(), ValidationFail> {
+        use iroha_data_model::proof::ProofAttachment;
+        let md = transaction.metadata();
+        let namespace_hint = md
+            .get("contract_alias")
+            .and_then(|value| value.try_into_any_norito::<String>().ok())
+            .and_then(|raw| {
+                raw.trim()
+                    .parse::<iroha_data_model::smart_contract::ContractAlias>()
+                    .ok()
+            })
+            .map(|alias| alias.dataspace_segment().to_owned())
+            .or_else(|| {
+                md.get("contract_address")
+                    .and_then(|value| value.try_into_any_norito::<String>().ok())
+                    .and_then(|raw| {
+                        raw.trim()
+                            .parse::<iroha_data_model::smart_contract::ContractAddress>()
+                            .ok()
+                    })
+                    .and_then(|contract_address| contract_address.dataspace_id().ok())
+                    .and_then(|dataspace_id| {
+                        state_transaction
+                            .nexus
+                            .dataspace_catalog
+                            .by_id(dataspace_id)
+                            .map(|entry| entry.alias.clone())
+                    })
+            });
+        // Process the signed transaction's bounded ZK attachments.
+        if transaction.attachments().is_some() {
+            // Canonicalize verification order for determinism.
+            let mut list_sorted =
+                transaction.proof_attachments_v1().map_err(|error| {
+                    match error.into_local_refusal() {
+                        Ok(original) => state_transaction.defer_execution(original),
+                        Err(completed) => ValidationFail::NotPermitted(format!(
+                            "malformed signed attachments: {completed}"
+                        )),
+                    }
+                })?;
+            list_sorted.sort_by(|a, b| {
+                let ah = crate::zk::hash_proof(&a.proof);
+                let bh = crate::zk::hash_proof(&b.proof);
+                (a.backend.as_str(), ah).cmp(&(b.backend.as_str(), bh))
+            });
+            for attachment in list_sorted {
+                if let Some((field, message)) = attachment.structural_error() {
+                    return Err(ValidationFail::NotPermitted(format!(
+                        "malformed proof attachment: {field} {message}"
+                    )));
+                }
+                let ProofAttachment {
+                    backend,
+                    proof,
+                    vk_ref,
+                    vk_commitment,
+                    ..
+                } = attachment;
+                // Sanity: proof.backend should match attachment backend
+                if proof.backend != backend {
+                    return Err(ValidationFail::NotPermitted(
+                        "proof backend mismatch".to_owned(),
+                    ));
+                }
+                if vk_ref.backend != backend {
+                    return Err(ValidationFail::NotPermitted(
+                        "verifying key backend mismatch".to_owned(),
+                    ));
+                }
+                if crate::zk::is_production_claim_backend_label(backend.as_str()) {
+                    return Err(ValidationFail::NotPermitted(
+                        "readiness-claim proof backends are not supported".to_owned(),
+                    ));
+                }
+                if crate::zk::is_trusted_setup_backend_label(backend.as_str()) {
+                    return Err(ValidationFail::NotPermitted(
+                        "trusted-setup proof backends are not supported".to_owned(),
+                    ));
+                }
+                if crate::zk::is_developer_only_backend_label(backend.as_str()) {
+                    return Err(ValidationFail::NotPermitted(
+                        "developer-only proof backends are not supported".to_owned(),
+                    ));
+                }
+                if !crate::zk::is_verifier_backend_registry_label_v1(backend.as_str()) {
+                    return Err(ValidationFail::NotPermitted(
+                        "unsupported proof backends are not supported".to_owned(),
+                    ));
+                }
+                // If a VK reference is provided without a commitment, check existence in
+                // WSV. If a commitment is provided, skip the lookup to keep pre-verify
+                // stateless and cheap.
+                if vk_commitment.is_none()
+                    && state_transaction
+                        .world
+                        .verifying_keys
+                        .get(&vk_ref)
+                        .is_none()
+                {
+                    return Err(ValidationFail::NotPermitted(format!(
+                        "referenced verifying key missing: {}::{}",
+                        vk_ref.backend, vk_ref.name
+                    )));
+                }
+                // Perform lightweight pre-verify (dedup + tag sanity).
+                let block_height = state_transaction.block_height();
+                let (expected_commitment, vk_active) =
+                    if let Some(rec) = state_transaction.world.verifying_keys.get(&vk_ref) {
+                        if let Some(ns_hint) = namespace_hint.as_deref()
+                            && !rec.namespace.is_empty()
+                            && rec.namespace != ns_hint
+                        {
+                            return Err(ValidationFail::NotPermitted(
+                                "verifying key namespace/manifest mismatch".to_owned(),
+                            ));
+                        }
+                        (Some(rec.commitment), rec.is_active_at(block_height))
                     } else {
-                        #[cfg(feature = "telemetry")]
-                        crate::telemetry::record_social_rejection(
-                            state_transaction.telemetry,
-                            "multisig_direct_sign",
-                        );
+                        (vk_commitment, false)
+                    };
+                let res = state_transaction
+                    .preverify_proof(
+                        &proof,
+                        None,
+                        state_transaction.zk.preverify_budget_bytes,
+                        vk_commitment,
+                        expected_commitment,
+                        vk_active,
+                    )
+                    .map_err(|original| {
+                        state_transaction.defer_execution(
+                            crate::execution_attempt::ExecutionDeferred::from(original),
+                        )
+                    })?;
+                match res {
+                    PreverifyResult::Accepted => {}
+                    PreverifyResult::Duplicate => {
                         return Err(ValidationFail::NotPermitted(
-                            "direct signing with multisig accounts is forbidden; use multisig propose/approve"
-                                .to_owned(),
+                            "duplicate proof in block".to_owned(),
+                        ));
+                    }
+                    PreverifyResult::UnsupportedBackend => {
+                        return Err(ValidationFail::NotPermitted(
+                            "unsupported proof backend".to_owned(),
+                        ));
+                    }
+                    PreverifyResult::ProofTooBig => {
+                        return Err(ValidationFail::NotPermitted("proof too big".to_owned()));
+                    }
+                    PreverifyResult::MalformedProof => {
+                        return Err(ValidationFail::NotPermitted("malformed proof".to_owned()));
+                    }
+                    PreverifyResult::PreverifyBudgetExceeded => {
+                        return Err(ValidationFail::NotPermitted(
+                            "pre-verify budget exceeded".to_owned(),
+                        ));
+                    }
+                    PreverifyResult::VerifyingKeyMissing => {
+                        return Err(ValidationFail::NotPermitted(
+                            "verifying key missing".to_owned(),
+                        ));
+                    }
+                    PreverifyResult::VerifyingKeyMismatch => {
+                        return Err(ValidationFail::NotPermitted(
+                            "verifying key mismatch".to_owned(),
+                        ));
+                    }
+                    PreverifyResult::NamespaceMismatch => {
+                        return Err(ValidationFail::NotPermitted(
+                            "verifying key namespace/manifest mismatch".to_owned(),
+                        ));
+                    }
+                    PreverifyResult::VerifyingKeyInactive => {
+                        return Err(ValidationFail::NotPermitted(
+                            "verifying key inactive".to_owned(),
                         ));
                     }
                 }
             }
         }
-        // Refresh pipeline gas settings from on-chain parameters (genesis/governance updates)
-        Self::refresh_gas_from_parameters(state_transaction);
-        // Gas asset admission: if an allowlist is configured, require the tx metadata to specify
-        // a `gas_asset_id` present in the allowlist. The value must be a valid
-        // unprefixed Base58 `AssetDefinitionId` string.
-        let md = transaction.metadata().clone();
-        let gas_asset_opt = md.get("gas_asset_id").map(|j| j.as_ref().to_string());
-        // Payer-provided gas limit (optional for non-VM transactions); used to cap fee exposure
-        let gas_limit_md = parse_gas_limit(&md)?;
-        configure_executor_fuel_budget(self, state_transaction, &md)?;
-        let skip_nexus_fee = successful_claim_fee_exempt_transaction(
+
+        Ok(())
+    }
+
+    /// Execute the original borrowed [`SignedTransaction`].
+    ///
+    /// Fee, authority, attachment and executable inputs remain bound to this signed owner.
+    /// # Errors
+    /// Returns an error when IVM preparation or execution fails, or the executor denies the operation.
+    pub fn execute_transaction(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        transaction: &SignedTransaction,
+        ivm_cache: &mut IvmCache,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        state_transaction.bind_kagemusha_load_entrypoint_v1(None);
+        state_transaction.bind_privacy_transaction_intent_v1(None);
+        state_transaction
+            .ensure_execution_ready()
+            .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
+        let result =
+            self.execute_transaction_body(state_transaction, authority, transaction, ivm_cache);
+        state_transaction.clear_sccp_forgery_source();
+        // The self-claim marker belongs to the signed body only, never to later callbacks.
+        state_transaction.sccp_exempt_self_claim = None;
+        state_transaction.bind_kagemusha_load_entrypoint_v1(None);
+        state_transaction.bind_privacy_transaction_intent_v1(None);
+        // A local refusal has no completed execution, fee, gas, or effect result.
+        state_transaction.sorafs_repair_entrypoint = None;
+        state_transaction.taira_activation_entrypoint = None;
+        state_transaction.taira_keyed_state_entrypoint = None;
+        // The transaction overlay remains poisoned until its owner drops it.
+        state_transaction
+            .ensure_execution_ready()
+            .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
+        let effects = state_transaction.finish_execution_effect_budget();
+        state_transaction.close_execution_fee_meter();
+        effects?;
+        result.map_err(Into::into)
+    }
+
+    /// Run one admitted signed body under its actual root effect and fee owners.
+    #[allow(clippy::too_many_lines)]
+    fn execute_transaction_body(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        transaction: &SignedTransaction,
+        ivm_cache: &mut IvmCache,
+    ) -> Result<(), ValidationFail> {
+        #[cfg(test)]
+        signed_source_observation::record(transaction);
+        // The first instruction-dependent step (`specs/live_runtime_upgrades.md` §5.2): every
+        // release stops at the same top-level envelope execution can never apply (unbound, or
+        // kept opaque), before scope, fee, privacy, ballot or any other work that depends on what
+        // an instruction is. Transaction validation already walked the same envelopes against the
+        // same selection (`StateBlock::execute_signed_transaction_in_overlay`); this keeps the
+        // guarantee for every caller of the executor.
+        crate::runtime::sorafs_repair::prepare_signed_boundary(state_transaction, transaction)?;
+        crate::runtime::taira_activation::prepare_signed_boundary(state_transaction, transaction)?;
+        crate::runtime::taira_keyed_state::prepare_signed_boundary(state_transaction, transaction)?;
+        let generic_carrier = crate::runtime::generic_carriers::admission::admit(
             &state_transaction.world,
-            &state_transaction.nexus,
-            &transaction,
-            state_transaction.block_unix_timestamp_ms(),
-        );
+            state_transaction.block_height(),
+            transaction.instructions(),
+        )
+        .map_err(|attempt| state_transaction.attempt_error_to_validation_fail(attempt))?;
+        if state_transaction.taira_activation_entrypoint.is_none()
+            && state_transaction.taira_keyed_state_entrypoint.is_none()
+            && !generic_carrier
+        {
+            crate::runtime::envelope::admit_envelopes(
+                state_transaction.world.runtime_selection.get(),
+                state_transaction.block_height(),
+                transaction.instructions(),
+            )?;
+        }
+        root_scope::ensure_executable_scope(state_transaction, transaction.instructions())?;
+        state_transaction.bind_privacy_transaction_intent_v1(None);
+        state_transaction.bind_private_settlement_carrier_v1(None);
+        state_transaction.bind_private_swap_carrier_v1(None);
+        state_transaction.bind_governance_ballot_entrypoint_v1(None);
+        if transaction.authority() != authority {
+            return Err(ValidationFail::InternalError(
+                "signed authority mismatch".into(),
+            ));
+        }
+        reject_committed_direct_payment(state_transaction, transaction)
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        trace!("Running transaction execution");
+        let privacy_intent_binding =
+            crate::privacy::signed_privacy_transaction_intent_binding_v1(transaction)?;
+        state_transaction.bind_privacy_transaction_intent_v1(privacy_intent_binding);
+        state_transaction.bind_privacy_transaction_source_v1(transaction)?;
+        let private_settlement_carrier_binding =
+            crate::private_settlement::carrier::signed_private_settlement_carrier_binding_v1(
+                transaction,
+            )?;
+        state_transaction.bind_private_settlement_carrier_v1(private_settlement_carrier_binding);
+        let private_swap_carrier_binding =
+            crate::private_swap::carrier::signed_private_swap_carrier_binding_v1(transaction)?;
+        state_transaction.bind_private_swap_carrier_v1(private_swap_carrier_binding);
+        let governance_ballot_binding =
+            crate::state::standalone_governance_ballot_instruction_v1(transaction.instructions())
+                .map_err(|message| ValidationFail::NotPermitted(message.to_owned()))?;
+        let call_hash = if generic_carrier {
+            transaction.try_hash_as_entrypoint().map_err(|original| {
+                state_transaction.attempt_error_to_validation_fail(
+                    crate::execution_attempt::norito_decode_attempt_error(original, |_| {
+                        ValidationFail::NotPermitted("invalid original carrier encoding".into())
+                    }),
+                )
+            })?
+        } else {
+            transaction.hash_as_entrypoint()
+        };
+        state_transaction.tx_call_hash = Some(iroha_crypto::Hash::from(call_hash));
+        let tx_hash = if generic_carrier {
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(call_hash))
+        } else {
+            transaction.hash()
+        };
+        state_transaction.current_tx_hash = Some(tx_hash);
+        let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
+            if generic_carrier {
+                return state_transaction.attempt_error_to_validation_fail(
+                    crate::execution_attempt::norito_decode_attempt_error(err, |err| {
+                        ValidationFail::InternalError(format!(
+                            "failed to encode carrier transaction for fee metering: {err}"
+                        ))
+                    }),
+                );
+            }
+            ValidationFail::InternalError(format!(
+                "failed to encode transaction for fee metering: {err}"
+            ))
+        })?;
+        let fee_sponsor = transaction
+            .fee_payment_intent()
+            .sponsor_program()
+            .map(|(program_id, _)| program_id.clone());
+        Self::validate_root_fee_policy(state_transaction)?;
+        let (fee_exemption, sccp_class) = if is_initial_genesis_context(state_transaction) {
+            (ExecutionFeeExemption::Exempt, None)
+        } else {
+            transaction_fee_exemption(state_transaction, transaction)
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+        };
+        let skip_nexus_fee = fee_exemption.skips_fee_on_success();
+        // Only an exempt self-claim makes the self-claim fee due at release (§4.12.4).
+        state_transaction.sccp_exempt_self_claim = (sccp_class
+            == Some(crate::smartcontracts::isi::sccp::admission::SccpExemptClassV1::SelfClaim))
+        .then(|| authority.clone());
+        // Quote the predecessor-frozen pipeline fee snapshot shared with block execution.
+        let fee_quote = if skip_nexus_fee {
+            None
+        } else {
+            Some(
+                evaluate_nexus_fee_admission_payload(
+                    &state_transaction.world,
+                    &state_transaction.nexus,
+                    root_fees::execution_policy(state_transaction)
+                        .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                    &state_transaction.pipeline,
+                    &state_transaction.zk.gas,
+                    FeeQuoteSubject::Signed(transaction),
+                    state_transaction.block_unix_timestamp_ms(),
+                    state_transaction.block_height(),
+                    state_transaction.current_dataspace_id,
+                    true,
+                )
+                .map_err(|error| {
+                    state_transaction.attempt_error_to_validation_fail(
+                        error.map_rejection(nexus_fee_admission_error_to_validation_fail),
+                    )
+                })?,
+            )
+        };
+        fastpq_rejection_tail::preflight(
+            state_transaction,
+            authority,
+            transaction,
+            fee_quote.as_ref(),
+            governance_ballot_binding.as_ref(),
+        )?;
+        state_transaction.bind_governance_ballot_entrypoint_v1(governance_ballot_binding);
+        state_transaction.bind_kagemusha_load_entrypoint_v1(Some(transaction));
+        state_transaction.begin_execution_fee_meter(transaction, tx_bytes_len, fee_exemption)?;
+        state_transaction.begin_execution_effect_budget(transaction)?;
+        // Multisig participation is signed by individual signatories. Approved
+        // inner instructions execute separately under the multisig account.
+        {
+            if let Ok(account) = state_transaction.world.account(authority)
+                && account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            {
+                #[cfg(feature = "telemetry")]
+                crate::telemetry::record_social_rejection(
+                    state_transaction.telemetry,
+                    "multisig_direct_sign",
+                );
+                return Err(ValidationFail::NotPermitted(
+                        "direct signing with multisig accounts is forbidden; use multisig propose/approve"
+                            .to_owned(),
+                    ));
+            }
+        }
+        // Gas asset and limit are explicit signature-bound fee intent fields.
+        let md = transaction.metadata();
+        let gas_asset_opt = transaction
+            .fee_payment_intent()
+            .charge_limits()
+            .iter()
+            .find(|limit| limit.kind == FeeChargeKind::PipelineGas)
+            .map(|limit| limit.asset_definition_id.canonical_address());
+        // The quarantine cap narrows the signed limit; a root that signs none gains no limit.
+        let quarantine_cap = quarantine_gas_cap(state_transaction, transaction);
+        let gas_limit_md =
+            transaction_gas_limit(transaction).map(|limit| cap_gas_limit(limit, quarantine_cap));
+        let pipeline_gas_bound = fee_bound_for_admission(
+            &state_transaction.world,
+            transaction,
+            &state_transaction.zk.gas,
+        )
+        .map_err(|attempt| {
+            state_transaction.attempt_error_to_validation_fail(
+                attempt.map_rejection(nexus_fee_admission_error_to_validation_fail),
+            )
+        })?
+        .2;
         let pipeline_gas = &state_transaction.pipeline.gas;
-        if !pipeline_gas.accepted_assets.is_empty() {
+        if !skip_nexus_fee
+            && pipeline_gas_component_enabled(
+                root_fees::execution_policy(state_transaction)
+                    .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                &state_transaction.pipeline,
+            )
+            && pipeline_gas_bound > 0
+        {
             let Some(ref gas_asset_id_str) = gas_asset_opt else {
                 return Err(ValidationFail::NotPermitted(
-                    "missing gas_asset_id in transaction metadata".to_owned(),
+                    "missing pipeline gas charge limit in fee payment intent".to_owned(),
                 ));
             };
             if !pipeline_gas
@@ -1971,309 +8061,238 @@ impl Executor {
                 .any(|a| a == gas_asset_id_str)
             {
                 return Err(ValidationFail::NotPermitted(format!(
-                    "gas asset `{gas_asset_id_str}` is not accepted by node policy"
+                    "gas asset `{gas_asset_id_str}` is not accepted by committed policy"
                 )));
             }
         }
-        #[cfg(feature = "zk-preverify")]
-        {
-            use iroha_data_model::proof::{ProofAttachment, ProofAttachmentList, VerifyingKeyId};
-
-            let namespace_hint = md
-                .get("contract_alias")
-                .and_then(|value| value.try_into_any_norito::<String>().ok())
-                .and_then(|raw| {
-                    raw.trim()
-                        .parse::<iroha_data_model::smart_contract::ContractAlias>()
-                        .ok()
-                })
-                .map(|alias| alias.dataspace_segment().to_owned())
-                .or_else(|| {
-                    md.get("contract_address")
-                        .and_then(|value| value.try_into_any_norito::<String>().ok())
-                        .and_then(|raw| {
-                            raw.trim()
-                                .parse::<iroha_data_model::smart_contract::ContractAddress>()
-                                .ok()
-                        })
-                        .and_then(|contract_address| contract_address.dataspace_id().ok())
-                        .and_then(|dataspace_id| {
-                            state_transaction
-                                .nexus
-                                .dataspace_catalog
-                                .by_id(dataspace_id)
-                                .map(|entry| entry.alias.clone())
-                        })
-                });
-
-            // Process ZK attachments embedded in V2 transactions.
-            if let Some(ProofAttachmentList(list)) = transaction.attachments().cloned() {
-                // Canonicalize verification order for determinism
-                let mut list_sorted = list;
-                list_sorted.sort_by(|a, b| {
-                    let ah = crate::zk::hash_proof(&a.proof);
-                    let bh = crate::zk::hash_proof(&b.proof);
-                    (a.backend.as_str(), ah).cmp(&(b.backend.as_str(), bh))
-                });
-                for ProofAttachment {
-                    backend,
-                    proof,
-                    vk_ref,
-                    vk_inline,
-                    vk_commitment,
-                    ..
-                } in list_sorted.into_iter()
-                {
-                    match (&vk_ref, &vk_inline) {
-                        (None, None) => {
-                            return Err(ValidationFail::NotPermitted(
-                                "proof attachments must include exactly one verifying key (inline or reference)"
-                                    .to_owned(),
-                            ));
-                        }
-                        (Some(_), Some(_)) => {
-                            return Err(ValidationFail::NotPermitted(
-                                "proof attachments must not mix inline and referenced verifying keys"
-                                    .to_owned(),
-                            ));
-                        }
-                        _ => {}
-                    }
-                    // Sanity: proof.backend should match attachment backend
-                    if proof.backend != backend {
-                        return Err(ValidationFail::NotPermitted(
-                            "proof backend mismatch".to_owned(),
-                        ));
-                    }
-
-                    // If an inline VK is provided, ensure backend matches as a cheap sanity check
-                    if let Some(ref vk) = vk_inline {
-                        if vk.backend != backend {
-                            return Err(ValidationFail::NotPermitted(
-                                "verifying key backend mismatch".to_owned(),
-                            ));
-                        }
-                    }
-
-                    // If a VK reference is provided but neither inline VK nor commitment
-                    // are present, check existence in WSV. If a commitment is provided,
-                    // skip the lookup to keep pre-verify stateless and cheap.
-                    if let Some(ref id @ VerifyingKeyId { .. }) = vk_ref {
-                        if vk_inline.is_none() && vk_commitment.is_none() {
-                            if state_transaction.world.verifying_keys.get(id).is_none() {
-                                return Err(ValidationFail::NotPermitted(format!(
-                                    "referenced verifying key missing: {}::{}",
-                                    id.backend, id.name
-                                )));
-                            }
-                        }
-                    }
-
-                    // Perform lightweight pre-verify (dedup + tag sanity). Inline VK is passed
-                    // for future use; current implementation ignores it.
-                    // Compute optional commitment for deduplication: prefer inline VK hash,
-                    // else use provided attachment commitment when present.
-                    let mut commit = vk_commitment;
-                    if commit.is_none() {
-                        if let Some(ref vk) = vk_inline {
-                            commit = Some(crate::zk::hash_vk(vk));
-                        }
-                    }
-                    let (expected_commitment, vk_active) =
-                        if let Some(ref id @ VerifyingKeyId { .. }) = vk_ref {
-                            if let Some(rec) = state_transaction.world.verifying_keys.get(id) {
-                                if let Some(ns_hint) = namespace_hint.as_deref() {
-                                    if !rec.namespace.is_empty() && rec.namespace != ns_hint {
-                                        return Err(ValidationFail::NotPermitted(
-                                            "verifying key namespace/manifest mismatch".to_owned(),
-                                        ));
-                                    }
-                                }
-                                (Some(rec.commitment), rec.is_active())
-                            } else {
-                                (None, false)
-                            }
-                        } else {
-                            (vk_commitment, true)
-                        };
-                    let res = state_transaction.preverify_proof(
-                        &proof,
-                        vk_inline.as_ref(),
-                        state_transaction.zk.preverify_budget_bytes,
-                        commit,
-                        expected_commitment,
-                        vk_active,
-                    );
-                    match res {
-                        PreverifyResult::Accepted => {}
-                        PreverifyResult::Duplicate => {
-                            return Err(ValidationFail::NotPermitted(
-                                "duplicate proof in block".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::UnsupportedBackend => {
-                            return Err(ValidationFail::NotPermitted(
-                                "unsupported proof backend".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::CurveNotAllowed => {
-                            return Err(ValidationFail::NotPermitted(
-                                "curve not allowed".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::ProofTooBig => {
-                            return Err(ValidationFail::NotPermitted("proof too big".to_owned()));
-                        }
-                        PreverifyResult::MalformedProof => {
-                            return Err(ValidationFail::NotPermitted("malformed proof".to_owned()));
-                        }
-                        PreverifyResult::PreverifyBudgetExceeded => {
-                            return Err(ValidationFail::NotPermitted(
-                                "pre-verify budget exceeded".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::VerifyingKeyMissing => {
-                            return Err(ValidationFail::NotPermitted(
-                                "verifying key missing".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::VerifyingKeyMismatch => {
-                            return Err(ValidationFail::NotPermitted(
-                                "verifying key mismatch".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::NamespaceMismatch => {
-                            return Err(ValidationFail::NotPermitted(
-                                "verifying key namespace/manifest mismatch".to_owned(),
-                            ));
-                        }
-                        PreverifyResult::VerifyingKeyInactive => {
-                            return Err(ValidationFail::NotPermitted(
-                                "verifying key inactive".to_owned(),
-                            ));
-                        }
-                    }
-                }
-            }
+        let execution_dataspace = root_scope::captured_dataspace(state_transaction)?;
+        enforce_transaction_contract_permission_before_proof_verification(
+            state_transaction,
+            authority,
+            transaction,
+            ivm_cache,
+            state_transaction.block_height(),
+            execution_dataspace,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        // Admission refuses a declared attachment-backed action that no route
+        // consumes; a transaction that reaches the executor another way is
+        // refused here as well, in every build.
+        if let Some(error) = crate::tx::first_unsupported_attachment_operation(transaction) {
+            return Err(ValidationFail::NotPermitted(format!(
+                "malformed signed attachments: {error}"
+            )));
         }
-
-        // Full verification for proof-carrying IVM executables must run before we move the
-        // transaction payload out of `SignedTransaction`.
-        if let Executable::IvmProved(proved) = transaction.instructions() {
+        #[cfg(feature = "zk-preverify")]
+        Self::preverify_attachments(state_transaction, transaction)?;
+        let mut proved_contract_runtime_context = None;
+        let mut proved_entrypoint_authorization = None;
+        // Verify proof-carrying executables while borrowing the actual signed payload.
+        // Fee, authority, attachment and execution bindings share this same source.
+        let ivm_proved_replay = if let Executable::IvmProved(proved) = transaction.instructions() {
             if gas_limit_md.is_none() {
                 return Err(ValidationFail::NotPermitted(
-                    "missing gas_limit in transaction metadata".to_owned(),
+                    "missing gas limit in fee payment intent".to_owned(),
                 ));
             }
-
-            let map_overlay_error =
-                |err: crate::pipeline::overlay::OverlayBuildError| -> ValidationFail {
-                    match err {
-                        crate::pipeline::overlay::OverlayBuildError::HeaderPolicy(e) => {
-                            ValidationFail::IvmAdmission(e)
-                        }
-                        crate::pipeline::overlay::OverlayBuildError::AxtReject(ctx) => {
-                            ValidationFail::AxtReject(ctx)
-                        }
-                        other => ValidationFail::NotPermitted(other.to_string()),
-                    }
-                };
-
             let summary = ivm_cache
                 .summarize_program(proved.bytecode.as_ref())
                 .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
             let meta = summary.metadata.clone();
-            crate::pipeline::overlay::validate_header_policy(&meta)
-                .map_err(ValidationFail::IvmAdmission)?;
-
-            let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
-            if wants_zk
-                && !(state_transaction.zk.halo2.enabled || state_transaction.zk.stark.enabled)
-            {
-                return Err(ValidationFail::IvmAdmission(
-                    iroha_data_model::executor::IvmAdmissionError::UnsupportedFeatureBits(
-                        ivm::ivm_mode::ZK,
-                    ),
-                ));
-            }
-
-            crate::pipeline::overlay::enforce_pre_execution_policy(
-                state_transaction.pipeline.ivm_max_cycles_upper_bound,
+            validate_governed_ivm_proved_execution_policy(
+                state_transaction,
+                summary.profile(),
                 &meta,
-                summary.code_offset,
-                proved.bytecode.as_ref(),
-            )
-            .map_err(map_overlay_error)?;
-
+            )?;
             crate::pipeline::overlay::validate_contract_binding(
                 state_transaction,
-                &transaction,
+                transaction.payload(),
                 &summary,
             )
-            .map_err(map_overlay_error)?;
-
+            .map_err(|error| {
+                overlay_build_error_to_attempt_validation_fail(state_transaction, error)
+            })?;
+            let selector = requested_contract_entrypoint(transaction.metadata())?.ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
+                        .to_owned(),
+                )
+            })?;
+            let identity = require_raw_contract_runtime_identity(
+                &state_transaction.world,
+                summary.code_hash,
+                transaction.metadata(),
+            )?;
+            let authorization = authorize_prepared_raw_contract_selector(
+                &state_transaction.world,
+                authority,
+                summary.prepared_contract(),
+                &selector,
+                &identity,
+            )
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+            let contract_subject =
+                code::fetch_bound_contract_subject(state_transaction, &identity.contract_address)
+                    .ok_or_else(|| {
+                    ValidationFail::NotPermitted(format!(
+                        "contract instance `{}` has no valid subject binding",
+                        identity.contract_address
+                    ))
+                })?;
+            proved_contract_runtime_context = Some(ContractRuntimeExecutionContext {
+                contract_subject,
+                contract_address: identity.contract_address,
+                contract_alias: identity.contract_alias,
+                entrypoint: selector,
+            });
+            proved_entrypoint_authorization = Some(authorization);
             crate::pipeline::overlay::enforce_manifest_is_pre_registered(
                 state_transaction,
-                &transaction,
+                transaction.payload(),
                 summary.code_hash,
             )
-            .map_err(map_overlay_error)?;
-
-            crate::pipeline::overlay::verify_ivm_proved_execution(
+            .map_err(|error| {
+                overlay_build_error_to_attempt_validation_fail(state_transaction, error)
+            })?;
+            let mut replay_work = crate::pipeline::overlay::IvmProvedReplayWork::default();
+            let replay_result = crate::pipeline::overlay::verify_ivm_proved_execution(
                 state_transaction,
-                &transaction,
+                transaction,
                 proved,
                 &summary,
+                &mut replay_work,
+            );
+            let observed_gas = replay_work
+                .gas_used()
+                .map_err(|message| ValidationFail::InternalError(message.into()))?;
+            if let Some(gas) = observed_gas {
+                // Transfer actual work before any fallible binding or replay
+                // admission. Even an otherwise valid replay can exceed AXT or
+                // remaining block capacity; its completed VM work still exists.
+                state_transaction.last_tx_gas_used =
+                    state_transaction.last_tx_gas_used.saturating_add(gas);
+                match &replay_result {
+                    Ok(replay) => state_transaction.record_execution_fee_instructions(
+                        replay
+                            .queued
+                            .iter()
+                            .filter(|effect| effect.instruction().is_some())
+                            .count(),
+                        gas,
+                    )?,
+                    Err(_) => state_transaction.record_execution_fee_vm_work(gas)?,
+                }
+            }
+            let replay = replay_result.map_err(|error| {
+                overlay_build_error_to_attempt_validation_fail(state_transaction, error)
+            })?;
+            if observed_gas != Some(replay.gas_used) {
+                return Err(ValidationFail::InternalError(
+                    "verified replay lost its actual gas owner".into(),
+                ));
+            }
+            crate::pipeline::overlay::require_ivm_proved_gas_within_limit(
+                transaction,
+                replay.gas_used,
             )
-            .map_err(map_overlay_error)?;
-        }
-
+            .map_err(overlay_build_error_to_validation_fail)?;
+            Some(replay)
+        } else {
+            None
+        };
         let tx_creation_time_ms =
             u64::try_from(transaction.creation_time().as_millis()).unwrap_or(u64::MAX);
-        let (tx_authority, executable) = transaction.into();
-        debug_assert_eq!(&tx_authority, authority, "authority mismatch");
-
-        match (self, executable) {
-            (Self::Initial | Self::UserProvided(_), Executable::Instructions(instructions)) => self
-                .execute_metered_instructions(
-                    state_transaction,
-                    authority,
-                    instructions.into_vec(),
+        debug_assert_eq!(transaction.authority(), authority, "authority mismatch");
+        // Every executable borrows its original signed source. Native invocation
+        // authority still requires separate exact attachment custody.
+        let needs_native_custody = transaction.attachments().is_some_and(|attachments| {
+            attachments.actions().iter().any(|action| {
+                matches!(
+                    action.operation,
+                    iroha_data_model::transaction::signed_attachments::ActionOperationV1::NativeInstruction(_)
+                )
+            })
+        });
+        let mut attachment_custody = if needs_native_custody {
+            Some(
+                attachment_custody::AttachmentCustody::new(transaction).map_err(|error| {
+                    attachment_direct::custody_validation_error(state_transaction, error)
+                })?,
+            )
+        } else {
+            None
+        };
+        let execution_result = match (
+            self,
+            executable_source::Body::original(transaction.instructions()),
+        ) {
+            (
+                Self::Initial | Self::UserProvided(_),
+                executable_source::Body::Instructions(instructions),
+            ) => {
+                let fee_context = InstructionFeeContext {
                     tx_bytes_len,
-                    settlement_source_id,
-                    tx_hash,
                     gas_limit_md,
-                    false,
+                    require_gas_limit: false,
                     gas_asset_opt,
                     fee_sponsor,
                     skip_nexus_fee,
-                ),
-            (Self::Initial | Self::UserProvided(_), Executable::IvmProved(proved)) => {
-                let mut instructions = proved.overlay.into_vec();
-                crate::pipeline::overlay::prune_redundant_contract_ops(
-                    state_transaction,
-                    &mut instructions,
-                );
+                };
+                if generic_carrier {
+                    Self::execute_generic_carrier_transaction(
+                        state_transaction,
+                        authority,
+                        transaction,
+                        fee_context,
+                    )
+                } else {
+                    self.execute_metered_instructions(
+                        state_transaction,
+                        authority,
+                        transaction,
+                        instructions,
+                        (None, None, None),
+                        fee_context,
+                        attachment_custody.as_mut(),
+                    )
+                }
+            }
+            (Self::Initial | Self::UserProvided(_), executable_source::Body::IvmProved) => {
+                let replay = ivm_proved_replay
+                    .expect("proved execution must retain the deterministic replay verified above");
+                let instructions: Vec<_> = replay
+                    .queued
+                    .iter()
+                    .filter_map(|queued| queued.instruction().cloned())
+                    .collect();
                 self.execute_metered_instructions(
                     state_transaction,
                     authority,
-                    instructions,
-                    tx_bytes_len,
-                    settlement_source_id,
-                    tx_hash,
-                    gas_limit_md,
-                    true,
-                    gas_asset_opt,
-                    fee_sponsor,
-                    false,
+                    transaction,
+                    &instructions,
+                    (
+                        Some(replay),
+                        proved_contract_runtime_context.as_ref(),
+                        proved_entrypoint_authorization.as_ref(),
+                    ),
+                    InstructionFeeContext {
+                        tx_bytes_len,
+                        gas_limit_md,
+                        require_gas_limit: true,
+                        gas_asset_opt,
+                        fee_sponsor,
+                        skip_nexus_fee: false,
+                    },
+                    None,
                 )
             }
-            (Self::Initial | Self::UserProvided(_), Executable::ContractCall(call)) => {
-                use crate::smartcontracts::ivm::host::CoreHostImpl as CoreCoreHost;
-
-                let gas_limit_md = gas_limit_md.ok_or_else(|| {
+            (
+                Self::Initial | Self::UserProvided(_),
+                executable_source::Body::ContractCall(call),
+            ) => {
+                let gas_limit = gas_limit_md.ok_or_else(|| {
                     ValidationFail::NotPermitted(
-                        "missing gas_limit in transaction metadata".to_owned(),
+                        "missing gas limit in fee payment intent".to_owned(),
                     )
                 })?;
                 let block_remaining = if state_transaction.gas_limit_per_block == 0 {
@@ -2283,490 +8302,685 @@ impl Executor {
                         .gas_limit_per_block
                         .saturating_sub(state_transaction.gas_used_in_block_so_far)
                 };
-                let effective_limit = gas_limit_md.min(block_remaining);
-                let record =
-                    code::fetch_bound_contract_record(state_transaction, &call.contract_address)
-                        .ok_or_else(|| {
-                            ValidationFail::NotPermitted(format!(
-                                "contract instance `{}` not found in WSV",
-                                call.contract_address
-                            ))
-                        })?;
-                let mut runtime = ivm_cache
-                    .take_or_create_cached_runtime(record.code_bytes.as_ref(), effective_limit)
-                    .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
-                let contract_call_context = parse_contract_invocation_execution_context(
-                    &call,
-                    record.code_bytes.as_ref(),
-                    record.contract_alias.clone(),
-                )?;
-                if let Some(entrypoint_pc) = contract_call_context.entrypoint_pc {
-                    runtime.vm.set_register(1, runtime.vm.memory.code_len());
-                    runtime
-                        .vm
-                        .set_program_counter(entrypoint_pc)
-                        .map_err(|err| {
-                            let selector = contract_call_context
-                                .entrypoint
-                                .as_deref()
-                                .unwrap_or("main");
-                            ValidationFail::NotPermitted(format!(
-                                "contract entrypoint `{selector}` resolved to invalid pc: {err}"
-                            ))
-                        })?;
-                }
-                let contract_runtime_context = contract_call_context.runtime_context();
-                let accounts = Arc::new(
-                    state_transaction
-                        .world
-                        .accounts
-                        .iter()
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>(),
-                );
-                let mut host = CoreCoreHost::with_accounts_and_args(
-                    authority.clone(),
-                    Arc::clone(&accounts),
-                    contract_call_context.args,
-                );
-                // User contract calls execute before the enclosing block has a finalized
-                // creation timestamp, so expose the transaction creation time as the
-                // logical "current time" seen by `current_time_ms()`.
-                host.set_block_time_ms(tx_creation_time_ms);
-                host.set_crypto_config(Arc::clone(&state_transaction.crypto));
-                host.set_halo2_config(&state_transaction.zk.halo2);
-                host.set_durable_state_snapshot_from_world(&state_transaction.world);
-                host.set_public_inputs_from_parameters(state_transaction.world.parameters.get());
-                host.set_vrf_epoch_seeds_from_world(&state_transaction.world);
-                host.set_query_state(state_transaction);
-                host.set_contract_runtime_context(contract_runtime_context.clone());
-                host.set_chain_id(&state_transaction.chain_id);
-                #[cfg(feature = "telemetry")]
-                host.set_telemetry(state_transaction.telemetry.clone());
-                host.set_zk_snapshots_from_world(&state_transaction.world, &state_transaction.zk)
-                    .map_err(|err| {
-                        ValidationFail::InternalError(format!("invalid ZK snapshot state: {err}"))
+                let effective_limit = gas_limit.min(block_remaining);
+                let attachment_frame = attachment_custody
+                    .as_mut()
+                    .map(|custody| custody.contract_host(0, call))
+                    .transpose()
+                    .map_err(|error| {
+                        attachment_direct::custody_validation_error(state_transaction, error)
                     })?;
-                runtime.vm.set_gas_limit(effective_limit);
-                if let Err(err) = runtime.vm.run_with_host(&mut host) {
-                    return Err(
-                        crate::smartcontracts::ivm::map_vm_error_with_context_to_validation(
-                            &runtime.vm,
-                            &err,
-                        ),
-                    );
-                }
-                let gas_used = effective_limit.saturating_sub(runtime.vm.remaining_gas());
-                let artifacts = host.into_execution_artifacts(contract_runtime_context)?;
-                let _executed = artifacts.apply_to_transaction(state_transaction, authority)?;
-                state_transaction.last_tx_gas_used = gas_used;
-
-                if let Some(gas_asset_id_str) = gas_asset_opt {
-                    let gas_rate = state_transaction
-                        .pipeline
-                        .gas
-                        .units_per_gas
-                        .iter()
-                        .find(|r| r.asset == gas_asset_id_str)
-                        .ok_or_else(|| {
-                            ValidationFail::NotPermitted(format!(
-                                "missing units_per_gas mapping for `{gas_asset_id_str}`"
-                            ))
-                        })?;
-                    let rate = gas_rate.units_per_gas;
-                    let twap_local_per_xor = gas_rate.twap_local_per_xor;
-                    let volatility_bucket = convert_volatility_bucket(gas_rate.volatility);
-                    let liquidity_profile = match gas_rate.liquidity {
-                        GasLiquidity::Tier1 => LiquidityProfile::Tier1,
-                        GasLiquidity::Tier2 => LiquidityProfile::Tier2,
-                        GasLiquidity::Tier3 => LiquidityProfile::Tier3,
-                    };
-                    let tech_account: AccountId = parse_account_id_literal(
-                        &state_transaction.world,
-                        &state_transaction.nexus.dataspace_catalog,
-                        &state_transaction.pipeline.gas.tech_account_id,
-                    )
-                    .ok_or_else(|| {
-                        ValidationFail::InternalError(
-                            "invalid pipeline.gas.tech_account_id; expected canonical I105 account id or on-chain alias"
-                                .to_owned(),
-                        )
-                    })?;
-                    let asset_def =
-                        AssetDefinitionId::parse_address_literal(&gas_asset_id_str).map_err(|_| {
-                            ValidationFail::NotPermitted(
-                                "invalid gas_asset_id; expected an unprefixed Base58 asset definition id"
-                                    .to_owned(),
-                            )
-                        })?;
-                    if gas_used > 0 && rate > 0 {
-                        let fee_u128 = u128::from(gas_used).saturating_mul(u128::from(rate));
-                        if fee_u128 > 0 {
-                            let payer = if let Some(sponsor) =
-                                fee_sponsor.as_ref().filter(|sponsor| *sponsor != authority)
-                            {
-                                if !state_transaction.nexus.fees.sponsorship_enabled {
-                                    return Err(ValidationFail::NotPermitted(
-                                        "fee sponsorship is disabled".to_owned(),
-                                    ));
-                                }
-                                if !state_transaction.can_use_fee_sponsor(authority, sponsor) {
-                                    return Err(ValidationFail::NotPermitted(
-                                        "fee sponsor is not authorized".to_owned(),
-                                    ));
-                                }
-                                sponsor.clone()
-                            } else {
-                                authority.clone()
-                            };
-                            let payer_asset = AssetId::new(asset_def.clone(), payer);
-                            let qty = Numeric::try_new(fee_u128, 0).map_err(|_| {
-                                ValidationFail::NotPermitted(
-                                    "fee amount exceeds supported numeric bounds".to_owned(),
-                                )
-                            })?;
-                            let transfer = iroha_data_model::isi::Transfer::<
-                                Asset,
-                                Numeric,
-                                iroha_data_model::account::Account,
-                            >::asset_numeric(
-                                payer_asset, qty, tech_account
-                            );
-                            let instr: DMInstructionBox = transfer.into();
-                            instr.execute(authority, state_transaction).map_err(|err| {
-                                iroha_logger::debug!(
-                                    ?err,
-                                    authority = %authority,
-                                    "gas fee transfer failed to apply"
-                                );
-                                ValidationFail::from(err)
-                            })?;
-                            #[cfg(feature = "telemetry")]
-                            {
-                                let delta = u64::try_from(fee_u128.min(u128::from(u64::MAX)))
-                                    .unwrap_or(u64::MAX);
-                                state_transaction.stage_block_fee_amount(Numeric::from(delta));
-                            }
-
-                            let source_id = settlement_source_id;
-                            let block_timestamp_ms_u128 =
-                                state_transaction._curr_block.creation_time().as_millis();
-                            let block_timestamp_ms =
-                                u64::try_from(block_timestamp_ms_u128).unwrap_or(u64::MAX);
-                            let quote = state_transaction
-                                .settlement_engine()
-                                .quote(
-                                    source_id,
-                                    fee_u128,
-                                    twap_local_per_xor,
-                                    liquidity_profile,
-                                    volatility_bucket,
-                                    block_timestamp_ms,
-                                )
-                                .map_err(|err| match err {
-                                    QuoteError::LocalAmountOverflow(amount) => {
-                                        ValidationFail::NotPermitted(format!(
-                                            "local gas amount {amount} exceeds Decimal range"
-                                        ))
-                                    }
-                                    QuoteError::ZeroTwap => ValidationFail::NotPermitted(
-                                        "gas TWAP must be non-zero".to_owned(),
-                                    ),
-                                })?;
-                            let config_snapshot = state_transaction.settlement_engine().config();
-                            let twap_window_seconds =
-                                config_snapshot.twap_window.whole_seconds().max(0);
-                            let twap_window_seconds =
-                                u32::try_from(twap_window_seconds).unwrap_or(u32::MAX);
-                            let xor_due_micro = Self::decimal_to_micro_u128(
-                                *quote.receipt.xor_due,
-                                "xor_due amount",
-                            )?;
-                            let xor_after_haircut_micro = Self::decimal_to_micro_u128(
-                                *quote.receipt.xor_with_haircut,
-                                "xor_after_haircut amount",
-                            )?;
-                            let xor_variance_micro =
-                                xor_due_micro.saturating_sub(xor_after_haircut_micro);
-                            let pending = PendingSettlement {
-                                source_id,
-                                asset_definition_id: asset_def,
-                                local_amount_micro: quote.receipt.local_amount_micro,
-                                xor_due_micro,
-                                xor_after_haircut_micro,
-                                xor_variance_micro,
-                                timestamp_ms: block_timestamp_ms,
-                                liquidity_profile,
-                                volatility_bucket,
-                                twap_local_per_xor,
-                                epsilon_bps: quote.effective_epsilon_bps,
-                                twap_window_seconds,
-                                oracle_timestamp_ms: block_timestamp_ms,
-                            };
-                            state_transaction.record_settlement_receipt(tx_hash, pending);
-                        }
-                    }
-                }
-
-                Ok(())
-            }
-            (Self::Initial | Self::UserProvided(_), Executable::Ivm(bytes)) => {
-                // IVM path: run the bytecode through the VM with CoreHost, enqueueing ISIs,
-                // then apply them via the standard executor logic.
-                use crate::smartcontracts::ivm::host::CoreHostImpl as CoreCoreHost;
-                // Set gas limit per transaction (payer-provided), clamped to remaining block budget.
-                // Read gas_limit metadata (payer's cap) captured before moving transaction
-                let gas_limit_md = gas_limit_md.ok_or_else(|| {
-                    ValidationFail::NotPermitted(
-                        "missing gas_limit in transaction metadata".to_owned(),
-                    )
-                })?;
-                let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-                    u64::MAX
-                } else {
-                    state_transaction
-                        .gas_limit_per_block
-                        .saturating_sub(state_transaction.gas_used_in_block_so_far)
-                };
-                let effective_limit = gas_limit_md.min(block_remaining);
-                let mut runtime = ivm_cache
-                    .take_or_create_cached_runtime(bytes.as_ref(), effective_limit)
-                    .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
-                let contract_call_context =
-                    parse_contract_call_execution_context(&md, bytes.as_ref())?;
-                if let Some(context) = contract_call_context.as_ref()
-                    && let Some(entrypoint_pc) = context.entrypoint_pc
-                {
-                    runtime.vm.set_register(1, runtime.vm.memory.code_len());
-                    runtime
-                        .vm
-                        .set_program_counter(entrypoint_pc)
-                        .map_err(|err| {
-                            let selector = context.entrypoint.as_deref().unwrap_or("main");
-                            ValidationFail::NotPermitted(format!(
-                                "contract entrypoint `{selector}` resolved to invalid pc: {err}"
-                            ))
-                        })?;
-                }
-                let contract_runtime_context = contract_call_context
-                    .as_ref()
-                    .and_then(ContractCallExecutionContext::runtime_context);
-                // Attach host with a snapshot of known accounts for vendor helpers when present.
-                let accounts = Arc::new(
-                    state_transaction
-                        .world
-                        .accounts
-                        .iter()
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>(),
-                );
-                let mut host = if let Some(context) = contract_call_context {
-                    CoreCoreHost::with_accounts_and_args(
-                        authority.clone(),
-                        Arc::clone(&accounts),
-                        context.args,
-                    )
-                } else {
-                    CoreCoreHost::with_accounts(authority.clone(), Arc::clone(&accounts))
-                };
-                host.set_crypto_config(Arc::clone(&state_transaction.crypto));
-                host.set_halo2_config(&state_transaction.zk.halo2);
-                host.set_durable_state_snapshot_from_world(&state_transaction.world);
-                host.set_public_inputs_from_parameters(state_transaction.world.parameters.get());
-                host.set_vrf_epoch_seeds_from_world(&state_transaction.world);
-                host.set_query_state(state_transaction);
-                host.set_contract_runtime_context(contract_runtime_context.clone());
-                // Thread chain_id from StateTransaction into the IVM host for VRF binding
-                host.set_chain_id(&state_transaction.chain_id);
-                #[cfg(feature = "telemetry")]
-                host.set_telemetry(state_transaction.telemetry.clone());
-                // Thread ZK snapshots (roots, elections, verifying keys) for read/verify syscalls.
-                host.set_zk_snapshots_from_world(&state_transaction.world, &state_transaction.zk)
-                    .map_err(|err| {
-                        ValidationFail::InternalError(format!("invalid ZK snapshot state: {err}"))
-                    })?;
-                runtime.vm.set_gas_limit(effective_limit);
-                if let Err(err) = runtime.vm.run_with_host(&mut host) {
-                    return Err(
-                        crate::smartcontracts::ivm::map_vm_error_with_context_to_validation(
-                            &runtime.vm,
-                            &err,
-                        ),
-                    );
-                }
-                let gas_used = effective_limit.saturating_sub(runtime.vm.remaining_gas());
-
-                // Drain and apply queued ISIs deterministically via executor.
-                let artifacts = host.into_execution_artifacts(contract_runtime_context)?;
-                let _executed = artifacts.apply_to_transaction(state_transaction, authority)?;
-                state_transaction.last_tx_gas_used = gas_used;
-
-                // Charge gas fees: if a gas asset was provided and accepted by policy.
-                if let Some(gas_asset_id_str) = gas_asset_opt {
-                    // Determine rate; require explicit mapping for determinism
-                    let gas_rate = state_transaction
-                        .pipeline
-                        .gas
-                        .units_per_gas
-                        .iter()
-                        .find(|r| r.asset == gas_asset_id_str)
-                        .ok_or_else(|| {
-                            ValidationFail::NotPermitted(format!(
-                                "missing units_per_gas mapping for `{gas_asset_id_str}`"
-                            ))
-                        })?;
-                    let rate = gas_rate.units_per_gas;
-                    let twap_local_per_xor = gas_rate.twap_local_per_xor;
-                    let volatility_bucket = convert_volatility_bucket(gas_rate.volatility);
-                    let liquidity_profile = match gas_rate.liquidity {
-                        GasLiquidity::Tier1 => LiquidityProfile::Tier1,
-                        GasLiquidity::Tier2 => LiquidityProfile::Tier2,
-                        GasLiquidity::Tier3 => LiquidityProfile::Tier3,
-                    };
-                    // Parse tech account id
-                    let tech_account: AccountId = parse_account_id_literal(
-                        &state_transaction.world,
-                        &state_transaction.nexus.dataspace_catalog,
-                        &state_transaction.pipeline.gas.tech_account_id,
-                    )
-                    .ok_or_else(|| {
-                        ValidationFail::InternalError(
-                            "invalid pipeline.gas.tech_account_id; expected canonical I105 account id or on-chain alias"
-                                .to_owned(),
-                        )
-                    })?;
-                    // Parse gas asset definition id
-                    let asset_def =
-                        AssetDefinitionId::parse_address_literal(&gas_asset_id_str).map_err(|_| {
-                        ValidationFail::NotPermitted(
-                            "invalid gas_asset_id; expected an unprefixed Base58 asset definition id"
-                                .to_owned(),
-                        )
-                    })?;
-                    // Compute fee amount deterministically
-                    if gas_used > 0 && rate > 0 {
-                        let fee_u128 = u128::from(gas_used).saturating_mul(u128::from(rate));
-                        // Build payer asset id and transfer instruction, guarding Numeric bounds
-                        if fee_u128 > 0 {
-                            let payer = if let Some(sponsor) =
-                                fee_sponsor.as_ref().filter(|sponsor| *sponsor != authority)
-                            {
-                                if !state_transaction.nexus.fees.sponsorship_enabled {
-                                    return Err(ValidationFail::NotPermitted(
-                                        "fee sponsorship is disabled".to_owned(),
-                                    ));
-                                }
-                                if !state_transaction.can_use_fee_sponsor(authority, sponsor) {
-                                    return Err(ValidationFail::NotPermitted(
-                                        "fee sponsor is not authorized".to_owned(),
-                                    ));
-                                }
-                                sponsor.clone()
-                            } else {
-                                authority.clone()
-                            };
-                            let payer_asset = AssetId::new(asset_def.clone(), payer);
-                            let qty = Numeric::try_new(fee_u128, 0).map_err(|_| {
-                                ValidationFail::NotPermitted(
-                                    "fee amount exceeds supported numeric bounds".to_owned(),
-                                )
-                            })?;
-                            let transfer = iroha_data_model::isi::Transfer::<
-                                Asset,
-                                Numeric,
-                                iroha_data_model::account::Account,
-                            >::asset_numeric(
-                                payer_asset, qty, tech_account
-                            );
-                            let instr: DMInstructionBox = transfer.into();
-                            instr.execute(authority, state_transaction).map_err(|err| {
-                                iroha_logger::debug!(
-                                    ?err,
-                                    authority = %authority,
-                                    "gas fee transfer failed to apply"
-                                );
-                                ValidationFail::from(err)
-                            })?;
-                            #[cfg(feature = "telemetry")]
-                            {
-                                let delta = u64::try_from(fee_u128.min(u128::from(u64::MAX)))
-                                    .unwrap_or(u64::MAX);
-                                state_transaction.stage_block_fee_amount(Numeric::from(delta));
-                            }
-
-                            let source_id = settlement_source_id;
-                            let block_timestamp_ms_u128 =
-                                state_transaction._curr_block.creation_time().as_millis();
-                            let block_timestamp_ms =
-                                u64::try_from(block_timestamp_ms_u128).unwrap_or(u64::MAX);
-                            let quote = state_transaction
-                                .settlement_engine()
-                                .quote(
-                                    source_id,
-                                    fee_u128,
-                                    twap_local_per_xor,
-                                    liquidity_profile,
-                                    volatility_bucket,
-                                    block_timestamp_ms,
-                                )
-                                .map_err(|err| match err {
-                                    QuoteError::LocalAmountOverflow(amount) => {
-                                        ValidationFail::NotPermitted(format!(
-                                            "local gas amount {amount} exceeds Decimal range"
-                                        ))
-                                    }
-                                    QuoteError::ZeroTwap => ValidationFail::NotPermitted(
-                                        "gas TWAP must be non-zero".to_owned(),
-                                    ),
-                                })?;
-                            let config_snapshot = state_transaction.settlement_engine().config();
-                            let twap_window_seconds =
-                                config_snapshot.twap_window.whole_seconds().max(0);
-                            let twap_window_seconds =
-                                u32::try_from(twap_window_seconds).unwrap_or(u32::MAX);
-                            let xor_due_micro = Self::decimal_to_micro_u128(
-                                *quote.receipt.xor_due,
-                                "xor_due amount",
-                            )?;
-                            let xor_after_haircut_micro = Self::decimal_to_micro_u128(
-                                *quote.receipt.xor_with_haircut,
-                                "xor_after_haircut amount",
-                            )?;
-                            let xor_variance_micro =
-                                xor_due_micro.saturating_sub(xor_after_haircut_micro);
-                            let pending = PendingSettlement {
-                                source_id,
-                                asset_definition_id: asset_def,
-                                local_amount_micro: quote.receipt.local_amount_micro,
-                                xor_due_micro,
-                                xor_after_haircut_micro,
-                                xor_variance_micro,
-                                timestamp_ms: block_timestamp_ms,
-                                liquidity_profile,
-                                volatility_bucket,
-                                twap_local_per_xor,
-                                epsilon_bps: quote.effective_epsilon_bps,
-                                twap_window_seconds,
-                                oracle_timestamp_ms: block_timestamp_ms,
-                            };
-                            state_transaction.record_settlement_receipt(tx_hash, pending);
-                        }
-                    }
-                }
-                Self::charge_nexus_fees(
+                let outcome = Self::execute_contract_invocation(
                     state_transaction,
                     authority,
-                    fee_sponsor,
-                    tx_bytes_len,
-                    0,
-                    gas_used,
+                    call,
+                    ivm_cache,
+                    (effective_limit, tx_creation_time_ms),
+                    None,
+                    attachment_frame,
                 )?;
-                ivm_cache.put_cached_runtime(&runtime);
-                Ok(())
+                Self::settle_live_transaction_fees(
+                    state_transaction,
+                    authority,
+                    transaction,
+                    outcome.gas_used,
+                    0,
+                    tx_bytes_len,
+                    gas_asset_opt,
+                    fee_sponsor.as_ref(),
+                    skip_nexus_fee,
+                )
             }
+            (Self::Initial | Self::UserProvided(_), executable_source::Body::Batch(items)) => {
+                if items.is_empty() {
+                    return Err(ValidationFail::NotPermitted(
+                        "executable batch must not be empty".to_owned(),
+                    ));
+                }
+                let contains_contract_call = items
+                    .iter()
+                    .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_)));
+                let gas_limit = if contains_contract_call {
+                    Some(gas_limit_md.ok_or_else(|| {
+                        ValidationFail::NotPermitted(
+                            "missing gas limit in fee payment intent".to_owned(),
+                        )
+                    })?)
+                } else {
+                    gas_limit_md
+                };
+                let explicit_instructions = AuthoredBatchInstructions::new(items);
+                let explicit_gas = explicit_instructions
+                    .clone()
+                    .try_fold(0_u64, |total, instruction| {
+                        isi_gas::meter_instruction(instruction, &state_transaction.zk.gas)
+                            .map(|gas| total.saturating_add(gas))
+                    })
+                    .map_err(|original| {
+                        state_transaction.defer_execution(
+                            crate::execution_attempt::ExecutionDeferred::from(original),
+                        )
+                    })?;
+                let confidential_delta = crate::gas::sum_confidential_gas_costs(
+                    explicit_instructions.clone(),
+                    &state_transaction.zk.gas,
+                )
+                .map_err(|original| {
+                    state_transaction.defer_execution(
+                        crate::execution_attempt::ExecutionDeferred::from(original),
+                    )
+                })?;
+                if let Some(limit) = gas_limit
+                    && explicit_gas > limit
+                {
+                    return Err(ValidationFail::NotPermitted(format!(
+                        "out of gas: used {explicit_gas} > limit {limit}"
+                    )));
+                }
+                let block_remaining = if state_transaction.gas_limit_per_block == 0 {
+                    u64::MAX
+                } else {
+                    state_transaction
+                        .gas_limit_per_block
+                        .saturating_sub(state_transaction.gas_used_in_block_so_far)
+                };
+                if explicit_gas > block_remaining {
+                    return Err(ValidationFail::NotPermitted(format!(
+                        "block gas limit exceeded: {} > {}",
+                        state_transaction
+                            .gas_used_in_block_so_far
+                            .saturating_add(explicit_gas),
+                        state_transaction.gas_limit_per_block
+                    )));
+                }
+                let mut gas_used = explicit_gas;
+                state_transaction
+                    .admit_authored_execution_effects(explicit_instructions.clone())?;
+                // Native ISIs are metered as one authored set, matching the existing
+                // `Executable::Instructions` rejected-business fee behavior.
+                state_transaction.last_tx_gas_used = explicit_gas;
+                state_transaction
+                    .record_execution_fee_instructions(explicit_instructions.len(), explicit_gas)?;
+                if confidential_delta > 0 {
+                    state_transaction.record_confidential_gas_delta(confidential_delta);
+                }
+                for (index, item) in items.iter().enumerate() {
+                    match item {
+                        ExecutableBatchItem::Instruction(instruction) => {
+                            // Mixed batches intentionally do not inherit the pure-ISI
+                            // deployment self-bootstrap exception.
+                            let direct_index = Self::direct_stream_token_instruction_index(
+                                state_transaction,
+                                transaction,
+                                instruction,
+                                index,
+                                true,
+                            )?;
+                            state_transaction.current_direct_stream_token_instruction_index =
+                                direct_index;
+                            state_transaction.current_direct_stream_token_reputation_payload = None;
+                            state_transaction.current_direct_reputation_policy_origin = None;
+                            state_transaction
+                                .current_direct_stream_token_gateway_instruction_index =
+                                Self::direct_stream_token_gateway_instruction_index(
+                                    state_transaction,
+                                    transaction,
+                                    instruction,
+                                    index,
+                                    true,
+                                )?;
+                            state_transaction.current_direct_final_promotion_operation_origin =
+                                None;
+                            state_transaction.current_direct_musubi_pin_outbox_origin = None;
+                            state_transaction.arm_direct_privacy_instruction_v1(
+                                transaction,
+                                authority,
+                                instruction,
+                                index,
+                                true,
+                            );
+                            let lifecycle_origin = state_transaction
+                                .direct_trigger_lifecycle_origin(
+                                    transaction,
+                                    instruction,
+                                    index,
+                                    true,
+                                );
+                            let result = state_transaction.with_trigger_lifecycle_origin(lifecycle_origin, |state_transaction| {
+                                if attachment_custody.is_some() {
+                                self.execute_original_direct_instruction(
+                                    state_transaction,
+                                    authority,
+                                    instruction,
+                                    index,
+                                    attachment_custody.as_mut(),
+                                )
+                            } else {
+                                self.execute_instruction_with_profile_and_contract_runtime_context(
+                                    state_transaction,
+                                    authority,
+                                    instruction,
+                                    InstructionExecutionProfile::Runtime,
+                                    None,
+                                )
+                                }
+                            });
+                            state_transaction.current_direct_privacy_instruction_index = None;
+                            state_transaction.current_direct_kagemusha_load_instruction_index =
+                                None;
+                            state_transaction.current_direct_stream_token_instruction_index = None;
+                            state_transaction.current_direct_stream_token_reputation_payload = None;
+                            state_transaction.current_direct_reputation_policy_origin = None;
+                            state_transaction
+                                .current_direct_stream_token_gateway_instruction_index = None;
+                            state_transaction.current_direct_final_promotion_operation_origin =
+                                None;
+                            state_transaction.current_direct_musubi_pin_outbox_origin = None;
+                            result?;
+                        }
+                        ExecutableBatchItem::ContractCall(call) => {
+                            state_transaction.current_direct_privacy_instruction_index = None;
+                            state_transaction.current_direct_kagemusha_load_instruction_index =
+                                None;
+                            state_transaction.current_direct_stream_token_instruction_index = None;
+                            state_transaction.current_direct_stream_token_reputation_payload = None;
+                            state_transaction.current_direct_reputation_policy_origin = None;
+                            state_transaction
+                                .current_direct_stream_token_gateway_instruction_index = None;
+                            state_transaction.current_direct_final_promotion_operation_origin =
+                                None;
+                            state_transaction.current_direct_musubi_pin_outbox_origin = None;
+                            let remaining = live_batch_contract_execution_limit(
+                                gas_limit,
+                                gas_used,
+                                block_remaining,
+                                state_transaction.last_tx_gas_used,
+                            );
+                            let root_index = u32::try_from(index).map_err(|_| {
+                                ValidationFail::NotPermitted(
+                                    "attachment root index overflow".into(),
+                                )
+                            })?;
+                            let attachment_frame = attachment_custody
+                                .as_mut()
+                                .map(|custody| custody.contract_host(root_index, call))
+                                .transpose()
+                                .map_err(|error| {
+                                    attachment_direct::custody_validation_error(
+                                        state_transaction,
+                                        error,
+                                    )
+                                })?;
+                            let outcome = Self::execute_contract_invocation(
+                                state_transaction,
+                                authority,
+                                call,
+                                ivm_cache,
+                                (remaining, tx_creation_time_ms),
+                                None,
+                                attachment_frame,
+                            )?;
+                            gas_used = gas_used.saturating_add(outcome.gas_used);
+                        }
+                    }
+                }
+                Self::settle_live_transaction_fees(
+                    state_transaction,
+                    authority,
+                    transaction,
+                    gas_used,
+                    explicit_instructions.len(),
+                    tx_bytes_len,
+                    gas_asset_opt,
+                    fee_sponsor.as_ref(),
+                    skip_nexus_fee,
+                )
+            }
+            (Self::Initial | Self::UserProvided(_), executable_source::Body::Ivm(bytes)) => {
+                Self::execute_raw_ivm_transaction(
+                    state_transaction,
+                    authority,
+                    transaction,
+                    ivm_cache,
+                    bytes,
+                    RawIvmTransactionInputs {
+                        metadata: md,
+                        gas_limit_md,
+                        gas_asset_opt,
+                        fee_sponsor,
+                        skip_nexus_fee,
+                        tx_bytes_len,
+                    },
+                )
+            }
+        };
+        execution_result?;
+        if let Some(custody) = attachment_custody {
+            custody.finish().map_err(|error| {
+                attachment_direct::custody_validation_error(state_transaction, error)
+            })?;
         }
+        Ok(())
     }
 
+    /// Run only the selected raw-IVM branch, retaining its original fee and effect order.
+    /// Native instructions do not reserve the runtime and host locals from this stage.
+    #[allow(clippy::too_many_lines)]
+    fn execute_raw_ivm_transaction(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        transaction_for_fee: &SignedTransaction,
+        ivm_cache: &mut IvmCache,
+        bytes: &iroha_data_model::transaction::executable::IvmBytecode,
+        inputs: RawIvmTransactionInputs<'_>,
+    ) -> Result<(), ValidationFail> {
+        use crate::smartcontracts::ivm::host::CoreHostImpl as CoreCoreHost;
+        let RawIvmTransactionInputs {
+            metadata: md,
+            gas_limit_md,
+            gas_asset_opt,
+            fee_sponsor,
+            skip_nexus_fee,
+            tx_bytes_len,
+        } = inputs;
+        // IVM path: run the bytecode through the VM with CoreHost, enqueueing ISIs,
+        // then apply them via the standard executor logic.
+        // Set gas limit per transaction (payer-provided), clamped to remaining block budget.
+        // Read the signature-bound payer cap borrowed from the original transaction.
+        let gas_limit_md = gas_limit_md.ok_or_else(|| {
+            ValidationFail::NotPermitted("missing gas limit in fee payment intent".to_owned())
+        })?;
+        let block_remaining = if state_transaction.gas_limit_per_block == 0 {
+            u64::MAX
+        } else {
+            state_transaction
+                .gas_limit_per_block
+                .saturating_sub(state_transaction.gas_used_in_block_so_far)
+        };
+        let effective_limit = gas_limit_md.min(block_remaining);
+        let admitted = ivm_cache
+            .summarize_executable_in_world(&state_transaction.world, bytes.as_ref())
+            .map_err(|error| {
+                state_transaction.vm_error_to_validation_fail(
+                    error,
+                    crate::smartcontracts::ivm::program_admission_error,
+                )
+            })?;
+        let summary = match admitted {
+            ExecutableProgramSummary::Contract(summary) => summary,
+            ExecutableProgramSummary::Generic(summary) => {
+                let artifact =
+                    root_scope::captured_artifact_id(state_transaction, summary.code_hash)?;
+                crate::smartcontracts::ivm::validate_generic_execution_context(
+                    &state_transaction.world,
+                    md,
+                    artifact,
+                )?;
+                let effective_cycles = validate_prepared_ivm_execution_policy_for_profile(
+                    state_transaction,
+                    summary.profile(),
+                    &summary.metadata,
+                )?;
+                let prepared_contract_cache = ivm_cache.prepared_contract_cache();
+                let amx_analysis =
+                    ivm_cache
+                        .analyze_generic_program(&summary)
+                        .map_err(|error| {
+                            state_transaction
+                                .program_analysis_error_to_validation_fail(error, "generic-program")
+                        })?;
+                let streaming_metadata = crate::pipeline::overlay::resolve_streaming_metadata(
+                    state_transaction,
+                    authority,
+                );
+                code::validate_bound_contract_records_by_subject(state_transaction)
+                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+                let heap_limit = state_transaction
+                    .world
+                    .parameters
+                    .get()
+                    .smart_contract()
+                    .memory()
+                    .get();
+                let mut runtime = ivm_cache
+                    .checkout_generic_runtime(&summary, effective_limit, heap_limit)
+                    .map_err(|error| {
+                        state_transaction.vm_error_to_validation_fail(error, |error| {
+                            ValidationFail::InternalError(error.to_string())
+                        })
+                    })?;
+                if let Some(cycles) = effective_cycles {
+                    runtime.set_max_cycles(cycles.get());
+                }
+                runtime.set_gas_limit(effective_limit);
+                let accounts = state_transaction.accounts_snapshot();
+                let mut host =
+                    CoreCoreHost::with_accounts(authority.clone(), Arc::clone(&accounts));
+                host.set_output_limits_from_parameters(
+                    state_transaction.world.parameters.get().smart_contract(),
+                );
+                host.set_generic_execution();
+                host.set_prepared_contract_cache(prepared_contract_cache);
+                host.set_amx_analysis(amx_analysis);
+                host.set_amx_limits(
+                    crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
+                        state_transaction.pipeline(),
+                    ),
+                );
+                host.hydrate_axt_state(state_transaction).map_err(|error| {
+                    ValidationFail::InternalError(format!("invalid AXT policy snapshot: {error}"))
+                })?;
+                host.set_crypto_config(Arc::clone(&state_transaction.crypto));
+                host.set_zk_config(&state_transaction.zk);
+                host.set_public_inputs_from_parameters(state_transaction.world.parameters.get());
+                let vrf_epoch_length =
+                    crate::smartcontracts::ivm::host::vrf_epoch_length_from_state(
+                        state_transaction,
+                    )
+                    .map_err(|error| {
+                        state_transaction.attempt_error_to_validation_fail(
+                            error.map_rejection(ValidationFail::InternalError),
+                        )
+                    })?;
+                state_transaction.hydrate_zk_snapshots_for_execution(&mut host)?;
+                host.set_query_state_with_vrf_epoch_seeds(state_transaction, vrf_epoch_length);
+                crate::pipeline::overlay::apply_streaming_metadata(&mut host, streaming_metadata);
+                host.set_chain_id(&state_transaction.chain_id);
+                #[cfg(feature = "telemetry")]
+                host.set_telemetry(state_transaction.telemetry.clone());
+
+                let run_result = runtime
+                    .run_with_host(&mut host)
+                    .and_then(|()| host.finish_contract_result(&runtime).map(|_| ()));
+                let gas_used = effective_limit.saturating_sub(runtime.remaining_gas());
+                if let Err(err) = run_result {
+                    drop(host);
+                    state_transaction.record_vm_execution(&runtime, &err);
+                    let attempt =
+                        crate::smartcontracts::ivm::map_vm_error_with_context_to_validation(
+                            &runtime, err,
+                        );
+                    let error = match attempt {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                            return Err(state_transaction.defer_execution(reason));
+                        }
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+                    };
+                    // The actual VM consumed this work even though business effects
+                    // will roll back. Retain it before returning the original failure.
+                    state_transaction.last_tx_gas_used = gas_used;
+                    state_transaction.record_execution_fee_vm_work(gas_used)?;
+                    return Err(error);
+                }
+                let artifacts = host.into_execution_artifacts(None);
+                let artifacts = match artifacts {
+                    Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original)) => {
+                        return Err(state_transaction.defer_execution(original));
+                    }
+                    completed => completed,
+                };
+                // Consume the host borrow, then retain root work before artifact
+                // validation/application can reject. Later nested work must not be
+                // overwritten by a post-application root-gas assignment.
+                state_transaction.last_tx_gas_used = gas_used;
+                state_transaction.record_execution_fee_vm_work(gas_used)?;
+                let artifacts = artifacts.map_err(|attempt| {
+                    state_transaction.attempt_error_to_validation_fail(attempt)
+                })?;
+                let _executed = artifacts.apply_to_transaction(state_transaction, authority)?;
+                Self::enforce_transaction_gas_fits_block(state_transaction, gas_used)?;
+                if !skip_nexus_fee
+                    && should_charge_pipeline_gas_asset(
+                        skip_nexus_fee,
+                        root_fees::execution_policy(state_transaction)
+                            .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                        gas_asset_opt.as_deref(),
+                    )
+                    && let Some(gas_asset_id_str) = gas_asset_opt
+                {
+                    Self::charge_pipeline_gas_asset_fee(
+                        state_transaction,
+                        authority,
+                        transaction_for_fee,
+                        &gas_asset_id_str,
+                        gas_used,
+                        fee_sponsor.as_ref(),
+                    )?;
+                }
+                if !skip_nexus_fee {
+                    Self::charge_nexus_fees(
+                        state_transaction,
+                        authority,
+                        transaction_for_fee,
+                        fee_sponsor.as_ref(),
+                        tx_bytes_len,
+                        0,
+                        gas_used,
+                    )?;
+                }
+                return Ok(());
+            }
+        };
+        crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
+            state_transaction,
+            summary.prepared_contract().profile_id(),
+        )?;
+        let effective_cycles = validate_prepared_ivm_execution_policy_for_profile(
+            state_transaction,
+            summary.profile(),
+            &summary.metadata,
+        )?;
+        crate::pipeline::overlay::validate_contract_binding(
+            state_transaction,
+            transaction_for_fee.payload(),
+            &summary,
+        )
+        .map_err(|error| {
+            overlay_build_error_to_attempt_validation_fail(state_transaction, error)
+        })?;
+        let selector = requested_contract_entrypoint(md)?.ok_or_else(|| {
+            ValidationFail::NotPermitted(
+                "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
+                    .to_owned(),
+            )
+        })?;
+        let runtime_identity =
+            require_raw_contract_runtime_identity(&state_transaction.world, summary.code_hash, md)?;
+        code::ensure_contract_execution_allowed(
+            &state_transaction.world,
+            &runtime_identity.contract_address,
+            state_transaction.block_height(),
+        )
+        .map_err(ValidationFail::NotPermitted)?;
+        let entrypoint_authorization = authorize_prepared_raw_contract_selector(
+            &state_transaction.world,
+            authority,
+            summary.prepared_contract(),
+            &selector,
+            &runtime_identity,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        let contract_subject = code::fetch_bound_contract_subject(
+            state_transaction,
+            &runtime_identity.contract_address,
+        )
+        .ok_or_else(|| {
+            ValidationFail::NotPermitted(format!(
+                "contract instance `{}` has no valid subject binding",
+                runtime_identity.contract_address
+            ))
+        })?;
+        let transition = validate_prepared_contract_lifecycle_call(
+            &state_transaction.world,
+            &runtime_identity.contract_address,
+            runtime_identity.code_hash,
+            summary.prepared_contract(),
+            &selector,
+        )?;
+        debug_assert!(
+            transition.is_none(),
+            "raw lifecycle selectors are rejected before state validation"
+        );
+        let mut contract_call_context = parse_prepared_contract_call_execution_context(
+            md,
+            summary.prepared_contract(),
+            effective_limit,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        if let Some(context) = contract_call_context.as_mut() {
+            context.bind_runtime_identity(runtime_identity, contract_subject);
+        }
+        if let Some(context) = contract_call_context.as_ref() {
+            enforce_contract_entrypoint_authorization(&state_transaction.world, authority, context)
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        }
+        let heap_limit = state_transaction
+            .world
+            .parameters
+            .get()
+            .smart_contract()
+            .memory()
+            .get();
+        let mut runtime = summary
+            .checkout_runtime(effective_limit, heap_limit)
+            .map_err(|error| {
+                state_transaction.vm_error_to_validation_fail(error, |error| {
+                    ValidationFail::InternalError(error.to_string())
+                })
+            })?;
+        if let Some(cycles) = effective_cycles {
+            runtime.set_max_cycles(cycles.get());
+        }
+        runtime.set_gas_limit(effective_limit);
+        if let Some(context) = contract_call_context.as_ref()
+            && let Some(entrypoint_pc) = context.entrypoint_pc
+        {
+            let code_len = runtime.memory.code_len();
+            runtime.set_register(1, code_len);
+            runtime.set_program_counter(entrypoint_pc).map_err(|err| {
+                let selector = context.entrypoint.as_deref().unwrap_or("main");
+                ValidationFail::NotPermitted(format!(
+                    "contract entrypoint `{selector}` resolved to invalid pc: {err}"
+                ))
+            })?;
+        }
+        let precharge_result = contract_call_context
+            .as_ref()
+            .and_then(ContractCallExecutionContext::prepared_argument_record)
+            .map_or(Ok(()), |record| record.precharge_vm(&mut runtime));
+        if let Err(error) = &precharge_result {
+            runtime.record_boundary_fault(
+                error,
+                iroha_data_model::executor::fault::IvmFaultPositionV1::Initialization,
+            );
+        }
+        let contract_runtime_context = contract_call_context
+            .as_ref()
+            .and_then(ContractCallExecutionContext::runtime_context);
+        // Attach host with a snapshot of known accounts for vendor helpers when present.
+        let accounts = state_transaction.accounts_snapshot();
+        let mut host = if let Some(context) = contract_call_context {
+            CoreCoreHost::with_accounts_and_argument_record(
+                authority.clone(),
+                Arc::clone(&accounts),
+                context.argument_record,
+            )
+        } else {
+            CoreCoreHost::with_accounts(authority.clone(), Arc::clone(&accounts))
+        };
+        host.set_output_limits_from_parameters(
+            state_transaction.world.parameters.get().smart_contract(),
+        );
+        host.set_prepared_contract_cache(summary.prepared_contract_cache());
+        host.hydrate_axt_state(state_transaction).map_err(|error| {
+            ValidationFail::InternalError(format!("invalid AXT policy snapshot: {error}"))
+        })?;
+        host.set_crypto_config(Arc::clone(&state_transaction.crypto));
+        host.set_zk_config(&state_transaction.zk);
+        host.set_public_inputs_from_parameters(state_transaction.world.parameters.get());
+        let vrf_epoch_length =
+            crate::smartcontracts::ivm::host::vrf_epoch_length_from_state(state_transaction)
+                .map_err(|error| {
+                    state_transaction.attempt_error_to_validation_fail(
+                        error.map_rejection(ValidationFail::InternalError),
+                    )
+                })?;
+        state_transaction.hydrate_zk_snapshots_for_execution(&mut host)?;
+        host.set_query_state_with_vrf_epoch_seeds(state_transaction, vrf_epoch_length);
+        host.set_contract_runtime_context(contract_runtime_context.clone());
+        host.set_contract_entrypoint_authorization(Some(entrypoint_authorization));
+        // Keep the human-readable label available through SYSVAR_CHAIN_ID; AXT
+        // hydration above installs the exact NetworkId used by VRF verification.
+        host.set_chain_id(&state_transaction.chain_id);
+        #[cfg(feature = "telemetry")]
+        host.set_telemetry(state_transaction.telemetry.clone());
+
+        let run_result = precharge_result
+            .and_then(|()| runtime.run_with_host(&mut host))
+            .and_then(|()| host.finish_contract_result(&runtime).map(|_| ()));
+        let gas_used = effective_limit.saturating_sub(runtime.remaining_gas());
+        if let Err(err) = run_result {
+            drop(host);
+            state_transaction.record_vm_execution(&runtime, &err);
+            let attempt =
+                crate::smartcontracts::ivm::map_vm_error_with_context_to_validation(&runtime, err);
+            let error = match attempt {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    return Err(state_transaction.defer_execution(reason));
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+            };
+            state_transaction.last_tx_gas_used = gas_used;
+            state_transaction.record_execution_fee_vm_work(gas_used)?;
+            return Err(error);
+        }
+        // Retain completed root work before artifact validation/application;
+        // a rejected artifact must not make an executed raw contract free.
+        let artifacts = host.into_execution_artifacts(contract_runtime_context);
+        let artifacts = match artifacts {
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original)) => {
+                return Err(state_transaction.defer_execution(original));
+            }
+            completed => completed,
+        };
+        state_transaction.last_tx_gas_used = gas_used;
+        state_transaction.record_execution_fee_vm_work(gas_used)?;
+        let artifacts = artifacts
+            .map_err(|attempt| state_transaction.attempt_error_to_validation_fail(attempt))?;
+        let _executed = artifacts.apply_to_transaction(state_transaction, authority)?;
+        Self::enforce_transaction_gas_fits_block(state_transaction, gas_used)?;
+        // Charge gas fees: if a gas asset was provided and accepted by policy.
+        if !skip_nexus_fee
+            && should_charge_pipeline_gas_asset(
+                skip_nexus_fee,
+                root_fees::execution_policy(state_transaction)
+                    .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                gas_asset_opt.as_deref(),
+            )
+            && let Some(gas_asset_id_str) = gas_asset_opt
+        {
+            Self::charge_pipeline_gas_asset_fee(
+                state_transaction,
+                authority,
+                transaction_for_fee,
+                &gas_asset_id_str,
+                gas_used,
+                fee_sponsor.as_ref(),
+            )?;
+        }
+        if !skip_nexus_fee {
+            Self::charge_nexus_fees(
+                state_transaction,
+                authority,
+                transaction_for_fee,
+                fee_sponsor.as_ref(),
+                tx_bytes_len,
+                0,
+                gas_used,
+            )?;
+        }
+        Ok(())
+    }
     /// Execute [`InstructionBox`].
     ///
     /// # Errors
@@ -2778,7 +8992,7 @@ impl Executor {
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        instruction: InstructionBox,
+        instruction: &InstructionBox,
     ) -> Result<(), ValidationFail> {
         self.execute_instruction_with_profile_and_contract_runtime_context(
             state_transaction,
@@ -2788,16 +9002,18 @@ impl Executor {
             None,
         )
     }
-
     /// Execute [`InstructionBox`] using the runtime profile and an optional
     /// contract execution context for nested contract-originated instructions.
     pub(crate) fn execute_instruction_with_contract_runtime_context(
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        instruction: InstructionBox,
+        instruction: &InstructionBox,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
     ) -> Result<(), ValidationFail> {
+        if contract_runtime_context.is_some() {
+            state_transaction.current_direct_privacy_instruction_index = None;
+        }
         self.execute_instruction_with_profile_and_contract_runtime_context(
             state_transaction,
             authority,
@@ -2806,7 +9022,24 @@ impl Executor {
             contract_runtime_context,
         )
     }
-
+    /// Execute an overlay instruction through the same borrowed validation and apply path.
+    pub(crate) fn execute_borrowed_overlay_instruction(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        instruction: &InstructionBox,
+        contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+    ) -> Result<(), ValidationFail> {
+        state_transaction.clear_direct_parliament_candidate_testing();
+        state_transaction.child_runtime_admin_entrypoint = None;
+        self.execute_instruction_with_profile_and_contract_runtime_context(
+            state_transaction,
+            authority,
+            instruction,
+            InstructionExecutionProfile::Runtime,
+            contract_runtime_context,
+        )
+    }
     /// Execute [`InstructionBox`] using a specific execution profile.
     ///
     /// `InstructionExecutionProfile::Runtime` mirrors production behaviour.
@@ -2821,7 +9054,7 @@ impl Executor {
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        instruction: InstructionBox,
+        instruction: &InstructionBox,
         profile: InstructionExecutionProfile,
     ) -> Result<(), ValidationFail> {
         self.execute_instruction_with_profile_and_contract_runtime_context(
@@ -2832,119 +9065,251 @@ impl Executor {
             None,
         )
     }
-
     fn execute_instruction_with_profile_and_contract_runtime_context(
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        instruction: InstructionBox,
+        instruction: &InstructionBox,
         profile: InstructionExecutionProfile,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
     ) -> Result<(), ValidationFail> {
-        trace!("Running instruction execution");
-        let instr_id = instruction.id();
-
-        let result = if should_bypass_contract_runtime_asset_transfer_check(
+        self.execute_instruction_with_policy_context(
+            state_transaction,
+            authority,
+            instruction,
+            profile,
             contract_runtime_context,
-            &instruction,
-        ) {
-            Self::execute_instruction_directly(state_transaction, authority, instruction, profile)
+            None,
+        )
+    }
+    fn execute_instruction_with_attachment_context(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        instruction: &InstructionBox,
+        profile: InstructionExecutionProfile,
+        contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+        attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
+    ) -> Result<(), ValidationFail> {
+        // An attachment invocation carries no original parliament genesis authority.
+        state_transaction.clear_direct_parliament_candidate_testing();
+        if contract_runtime_context.is_some()
+            || matches!(
+                attachment_invocation,
+                Some(attachment_direct::AttachmentExecution::QueuedX509 { .. })
+            )
+        {
+            state_transaction.child_runtime_admin_entrypoint = None;
+        }
+        self.execute_instruction_with_policy_context(
+            state_transaction,
+            authority,
+            instruction,
+            profile,
+            contract_runtime_context,
+            attachment_invocation,
+        )
+    }
+    fn execute_instruction_with_policy_context(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        instruction: &InstructionBox,
+        profile: InstructionExecutionProfile,
+        contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+        attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
+    ) -> Result<(), ValidationFail> {
+        let origin = if contract_runtime_context.is_some() || matches!(self, Self::UserProvided(_))
+        {
+            state_transaction.derived_trigger_lifecycle_origin()
         } else {
-            match self {
-                Self::Initial => Self::execute_initial_instruction(
-                    state_transaction,
-                    authority,
-                    instruction,
-                    profile,
-                    contract_runtime_context,
-                ),
-                Self::UserProvided(loaded_executor) => dispatch_instruction_with_ivm(
-                    loaded_executor,
-                    state_transaction,
-                    authority,
-                    instruction,
-                ),
-            }
+            state_transaction
+                .world
+                .triggers
+                .lifecycle_origin()
+                .unwrap_or_else(|| state_transaction.derived_trigger_lifecycle_origin())
+        };
+        state_transaction.with_trigger_lifecycle_origin(origin, |state_transaction| {
+            // Native custody selects its authoritative context before any permission check
+            // or caller-registered terminal effect. Registered consent must agree with it.
+            crate::runtime::execution::with_native_obligation(
+                state_transaction,
+                instruction,
+                |state_transaction| {
+                    // A contract's queued effects carry its subject account as authority.
+                    crate::runtime::obligations::registry::performing(
+                        state_transaction,
+                        authority,
+                        instruction,
+                        |state_transaction| {
+                            self.execute_instruction_within_lifecycle_origin(
+                                state_transaction,
+                                authority,
+                                instruction,
+                                profile,
+                                contract_runtime_context,
+                                attachment_invocation,
+                            )
+                        },
+                    )
+                },
+            )
+        })
+    }
+    fn execute_instruction_within_lifecycle_origin(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        instruction: &InstructionBox,
+        profile: InstructionExecutionProfile,
+        contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+        attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
+    ) -> Result<(), ValidationFail> {
+        // A user executor/contract cannot inherit original native genesis authority.
+        if contract_runtime_context.is_some() || matches!(self, Self::UserProvided(_)) {
+            state_transaction.clear_direct_parliament_candidate_testing();
+        }
+        if contract_runtime_context.is_some() {
+            state_transaction.child_runtime_admin_entrypoint = None;
+        }
+        // Resolution comes before any check that depends on what the instruction is: an
+        // envelope execution can never apply (an unbound wire ID, or one this release kept
+        // opaque) is refused with the same stable rejection by every release and every executor,
+        // and a restriction or containment holds on every path below, including the controlled
+        // lock, linked-FI and multisig paths that bypass the native dispatch table
+        // (`specs/live_runtime_upgrades.md` §5.2, §7.1).
+        if !crate::runtime::taira_activation::admitted_by_boundary(state_transaction, instruction)
+            && !crate::runtime::taira_keyed_state::admitted_by_boundary(
+                state_transaction,
+                instruction,
+            )
+        {
+            crate::runtime::resolve_executing(state_transaction, instruction)
+                .map_err(ValidationFail::InstructionFailed)?;
+        }
+        root_scope::ensure_instruction_scope(instruction, state_transaction)?;
+        ensure_contract_deployment_permission_mutation_allowed(
+            state_transaction,
+            authority,
+            instruction,
+        )?;
+        ensure_contract_entrypoint_authorization_mutation_allowed(
+            state_transaction,
+            authority,
+            instruction,
+        )?;
+        ensure_lifecycle_hook_cannot_mutate_contract_binding(
+            contract_runtime_context,
+            instruction,
+        )?;
+        ensure_contract_runtime_permission_mutation_allowed(
+            &state_transaction.world,
+            authority,
+            instruction,
+            contract_runtime_context,
+        )?;
+        if let Some(registration) = instruction.as_any().downcast_ref::<
+            iroha_data_model::isi::runtime_obligation::RegisterContractRuntimeObligationV1>()
+        {
+            return crate::runtime::obligations::registry::register_contract(
+                state_transaction, authority, registration, contract_runtime_context,
+            ).map_err(ValidationFail::InstructionFailed);
+        }
+        if let Some(result) = crate::smartcontracts::isi::escrow::controlled::execute_instruction(
+            instruction,
+            authority,
+            state_transaction,
+            contract_runtime_context,
+        ) {
+            return result.map_err(ValidationFail::InstructionFailed);
+        }
+        if let Some(result) = crate::smartcontracts::isi::asset_fi::execute_instruction(
+            instruction,
+            authority,
+            state_transaction,
+            contract_runtime_context,
+        ) {
+            return result.map_err(ValidationFail::InstructionFailed);
+        }
+        trace!("Running borrowed instruction execution");
+        let instr_id = instruction.id();
+        let result = match self {
+            Self::Initial => Self::execute_initial_instruction(
+                state_transaction,
+                authority,
+                instruction,
+                profile,
+                contract_runtime_context,
+                attachment_invocation,
+            ),
+            Self::UserProvided(loaded_executor) => dispatch_instruction_with_ivm(
+                loaded_executor,
+                state_transaction,
+                authority,
+                instruction,
+                attachment_invocation,
+            ),
         };
         if let Err(err) = &result {
             iroha_logger::error!(
                 ?profile,
                 instr = %instr_id,
                 ?err,
-                "instruction execution failed"
+                "borrowed instruction execution failed"
             );
         }
         result
     }
-
-    fn execute_instruction_directly(
-        state_transaction: &mut StateTransaction<'_, '_>,
-        authority: &AccountId,
-        instruction: InstructionBox,
-        profile: InstructionExecutionProfile,
-    ) -> Result<(), ValidationFail> {
-        let instruction_id = instruction.id();
-        instruction
-            .execute(authority, state_transaction)
-            .map_err(|err| {
-                if matches!(profile, InstructionExecutionProfile::Runtime) {
-                    iroha_logger::debug!(
-                        ?err,
-                        %instruction_id,
-                        authority = %authority,
-                        "direct executor application failed"
-                    );
-                }
-                ValidationFail::InstructionFailed(err)
-            })
-    }
-
-    fn multisig_account_from(role_id: &RoleId) -> Result<Option<AccountId>, ValidationFail> {
-        const MULTISIG_SIGNATORY: &str = "MULTISIG_SIGNATORY";
-        const DELIMITER: char = '/';
-
-        let Some(tail) = role_id.name().as_ref().strip_prefix(MULTISIG_SIGNATORY) else {
-            return Ok(None);
-        };
-        let Some((init, last)) = tail.rsplit_once(DELIMITER) else {
-            return Err(ValidationFail::NotPermitted(
-                "violates multisig role name format".to_owned(),
-            ));
-        };
-
-        let domain_hint = init.trim_matches(DELIMITER);
-        let domain = DomainId::parse_fully_qualified(domain_hint).map_err(|_| {
-            ValidationFail::NotPermitted("violates multisig role name format".to_owned())
-        })?;
-        let prefix = iroha_data_model::account::address::chain_discriminant();
-        let address = AccountAddress::parse_encoded(last, Some(prefix)).map_err(|_| {
-            ValidationFail::NotPermitted("violates multisig role name format".to_owned())
-        })?;
-        address
-            .ensure_domain_matches(&domain)
-            .and_then(|_| address.to_account_id())
-            .map(Some)
-            .map_err(|_| {
-                ValidationFail::NotPermitted("violates multisig role name format".to_owned())
-            })
-    }
-
     #[allow(clippy::too_many_lines, clippy::items_after_statements)]
     fn execute_initial_instruction(
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        instruction: InstructionBox,
+        instruction: &InstructionBox,
         profile: InstructionExecutionProfile,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+        attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
     ) -> Result<(), ValidationFail> {
+        fn has_modify_nft_metadata_permission(
+            state_transaction: &mut StateTransaction<'_, '_>,
+            authority: &AccountId,
+            nft_id: &iroha_data_model::nft::NftId,
+        ) -> Result<bool, ValidationFail> {
+            let is_target_permission = |permission: &Permission| -> bool {
+                permission
+                    .payload()
+                    .try_into_any_norito::<executor_permission::nft::CanModifyNftMetadata>()
+                    .is_ok_and(|token| token.nft == *nft_id)
+            };
+            {
+                let permissions = state_transaction
+                    .world
+                    .account_permissions_iter(authority)
+                    .map_err(|err| {
+                        ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
+                    })?;
+                if permissions.into_iter().any(is_target_permission) {
+                    return Ok(true);
+                }
+            }
+            for role_id in state_transaction.world.account_roles_iter(authority) {
+                if let Some(role) = state_transaction.world.roles.get(role_id)
+                    && role.permissions.iter().any(is_target_permission)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         if matches!(profile, InstructionExecutionProfile::Runtime) {
             iroha_logger::trace!(
                 instr = %instruction.id(),
                 "executing instruction (Initial executor)"
             );
         }
-
-        match MultisigInstructionBox::try_from(&instruction) {
+        match crate::runtime::ironwood::admission::multisig_instruction(
+            instruction,
+            state_transaction.world.runtime_selection.get(),
+        ) {
             Ok(multisig) => {
                 return crate::smartcontracts::isi::multisig::execute_multisig_instruction(
                     state_transaction,
@@ -2953,6 +9318,16 @@ impl Executor {
                 );
             }
             Err(err) => {
+                let err =
+                    match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
+                        err,
+                        std::convert::identity,
+                    ) {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                            return Err(state_transaction.defer_execution(reason));
+                        }
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+                    };
                 if let Some(custom) = instruction.as_any().downcast_ref::<CustomInstruction>() {
                     iroha_logger::error!(
                         ?err,
@@ -2963,7 +9338,6 @@ impl Executor {
                 }
             }
         }
-
         if instruction
             .as_any()
             .downcast_ref::<CustomInstruction>()
@@ -2973,28 +9347,64 @@ impl Executor {
                 "custom instructions require an executor upgrade".to_owned(),
             ));
         }
-
-        let is_genesis =
-            state_transaction._curr_block.is_genesis() && state_transaction.block_hashes.is_empty();
-
-        if let Some(register_role) = extract_register_role(&instruction) {
-            if let Some(multisig_account) =
-                Self::multisig_account_from(register_role.object().id())?
-            {
-                let _ = multisig_account;
+        let is_genesis = is_initial_genesis_context(state_transaction);
+        validate_initial_permission_or_role_mutation(
+            state_transaction,
+            authority,
+            instruction,
+            is_genesis,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        validate_initial_native_instruction_authority(
+            state_transaction,
+            authority,
+            instruction,
+            is_genesis,
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+        if instruction
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::TransferAssetBatch>()
+            .is_some()
+            && !valid_contract_runtime_subject(
+                &state_transaction.world,
+                authority,
+                contract_runtime_context,
+            )
+        {
+            return Err(ValidationFail::NotPermitted(
+                "Can't transfer asset batch from an inactive or inconsistent contract subject"
+                    .to_owned(),
+            ));
+        }
+        if let Some(register_role) = extract_register_role(instruction) {
+            if is_reserved_multisig_role_id(register_role.object().id()) {
                 return Err(ValidationFail::NotPermitted(
                     "reserved multisig role names may not be registered".to_owned(),
                 ));
             }
-
             let role = register_role.object();
             let mut normalized_role = Role::new(role.id().clone(), role.grant_to().clone());
             for permission in role.inner().permissions() {
-                normalized_role = normalized_role.add_permission(
-                    normalize_role_permission_for_initial_executor(state_transaction, permission)?,
-                );
+                let normalized =
+                    normalize_role_permission_for_initial_executor(state_transaction, permission)?;
+                if !is_genesis
+                    && !selected_permission_mutation_allowed(
+                        state_transaction,
+                        authority,
+                        instruction,
+                        &normalized,
+                        false,
+                    )
+                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+                {
+                    return Err(ValidationFail::NotPermitted(format!(
+                        "Can't seed role with permission `{}`",
+                        normalized.name()
+                    )));
+                }
+                normalized_role = normalized_role.add_permission(normalized);
             }
-
             if !is_genesis {
                 let can_manage_roles: Permission = executor_permission::role::CanManageRoles.into();
                 let has_manage_roles = authority_has_permission(
@@ -3008,101 +9418,93 @@ impl Executor {
                     ));
                 }
             }
-
             Register::role(normalized_role)
                 .execute(authority, state_transaction)
                 .map_err(ValidationFail::from)?;
             return Ok(());
         }
-
-        // Minimal built-in permission enforcement for critical instructions used in tests.
-        // This mirrors the default executor behavior sufficiently for integration tests
-        // without requiring an on-chain executor upgrade.
+        if extract_unregister_role(instruction).is_some() && !is_genesis {
+            let can_manage_roles: Permission = executor_permission::role::CanManageRoles.into();
+            if !authority_has_permission(&state_transaction.world, authority, &can_manage_roles)? {
+                return Err(ValidationFail::NotPermitted(
+                    "Can't unregister role".to_owned(),
+                ));
+            }
+        }
+        // Native fail-safe authorization remains active until an on-chain executor is
+        // installed. Keep the specialized validation below for registration invariants
+        // and CBDC-specific authority relationships that go beyond the generic gates.
         // Only attempt to decode as Register<Trigger> when the dynamic type matches.
         // Guard against panics in Norito deserialization for mismatched schemas.
         let is_reg_trigger = instruction
             .id()
             .starts_with(core::any::type_name::<Register<Trigger>>());
         let reg_trg = if is_reg_trigger {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            iroha_panic_hook::catch_unwind_suppressed(|| {
                 Register::<Trigger>::decode(&mut &instruction.dyn_encode()[..])
-            }))
+            })
             .ok()
             .and_then(Result::ok)
         } else {
             None
         };
         if let Some(reg_trg) = reg_trg {
-            // Allow in genesis, or if tx authority owns any domain linked to trigger owner,
-            // or if tx authority has explicit CanRegisterTrigger { authority: <owner> }.
+            // Allow in genesis, for the exact trigger owner, or if tx authority has
+            // explicit CanRegisterTrigger { authority: <owner> }. Alias-domain
+            // ownership does not authorize the canonical, domainless account.
             let trg_owner = reg_trg.object().action().authority().clone();
-            let is_domain_owner =
-                authority_owns_any_alias_domain(&state_transaction.world, authority, &trg_owner)?;
-
+            let is_owner = authority == &trg_owner;
             // Prefer cached permission check; parse once per tx/account.
             let has_permission =
                 (!is_genesis) && state_transaction.can_register_trigger_for(authority, &trg_owner);
-
-            if !(is_genesis || is_domain_owner || has_permission) {
+            if !(is_genesis || is_owner || has_permission) {
                 return Err(ValidationFail::NotPermitted(
                     "Can't register trigger owned by another account".to_owned(),
                 ));
             }
         }
-
-        if let Some(reg_asset_definition) = extract_register_asset_definition(&instruction) {
+        if let Some(reg) = extract_register_dataspace_asset_definition(instruction) {
+            crate::smartcontracts::isi::domain::isi::ensure_dataspace_asset_definition_registration_allowed(
+                state_transaction, authority, &reg,
+            ).map_err(ValidationFail::InstructionFailed)?;
+        }
+        if let Some(reg_asset_definition) = extract_register_asset_definition(instruction) {
             ensure_asset_definition_registration_allowed(
                 state_transaction,
                 authority,
                 &reg_asset_definition,
             )?;
         }
-
-        if let Some(account_id) = extract_account_metadata_target(&instruction) {
-            if !is_genesis
-                && !can_modify_account_metadata(&state_transaction.world, authority, &account_id)?
-            {
-                return Err(ValidationFail::NotPermitted(
-                    "Can't set value to the metadata of another account".to_owned(),
-                ));
-            }
+        if !is_genesis
+            && let Some(mint) = extract_mint_asset(instruction)
+            && !can_mint_asset(&state_transaction.world, authority, mint.destination())?
+        {
+            return Err(ValidationFail::NotPermitted(
+                "Can't mint an asset without owning its definition or an exact mint permission"
+                    .to_owned(),
+            ));
         }
-
-        fn has_modify_nft_metadata_permission(
-            state_transaction: &mut StateTransaction<'_, '_>,
-            authority: &AccountId,
-            nft_id: &iroha_data_model::nft::NftId,
-        ) -> Result<bool, ValidationFail> {
-            let is_target_permission = |permission: &Permission| -> bool {
-                permission
-                    .payload()
-                    .try_into_any_norito::<executor_permission::nft::CanModifyNftMetadata>()
-                    .is_ok_and(|token| token.nft == *nft_id)
-            };
-
-            {
-                let permissions = state_transaction
-                    .world
-                    .account_permissions_iter(authority)
-                    .map_err(|err| {
-                        ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
-                    })?;
-                if permissions.into_iter().any(is_target_permission) {
-                    return Ok(true);
-                }
-            }
-
-            for role_id in state_transaction.world.account_roles_iter(authority) {
-                if let Some(role) = state_transaction.world.roles.get(role_id) {
-                    if role.permissions.iter().any(is_target_permission) {
-                        return Ok(true);
-                    }
-                }
-            }
-
-            Ok(false)
+        if !is_genesis
+            && let Some(asset_definition_id) = extract_asset_definition_metadata_target(instruction)
+            && !can_modify_asset_definition_metadata(
+                &state_transaction.world,
+                authority,
+                &asset_definition_id,
+            )?
+        {
+            return Err(ValidationFail::NotPermitted(
+                "Can't modify asset-definition metadata without ownership or an exact permission"
+                    .to_owned(),
+            ));
         }
-
+        if let Some(account_id) = extract_account_metadata_target(instruction)
+            && !is_genesis
+            && !can_modify_account_metadata(&state_transaction.world, authority, &account_id)?
+        {
+            return Err(ValidationFail::NotPermitted(
+                "Can't set value to the metadata of another account".to_owned(),
+            ));
+        }
         if let Some(nft_id) = instruction
             .as_any()
             .downcast_ref::<SetKeyValueBox>()
@@ -3131,10 +9533,7 @@ impl Executor {
                     .downcast_ref::<iroha_data_model::isi::RemoveKeyValue<iroha_data_model::nft::Nft>>()
                     .map(|rm| rm.object.clone())
             })
-        {
-            if !(state_transaction._curr_block.is_genesis()
-                && state_transaction.block_hashes.is_empty())
-            {
+            && !is_initial_genesis_context(state_transaction) {
                 let domain_owner = state_transaction
                     .world
                     .domain(nft_id.domain())
@@ -3142,7 +9541,6 @@ impl Executor {
                     .map_err(|err| {
                         ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
                     })?;
-
                 if &domain_owner != authority
                     && !has_modify_nft_metadata_permission(state_transaction, authority, &nft_id)?
                 {
@@ -3151,16 +9549,20 @@ impl Executor {
                     ));
                 }
             }
-        }
-
-        if let Some(transfer_domain) = extract_transfer_domain(&instruction)
-            && !can_transfer_domain(&state_transaction.world, authority, &transfer_domain)?
+        if let Some(transfer_domain) = extract_transfer_domain(instruction)
+            && !can_transfer_domain(
+                &state_transaction.world,
+                authority,
+                &transfer_domain,
+                state_transaction.block_unix_timestamp_ms(),
+            )
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
         {
             return Err(ValidationFail::NotPermitted(
                 "Can't transfer domain of another account".to_owned(),
             ));
         }
-        if let Some(transfer_asset_definition) = extract_transfer_asset_definition(&instruction)
+        if let Some(transfer_asset_definition) = extract_transfer_asset_definition(instruction)
             && !can_transfer_asset_definition(
                 &state_transaction.world,
                 authority,
@@ -3171,16 +9573,15 @@ impl Executor {
                 "Can't transfer asset definition of another account".to_owned(),
             ));
         }
-        if let Some(transfer_nft) = extract_transfer_nft(&instruction)
+        if let Some(transfer_nft) = extract_transfer_nft(instruction)
             && !can_transfer_nft(&state_transaction.world, authority, &transfer_nft)?
         {
             return Err(ValidationFail::NotPermitted(
                 "Can't transfer NFT of another account".to_owned(),
             ));
         }
-
         if !is_genesis
-            && let Some(transfer_asset) = extract_transfer_asset(&instruction)
+            && let Some(transfer_asset) = extract_transfer_asset(instruction)
             && !can_transfer_asset(
                 &state_transaction.world,
                 authority,
@@ -3192,23 +9593,25 @@ impl Executor {
                 "Can't transfer asset: source asset owner must sign the transaction".to_owned(),
             ));
         }
-
         let instruction_id = instruction.id();
-        instruction
-            .execute(authority, state_transaction)
-            .map_err(|err| {
-                if matches!(profile, InstructionExecutionProfile::Runtime) {
-                    iroha_logger::debug!(
-                        ?err,
-                        %instruction_id,
-                        authority = %authority,
-                        "initial executor rejected instruction during application"
-                    );
-                }
-                ValidationFail::from(err)
-            })
+        attachment_direct::apply_authorized_instruction(
+            instruction,
+            authority,
+            state_transaction,
+            attachment_invocation,
+        )
+        .map_err(|err| {
+            if matches!(profile, InstructionExecutionProfile::Runtime) {
+                iroha_logger::debug!(
+                    ?err,
+                    %instruction_id,
+                    authority = %authority,
+                    "initial executor rejected instruction during application"
+                );
+            }
+            ValidationFail::from(err)
+        })
     }
-
     /// Validate [`QueryRequest`].
     ///
     /// # Errors
@@ -3216,16 +9619,30 @@ impl Executor {
     /// - Failed to prepare the IVM runtime;
     /// - Failed to execute the entrypoint of the IVM bytecode;
     /// - Executor denied the operation.
-    pub fn validate_query<S: StateReadOnly>(
+    pub(crate) fn validate_query<S: StateReadOnly>(
         &self,
         state_ro: &S,
         authority: &AccountId,
         query: &QueryRequest,
-    ) -> Result<(), ValidationFail> {
-        let latest_block = state_ro.latest_block().map(|block| block.header());
-        self.validate_query_with_world_parts(state_ro.world(), latest_block, authority, query)
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        let latest_block = state_ro
+            .latest_block()
+            .map_err(|error| {
+                error.map_rejection(|error| {
+                    ValidationFail::QueryFailed(
+                        iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
+                    )
+                })
+            })?
+            .map(|block| block.header());
+        self.validate_query_with_world_parts(
+            state_ro.world(),
+            latest_block.as_ref(),
+            authority,
+            query,
+            &state_ro.execution_budget(),
+        )
     }
-
     /// Validate [`QueryRequest`] using world-state and latest committed block header.
     ///
     /// This variant avoids requiring a full [`StateReadOnly`] snapshot in callers that
@@ -3236,55 +9653,70 @@ impl Executor {
     /// - Failed to prepare the IVM runtime;
     /// - Failed to execute the entrypoint of the IVM bytecode;
     /// - Executor denied the operation.
-    pub fn validate_query_with_world_parts(
+    pub(crate) fn validate_query_with_world_parts(
         &self,
         world_ro: &impl WorldReadOnly,
-        latest_block: Option<BlockHeader>,
+        latest_block: Option<&BlockHeader>,
         authority: &AccountId,
         query: &QueryRequest,
-    ) -> Result<(), ValidationFail> {
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
         trace!("Running query validation");
-
+        // This native boundary is mandatory for Initial and user-provided executors alike.
+        // A custom executor may further restrict a query, but can never widen these grants.
+        validate_builtin_native_query_permission(
+            world_ro,
+            authority,
+            query,
+            latest_block.map_or(0, |header| {
+                u64::try_from(header.creation_time().as_millis()).unwrap_or(u64::MAX)
+            }),
+        )?;
         let query_box = match query {
             QueryRequest::Singular(singular) => AnyQueryBox::Singular(singular.clone()),
             QueryRequest::Start(iterable) => AnyQueryBox::Iterable(iterable.clone()),
             QueryRequest::Continue(_) => {
-                // The iterable query was already validated when it started
+                // The iterable query was validated when it started. Execution still
+                // binds the cursor to this request's authority in LiveQueryStore
+                // before advancing any stored state.
                 return Ok(());
             }
         };
-
+        // Alias reads carry privacy and routing authority independent of the pluggable executor.
+        // Enforce the exact built-in dataspace/domain grants first so neither the permissive
+        // initial executor nor an incomplete user executor visitor can bypass them.
+        validate_builtin_account_alias_query_permission(world_ro, latest_block, authority, query)?;
+        validate_builtin_subsystem_query_permission(world_ro, latest_block, authority, query)?;
         match self {
             Self::Initial => Ok(()),
             Self::UserProvided(loaded_executor) => {
-                if let Some(kind) = detect_fixture_executor_kind(loaded_executor) {
-                    return validate_query_with_fixture(kind, query);
-                }
-
-                let curr_block = latest_block.map_or_else(
-                    || BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, None, 0, 0),
-                    core::convert::identity,
-                );
-
+                let curr_block = latest_block.copied().unwrap_or_else(|| {
+                    BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0)
+                });
                 let context = ExecutorContext {
                     authority: authority.clone(),
                     curr_block,
                 };
-
                 let payload = ValidatePayload {
                     context,
                     target: query_box,
                 };
-
                 let query_label = match query {
                     QueryRequest::Singular(_) => "query::singular",
                     QueryRequest::Start(_) => "query::start",
                     QueryRequest::Continue(_) => unreachable!("continue queries return early"),
                 };
-
-                let gas_limit = world_ro.parameters().executor().fuel.get();
-                let report =
-                    run_executor_validation(loaded_executor, &payload, query_label, gas_limit)?;
+                let executor_parameters = world_ro.parameters().executor();
+                let gas_limit = executor_parameters.fuel().get();
+                let heap_limit = executor_parameters.memory().get();
+                let report = run_executor_validation(
+                    loaded_executor,
+                    &payload,
+                    query_label,
+                    gas_limit,
+                    heap_limit,
+                    budget,
+                )?;
                 match report.verdict {
                     Ok(()) => Ok(()),
                     Err(err) => {
@@ -3294,13 +9726,12 @@ impl Executor {
                             query = %query_label,
                             "executor validation rejected query"
                         );
-                        Err(err)
+                        Err(err.into())
                     }
                 }
             }
         }
     }
-
     /// Migrate executor to a new user-provided one.
     ///
     /// Execute `migrate()` entrypoint of the `raw_executor` and set `self` to
@@ -3308,6 +9739,8 @@ impl Executor {
     ///
     /// # Errors
     ///
+    /// - The caller is outside initial genesis and does not hold `CanUpgradeExecutor`;
+    /// - A live escrow or lock still needs the installed executor's settlement authority;
     /// - Failed to load `raw_executor`;
     /// - Failed to prepare the IVM runtime;
     /// - Failed to execute the entrypoint of the IVM bytecode.
@@ -3316,437 +9749,252 @@ impl Executor {
         raw_executor: data_model_executor::Executor,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-    ) -> Result<(), VMError> {
+    ) -> Result<(), ExecutorMigrationError> {
         trace!("Running executor migration");
-
-        // NOTE: We no longer emulate failure modes based on metadata tags.
-        // Migration outcome should be determined by the executor's own logic.
-
-        // Load new executor bytecode
-        let loaded_executor = LoadedExecutor::load(raw_executor)?;
-
-        if let Some(kind) = detect_fixture_executor_kind(&loaded_executor) {
-            apply_fixture_migration(kind, state_transaction, authority)
-                .map_err(map_migration_fail_to_vm_error)?;
-            *self = Self::UserProvided(loaded_executor);
-            return Ok(());
+        if state_transaction.is_execution_deferred() {
+            return Err(ExecutorMigrationError::LocalRefusalRetained);
         }
-
+        let can_upgrade: Permission = executor_permission::executor::CanUpgradeExecutor.into();
+        if !is_initial_genesis_context(state_transaction)
+            && !authority_has_permission(&state_transaction.world, authority, &can_upgrade)
+                .map_err(|_| {
+                    ExecutorMigrationError::Rejected(VMError::Trap(VmTrap::PermissionDenied))
+                })?
+        {
+            return Err(ExecutorMigrationError::Rejected(VMError::Trap(
+                VmTrap::PermissionDenied,
+            )));
+        }
+        // A replacement can deny the original completion instructions or delete their
+        // permissions when its data model is installed. Even identical bytecode reruns
+        // migration and can change those permissions. Every live obligation (escrow, lock, AMX
+        // participation or obligation registered through the kernel) keeps the authorization it
+        // was admitted under. TODO(§7.2): permit replacement only through captured completion
+        // executor authority or a certified obligation transfer.
+        let now_ms = crate::runtime::change_set::block_ms(state_transaction);
+        if !crate::runtime::obligations::LiveObligations::of(&state_transaction.world)
+            .with_registered(&state_transaction.world, now_ms)
+            .is_empty()
+        {
+            return Err(ExecutorMigrationError::LiveCustody);
+        }
+        // Load new executor bytecode
+        let loaded_executor = LoadedExecutor::load(raw_executor).map_err(|error| {
+            match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
+                Ok(original) => {
+                    state_transaction.defer_execution(original);
+                    ExecutorMigrationError::LocalRefusalRetained
+                }
+                Err(error) => ExecutorMigrationError::Rejected(error),
+            }
+        })?;
         let curr_block = state_transaction._curr_block;
         let context = ExecutorContext {
             authority: authority.clone(),
             curr_block,
         };
-
-        let gas_limit = state_transaction
-            .world
-            .parameters
-            .get()
-            .executor()
-            .fuel
-            .get();
-        let maybe_data_model = run_executor_migration(&loaded_executor, &context, gas_limit)
-            .map_err(map_migration_fail_to_vm_error)?;
+        let executor_parameters = state_transaction.world.parameters.get().executor();
+        let gas_limit = executor_parameters.fuel().get();
+        let heap_limit = executor_parameters.memory().get();
+        let maybe_data_model = run_executor_migration(
+            &loaded_executor,
+            &context,
+            gas_limit,
+            heap_limit,
+            &state_transaction.execution_budget(),
+        )
+        .map_err(|error| match error {
+            crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                ExecutorMigrationError::Rejected(map_migration_fail_to_vm_error(error))
+            }
+            crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                state_transaction.defer_execution(reason);
+                ExecutorMigrationError::LocalRefusalRetained
+            }
+        })?;
         if let Some(data_model) = maybe_data_model {
             debug!("executor migrate entrypoint supplied a new data model");
             state_transaction
                 .world
-                .apply_executor_data_model(data_model);
+                .apply_executor_data_model(data_model)
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        state_transaction.defer_execution(original);
+                        ExecutorMigrationError::LocalRefusalRetained
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(original) => {
+                        debug!(error = %original, "executor parameter reconciliation rejected");
+                        ExecutorMigrationError::Rejected(VMError::Trap(VmTrap::DecodeError))
+                    }
+                })?;
         }
-
         *self = Self::UserProvided(loaded_executor);
         Ok(())
     }
 }
-
 struct ExecutorValidationReport {
     verdict: Result<(), ValidationFail>,
     gas_used: u64,
 }
-
-fn detect_fixture_executor_kind(executor: &LoadedExecutor) -> Option<FixtureExecutorKind> {
-    detect_fixture_executor_kind_from_bytecode(executor.raw_executor.bytecode().as_ref())
-}
-
-fn detect_fixture_executor_kind_from_bytecode(bytecode: &[u8]) -> Option<FixtureExecutorKind> {
-    // Placeholder samples are tiny deterministic programs with this exact layout:
-    // header(17) + LTLB(16) + pad(64) + HALT(4) = 101 bytes.
-    if bytecode.len() != 101 {
-        return None;
-    }
-    if bytecode.get(0..4) != Some(b"IVM\0") {
-        return None;
-    }
-    let vector_length = *bytecode.get(7)?;
-    let kind = FixtureExecutorKind::from_vector_length(vector_length)?;
-
-    let section = bytecode.get(17..33)?;
-    if section.get(0..4) != Some(&FIXTURE_LITERAL_SECTION_MAGIC) {
-        return None;
-    }
-    let entries = u32::from_le_bytes(section.get(4..8)?.try_into().ok()?);
-    let pad_len = u32::from_le_bytes(section.get(8..12)?.try_into().ok()?);
-    let literal_len = u32::from_le_bytes(section.get(12..16)?.try_into().ok()?);
-    if entries != 0 || pad_len != 64 || literal_len != 0 {
-        return None;
-    }
-
-    let halt = ivm::encoding::wide::encode_halt().to_le_bytes();
-    if bytecode.get(97..101) != Some(&halt) {
-        return None;
-    }
-
-    Some(kind)
-}
-
 fn initial_executor_permission_names() -> BTreeSet<String> {
     INITIAL_EXECUTOR_PERMISSION_NAMES
         .iter()
         .map(|permission| (*permission).to_owned())
         .collect()
 }
-
 pub(crate) fn initial_executor_data_model_fallback() -> ExecutorDataModel {
     ExecutorDataModel::new(
-        BTreeMap::new(),
+        iroha_data_model::parameter::CustomParameters::new(),
         BTreeSet::new(),
         initial_executor_permission_names(),
         Json::new(()),
     )
 }
-
-fn baseline_executor_data_model(world_ro: &impl WorldReadOnly) -> ExecutorDataModel {
-    let current = world_ro.executor_data_model();
-    if current.permissions().is_empty() {
-        initial_executor_data_model_fallback()
-    } else {
-        current.clone()
-    }
-}
-
-fn make_can_control_domain_lives_permission() -> Permission {
-    // `CanControlDomainLives` is a unit struct, therefore its canonical JSON payload is `null`.
-    Permission::new(
-        FIXTURE_PERMISSION_CAN_CONTROL_DOMAIN_LIVES.to_owned(),
-        Json::new(()),
-    )
-}
-
-fn remove_permissions_by_name(
-    permissions: &mut BTreeSet<Permission>,
-    permission_name: &str,
-) -> bool {
-    let removed: Vec<_> = permissions
-        .iter()
-        .filter(|permission| permission.name() == permission_name)
-        .cloned()
-        .collect();
-    if removed.is_empty() {
-        return false;
-    }
-    for permission in removed {
-        permissions.remove(&permission);
-    }
-    true
-}
-
-fn apply_fixture_permission_migration(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    add_can_control_domain_lives: bool,
-) {
-    let replacement = make_can_control_domain_lives_permission();
-    let removed_name = "CanUnregisterDomain";
-
-    let account_ids: Vec<_> = state_transaction
-        .world
-        .account_permissions
-        .iter()
-        .map(|(account_id, _)| account_id.clone())
-        .collect();
-    for account_id in account_ids {
-        if let Some(permissions) = state_transaction
-            .world
-            .account_permissions
-            .get_mut(&account_id)
-        {
-            let removed = remove_permissions_by_name(permissions, removed_name);
-            if add_can_control_domain_lives && removed {
-                permissions.insert(replacement.clone());
-            }
-        }
-    }
-
-    let role_ids: Vec<_> = state_transaction
-        .world
-        .roles
-        .iter()
-        .map(|(role_id, _)| role_id.clone())
-        .collect();
-    for role_id in role_ids {
-        if let Some(role) = state_transaction.world.roles.get_mut(&role_id) {
-            let removed = remove_permissions_by_name(&mut role.permissions, removed_name);
-            if removed {
-                role.permission_epochs
-                    .retain(|permission, _| permission.name() != removed_name);
-            }
-            if add_can_control_domain_lives && removed {
-                role.permissions.insert(replacement.clone());
-                role.permission_epochs
-                    .entry(replacement.clone())
-                    .or_insert(0);
-            }
-        }
-    }
-}
-
-fn apply_fixture_migration(
-    kind: FixtureExecutorKind,
-    state_transaction: &mut StateTransaction<'_, '_>,
-    _authority: &AccountId,
-) -> Result<(), ValidationFail> {
-    match kind {
-        FixtureExecutorKind::WithCustomPermission => {
-            let mut model = baseline_executor_data_model(&state_transaction.world);
-            let _ = model.permissions.remove("CanUnregisterDomain");
-            model
-                .permissions
-                .insert(FIXTURE_PERMISSION_CAN_CONTROL_DOMAIN_LIVES.to_owned());
-            state_transaction.world.apply_executor_data_model(model);
-            apply_fixture_permission_migration(state_transaction, true);
-            Ok(())
-        }
-        FixtureExecutorKind::RemovePermission => {
-            let mut model = baseline_executor_data_model(&state_transaction.world);
-            let _ = model.permissions.remove("CanUnregisterDomain");
-            state_transaction.world.apply_executor_data_model(model);
-            apply_fixture_permission_migration(state_transaction, false);
-            Ok(())
-        }
-        FixtureExecutorKind::WithMigrationFail => Err(ValidationFail::NotPermitted(
-            "fixture executor migration failed".to_owned(),
-        )),
-        FixtureExecutorKind::WithCustomParameter => {
-            #[derive(norito::derive::JsonSerialize)]
-            struct FixtureDomainLimits {
-                id_len: u32,
-            }
-
-            let mut model = baseline_executor_data_model(&state_transaction.world);
-            let parameter_id: CustomParameterId = FIXTURE_DOMAIN_LIMITS_PARAMETER_ID
-                .parse()
-                .expect("static custom parameter id");
-            let default_parameter = CustomParameter::new(
-                parameter_id,
-                json::to_value(&FixtureDomainLimits { id_len: 16 })
-                    .expect("fixture domain-limits parameter should serialize"),
-            );
-            model
-                .parameters
-                .insert(default_parameter.id.clone(), default_parameter);
-            state_transaction.world.apply_executor_data_model(model);
-            Ok(())
-        }
-        FixtureExecutorKind::WithAdmin
-        | FixtureExecutorKind::CustomInstructionsSimple
-        | FixtureExecutorKind::CustomInstructionsComplex
-        | FixtureExecutorKind::WithFuel => {
-            if state_transaction
-                .world
-                .executor_data_model
-                .get()
-                .permissions()
-                .is_empty()
-            {
-                state_transaction
-                    .world
-                    .apply_executor_data_model(initial_executor_data_model_fallback());
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_query_with_fixture(
-    kind: FixtureExecutorKind,
-    _query: &QueryRequest,
-) -> Result<(), ValidationFail> {
-    if matches!(kind, FixtureExecutorKind::WithMigrationFail) {
-        return Err(ValidationFail::NotPermitted(
-            "fixture executor rejects all queries".to_owned(),
-        ));
-    }
-
-    Ok(())
-}
-
 fn run_executor_validation<T>(
     executor: &LoadedExecutor,
     payload: &ValidatePayload<T>,
     verdict_context: &str,
     gas_limit: u64,
-) -> Result<ExecutorValidationReport, ValidationFail>
+    heap_limit: u64,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<ExecutorValidationReport, crate::execution_attempt::ExecutionAttemptError<ValidationFail>>
 where
     ValidatePayload<T>: Encode,
 {
     let mut ivm = executor
-        .clone_runtime_for_gas_limit(gas_limit)
-        .map_err(|err| ValidationFail::InternalError(err.to_string()))?;
+        .checkout_runtime_for_gas_limit(gas_limit, heap_limit, budget)
+        .map_err(|error| {
+            crate::execution_attempt::vm_attempt_error(error, |error| {
+                ValidationFail::InternalError(error.to_string())
+            })
+        })?;
     ivm.set_host(ivm::host::DefaultHost::default());
-
-    let len_size = core::mem::size_of::<usize>();
-    let payload_bytes = payload.encode();
-    let mut bytes = Vec::with_capacity(len_size + payload_bytes.len());
-    bytes.resize(len_size, 0);
-    bytes.extend_from_slice(&payload_bytes);
-    let total_len = bytes.len();
-    bytes[..len_size].copy_from_slice(&total_len.to_le_bytes());
-
+    let bytes = encode_executor_input(payload)?;
     let ptr = Memory::HEAP_START;
-    ivm.store_bytes(ptr, &bytes)
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
+    ivm.store_bytes(ptr, &bytes).map_err(|error| {
+        crate::execution_attempt::vm_attempt_error(error, |error| {
+            ValidationFail::InternalError(error.to_string())
+        })
+    })?;
     ivm.set_register(10, ptr);
     ivm.set_gas_limit(gas_limit);
-
     let run_result = ivm.run();
     let gas_used = gas_limit.saturating_sub(ivm.remaining_gas());
     if let Err(err) = run_result {
-        if matches!(err, VMError::ExceededMaxCycles | VMError::OutOfGas) {
+        if matches!(
+            err,
+            VMError::Trap(VmTrap::ExceededMaxCycles) | VMError::Trap(VmTrap::OutOfGas)
+        ) {
             return Ok(ExecutorValidationReport {
                 verdict: Err(ValidationFail::TooComplex),
                 gas_used,
             });
         }
-        return Err(ValidationFail::InternalError(err.to_string()));
+        return Err(crate::execution_attempt::vm_attempt_error(err, |error| {
+            ValidationFail::InternalError(error.to_string())
+        }));
     }
-
-    let len_size_u64 = u64::try_from(len_size).unwrap_or(u64::MAX);
-
     let ret_ptr = ivm.register(10);
-    let returned_len = ivm
-        .memory
-        .load_u64(ret_ptr)
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))
-        .and_then(|len| {
-            if len > len_size_u64.saturating_add(u64::from(u32::MAX)) {
-                return Err(ValidationFail::InternalError(
-                    "IVM verdict length exceeds supported bounds".to_owned(),
-                ));
-            }
-            usize::try_from(len).map_err(|_| {
-                ValidationFail::InternalError(
-                    "IVM verdict length exceeds host pointer width".to_owned(),
-                )
-            })
-        })?;
-    if returned_len < len_size {
-        return Err(ValidationFail::InternalError(
-            "IVM verdict shorter than length prefix".to_owned(),
-        ));
-    }
-
-    let mut out = vec![0u8; returned_len];
-    ivm.load_bytes(ret_ptr, &mut out)
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
-
-    let mut slice = &out[len_size..];
+    let mut slice = executor_output_payload(&ivm, ret_ptr, "validation verdict")?;
     let verdict: Result<(), ValidationFail> = Decode::decode(&mut slice).map_err(|err| {
         ValidationFail::InternalError(format!(
             "executor returned undecodable verdict: {verdict_context}: {err}"
         ))
     })?;
-
-    Ok(ExecutorValidationReport { verdict, gas_used })
+    if !slice.is_empty() {
+        return Err(ValidationFail::InternalError(format!(
+            "executor returned a verdict with trailing bytes: {verdict_context}"
+        ))
+        .into());
+    }
+    Ok(ExecutorValidationReport {
+        verdict: verdict.map_err(validate_executor_rejection_origin),
+        gas_used,
+    })
 }
-
-#[derive(Debug, Decode, Encode)]
-enum MigrationResultPayload {
-    Ok(ExecutorDataModel),
-    Err(ValidationFail),
-}
-
-#[derive(Debug, Decode, Encode)]
-enum MigrationUnitPayload {
-    Ok(()),
-    Err(ValidationFail),
-}
-
+/// A migrate entrypoint answers with the same standard `Result` framing as a
+/// validation verdict: `Result<ExecutorDataModel, ValidationFail>` installs a
+/// data model and `Result<(), ValidationFail>` keeps the current one, so the
+/// canonical default executor's single `Ok(())` verdict serves every entrypoint.
 fn run_executor_migration(
     executor: &LoadedExecutor,
     context: &ExecutorContext,
     gas_limit: u64,
-) -> Result<Option<ExecutorDataModel>, ValidationFail> {
+    heap_limit: u64,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<
+    Option<ExecutorDataModel>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     let mut ivm = executor
-        .clone_runtime_for_gas_limit(gas_limit)
-        .map_err(|err| ValidationFail::InternalError(err.to_string()))?;
-    ivm.set_host(ivm::host::DefaultHost::default());
-
-    let len_size = core::mem::size_of::<usize>();
-    let payload_bytes = context.encode();
-    let mut bytes = Vec::with_capacity(len_size + payload_bytes.len());
-    bytes.resize(len_size, 0);
-    bytes.extend_from_slice(&payload_bytes);
-    let total_len = bytes.len();
-    bytes[..len_size].copy_from_slice(&total_len.to_le_bytes());
-
-    let ptr = Memory::HEAP_START;
-    ivm.store_bytes(ptr, &bytes)
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
-    ivm.set_register(10, ptr);
-    ivm.set_gas_limit(gas_limit);
-
-    ivm.run()
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
-
-    let len_size_u64 = u64::try_from(len_size).unwrap_or(u64::MAX);
-    let ret_ptr = ivm.register(10);
-    let returned_len = ivm
-        .memory
-        .load_u64(ret_ptr)
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))
-        .and_then(|len| {
-            if len > len_size_u64.saturating_add(u64::from(u32::MAX)) {
-                return Err(ValidationFail::InternalError(
-                    "IVM verdict length exceeds supported bounds".to_owned(),
-                ));
-            }
-            usize::try_from(len).map_err(|_| {
-                ValidationFail::InternalError(
-                    "IVM verdict length exceeds host pointer width".to_owned(),
-                )
+        .checkout_runtime_for_gas_limit(gas_limit, heap_limit, budget)
+        .map_err(|error| {
+            crate::execution_attempt::vm_attempt_error(error, |error| {
+                ValidationFail::InternalError(error.to_string())
             })
         })?;
-    if returned_len < len_size {
-        return Err(ValidationFail::InternalError(
-            "IVM verdict shorter than length prefix".to_owned(),
-        ));
+    ivm.set_host(ivm::host::DefaultHost::default());
+    let bytes = encode_executor_input(context)?;
+    let ptr = Memory::HEAP_START;
+    ivm.store_bytes(ptr, &bytes).map_err(|error| {
+        crate::execution_attempt::vm_attempt_error(error, |error| {
+            ValidationFail::InternalError(error.to_string())
+        })
+    })?;
+    ivm.set_register(10, ptr);
+    ivm.set_gas_limit(gas_limit);
+    ivm.run().map_err(|error| {
+        crate::execution_attempt::vm_attempt_error(error, |error| {
+            ValidationFail::InternalError(error.to_string())
+        })
+    })?;
+    let ret_ptr = ivm.register(10);
+    let payload = executor_output_payload(&ivm, ret_ptr, "migration result")?;
+    if let Some(model) = decode_migration_data_model(payload) {
+        return Ok(Some(model));
     }
-
-    let mut out = vec![0u8; returned_len];
-    ivm.load_bytes(ret_ptr, &mut out)
-        .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
-    let payload_len = returned_len - len_size;
-    let payload = &out[len_size..len_size + payload_len];
-
-    let mut slice = payload;
-    if let Ok(verdict) = MigrationResultPayload::decode(&mut slice) {
-        return match verdict {
-            MigrationResultPayload::Ok(model) => Ok(Some(model)),
-            MigrationResultPayload::Err(fail) => Err(fail),
-        };
-    }
-
+    // An `Ok` without a data model cannot decode above; both shapes share `Err`.
     let mut slice_unit = payload;
-    if let Ok(verdict) = MigrationUnitPayload::decode(&mut slice_unit) {
+    if let Ok(verdict) = <Result<(), ValidationFail>>::decode(&mut slice_unit)
+        && slice_unit.is_empty()
+    {
         return match verdict {
-            MigrationUnitPayload::Ok(()) => Ok(None),
-            MigrationUnitPayload::Err(fail) => Err(fail),
+            Ok(()) => Ok(None),
+            Err(fail) => Err(validate_executor_rejection_origin(fail).into()),
         };
     }
-
-    warn!("executor migrate entrypoint returned undecodable payload; assuming success");
-    Ok(None)
+    Err(ValidationFail::InternalError(
+        "executor migrate entrypoint returned an undecodable or non-canonical result".to_owned(),
+    )
+    .into())
 }
-
+/// Decode exactly one `Ok(ExecutorDataModel)` in standard `Result` framing: the
+/// `Ok` tag byte, then one length-prefixed data model and nothing after it.
+///
+/// Norito's generic `Result` reader needs a slice decoder that
+/// `ExecutorDataModel` does not provide, so this reads the same framing directly.
+fn decode_migration_data_model(payload: &[u8]) -> Option<ExecutorDataModel> {
+    let (&0, framed) = payload.split_first()? else {
+        return None;
+    };
+    let (len, header) = norito::core::read_len_dyn_slice(framed).ok()?;
+    let mut field = framed.get(header..)?;
+    if field.len() != len {
+        return None;
+    }
+    let model = ExecutorDataModel::decode(&mut field).ok()?;
+    field.is_empty().then_some(model)
+}
+/// Only the native execution boundary may certify a runtime fault origin.
+fn validate_executor_rejection_origin(fail: ValidationFail) -> ValidationFail {
+    if matches!(fail, ValidationFail::IvmFault(_)) {
+        ValidationFail::InternalError(
+            "executor verdict cannot supply a runtime fault origin".to_owned(),
+        )
+    } else {
+        fail
+    }
+}
 fn map_migration_fail_to_vm_error(fail: ValidationFail) -> VMError {
     match fail {
         ValidationFail::NotPermitted(reason) => {
@@ -3754,117 +10002,136 @@ fn map_migration_fail_to_vm_error(fail: ValidationFail) -> VMError {
                 reason = %reason,
                 "executor migrate entrypoint rejected migration"
             );
-            VMError::PermissionDenied
+            VMError::Trap(VmTrap::PermissionDenied)
         }
-        ValidationFail::TooComplex => VMError::ExceededMaxCycles,
+        ValidationFail::TooComplex => VMError::Trap(VmTrap::ExceededMaxCycles),
         ValidationFail::IvmAdmission(info) => {
             debug!(
                 info = ?info,
                 "executor migrate entrypoint failed admission checks"
             );
-            VMError::DecodeError
+            VMError::Trap(VmTrap::DecodeError)
         }
         ValidationFail::InstructionFailed(err) => {
             debug!(
                 err = ?err,
                 "executor migrate entrypoint instruction failure"
             );
-            VMError::DecodeError
+            VMError::Trap(VmTrap::DecodeError)
+        }
+        ValidationFail::IvmFault(_) => VMError::Trap(VmTrap::DecodeError),
+        ValidationFail::SettlementReplay(_) => VMError::Trap(VmTrap::PermissionDenied),
+        ValidationFail::ContractRejected(rejection) => {
+            debug!(
+                ?rejection,
+                "executor migrate entrypoint returned a declared contract rejection"
+            );
+            VMError::Trap(VmTrap::PermissionDenied)
         }
         ValidationFail::QueryFailed(err) => {
             debug!(
                 err = ?err,
                 "executor migrate entrypoint query failure"
             );
-            VMError::DecodeError
+            VMError::Trap(VmTrap::DecodeError)
         }
         ValidationFail::InternalError(message) => {
             debug!(
                 message = %message,
                 "executor migrate entrypoint reported internal error"
             );
-            VMError::DecodeError
+            VMError::Trap(VmTrap::DecodeError)
         }
         ValidationFail::AxtReject(ctx) => {
             debug!(?ctx, "executor migrate entrypoint rejected AXT payload");
-            VMError::PermissionDenied
+            VMError::Trap(VmTrap::PermissionDenied)
         }
     }
 }
-
 fn dispatch_instruction_with_ivm(
     executor: &LoadedExecutor,
     state_transaction: &mut StateTransaction<'_, '_>,
     authority: &AccountId,
-    instruction: InstructionBox,
+    instruction: &InstructionBox,
+    attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
 ) -> Result<(), ValidationFail> {
-    if let Some(kind) = detect_fixture_executor_kind(executor) {
-        return dispatch_instruction_with_fixture(kind, state_transaction, authority, instruction);
-    }
-
-    let curr_block = state_transaction.latest_block().map_or_else(
-        || BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, None, 0, 0),
+    let latest_block = state_transaction
+        .latest_block()
+        .map_err(|error| match error {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                state_transaction.defer_execution(reason)
+            }
+            crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                ValidationFail::QueryFailed(
+                    iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
+                )
+            }
+        })?;
+    let curr_block = latest_block.map_or_else(
+        || BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0),
         |b| b.header(),
     );
-
     let context = ExecutorContext {
         authority: authority.clone(),
         curr_block,
     };
-
     let payload = ValidatePayload {
         context,
-        target: instruction.clone(),
+        target: norito::core::PayloadRef(instruction),
     };
     let instruction_id = instruction.id();
-
-    let base_fuel = state_transaction
+    let gas_limit = state_transaction.executor_fuel_remaining;
+    let heap_limit = state_transaction
         .world
         .parameters
         .get()
         .executor()
-        .fuel
+        .memory()
         .get();
-    let gas_limit = state_transaction
-        .executor_fuel_remaining
-        .unwrap_or(base_fuel);
-    eprintln!(
-        "executor starting instruction validation instruction_id={} authority={} gas_limit={}",
-        instruction_id, authority, gas_limit
-    );
-    let report = run_executor_validation(executor, &payload, instruction_id, gas_limit)?;
-    eprintln!(
-        "executor finished instruction validation instruction_id={} authority={} gas_used={} verdict_ok={}",
+    let report = run_executor_validation(
+        executor,
+        &payload,
         instruction_id,
-        authority,
-        report.gas_used,
-        report.verdict.is_ok()
-    );
-    if let Some(remaining) = state_transaction.executor_fuel_remaining.as_mut() {
-        *remaining = remaining.saturating_sub(report.gas_used);
-    }
-
+        gas_limit,
+        heap_limit,
+        &state_transaction.execution_budget(),
+    )
+    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
+    state_transaction.executor_fuel_remaining = state_transaction
+        .executor_fuel_remaining
+        .saturating_sub(report.gas_used);
     match report.verdict {
         Ok(()) => {
             if execute_multisig_custom_instruction_if_present(
                 state_transaction,
                 authority,
-                &instruction,
+                instruction,
             )? {
                 return Ok(());
             }
-
-            instruction
-                .execute(authority, state_transaction)
-                .map_err(|err| {
-                    iroha_logger::debug!(
-                        ?err,
-                        %instruction_id,
-                        authority = %authority,
-                        "state application of executor-approved instruction failed"
-                    );
-                    ValidationFail::from(err)
-                })
+            let applied = if attachment_invocation.is_some() {
+                attachment_direct::apply_authorized_instruction(
+                    instruction,
+                    authority,
+                    state_transaction,
+                    attachment_invocation,
+                )
+            } else {
+                crate::smartcontracts::isi::execute_borrowed_instruction(
+                    instruction,
+                    authority,
+                    state_transaction,
+                )
+            };
+            applied.map_err(|err| {
+                iroha_logger::debug!(
+                    ?err,
+                    %instruction_id,
+                    authority = %authority,
+                    "state application of executor-approved instruction failed"
+                );
+                ValidationFail::from(err)
+            })
         }
         Err(e) => {
             iroha_logger::debug!(
@@ -3877,7 +10144,6 @@ fn dispatch_instruction_with_ivm(
         }
     }
 }
-
 fn execute_multisig_custom_instruction_if_present(
     state_transaction: &mut StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -3890,421 +10156,19 @@ fn execute_multisig_custom_instruction_if_present(
     {
         return Ok(false);
     }
-
-    let Ok(multisig) = MultisigInstructionBox::try_from(instruction) else {
+    let Ok(multisig) = crate::runtime::ironwood::admission::multisig_instruction(
+        instruction,
+        state_transaction.world.runtime_selection.get(),
+    ) else {
         return Ok(false);
     };
-
-    eprintln!(
-        "executor dispatching multisig custom instruction authority={}",
-        authority
-    );
     crate::smartcontracts::isi::multisig::execute_multisig_instruction(
         state_transaction,
         authority,
         multisig,
     )?;
-    eprintln!(
-        "executor finished multisig custom instruction authority={}",
-        authority
-    );
-
     Ok(true)
 }
-
-#[derive(Debug, Clone, norito::derive::JsonDeserialize, norito::derive::JsonSerialize)]
-struct FixtureMintAssetForAllAccounts {
-    asset_definition: AssetDefinitionId,
-    quantity: Numeric,
-}
-
-#[derive(Debug, Clone)]
-enum FixtureRuntimeValue {
-    Bool(bool),
-    Numeric(Numeric),
-    Instruction(InstructionBox),
-}
-
-fn dispatch_instruction_with_fixture(
-    kind: FixtureExecutorKind,
-    state_transaction: &mut StateTransaction<'_, '_>,
-    authority: &AccountId,
-    instruction: InstructionBox,
-) -> Result<(), ValidationFail> {
-    if matches!(kind, FixtureExecutorKind::WithFuel) {
-        consume_fixture_instruction_fuel(state_transaction, &instruction)?;
-    }
-
-    if matches!(kind, FixtureExecutorKind::WithCustomParameter) {
-        enforce_fixture_domain_limits(state_transaction, &instruction)?;
-    }
-
-    if execute_multisig_custom_instruction_if_present(state_transaction, authority, &instruction)? {
-        return Ok(());
-    }
-
-    if let Some(custom) = instruction.as_any().downcast_ref::<CustomInstruction>() {
-        return match kind {
-            FixtureExecutorKind::CustomInstructionsSimple => {
-                execute_fixture_simple_custom_instruction(state_transaction, authority, custom)
-            }
-            FixtureExecutorKind::CustomInstructionsComplex => {
-                execute_fixture_complex_custom_instruction(state_transaction, authority, custom)
-            }
-            _ => Err(ValidationFail::NotPermitted(
-                "custom instructions require an executor upgrade".to_owned(),
-            )),
-        };
-    }
-
-    instruction
-        .execute(authority, state_transaction)
-        .map_err(|err| {
-            iroha_logger::debug!(
-                ?err,
-                authority = %authority,
-                "state application of fixture executor-approved instruction failed"
-            );
-            let fail = ValidationFail::from(err);
-            if matches!(kind, FixtureExecutorKind::WithFuel)
-                && let ValidationFail::InstructionFailed(InstructionExecutionError::Conversion(
-                    message,
-                )) = &fail
-                && message.contains("Operation is too complex")
-            {
-                return ValidationFail::TooComplex;
-            }
-            fail
-        })
-}
-
-fn consume_fixture_instruction_fuel(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    instruction: &InstructionBox,
-) -> Result<(), ValidationFail> {
-    let is_execute_trigger = instruction
-        .as_any()
-        .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
-        .is_some();
-    if is_execute_trigger {
-        return Ok(());
-    }
-
-    let base_fuel = state_transaction
-        .world
-        .parameters
-        .get()
-        .executor()
-        .fuel
-        .get();
-    let remaining = state_transaction
-        .executor_fuel_remaining
-        .get_or_insert(base_fuel);
-    if *remaining < FIXTURE_SIMPLE_INSTRUCTION_FUEL_COST {
-        *remaining = 0;
-        return Err(ValidationFail::TooComplex);
-    }
-    *remaining = remaining.saturating_sub(FIXTURE_SIMPLE_INSTRUCTION_FUEL_COST);
-    Ok(())
-}
-
-fn enforce_fixture_domain_limits(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    instruction: &InstructionBox,
-) -> Result<(), ValidationFail> {
-    #[derive(Debug, norito::derive::JsonDeserialize)]
-    struct FixtureDomainLimits {
-        id_len: u32,
-    }
-
-    let Some(register_domain) = extract_register_domain(instruction) else {
-        return Ok(());
-    };
-    let parameter_id: CustomParameterId = FIXTURE_DOMAIN_LIMITS_PARAMETER_ID
-        .parse()
-        .expect("static custom parameter id");
-    let Some(custom) = state_transaction
-        .world
-        .parameters
-        .get()
-        .custom
-        .get(&parameter_id)
-    else {
-        return Ok(());
-    };
-    let limits: FixtureDomainLimits = json::from_str(custom.payload().as_ref()).map_err(|err| {
-        ValidationFail::InternalError(format!(
-            "failed to decode fixture DomainLimits parameter: {err}"
-        ))
-    })?;
-    let name_len = register_domain.object().id().name().as_ref().len();
-    if name_len > usize::try_from(limits.id_len).unwrap_or(usize::MAX) {
-        return Err(ValidationFail::NotPermitted(format!(
-            "domain id length {name_len} exceeds configured executor limit {}",
-            limits.id_len
-        )));
-    }
-    Ok(())
-}
-
-fn execute_fixture_simple_custom_instruction(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    authority: &AccountId,
-    custom: &CustomInstruction,
-) -> Result<(), ValidationFail> {
-    let root: json::Value = json::from_str(custom.payload().as_ref()).map_err(|err| {
-        ValidationFail::InternalError(format!(
-            "failed to decode simple fixture custom instruction payload: {err}"
-        ))
-    })?;
-    let (variant, payload) = fixture_single_field(&root, "simple custom instruction")?;
-    if variant != "MintAssetForAllAccounts" {
-        return Err(ValidationFail::NotPermitted(format!(
-            "unsupported fixture custom instruction variant `{variant}`"
-        )));
-    }
-    let instruction: FixtureMintAssetForAllAccounts =
-        json::from_value(payload.clone()).map_err(|err| {
-            ValidationFail::InternalError(format!(
-                "failed to decode simple fixture custom instruction body: {err}"
-            ))
-        })?;
-    let account_ids: Vec<_> = state_transaction
-        .world
-        .accounts
-        .iter()
-        .map(|(account_id, _)| account_id.clone())
-        .collect();
-    for account_id in account_ids {
-        let asset_id = AssetId::new(instruction.asset_definition.clone(), account_id);
-        iroha_data_model::isi::Mint::asset_numeric(instruction.quantity.clone(), asset_id)
-            .execute(authority, state_transaction)
-            .map_err(ValidationFail::from)?;
-    }
-
-    Ok(())
-}
-
-fn execute_fixture_complex_custom_instruction(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    authority: &AccountId,
-    custom: &CustomInstruction,
-) -> Result<(), ValidationFail> {
-    let root: json::Value = json::from_str(custom.payload().as_ref()).map_err(|err| {
-        ValidationFail::InternalError(format!(
-            "failed to decode complex fixture custom instruction payload: {err}"
-        ))
-    })?;
-    execute_fixture_complex_expr_value(state_transaction, authority, &root)
-}
-
-fn fixture_conversion_error(expected: &str) -> ValidationFail {
-    ValidationFail::InstructionFailed(InstructionExecutionError::Conversion(format!(
-        "expected {expected}"
-    )))
-}
-
-fn fixture_single_field<'a>(
-    value: &'a json::Value,
-    context: &str,
-) -> Result<(&'a str, &'a json::Value), ValidationFail> {
-    let json::Value::Object(map) = value else {
-        return Err(ValidationFail::InternalError(format!(
-            "{context}: expected JSON object"
-        )));
-    };
-    if map.len() != 1 {
-        return Err(ValidationFail::InternalError(format!(
-            "{context}: expected exactly one variant field"
-        )));
-    }
-    let (key, value) = map
-        .iter()
-        .next()
-        .expect("single-entry map must have first item");
-    Ok((key.as_str(), value))
-}
-
-fn fixture_object_field<'a>(
-    value: &'a json::Value,
-    field: &str,
-    context: &str,
-) -> Result<&'a json::Value, ValidationFail> {
-    let json::Value::Object(map) = value else {
-        return Err(ValidationFail::InternalError(format!(
-            "{context}: expected JSON object"
-        )));
-    };
-    map.get(field).ok_or_else(|| {
-        ValidationFail::InternalError(format!("{context}: missing required field `{field}`"))
-    })
-}
-
-fn execute_fixture_complex_expr_value(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    authority: &AccountId,
-    value: &json::Value,
-) -> Result<(), ValidationFail> {
-    let (variant, payload) = fixture_single_field(value, "complex custom instruction")?;
-    match variant {
-        "Core" => {
-            let object = fixture_object_field(payload, "object", "complex core expression")?;
-            let instruction =
-                evaluate_fixture_instruction_expression_value(state_transaction, object)?;
-            instruction
-                .execute(authority, state_transaction)
-                .map_err(ValidationFail::from)
-        }
-        "If" => {
-            let condition = fixture_object_field(payload, "condition", "complex if expression")?;
-            let then_branch = fixture_object_field(payload, "then", "complex if expression")?;
-            if evaluate_fixture_bool_expression_value(state_transaction, condition)? {
-                execute_fixture_complex_expr_value(state_transaction, authority, then_branch)?;
-            }
-            Ok(())
-        }
-        _ => Err(ValidationFail::NotPermitted(format!(
-            "unsupported complex fixture custom instruction variant `{variant}`"
-        ))),
-    }
-}
-
-fn evaluate_fixture_bool_expression_value(
-    state_transaction: &StateTransaction<'_, '_>,
-    value: &json::Value,
-) -> Result<bool, ValidationFail> {
-    let expression = fixture_unwrap_evaluates_to_expression(value, "bool expression")?;
-    match evaluate_fixture_expression_value(state_transaction, expression)? {
-        FixtureRuntimeValue::Bool(value) => Ok(value),
-        _ => Err(fixture_conversion_error("bool value")),
-    }
-}
-
-fn evaluate_fixture_numeric_expression_value(
-    state_transaction: &StateTransaction<'_, '_>,
-    value: &json::Value,
-) -> Result<Numeric, ValidationFail> {
-    let expression = fixture_unwrap_evaluates_to_expression(value, "numeric expression")?;
-    match evaluate_fixture_expression_value(state_transaction, expression)? {
-        FixtureRuntimeValue::Numeric(value) => Ok(value),
-        _ => Err(fixture_conversion_error("numeric value")),
-    }
-}
-
-fn evaluate_fixture_instruction_expression_value(
-    state_transaction: &StateTransaction<'_, '_>,
-    value: &json::Value,
-) -> Result<InstructionBox, ValidationFail> {
-    let expression = fixture_unwrap_evaluates_to_expression(value, "instruction expression")?;
-    match evaluate_fixture_expression_value(state_transaction, expression)? {
-        FixtureRuntimeValue::Instruction(value) => Ok(value),
-        _ => Err(fixture_conversion_error("instruction value")),
-    }
-}
-
-fn fixture_unwrap_evaluates_to_expression<'a>(
-    value: &'a json::Value,
-    _context: &str,
-) -> Result<&'a json::Value, ValidationFail> {
-    let json::Value::Object(map) = value else {
-        return Ok(value);
-    };
-    Ok(map.get("expression").unwrap_or(value))
-}
-
-fn evaluate_fixture_expression_value(
-    state_transaction: &StateTransaction<'_, '_>,
-    value: &json::Value,
-) -> Result<FixtureRuntimeValue, ValidationFail> {
-    let (variant, payload) = fixture_single_field(value, "expression")?;
-    match variant {
-        "Raw" => {
-            let (raw_variant, raw_payload) = fixture_single_field(payload, "raw value")?;
-            match raw_variant {
-                "Bool" => {
-                    let parsed: bool = json::from_value(raw_payload.clone()).map_err(|err| {
-                        ValidationFail::InternalError(format!(
-                            "failed to decode fixture bool literal: {err}"
-                        ))
-                    })?;
-                    Ok(FixtureRuntimeValue::Bool(parsed))
-                }
-                "Numeric" => {
-                    let parsed: Numeric = json::from_value(raw_payload.clone()).map_err(|err| {
-                        ValidationFail::InternalError(format!(
-                            "failed to decode fixture numeric literal: {err}"
-                        ))
-                    })?;
-                    Ok(FixtureRuntimeValue::Numeric(parsed))
-                }
-                "InstructionBox" => {
-                    let parsed: InstructionBox =
-                        json::from_value(raw_payload.clone()).map_err(|err| {
-                            ValidationFail::InternalError(format!(
-                                "failed to decode fixture instruction literal: {err}"
-                            ))
-                        })?;
-                    Ok(FixtureRuntimeValue::Instruction(parsed))
-                }
-                _ => Err(ValidationFail::InternalError(format!(
-                    "unsupported fixture raw value variant `{raw_variant}`"
-                ))),
-            }
-        }
-        "Greater" => {
-            let left = fixture_object_field(payload, "left", "greater expression")?;
-            let right = fixture_object_field(payload, "right", "greater expression")?;
-            let left = evaluate_fixture_numeric_expression_value(state_transaction, left)?;
-            let right = evaluate_fixture_numeric_expression_value(state_transaction, right)?;
-            Ok(FixtureRuntimeValue::Bool(left > right))
-        }
-        "Query" => {
-            let value = evaluate_fixture_numeric_query_value(state_transaction, payload)?;
-            Ok(FixtureRuntimeValue::Numeric(value))
-        }
-        _ => Err(ValidationFail::InternalError(format!(
-            "unsupported fixture expression variant `{variant}`"
-        ))),
-    }
-}
-
-fn evaluate_fixture_numeric_query_value(
-    state_transaction: &StateTransaction<'_, '_>,
-    value: &json::Value,
-) -> Result<Numeric, ValidationFail> {
-    let (variant, payload) = fixture_single_field(value, "numeric query")?;
-    match variant {
-        "FindAssetQuantityById" => {
-            let asset_id: AssetId = json::from_value(payload.clone()).map_err(|err| {
-                ValidationFail::InternalError(format!(
-                    "failed to decode fixture asset query payload: {err}"
-                ))
-            })?;
-            Ok(state_transaction
-                .world
-                .assets
-                .get(&asset_id)
-                .map(|value| value.as_ref().clone())
-                .unwrap_or_else(Numeric::zero))
-        }
-        "FindTotalAssetQuantityByAssetDefinitionId" => {
-            let asset_definition_id: AssetDefinitionId = json::from_value(payload.clone())
-                .map_err(|err| {
-                    ValidationFail::InternalError(format!(
-                        "failed to decode fixture asset-definition query payload: {err}"
-                    ))
-                })?;
-            state_transaction
-                .world
-                .asset_total_amount(&asset_definition_id)
-                .map_err(ValidationFail::from)
-        }
-        _ => Err(ValidationFail::InternalError(format!(
-            "unsupported fixture numeric query variant `{variant}`"
-        ))),
-    }
-}
-
 fn extract_register_role(instruction: &InstructionBox) -> Option<Register<Role>> {
     let instr_any = instruction.as_any();
     if let Some(reg) = instr_any.downcast_ref::<Register<Role>>() {
@@ -4318,21 +10182,19 @@ fn extract_register_role(instruction: &InstructionBox) -> Option<Register<Role>>
     }
     None
 }
-
-fn extract_register_domain(instruction: &InstructionBox) -> Option<Register<Domain>> {
+fn extract_unregister_role(instruction: &InstructionBox) -> Option<Unregister<Role>> {
     let instr_any = instruction.as_any();
-    if let Some(reg) = instr_any.downcast_ref::<Register<Domain>>() {
-        return Some(reg.clone());
+    if let Some(unregister) = instr_any.downcast_ref::<Unregister<Role>>() {
+        return Some(unregister.clone());
     }
-    if let Some(reg_box) = instr_any.downcast_ref::<RegisterBox>() {
-        return match reg_box {
-            RegisterBox::Domain(reg) => Some(reg.clone()),
+    if let Some(unregister_box) = instr_any.downcast_ref::<UnregisterBox>() {
+        return match unregister_box {
+            UnregisterBox::Role(unregister) => Some(unregister.clone()),
             _ => None,
         };
     }
     None
 }
-
 fn extract_account_metadata_target(instruction: &InstructionBox) -> Option<AccountId> {
     instruction
         .as_any()
@@ -4363,12 +10225,72 @@ fn extract_account_metadata_target(instruction: &InstructionBox) -> Option<Accou
                 .map(|rm| rm.object.clone())
         })
 }
-
+fn extract_asset_definition_metadata_target(
+    instruction: &InstructionBox,
+) -> Option<AssetDefinitionId> {
+    instruction
+        .as_any()
+        .downcast_ref::<SetKeyValueBox>()
+        .and_then(|set| match set {
+            SetKeyValueBox::AssetDefinition(set) => Some(set.object.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            instruction
+                .as_any()
+                .downcast_ref::<
+                    iroha_data_model::isi::SetKeyValue<
+                        iroha_data_model::asset::AssetDefinition,
+                    >,
+                >()
+                .map(|set| set.object.clone())
+        })
+        .or_else(|| {
+            instruction
+                .as_any()
+                .downcast_ref::<RemoveKeyValueBox>()
+                .and_then(|remove| match remove {
+                    RemoveKeyValueBox::AssetDefinition(remove) => Some(remove.object.clone()),
+                    _ => None,
+                })
+        })
+        .or_else(|| {
+            instruction
+                .as_any()
+                .downcast_ref::<
+                    iroha_data_model::isi::RemoveKeyValue<
+                        iroha_data_model::asset::AssetDefinition,
+                    >,
+                >()
+                .map(|remove| remove.object.clone())
+        })
+}
+fn extract_mint_asset(instruction: &InstructionBox) -> Option<Mint<Quantity, Asset>> {
+    let any = instruction.as_any();
+    if let Some(mint) = any.downcast_ref::<Mint<Quantity, Asset>>() {
+        return Some(mint.clone());
+    }
+    if let Some(mint) = any.downcast_ref::<MintBox>() {
+        return match mint {
+            MintBox::Asset(mint) => Some(mint.clone()),
+            MintBox::TriggerRepetitions(_) => None,
+        };
+    }
+    if !instruction_has_concrete_type::<Mint<Quantity, Asset>>(instruction) {
+        return None;
+    }
+    let bytes = instruction.dyn_encode();
+    iroha_panic_hook::catch_unwind_suppressed(|| {
+        Mint::<Quantity, Asset>::decode(&mut bytes.as_slice()).ok()
+    })
+    .ok()
+    .flatten()
+}
 fn extract_transfer_asset(
     instruction: &InstructionBox,
-) -> Option<Transfer<Asset, Numeric, Account>> {
+) -> Option<Transfer<Asset, Quantity, Account>> {
     let instr_any = instruction.as_any();
-    if let Some(transfer) = instr_any.downcast_ref::<Transfer<Asset, Numeric, Account>>() {
+    if let Some(transfer) = instr_any.downcast_ref::<Transfer<Asset, Quantity, Account>>() {
         return Some(transfer.clone());
     }
     if let Some(transfer_box) = instr_any.downcast_ref::<TransferBox>() {
@@ -4377,18 +10299,17 @@ fn extract_transfer_asset(
             _ => None,
         };
     }
-    if !instruction_has_concrete_type::<Transfer<Asset, Numeric, Account>>(instruction) {
+    if !instruction_has_concrete_type::<Transfer<Asset, Quantity, Account>>(instruction) {
         return None;
     }
     let bytes = instruction.dyn_encode();
-    std::panic::catch_unwind(|| {
+    iroha_panic_hook::catch_unwind_suppressed(|| {
         let mut slice = &bytes[..];
-        Transfer::<Asset, Numeric, Account>::decode(&mut slice).ok()
+        Transfer::<Asset, Quantity, Account>::decode(&mut slice).ok()
     })
     .ok()
     .flatten()
 }
-
 fn extract_transfer_domain(
     instruction: &InstructionBox,
 ) -> Option<Transfer<Account, DomainId, Account>> {
@@ -4406,14 +10327,13 @@ fn extract_transfer_domain(
         return None;
     }
     let bytes = instruction.dyn_encode();
-    std::panic::catch_unwind(|| {
+    iroha_panic_hook::catch_unwind_suppressed(|| {
         let mut slice = &bytes[..];
         Transfer::<Account, DomainId, Account>::decode(&mut slice).ok()
     })
     .ok()
     .flatten()
 }
-
 fn extract_transfer_asset_definition(
     instruction: &InstructionBox,
 ) -> Option<Transfer<Account, AssetDefinitionId, Account>> {
@@ -4434,14 +10354,13 @@ fn extract_transfer_asset_definition(
         return None;
     }
     let bytes = instruction.dyn_encode();
-    std::panic::catch_unwind(|| {
+    iroha_panic_hook::catch_unwind_suppressed(|| {
         let mut slice = &bytes[..];
         Transfer::<Account, AssetDefinitionId, Account>::decode(&mut slice).ok()
     })
     .ok()
     .flatten()
 }
-
 fn extract_transfer_nft(
     instruction: &InstructionBox,
 ) -> Option<Transfer<Account, iroha_data_model::NftId, Account>> {
@@ -4463,29 +10382,21 @@ fn extract_transfer_nft(
         return None;
     }
     let bytes = instruction.dyn_encode();
-    std::panic::catch_unwind(|| {
+    iroha_panic_hook::catch_unwind_suppressed(|| {
         let mut slice = &bytes[..];
         Transfer::<Account, iroha_data_model::NftId, Account>::decode(&mut slice).ok()
     })
     .ok()
     .flatten()
 }
-
 fn authority_has_permission(
     world: &impl WorldReadOnly,
     authority: &AccountId,
     target: &Permission,
 ) -> Result<bool, ValidationFail> {
-    let permissions = world
-        .account_permissions_iter(authority)
-        .map_err(|err| ValidationFail::InstructionFailed(InstructionExecutionError::Find(err)))?;
-    if permissions
-        .into_iter()
-        .any(|permission| permission == target)
-    {
+    if authority_has_direct_permission(world, authority, target)? {
         return Ok(true);
     }
-
     for role_id in world.account_roles_iter(authority) {
         if let Some(role) = world.roles().get(role_id)
             && role.permissions.contains(target)
@@ -4493,262 +10404,44 @@ fn authority_has_permission(
             return Ok(true);
         }
     }
-
     Ok(false)
 }
-
-fn can_modify_account_metadata(
+/// Whether `authority` holds `target` directly (not through a role).
+///
+/// The account must exist. Membership is one ordered-set lookup rather than a
+/// scan of every permission granted to the account.
+fn authority_has_direct_permission(
     world: &impl WorldReadOnly,
     authority: &AccountId,
-    account_id: &AccountId,
+    target: &Permission,
 ) -> Result<bool, ValidationFail> {
-    if authority == account_id {
-        return Ok(true);
-    }
-
-    let required: Permission = executor_permission::account::CanModifyAccountMetadata {
-        account: account_id.clone(),
-    }
-    .into();
-    authority_has_permission(world, authority, &required)
-}
-
-fn authority_owns_domain(
-    world: &impl WorldReadOnly,
-    authority: &AccountId,
-    domain_id: &DomainId,
-) -> Result<bool, ValidationFail> {
-    let owner = world
-        .domain(domain_id)
-        .map(|domain| domain.owned_by().clone())
+    world
+        .account(authority)
         .map_err(|err| ValidationFail::InstructionFailed(InstructionExecutionError::Find(err)))?;
-    Ok(&owner == authority)
+    Ok(world.account_contains_inherent_permission(authority, target))
 }
-
-fn authority_owns_any_alias_domain(
-    world: &impl WorldReadOnly,
-    authority: &AccountId,
-    subject: &AccountId,
-) -> Result<bool, ValidationFail> {
-    for alias in world.bound_account_aliases(subject) {
-        let Some(domain_id) = alias.domain_id(world.dataspace_catalog()).map_err(|err| {
-            ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
-                err.to_string().into(),
-            ))
-        })?
-        else {
-            continue;
-        };
-        if authority_owns_domain(world, authority, &domain_id)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn authority_has_role(world: &impl WorldReadOnly, authority: &AccountId, role_id: &RoleId) -> bool {
+    world
+        .account_roles_iter(authority)
+        .any(|assigned| assigned == role_id)
 }
-
-fn can_transfer_domain(
-    world: &impl WorldReadOnly,
-    authority: &AccountId,
-    transfer: &Transfer<Account, DomainId, Account>,
-) -> Result<bool, ValidationFail> {
-    if transfer.source() == authority {
-        return Ok(true);
-    }
-
-    if authority_owns_any_alias_domain(world, authority, transfer.source())? {
-        return Ok(true);
-    }
-
-    authority_owns_domain(world, authority, transfer.object())
-}
-
-fn can_transfer_asset_definition(
-    world: &impl WorldReadOnly,
-    authority: &AccountId,
-    transfer: &Transfer<Account, AssetDefinitionId, Account>,
-) -> Result<bool, ValidationFail> {
-    if transfer.source() == authority {
-        return Ok(true);
-    }
-
-    let owner = world
-        .asset_definition(transfer.object())
-        .map(|definition| definition.owned_by().clone())
-        .map_err(|err| ValidationFail::InstructionFailed(InstructionExecutionError::Find(err)))?;
-    Ok(&owner == authority)
-}
-
-fn can_transfer_nft(
-    world: &impl WorldReadOnly,
-    authority: &AccountId,
-    transfer: &Transfer<Account, iroha_data_model::NftId, Account>,
-) -> Result<bool, ValidationFail> {
-    if transfer.source() == authority {
-        return Ok(true);
-    }
-
-    if authority_owns_domain(world, authority, transfer.object().domain())? {
-        return Ok(true);
-    }
-
-    let required: Permission = executor_permission::nft::CanTransferNft {
-        nft: transfer.object().clone(),
-    }
-    .into();
-    authority_has_permission(world, authority, &required)
-}
-
-fn should_bypass_contract_runtime_asset_transfer_check(
-    contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
-    instruction: &InstructionBox,
-) -> bool {
-    contract_runtime_context
-        .is_some_and(ContractRuntimeExecutionContext::allows_benefit_runtime_asset_transfer_bypass)
-        && extract_transfer_asset(instruction).is_some()
-}
-
-fn can_transfer_asset(
-    world: &impl WorldReadOnly,
-    authority: &AccountId,
-    contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
-    transfer: &Transfer<Asset, Numeric, Account>,
-) -> Result<bool, ValidationFail> {
-    if transfer.source().account() == authority {
-        return Ok(true);
-    }
-
-    if contract_runtime_context
-        .is_some_and(|context| transfer.source().account() == &context.contract_subject)
-    {
-        return Ok(true);
-    }
-
-    if let Some(domain_id) = transfer.source().definition().try_domain()
-        && authority_owns_domain(world, authority, domain_id)?
-    {
-        return Ok(true);
-    }
-
-    if authority_owns_any_alias_domain(world, authority, transfer.source().account())? {
-        return Ok(true);
-    }
-
-    let asset = transfer.source().clone();
-    let specific: Permission = executor_permission::asset::CanTransferAsset {
-        asset: asset.clone(),
-    }
-    .into();
-    if authority_has_permission(world, authority, &specific)? {
-        return Ok(true);
-    }
-
-    let by_definition: Permission = executor_permission::asset::CanTransferAssetWithDefinition {
-        asset_definition: asset.definition().clone(),
-    }
-    .into();
-    authority_has_permission(world, authority, &by_definition)
-}
-
-fn normalize_role_permission_for_initial_executor(
-    state_transaction: &StateTransaction<'_, '_>,
-    permission: &Permission,
-) -> Result<Permission, ValidationFail> {
-    let known_permission = state_transaction
-        .world
-        .executor_data_model
-        .get()
-        .permissions()
-        .iter()
-        .any(|known| known.as_str() == permission.name())
-        || is_builtin_initial_permission_name(permission.name());
-    if !known_permission {
-        return Err(ValidationFail::NotPermitted(format!(
-            "{permission:?}: Unknown permission"
-        )));
-    }
-
-    if permission.name() == "CanTransferAsset" {
-        let normalized = executor_permission::asset::CanTransferAsset::try_from(permission)
-            .map_err(|err| {
-                ValidationFail::NotPermitted(format!(
-                    "{permission:?}: Invalid permission payload ({err:?})"
-                ))
-            })?;
-        return Ok(normalized.into());
-    }
-
-    Ok(permission.clone())
-}
-
-fn instruction_has_concrete_type<T: 'static>(instruction: &InstructionBox) -> bool {
-    instruction.id() == core::any::type_name::<T>()
-}
-
-const INITIAL_EXECUTOR_PERMISSION_NAMES: &[&str] = &[
+const INITIAL_GENESIS_ONLY_PERMISSION_NAMES: &[&str] = &[
     "CanManagePeers",
     "CanRegisterDomain",
-    "CanUnregisterDomain",
-    "CanModifyDomainMetadata",
-    "CanUnregisterAssetDefinition",
-    "CanModifyAssetDefinitionMetadata",
-    "CanRegisterAccount",
-    "CanUnregisterAccount",
-    "CanModifyAccountMetadata",
-    "CanMintAssetWithDefinition",
-    "CanBurnAssetWithDefinition",
-    "CanTransferAssetWithDefinition",
-    "CanMintAsset",
-    "CanBurnAsset",
-    "CanTransferAsset",
-    "CanModifyAssetMetadataWithDefinition",
-    "CanModifyAssetMetadata",
-    "CanRegisterNft",
-    "CanUnregisterNft",
-    "CanTransferNft",
-    "CanModifyNftMetadata",
-    "CanRegisterTrigger",
-    "CanUnregisterTrigger",
-    "CanModifyTrigger",
-    "CanExecuteTrigger",
-    "CanModifyTriggerMetadata",
-    "CanSetParameters",
     "CanManageRoles",
     "CanUpgradeExecutor",
-    "CanRegisterSmartContractCode",
-    "CanPublishSpaceDirectoryManifest",
-    "CanUseFeeSponsor",
-    "CanProposeContractDeployment",
-    "CanSubmitGovernanceBallot",
-    "CanEnactGovernance",
-    "CanManageParliament",
-    "CanRecordCitizenService",
-    "CanSlashGovernanceLock",
-    "CanRestituteGovernanceLock",
-    "CanRegisterSorafsPin",
-    "CanApproveSorafsPin",
-    "CanRetireSorafsPin",
-    "CanBindSorafsAlias",
-    "CanDeclareSorafsCapacity",
-    "CanSubmitSorafsTelemetry",
-    "CanFileSorafsCapacityDispute",
-    "CanIssueSorafsReplicationOrder",
-    "CanCompleteSorafsReplicationOrder",
-    "CanSetSorafsPricing",
-    "CanUpsertSorafsProviderCredit",
-    "CanOperateSorafsRepair",
-    "CanRegisterSorafsProviderOwner",
-    "CanUnregisterSorafsProviderOwner",
-    "CanSetMusubiShortAlias",
-    "CanIngestSoranetPrivacy",
-    "CanResolveEscrowDispute",
+    "CanGrantSmartContractCodeManagement",
+    "CanReadAllLedgerData",
+    "CanReadRestrictedDataspace",
+    "CanManageFxCorridors",
+    "CanProposeSccpRouteGovernance",
 ];
-
+include!("executor_initial_permission_authority.rs");
 fn is_builtin_initial_permission_name(permission_name: &str) -> bool {
     INITIAL_EXECUTOR_PERMISSION_NAMES.contains(&permission_name)
 }
-
-/// Parse the WAT-like template used in integration tests to embed a sequence
-/// of Norito-encoded ISIs into linear memory, then execute each instruction.
+/// Return the `Register<AssetDefinition>` carried by `instruction`, whether it is typed,
+/// wrapped in a [`RegisterBox`], or an encoded instruction of that concrete type.
 pub(crate) fn extract_register_asset_definition(
     instruction: &InstructionBox,
 ) -> Option<Register<AssetDefinition>> {
@@ -4766,21 +10459,43 @@ pub(crate) fn extract_register_asset_definition(
         return None;
     }
     let bytes = instruction.dyn_encode();
-    std::panic::catch_unwind(|| {
+    iroha_panic_hook::catch_unwind_suppressed(|| {
         let mut slice = &bytes[..];
         Register::<AssetDefinition>::decode(&mut slice).ok()
     })
     .ok()
     .flatten()
 }
-
+/// Extract only the distinct direct-dataspace registration wire instruction.
+pub(crate) fn extract_register_dataspace_asset_definition(
+    instruction: &InstructionBox,
+) -> Option<iroha_data_model::isi::RegisterDataspaceAssetDefinition> {
+    use iroha_data_model::isi::RegisterDataspaceAssetDefinition;
+    if let Some(reg) = instruction
+        .as_any()
+        .downcast_ref::<RegisterDataspaceAssetDefinition>()
+    {
+        return Some(reg.clone());
+    }
+    if !instruction_has_concrete_type::<RegisterDataspaceAssetDefinition>(instruction) {
+        return None;
+    }
+    let bytes = instruction.dyn_encode();
+    iroha_panic_hook::catch_unwind_suppressed(|| {
+        RegisterDataspaceAssetDefinition::decode(&mut &bytes[..]).ok()
+    })
+    .ok()
+    .flatten()
+}
+/// Authorize registration against the signed owning domain and its current owner.
+/// Domainless definitions are restricted to the authenticated genesis context;
+/// optional aliases never supply registration authority.
 pub(crate) fn ensure_asset_definition_registration_allowed(
     state_transaction: &mut StateTransaction<'_, '_>,
     authority: &AccountId,
     reg_asset_definition: &Register<AssetDefinition>,
 ) -> Result<(), ValidationFail> {
-    let is_genesis_context = state_transaction._curr_block.is_genesis()
-        && state_transaction.block_hashes.is_empty()
+    let is_genesis_context = is_initial_genesis_context(state_transaction)
         && state_transaction
             .world
             .domain(&iroha_genesis::GENESIS_DOMAIN_ID)
@@ -4788,11 +10503,13 @@ pub(crate) fn ensure_asset_definition_registration_allowed(
     if is_genesis_context {
         return Ok(());
     }
-
-    let Some(domain_id) = reg_asset_definition.object().id().try_domain() else {
-        return Ok(());
+    // Ownership is an explicit signed field. Optional display aliases cannot grant
+    // registration authority or replace the canonical owning-domain binding.
+    let Some(domain_id) = reg_asset_definition.object().owning_domain.as_ref() else {
+        return Err(ValidationFail::NotPermitted(
+            "domainless asset definitions may only be registered in genesis".to_owned(),
+        ));
     };
-
     let domain_owner = state_transaction
         .world
         .domain(domain_id)
@@ -4801,182 +10518,508 @@ pub(crate) fn ensure_asset_definition_registration_allowed(
     if &domain_owner == authority {
         return Ok(());
     }
-
     Err(ValidationFail::NotPermitted(
         "Can't register asset definition".to_owned(),
     ))
 }
+#[cfg(test)]
+#[path = "executor_runtime_memory_tests.rs"]
+mod runtime_memory_tests;
 
-#[allow(dead_code)]
-fn execute_wat_embedded_instructions(
-    state_tx: &mut StateTransaction<'_, '_>,
-    authority: &AccountId,
-    wat_bytes: &[u8],
-) -> Result<(), String> {
-    let Ok(wat_str) = core::str::from_utf8(wat_bytes) else {
-        return Err("contract is not valid UTF-8".to_owned());
-    };
+#[cfg(test)]
+#[path = "executor_formatting_tests.rs"]
+mod formatting_tests;
 
-    // 1) Extract the memory data blob inside: (data (i32.const 0) "...")
-    let needle = "(data (i32.const 0) \"";
-    let start = wat_str
-        .find(needle)
-        .ok_or_else(|| "no memory data segment found".to_owned())?
-        + needle.len();
-    let rest = &wat_str[start..];
-    let end = rest
-        .find('\"')
-        .ok_or_else(|| "unterminated data segment".to_owned())?;
-    let hex_esc = &rest[..end];
+#[cfg(test)]
+#[path = "executor_public_pin_admission_tests.rs"]
+mod public_pin_admission_tests;
 
-    // Decode sequences like \ab into bytes
-    let mut mem_blob: Vec<u8> = Vec::with_capacity(hex_esc.len() / 3 + 1);
-    let chars: Vec<char> = hex_esc.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' {
-            if i + 2 >= chars.len() {
-                return Err("incomplete hex escape in data segment".to_owned());
-            }
-            let hi = chars[i + 1];
-            let lo = chars[i + 2];
-            let hex = [hi, lo].iter().collect::<String>();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| "invalid hex escape in data segment".to_owned())?;
-            mem_blob.push(byte);
-            i += 3;
-        } else {
-            // Ignore formatting characters (e.g., whitespace) inside string
-            i += 1;
-        }
+#[cfg(test)]
+#[path = "executor_opaque_monetary_tests.rs"]
+mod opaque_monetary_tests;
+
+#[cfg(test)]
+#[path = "executor_opaque_sccp_record_tests.rs"]
+mod opaque_sccp_record_tests;
+
+#[cfg(test)]
+fn executor_test_budget() -> iroha_allocation::AllocationBudget {
+    thread_local! {
+        static BUDGET: iroha_allocation::AllocationBudget =
+            iroha_allocation::AllocationBudget::new(512 * 1024 * 1024);
     }
-
-    // 2) Extract all call sites: (call $exec_isi (i32.const <ptr>) (i32.const <len>))
-    let mut cursor = wat_str;
-    let mut slices: Vec<(usize, usize)> = Vec::new();
-    let pat = "(call $exec_isi (i32.const ";
-    while let Some(p) = cursor.find(pat) {
-        let after = &cursor[p + pat.len()..];
-        // parse ptr (decimal)
-        let mut j = 0;
-        while j < after.len() && after.as_bytes()[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j == 0 {
-            return Err("missing ptr literal".to_owned());
-        }
-        let ptr: usize = after[..j].parse().map_err(|_| "bad ptr".to_owned())?;
-        let after_ptr = &after[j..];
-        // expect ) (i32.const
-        let next_pat = ") (i32.const ";
-        let np = after_ptr
-            .find(next_pat)
-            .ok_or_else(|| "bad call syntax".to_owned())?;
-        let after_len = &after_ptr[np + next_pat.len()..];
-        let mut k = 0;
-        while k < after_len.len() && after_len.as_bytes()[k].is_ascii_digit() {
-            k += 1;
-        }
-        if k == 0 {
-            return Err("missing len literal".to_owned());
-        }
-        let len: usize = after_len[..k].parse().map_err(|_| "bad len".to_owned())?;
-        slices.push((ptr, len));
-        cursor = &after_len[k..];
-    }
-
-    if slices.is_empty() {
-        return Err("no exec_isi calls found".to_owned());
-    }
-
-    // 3) Decode each instruction from the memory blob and execute it.
-    for (ptr, len) in slices {
-        let end = ptr
-            .checked_add(len)
-            .ok_or_else(|| "ptr overflow".to_owned())?;
-        if end > mem_blob.len() {
-            return Err("slice out of bounds".to_owned());
-        }
-        let mut slice = &mem_blob[ptr..end];
-        let isi: DMInstructionBox = DMInstructionBox::decode(&mut slice)
-            .map_err(|_| "failed to decode instruction".to_owned())?;
-        state_tx
-            .world
-            .executor
-            .clone()
-            .execute_instruction(state_tx, authority, isi)
-            .map_err(|e| format!("execution failed: {e}"))?;
-    }
-
-    Ok(())
+    BUDGET.with(Clone::clone)
 }
 
 /// [`Executor`] with cached [`IVM`] for execution.
-#[derive(Debug, Clone)]
-#[debug("LoadedExecutor {{ runtime: <IVM> }}")]
+#[derive(Clone)]
 pub struct LoadedExecutor {
-    runtime: Arc<Mutex<ExecutorRuntime>>,
-    /// Arc is needed so cloning of executor will be fast.
+    runtime_pool: Arc<Mutex<ExecutorRuntimePool>>,
+    pool_memory: Arc<ivm::cache_memory::MemoryReservation>,
+    _eviction: ivm::cache_memory::CacheEvictionRegistration,
+    /// Sharing immutable bytecode makes executor clones cheap.
     /// See [`crate::tx::TransactionExecutor::validate_with_runtime_executor`].
-    raw_executor: Arc<data_model_executor::Executor>,
+    raw_executor: ivm::cache_memory::SharedValue<data_model_executor::Executor>,
 }
-
-struct ExecutorRuntime {
+impl core::fmt::Debug for LoadedExecutor {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("LoadedExecutor { runtime: <IVM> }")
+    }
+}
+// Stack sizing and the governed heap ceiling define distinct VM memory
+// authorities. Keep a small bounded LRU so adversarial governance/gas
+// variation cannot retain an unbounded number of complete memory images and
+// Merkle baselines.
+const EXECUTOR_RUNTIME_VARIANT_CAPACITY: usize = 4;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ExecutorRuntimeKey {
     stack_limit: u64,
-    vm: IVM,
+    heap_limit: u64,
+}
+impl ExecutorRuntimeKey {
+    fn for_limits(gas_limit: u64, heap_limit: u64) -> Self {
+        // The exact gas limit is replenished on every checkout. Keying by it
+        // would create distinct variants with identical memory layouts.
+        Self {
+            stack_limit: stack_limit_for_gas(gas_limit),
+            heap_limit,
+        }
+    }
+}
+struct ExecutorRuntimeVariant {
+    identity: ivm::cache_memory::SharedValue<()>,
+    available: Option<(RuntimeTemplate, IVM)>,
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExecutorRuntimePoolStats {
+    hits: u64,
+    misses: u64,
+    program_loads: u64,
+    template_builds: u64,
+    dirty_resets: u64,
+    evictions: u64,
+}
+#[derive(Clone, Copy)]
+enum ExecutorRuntimePoolEvent {
+    Hit,
+    Miss,
+    ProgramLoad,
+    TemplateBuild,
+    DirtyReset,
+    Eviction,
+}
+struct ExecutorRuntimePool {
+    // Bound once to the first State owner. Foreign State clones execute uncached.
+    execution_budget: Option<iroha_allocation::AllocationBudget>,
+    variants: BTreeMap<ExecutorRuntimeKey, ExecutorRuntimeVariant>,
+    order: VecDeque<ExecutorRuntimeKey>,
+    capacity: usize,
+    #[cfg(test)]
+    stats: ExecutorRuntimePoolStats,
+    // Release aggregate charges after every owned allocation above is destroyed.
+    index_memory: ivm::cache_memory::MemoryReservation,
+}
+impl ExecutorRuntimePool {
+    fn new(capacity: usize) -> Self {
+        Self {
+            execution_budget: None,
+            index_memory: ivm::cache_memory::MemoryReservation::active(0),
+            variants: BTreeMap::new(),
+            order: VecDeque::new(),
+            capacity,
+            #[cfg(test)]
+            stats: ExecutorRuntimePoolStats::default(),
+        }
+    }
+    fn clear_storage(&mut self) {
+        #[cfg(test)]
+        {
+            self.stats.evictions = self
+                .stats
+                .evictions
+                .saturating_add(self.variants.len() as u64);
+        }
+        self.variants = BTreeMap::new();
+        self.order = VecDeque::new();
+        self.index_memory.set_known_bytes(0);
+    }
+    fn retain_index_or_clear(&mut self) {
+        let bytes = norito::core::owned_btree_allocation_bytes::<
+            ExecutorRuntimeKey,
+            ExecutorRuntimeVariant,
+        >(self.variants.len())
+        .ok()
+        .and_then(|bytes| {
+            bytes.checked_add(
+                self.order
+                    .capacity()
+                    .checked_mul(core::mem::size_of::<ExecutorRuntimeKey>())?,
+            )
+        });
+        let Some(bytes) = bytes else {
+            self.clear_storage();
+            return;
+        };
+        // BTree removal may retain spare nodes. Preserve the high-water charge
+        // until clear_storage drops the original container allocation.
+        self.index_memory
+            .set_known_bytes(bytes.max(self.index_memory.bytes()));
+        if !self.index_memory.try_retain() {
+            self.clear_storage();
+        }
+    }
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "Test builds record pool events in this instance; production retains the same call sites"
+        )
+    )]
+    fn record(&mut self, event: ExecutorRuntimePoolEvent) {
+        #[cfg(test)]
+        match event {
+            ExecutorRuntimePoolEvent::Hit => {
+                self.stats.hits = self.stats.hits.saturating_add(1);
+            }
+            ExecutorRuntimePoolEvent::Miss => {
+                self.stats.misses = self.stats.misses.saturating_add(1);
+            }
+            ExecutorRuntimePoolEvent::ProgramLoad => {
+                self.stats.program_loads = self.stats.program_loads.saturating_add(1);
+            }
+            ExecutorRuntimePoolEvent::TemplateBuild => {
+                self.stats.template_builds = self.stats.template_builds.saturating_add(1);
+            }
+            ExecutorRuntimePoolEvent::DirtyReset => {
+                self.stats.dirty_resets = self.stats.dirty_resets.saturating_add(1);
+            }
+            ExecutorRuntimePoolEvent::Eviction => {
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = event;
+    }
+    // Move at most one original idle owner out for destruction after unlocking. Keep
+    // its bounded key/identity row: active borrowers and the index high-water charge
+    // are independent owners and are never reclaimed by this retention retry.
+    fn take_idle_runtime_for_retention(
+        &mut self,
+        returning_key: ExecutorRuntimeKey,
+        returning_identity: &ivm::cache_memory::SharedValue<()>,
+    ) -> Option<(RuntimeTemplate, IVM)> {
+        let returning = self.variants.get(&returning_key)?;
+        if !ivm::cache_memory::SharedValue::ptr_eq(&returning.identity, returning_identity)
+            || returning.available.is_some()
+        {
+            return None;
+        }
+        let idle_key = self.order.iter().copied().find(|key| {
+            *key != returning_key
+                && self
+                    .variants
+                    .get(key)
+                    .is_some_and(|variant| variant.available.is_some())
+        })?;
+        let idle = self.variants.get_mut(&idle_key)?.available.take()?;
+        self.record(ExecutorRuntimePoolEvent::Eviction);
+        Some(idle)
+    }
+    fn touch(&mut self, key: ExecutorRuntimeKey) {
+        if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key);
+    }
+    fn insert_variant(&mut self, key: ExecutorRuntimeKey) -> ivm::cache_memory::SharedValue<()> {
+        while self.variants.len() >= self.capacity {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if self.variants.remove(&evicted).is_some() {
+                self.record(ExecutorRuntimePoolEvent::Eviction);
+            }
+        }
+        let identity = ivm::cache_memory::SharedValue::new((), Some(0));
+        if self.capacity == 0 || !identity.try_retain() {
+            return identity;
+        }
+        self.variants.insert(
+            key,
+            ExecutorRuntimeVariant {
+                identity: identity.clone(),
+                available: None,
+            },
+        );
+        self.touch(key);
+        self.retain_index_or_clear();
+        identity
+    }
+}
+/// The actual pool guard determines refund custody; equal limits are not pool identity.
+/// Every guard drops inside its original scope, including on unwind. State writers
+/// retain the enclosing same-pool notifications through their existing refund owner.
+fn with_executor_runtime_pool<R>(
+    pool: &Mutex<ExecutorRuntimePool>,
+    operation: impl FnOnce(&mut ExecutorRuntimePool) -> R,
+) -> R {
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let budget = guard.execution_budget.clone();
+    let run = move || operation(&mut guard);
+    match budget {
+        Some(budget) => budget.with_deferred_refund_notifications(move |_| run()),
+        None => run(),
+    }
 }
 
+struct ExecutorRuntimeLease {
+    pool: Arc<Mutex<ExecutorRuntimePool>>,
+    _pool_memory: Arc<ivm::cache_memory::MemoryReservation>,
+    key: ExecutorRuntimeKey,
+    variant_identity: Option<ivm::cache_memory::SharedValue<()>>,
+    execution_budget: iroha_allocation::AllocationBudget,
+    baseline: RuntimeTemplate,
+    vm: Option<IVM>,
+}
+impl Deref for ExecutorRuntimeLease {
+    type Target = IVM;
+    fn deref(&self) -> &Self::Target {
+        self.vm
+            .as_ref()
+            .expect("executor runtime lease always owns a VM")
+    }
+}
+impl DerefMut for ExecutorRuntimeLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.vm
+            .as_mut()
+            .expect("executor runtime lease always owns a VM")
+    }
+}
+impl Drop for ExecutorRuntimeLease {
+    fn drop(&mut self) {
+        let Some(vm) = self.vm.take() else {
+            return;
+        };
+        // The VM moves into the scope before any path can destroy it. The baseline
+        // field's later final release also occurs outside every physical pool guard.
+        let budget = self.execution_budget.clone();
+        budget.with_deferred_refund_notifications(move |_| self.return_runtime(vm));
+    }
+}
+impl ExecutorRuntimeLease {
+    fn return_runtime(&self, mut vm: IVM) {
+        let Some(identity) = self.variant_identity.as_ref() else {
+            return;
+        };
+        let (can_return, mut idle_reclaims_left) = with_executor_runtime_pool(&self.pool, |pool| {
+            (
+                pool.variants.get(&self.key).is_some_and(|variant| {
+                    ivm::cache_memory::SharedValue::ptr_eq(&variant.identity, identity)
+                        && variant.available.is_none()
+                }),
+                pool.capacity,
+            )
+        });
+        if !can_return || vm.reset_from_runtime_template(&self.baseline).is_err() {
+            return;
+        }
+        while !self.baseline.try_retain_cache_allocations() || !vm.try_retain_cache_allocations() {
+            if idle_reclaims_left == 0 {
+                return;
+            }
+            idle_reclaims_left -= 1;
+            let idle = with_executor_runtime_pool(&self.pool, |pool| {
+                pool.take_idle_runtime_for_retention(self.key, identity)
+            });
+            let Some(idle) = idle else {
+                return;
+            };
+            drop(idle);
+        }
+        with_executor_runtime_pool(&self.pool, move |pool| {
+            let stored = pool.variants.get_mut(&self.key).is_some_and(|variant| {
+                if !ivm::cache_memory::SharedValue::ptr_eq(&variant.identity, identity)
+                    || variant.available.is_some()
+                {
+                    return false;
+                }
+                variant.available = Some((self.baseline.clone(), vm));
+                true
+            });
+            if stored {
+                pool.record(ExecutorRuntimePoolEvent::DirtyReset);
+                pool.touch(self.key);
+                pool.retain_index_or_clear();
+            }
+        });
+    }
+}
 fn stack_limit_for_gas(gas_limit: u64) -> u64 {
     IvmConfig::new(gas_limit).stack_limit_for_gas()
 }
-
 impl LoadedExecutor {
-    pub(crate) fn load(raw_executor: data_model_executor::Executor) -> Result<Self, VMError> {
-        let gas_limit = iroha_data_model::parameter::SmartContractParameters::default()
-            .fuel
-            .get();
-        let stack_limit = stack_limit_for_gas(gas_limit);
-        let mut ivm = IVM::new(gas_limit);
-        ivm.load_program(raw_executor.bytecode().as_ref())?;
+    pub(crate) fn load(original_executor: data_model_executor::Executor) -> Result<Self, VMError> {
+        // Restore validates the same static image as load_program, but has no State
+        // resource owner yet. Mutable runtimes are funded only at live checkout.
+        struct PoolControl {
+            weak: std::sync::Weak<Mutex<ExecutorRuntimePool>>,
+            _memory: Arc<ivm::cache_memory::MemoryReservation>,
+        }
+        impl PoolControl {
+            fn clear(&self) {
+                if let Some(pool) = self.weak.upgrade() {
+                    with_executor_runtime_pool(&pool, ExecutorRuntimePool::clear_storage);
+                }
+            }
+        }
+        // An executor upgrade is a first-release interface: its bytecode runs under the interface
+        // profile, resolved before any header byte is read.
+        IVM::validate_program_for_profile(
+            original_executor.bytecode().as_ref(),
+            crate::smartcontracts::ivm::profile::interface_profile_id(),
+        )?;
+        // Normalize caller spare Vec capacity, then charge the actual owned Vec.
+        let bytecode = original_executor.bytecode().as_ref().to_vec();
+        let bytecode_capacity = bytecode.capacity();
+        let raw_executor = ivm::cache_memory::SharedValue::new(
+            data_model_executor::Executor::new(
+                iroha_data_model::transaction::IvmBytecode::from_compiled(bytecode),
+            ),
+            Some(bytecode_capacity),
+        );
+        let runtime_pool = Arc::new(Mutex::new(ExecutorRuntimePool::new(
+            EXECUTOR_RUNTIME_VARIANT_CAPACITY,
+        )));
+        let pool_memory = Arc::new(ivm::cache_memory::MemoryReservation::active(
+            norito::core::owned_arc_allocation_bytes::<Mutex<ExecutorRuntimePool>>()
+                .expect("executor pool fits")
+                + norito::core::owned_arc_allocation_bytes::<ivm::cache_memory::MemoryReservation>(
+                )
+                .expect("pool accounting fits"),
+        ));
+        let control = PoolControl {
+            weak: Arc::downgrade(&runtime_pool),
+            _memory: Arc::clone(&pool_memory),
+        };
+        let eviction = ivm::cache_memory::register_cache_evictor(move || control.clear());
+        // Retire the caller's original spare-capacity allocation at the load boundary.
+        drop(original_executor);
         Ok(Self {
-            runtime: Arc::new(Mutex::new(ExecutorRuntime {
-                stack_limit,
-                vm: ivm,
-            })),
-            raw_executor: Arc::new(raw_executor),
+            runtime_pool,
+            pool_memory,
+            _eviction: eviction,
+            raw_executor,
         })
     }
-
-    fn clone_runtime_for_gas_limit(&self, gas_limit: u64) -> Result<IVM, VMError> {
-        let stack_limit = stack_limit_for_gas(gas_limit);
-        let mut runtime = self.runtime.lock().expect("executor template poisoned");
-        if runtime.stack_limit != stack_limit {
-            let mut ivm = IVM::new(gas_limit);
-            ivm.load_program(self.raw_executor.bytecode().as_ref())?;
-            runtime.vm = ivm;
-            runtime.stack_limit = stack_limit;
-        }
-        Ok(runtime.vm.clone())
+    fn load_runtime(
+        raw_executor: &data_model_executor::Executor,
+        gas_limit: u64,
+        heap_limit: u64,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<IVM, VMError> {
+        let mut vm = IVM::try_new_with_memory_budget(gas_limit, budget)?;
+        vm.set_heap_max_limit(heap_limit)?;
+        // The executor-upgrade interface names the first-release interface profile.
+        let profile = crate::smartcontracts::ivm::profile::ResolvedIvmProfile::interface_default();
+        vm.load_program_for_profile(raw_executor.bytecode().as_ref(), profile.id())?;
+        vm.set_gas_limit(gas_limit);
+        Ok(vm)
+    }
+    fn checkout_runtime_for_gas_limit(
+        &self,
+        gas_limit: u64,
+        heap_limit: u64,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<ExecutorRuntimeLease, VMError> {
+        let key = ExecutorRuntimeKey::for_limits(gas_limit, heap_limit);
+        let (variant_identity, runtime) = with_executor_runtime_pool(&self.runtime_pool, |pool| {
+            let original = pool.execution_budget.get_or_insert_with(|| budget.clone());
+            if !original.same_pool(budget) {
+                // Cloned Worlds can belong to different States. Do not transfer a
+                // retained image's original credit, or evict it beneath foreign writers.
+                return (None, None);
+            }
+            if let Some(variant) = pool.variants.get_mut(&key) {
+                let identity = variant.identity.clone();
+                let runtime = variant.available.take();
+                pool.record(if runtime.is_some() {
+                    ExecutorRuntimePoolEvent::Hit
+                } else {
+                    ExecutorRuntimePoolEvent::Miss
+                });
+                pool.touch(key);
+                (Some(identity), runtime)
+            } else {
+                pool.record(ExecutorRuntimePoolEvent::Miss);
+                (Some(pool.insert_variant(key)), None)
+            }
+        });
+        // Admission never waits or holds a pool lock. Each new baseline reserves
+        // its complete clone demand from this same VM budget before allocation.
+        let (baseline, mut vm) = if let Some(runtime) = runtime {
+            runtime
+        } else {
+            let mut vm = Self::load_runtime(&self.raw_executor, gas_limit, heap_limit, budget)?;
+            let baseline = vm.try_runtime_template()?;
+            if variant_identity.is_some() {
+                with_executor_runtime_pool(&self.runtime_pool, |pool| {
+                    pool.record(ExecutorRuntimePoolEvent::ProgramLoad);
+                    pool.record(ExecutorRuntimePoolEvent::TemplateBuild);
+                });
+            }
+            (baseline, vm)
+        };
+        vm.activate_cached_runtime();
+        vm.set_gas_limit(gas_limit);
+        Ok(ExecutorRuntimeLease {
+            pool: Arc::clone(&self.runtime_pool),
+            _pool_memory: Arc::clone(&self.pool_memory),
+            key,
+            variant_identity,
+            execution_budget: budget.clone(),
+            baseline,
+            vm: Some(vm),
+        })
+    }
+    #[cfg(test)]
+    fn runtime_pool_snapshot(&self) -> (ExecutorRuntimePoolStats, usize) {
+        let pool = self
+            .runtime_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (pool.stats, pool.variants.len())
+    }
+    #[cfg(test)]
+    fn runtime_variant_capacity(&self) -> usize {
+        self.runtime_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity
     }
 }
-
 /// Norito encode/decode helpers for the runtime `Executor`.
 ///
-/// These helpers serialize the core `Executor` enum into a compact Norito
-/// payload using a local DTO and provide a materialization path that loads a
-/// `LoadedExecutor` when required.
+/// These helpers serialize the core `Executor` enum into a compact Norito payload using a local DTO
+/// and provide a materialization path that loads a `LoadedExecutor` when required.
 pub mod executor_norito {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     use super::*;
-
     /// Local DTO used for Norito encoding of `Executor`.
-    #[derive(Encode, Decode)]
+    #[derive(Encode, Decode, norito::NoritoSchema)]
+    #[cfg_attr(test, derive(iroha_schema::IntoSchema))]
+    #[norito_schema(name = "iroha_core::executor::executor_norito::ExecutorDto")]
     enum ExecutorDto {
         Initial,
         UserProvided(iroha_data_model::executor::Executor),
     }
-
+    /// Exact DTO shape implemented by the borrowed canonical State encoder.
+    #[cfg(test)]
+    pub(crate) fn state_authority_structure() -> iroha_schema::MetaMap {
+        <ExecutorDto as iroha_schema::IntoSchema>::schema()
+    }
     /// Serialize the given `Executor` to Norito bytes.
     /// Serialize an [`Executor`] into Norito-encoded bytes.
     ///
@@ -4992,6 +11035,85 @@ pub mod executor_norito {
         };
         norito::to_bytes(&dto)
     }
+    // A reference delegates the existing payload without cloning raw code. The
+    // derive requires SerializePayload on its field type, which plain &T lacks.
+    struct BorrowedRawExecutor<'a>(&'a iroha_data_model::executor::Executor);
+    impl norito::core::SerializePayload for BorrowedRawExecutor<'_> {
+        fn serialize(
+            &self,
+            writer: &mut norito::core::Encoder<'_>,
+        ) -> Result<(), norito::core::Error> {
+            norito::core::SerializePayload::serialize(self.0, writer)
+        }
+    }
+    #[derive(Encode)]
+    enum BorrowedExecutorDto<'a> {
+        Initial,
+        UserProvided(BorrowedRawExecutor<'a>),
+    }
+    impl norito::NoritoSchema for BorrowedExecutorDto<'_> {
+        fn nominal_name() -> String {
+            <ExecutorDto as norito::NoritoSchema>::nominal_name()
+        }
+        fn static_nominal_name() -> Option<&'static str> {
+            <ExecutorDto as norito::NoritoSchema>::static_nominal_name()
+        }
+        fn frame_name() -> String {
+            <ExecutorDto as norito::NoritoSchema>::frame_name()
+        }
+        fn static_frame_name() -> Option<&'static str> {
+            <ExecutorDto as norito::NoritoSchema>::static_frame_name()
+        }
+    }
+    pub(super) fn write_json_frame_to(
+        executor: &Executor,
+        output: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        let borrowed = match executor {
+            Executor::Initial => BorrowedExecutorDto::Initial,
+            Executor::UserProvided(loaded) => {
+                BorrowedExecutorDto::UserProvided(BorrowedRawExecutor(&loaded.raw_executor))
+            }
+        };
+        json::write_frame_base64_json_to(&borrowed, output)
+    }
+    /// Encode the complete recoverable raw executor for the keyed State cell.
+    /// Loaded VM instances, compiled artifacts and runtime-pool history are excluded.
+    pub(crate) fn encode_state_authority(
+        executor: &Executor,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<(), norito::core::Error> {
+        let borrowed = match executor {
+            Executor::Initial => BorrowedExecutorDto::Initial,
+            Executor::UserProvided(loaded) => {
+                BorrowedExecutorDto::UserProvided(BorrowedRawExecutor(&loaded.raw_executor))
+            }
+        };
+        let mut writer = writer;
+        norito::codec::encode_adaptive_into(&borrowed, &mut writer).map(|_| ())
+    }
+
+    /// Hash the executor's borrowed semantic payload for the private World delta
+    /// and read-only inspection of that same native State value.
+    /// Loaded VM variants, caches and pool history are not State values. This
+    /// identity does not establish the executor's authorization policy or finality.
+    ///
+    /// # Errors
+    /// Returns the native semantic-payload hashing error without cloning raw code.
+    pub fn net_state_hash(executor: &Executor) -> Result<iroha_crypto::Hash, String> {
+        const DOMAIN: &[u8] = b"iroha:world-net-delta:executor:v1\0";
+        match executor {
+            Executor::Initial => Ok(iroha_crypto::Hash::new_from_chunks(&[DOMAIN, &[0]])),
+            Executor::UserProvided(loaded) => {
+                let raw = crate::state::world_projection::hash_value(&*loaded.raw_executor)?;
+                Ok(iroha_crypto::Hash::new_from_chunks(&[
+                    DOMAIN,
+                    &[1],
+                    raw.as_ref(),
+                ]))
+            }
+        }
+    }
 
     /// Deserialize Norito bytes into a materialized `Executor`.
     ///
@@ -5001,8 +11123,9 @@ pub mod executor_norito {
     /// # Errors
     /// Returns an error if the byte slice does not represent a valid executor value.
     pub fn from_bytes(bytes: &[u8]) -> Result<Executor, String> {
-        let decoded = catch_unwind(AssertUnwindSafe(|| norito::decode_from_bytes(bytes)))
-            .map_err(|_| "executor decode failed: panic during Norito decode".to_owned())?;
+        let decoded =
+            iroha_panic_hook::catch_unwind_suppressed(|| norito::decode_from_bytes(bytes))
+                .map_err(|_| "executor decode failed: panic during Norito decode".to_owned())?;
         let dto: ExecutorDto = decoded.map_err(|e| format!("executor decode failed: {e}"))?;
         match dto {
             ExecutorDto::Initial => Ok(Executor::Initial),
@@ -5011,19 +11134,112 @@ pub mod executor_norito {
                 .map_err(|e| format!("executor load failed: {e}")),
         }
     }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-
         #[test]
         fn initial_roundtrip() {
             let exec = Executor::Initial;
             let bytes = to_bytes(&exec).expect("encode");
+            assert_eq!(
+                <ExecutorDto as norito::NoritoSchema>::nominal_name(),
+                "iroha_core::executor::executor_norito::ExecutorDto"
+            );
+            assert_eq!(
+                bytes[6..22],
+                norito::schema::identity::frame_hash::<ExecutorDto>()
+            );
+            assert!(matches!(
+                norito::decode_canonical::<ExecutorDto>(&bytes).expect("DTO frame"),
+                ExecutorDto::Initial
+            ));
+            let mut substituted = bytes.clone();
+            substituted[6] ^= 1;
+            assert!(matches!(
+                norito::decode_canonical::<ExecutorDto>(&substituted),
+                Err(norito::Error::SchemaMismatch)
+            ));
+            assert!(from_bytes(&substituted).is_err());
+            assert!(from_bytes(&bytes[..bytes.len() - 1]).is_err());
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(from_bytes(&trailing).is_err());
             let dec = from_bytes(&bytes).expect("decode");
+            assert_eq!(
+                to_bytes(&dec).expect("materialized executor re-encodes"),
+                bytes
+            );
             match dec {
                 Executor::Initial => {}
                 _ => panic!("expected Initial variant"),
+            }
+        }
+        #[test]
+        fn net_state_hash_binds_raw_executor_and_ignores_loaded_runtime_cache() {
+            let first = denying_executor_for_testing("projection one");
+            let same = denying_executor_for_testing("projection one");
+            let other = denying_executor_for_testing("projection two");
+            let expected = net_state_hash(&first).unwrap();
+            assert_eq!(expected, net_state_hash(&same).unwrap());
+            assert_ne!(expected, net_state_hash(&other).unwrap());
+            assert_ne!(expected, net_state_hash(&Executor::Initial).unwrap());
+            let Executor::UserProvided(loaded) = &first else {
+                panic!("fixture must load its actual executor");
+            };
+            let parameters = iroha_data_model::parameter::SmartContractParameters::default();
+            let before = loaded.runtime_pool_snapshot();
+            {
+                let _lease = loaded
+                    .checkout_runtime_for_gas_limit(
+                        parameters.fuel().get(),
+                        parameters.memory().get(),
+                        &executor_test_budget(),
+                    )
+                    .unwrap();
+                assert_eq!(expected, net_state_hash(&first).unwrap());
+            }
+            assert_ne!(
+                before,
+                loaded.runtime_pool_snapshot(),
+                "actual runtime pool changed"
+            );
+            assert_eq!(expected, net_state_hash(&first).unwrap());
+        }
+
+        #[test]
+        fn complete_state_executor_bytes_match_the_owned_raw_dto() {
+            for executor in [
+                Executor::Initial,
+                denying_executor_for_testing("recoverable raw executor"),
+            ] {
+                let expected_json = json::to_json(&executor).unwrap();
+                assert_eq!(
+                    json::to_json_bounded(&executor, expected_json.len()).unwrap(),
+                    expected_json
+                );
+                assert_eq!(
+                    json::to_json_bounded(&executor, expected_json.len() - 1),
+                    Err(json::BoundedJsonError::BodyTooLarge)
+                );
+                let restored_json: Executor = json::from_json(&expected_json).unwrap();
+                assert_eq!(json::to_json(&restored_json).unwrap(), expected_json);
+                let mut actual = Vec::new();
+                encode_state_authority(&executor, &mut actual).unwrap();
+                let owned = match &executor {
+                    Executor::Initial => ExecutorDto::Initial,
+                    Executor::UserProvided(loaded) => {
+                        ExecutorDto::UserProvided((*loaded.raw_executor).clone())
+                    }
+                };
+                assert_eq!(actual, norito::codec::encode_adaptive(&owned));
+                let restored = norito::codec::decode_adaptive::<ExecutorDto>(&actual).unwrap();
+                assert_eq!(norito::codec::encode_adaptive(&restored), actual);
+                assert!(
+                    norito::codec::decode_adaptive::<ExecutorDto>(&actual[..actual.len() - 1])
+                        .is_err()
+                );
+                actual.push(0);
+                assert!(norito::codec::decode_adaptive::<ExecutorDto>(&actual).is_err());
             }
         }
 
@@ -5041,3013 +11257,127 @@ pub mod executor_norito {
         }
     }
 }
+#[cfg(test)]
+#[path = "executor_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod tests {
-    #[cfg(feature = "telemetry")]
-    use iroha_config::parameters::actual::{GasLiquidity, GasRate, GasVolatility};
-    use iroha_crypto::{Algorithm, Hash, KeyPair};
-    use iroha_data_model::{
-        executor::{self as data_model_executor, ExecutorDataModel},
-        isi::Grant,
-        name::Name,
-        parameter::{CustomParameter, CustomParameterId},
-        prelude::*,
-        query::{QueryRequest, SingularQueryBox, prelude::FindParameters},
-        transaction::executable::IvmBytecode,
-    };
-    use iroha_executor_data_model::{
-        isi::multisig::{MultisigRegister, MultisigSpec},
-        permission::nexus::CanUseFeeSponsor,
-    };
-    use iroha_primitives::json::Json;
-    #[cfg(feature = "telemetry")]
-    use iroha_telemetry::metrics::Metrics;
-    use iroha_test_samples::{
-        ALICE_ID, ALICE_KEYPAIR, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
-    };
-    #[allow(unused_imports)]
-    use ivm::instruction;
-    use mv::storage::StorageReadOnly;
-    use nonzero_ext::nonzero;
-    #[cfg(feature = "telemetry")]
-    use rust_decimal::Decimal;
+mod resource_return_tests;
 
+#[cfg(test)]
+mod runtime_fault_origin_tests {
+    //! Executor verdicts cannot forge native execution-fault provenance.
     use super::*;
-    #[cfg(feature = "telemetry")]
-    use crate::telemetry::StateTelemetry;
-    use crate::{
-        kura::Kura,
-        query,
-        state::{State, World},
+    use iroha_data_model::executor::fault::{
+        IvmFaultKindV1, IvmFaultPositionV1, IvmFaultSiteV1, IvmFaultV1, IvmInvocationSelectorV1,
     };
-
-    fn make_peer_id() -> crate::PeerId {
-        let kp = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        crate::PeerId::new(kp.public_key().clone())
-    }
-
-    fn alice() -> AccountId {
-        iroha_test_samples::ALICE_ID.clone()
-    }
-
-    fn generate_fixture_placeholder_program(vector_length: u8) -> Vec<u8> {
-        let mut program = Vec::new();
-        program.extend_from_slice(b"IVM\0");
-        program.extend_from_slice(&[1, 0, 0, vector_length]);
-        program.extend_from_slice(&1_000_000_u64.to_le_bytes());
-        program.push(1);
-        program.extend_from_slice(&FIXTURE_LITERAL_SECTION_MAGIC);
-        program.extend_from_slice(&0_u32.to_le_bytes());
-        program.extend_from_slice(&64_u32.to_le_bytes());
-        program.extend_from_slice(&0_u32.to_le_bytes());
-        program.extend(std::iter::repeat_n(0_u8, 64));
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        program
-    }
-
     #[test]
-    fn fixture_executor_detection_matches_vector_tags() {
-        let cases = [
-            (1, FixtureExecutorKind::WithAdmin),
-            (2, FixtureExecutorKind::WithCustomPermission),
-            (3, FixtureExecutorKind::RemovePermission),
-            (4, FixtureExecutorKind::CustomInstructionsSimple),
-            (5, FixtureExecutorKind::CustomInstructionsComplex),
-            (6, FixtureExecutorKind::WithMigrationFail),
-            (7, FixtureExecutorKind::WithFuel),
-            (8, FixtureExecutorKind::WithCustomParameter),
-        ];
-
-        for (tag, expected) in cases {
-            let bytecode = generate_fixture_placeholder_program(tag);
-            assert_eq!(
-                detect_fixture_executor_kind_from_bytecode(&bytecode),
-                Some(expected),
-                "expected fixture kind for vector length tag {tag}"
-            );
-        }
-    }
-
-    #[test]
-    fn fixture_simple_custom_instruction_mints_for_all_accounts() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let bob_account = Account::new(BOB_ID.clone()).build(&BOB_ID);
-        let asset_definition_id: AssetDefinitionId =
-            iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "rose".parse().unwrap(),
-            );
-        let asset_definition = {
-            let __asset_definition_id = asset_definition_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let world = World::with_assets(
-            [domain],
-            [alice_account, bob_account],
-            [asset_definition],
-            [],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let payload = json::to_value(&FixtureMintAssetForAllAccounts {
-            asset_definition: asset_definition_id.clone(),
-            quantity: Numeric::from(1_u32),
-        })
-        .expect("serialize fixture payload");
-        let mut root = BTreeMap::new();
-        root.insert("MintAssetForAllAccounts".to_owned(), payload);
-        let instruction =
-            InstructionBox::from(CustomInstruction::new(Json::new(json::Value::Object(root))));
-
-        dispatch_instruction_with_fixture(
-            FixtureExecutorKind::CustomInstructionsSimple,
-            &mut stx,
-            &ALICE_ID,
-            instruction,
-        )
-        .expect("fixture custom instruction should execute");
-
-        let alice_rose = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
-        let bob_rose = AssetId::new(asset_definition_id, BOB_ID.clone());
-        let alice_value = stx
-            .world
-            .assets
-            .get(&alice_rose)
-            .map(|value| value.as_ref().clone())
-            .expect("alice rose");
-        let bob_value = stx
-            .world
-            .assets
-            .get(&bob_rose)
-            .map(|value| value.as_ref().clone())
-            .expect("bob rose");
-
-        assert_eq!(alice_value, Numeric::from(1_u32));
-        assert_eq!(bob_value, Numeric::from(1_u32));
-    }
-
-    #[test]
-    fn fixture_executor_executes_multisig_register_custom_instruction() {
-        let bytecode = generate_fixture_placeholder_program(1);
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let (existing_signer, _existing_signer_keypair) = gen_account_in("wonderland");
-        let existing_account = Account::new(existing_signer.clone()).build(&existing_signer);
-        let world = World::with([domain], [alice_account, existing_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let missing_signer = AccountId::new(KeyPair::random().public_key().clone());
-        let spec = MultisigSpec::new(
-            BTreeMap::from([(existing_signer.clone(), 1), (missing_signer.clone(), 1)]),
-            std::num::NonZeroU16::new(2).expect("quorum"),
-            std::num::NonZeroU64::MAX,
-        );
-        let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-        let instruction: InstructionBox =
-            MultisigRegister::with_account(seed_account, domain_id, spec).into();
-
-        executor
-            .execute_instruction(&mut stx, &ALICE_ID, instruction)
-            .expect("fixture user-provided executor should execute multisig register");
-
-        let created_via_key: Name = "iroha:created_via".parse().expect("metadata key");
-        let created = stx
-            .world
-            .accounts
-            .get(&missing_signer)
-            .expect("missing signatory should be materialized")
-            .clone()
-            .into_inner();
-        assert_eq!(
-            created.metadata().get(&created_via_key),
-            Some(&Json::new("multisig"))
-        );
-    }
-
-    #[test]
-    fn detached_register_peer_forces_sequential_path() {
-        let peer_id = make_peer_id();
-        let isi = iroha_data_model::isi::register::RegisterPeerWithPop::new(peer_id, Vec::new());
-        let mut delta = crate::state::DetachedStateTransactionDelta::default();
-
-        let err = execute_instruction_detached(&alice(), &InstructionBox::from(isi), &mut delta)
-            .expect_err("peer registration must be unsupported in detached mode");
-        assert!(
-            matches!(err, ValidationFail::InternalError(msg) if msg.contains("peer management"))
-        );
-    }
-
-    #[test]
-    fn detached_unregister_peer_forces_sequential_path() {
-        let peer_id = make_peer_id();
-        let isi = iroha_data_model::isi::Unregister::peer(peer_id);
-        let mut delta = crate::state::DetachedStateTransactionDelta::default();
-
-        let err = execute_instruction_detached(&alice(), &InstructionBox::from(isi), &mut delta)
-            .expect_err("peer removal must be unsupported in detached mode");
-        assert!(
-            matches!(err, ValidationFail::InternalError(msg) if msg.contains("peer management"))
-        );
-    }
-
-    #[test]
-    fn detached_nft_metadata_records_delta() {
-        let (bob_id, _bob_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let bob_account = Account::new(bob_id.clone()).build(&bob_id);
-        let nft_id: NftId = "nft_detached$wonderland.universal".parse().expect("nft id");
-        let nft = Nft::new(nft_id.clone(), Metadata::default()).build(&bob_id);
-
-        let world = World::with_assets([domain], [alice_account, bob_account], [], [], [nft]);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain);
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let key: Name = "meta".parse().expect("key");
-        let set = SetKeyValue::nft(nft_id.clone(), key.clone(), "value");
-        let mut delta = crate::state::DetachedStateTransactionDelta::default();
-        execute_instruction_detached(&bob_id, &InstructionBox::from(set), &mut delta)
-            .expect("detached nft metadata should be supported");
-
-        let _ = delta
-            .merge_into(&mut block, &bob_id)
-            .expect("merge succeeds");
-        block.commit().expect("commit");
-
-        let view = state.view();
-        let nft_val = view.world().nfts().get(&nft_id).expect("nft exists");
-        let stored = nft_val.content.get(&key).expect("metadata set");
-        assert_eq!(stored, &Json::from("value"));
-    }
-    use std::collections::{BTreeMap, BTreeSet};
-
-    #[allow(dead_code)]
-    fn encode_load(rd: u8, base: u8, imm12: u16, funct3: u8) -> u32 {
-        let imm = u32::from(imm12 & 0x0fff);
-        (imm << 20)
-            | ((u32::from(base) & 0x1f) << 15)
-            | ((u32::from(funct3) & 0x7) << 12)
-            | ((u32::from(rd) & 0x1f) << 7)
-            | 0x03
-    }
-
-    #[allow(dead_code)]
-    fn encode_store(base: u8, rs: u8, imm12: u16, funct3: u8) -> u32 {
-        let imm = u32::from(imm12 & 0x0fff);
-        let imm_hi = (imm >> 5) & 0x7f;
-        let imm_lo = imm & 0x1f;
-        (imm_hi << 25)
-            | ((u32::from(rs) & 0x1f) << 20)
-            | ((u32::from(base) & 0x1f) << 15)
-            | ((u32::from(funct3) & 0x7) << 12)
-            | (imm_lo << 7)
-            | 0x23
-    }
-
-    #[cfg(feature = "zk-preverify")]
-    #[test]
-    fn preverify_and_dedup_across_transactions_in_block() {
-        use iroha_data_model::{
-            proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyBox},
-            transaction::{Executable, TransactionBuilder},
-        };
-        use iroha_schema::Ident;
-        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
-
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-
-        // Build attachments with mock proof payloads
-        let backend: Ident = "halo2/ipa".parse().expect("backend ident");
-        let proof = ProofBox::new(backend.clone(), vec![1u8, 2, 3]);
-        let vk = VerifyingKeyBox::new(backend.clone(), vec![4u8, 5, 6]);
-        let attachment = ProofAttachment::new_inline(backend, proof, vk);
-        let attachments = ProofAttachmentList(vec![attachment.clone()]);
-        let attachments_dup = ProofAttachmentList(vec![attachment]);
-
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx1 = TransactionBuilder::new(chain.clone(), ALICE_ID.clone())
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .with_attachments(attachments)
-            .sign(ALICE_KEYPAIR.private_key());
-        let tx2 = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .with_attachments(attachments_dup)
-            .sign(ALICE_KEYPAIR.private_key());
-
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        // First transaction preverify accepted
-        {
-            let mut state_tx = block.transaction();
-            executor
-                .execute_transaction(&mut state_tx, &ALICE_ID.clone(), tx1, &mut ivm_cache)
-                .expect("preverify accepted");
-        }
-
-        // Second identical proof should be flagged as duplicate by per-block dedup
-        {
-            let mut state_tx = block.transaction();
-            let res =
-                executor.execute_transaction(&mut state_tx, &ALICE_ID.clone(), tx2, &mut ivm_cache);
-            assert!(res.is_err(), "duplicate proof should be rejected");
-        }
-    }
-
-    #[test]
-    fn initial_executor_denies_asset_definition_without_permission() {
-        let alice_id = ALICE_ID.clone();
-        let genesis_id = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(domain_id.clone()).build(&genesis_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let genesis_account = Account::new(genesis_id.clone()).build(&genesis_id);
-
-        let world = World::with([domain], [alice_account, genesis_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        {
-            let mut stx = block.transaction();
-            Transfer::domain(genesis_id.clone(), domain_id.clone(), alice_id.clone())
-                .execute(&genesis_id, &mut stx)
-                .expect("domain transfer to succeed");
-            stx.apply();
-        }
-
-        let executor = super::Executor::Initial;
-        let asset_definition_id: AssetDefinitionId =
-            iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "invalid".parse().unwrap(),
-            );
-        let instruction = InstructionBox::from(Register::asset_definition({
-            let __asset_definition_id = asset_definition_id;
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }));
-
-        let mut stx = block.transaction();
-        let res = executor.execute_instruction(&mut stx, &genesis_id, instruction);
-        assert!(
-            matches!(res, Err(ValidationFail::NotPermitted(_))),
-            "initial executor should deny registering asset definition without permission"
-        );
-    }
-
-    #[test]
-    fn initial_executor_allows_native_escrow_open_without_transfer_permission() {
-        let seller = ALICE_ID.clone();
-        let asset_definition_id = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain id"),
-            "xor".parse().expect("asset name"),
-        );
-        let domain = Domain::new(asset_definition_id.domain().clone()).build(&seller);
-        let seller_account = Account::new(seller.clone()).build(&seller);
-        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name("XOR".to_owned())
-            .build(&seller);
-        let seller_asset_id = AssetId::of(asset_definition_id.clone(), seller.clone());
-        let seller_asset = Asset::new(seller_asset_id.clone(), Numeric::from(100_u64));
-        let world = World::with_assets(
-            [domain],
-            [seller_account],
-            [asset_definition],
-            [seller_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let escrow_id = EscrowId::new(Hash::new("executor-native-escrow-open"));
-        let instruction = iroha_data_model::isi::escrow::OpenAssetEscrow::new(
-            escrow_id,
-            asset_definition_id.clone(),
-            Numeric::from(40_u64),
-        );
-        let res = super::Executor::Initial.execute_instruction(
-            &mut stx,
-            &seller,
-            InstructionBox::from(instruction),
-        );
-        assert!(
-            res.is_ok(),
-            "native escrow opening should not require generic CanTransferAsset permission: {res:?}"
-        );
-
-        let record = stx
-            .world
-            .asset_escrows
-            .get(&escrow_id)
-            .expect("escrow record");
-        let custody_asset_id = AssetId::of(asset_definition_id, record.custody.clone());
-        let seller_balance = stx
-            .world
-            .assets
-            .get(&seller_asset_id)
-            .map(|value| value.as_ref().clone())
-            .expect("seller balance");
-        let custody_balance = stx
-            .world
-            .assets
-            .get(&custody_asset_id)
-            .map(|value| value.as_ref().clone())
-            .expect("custody balance");
-        assert_eq!(seller_balance, Numeric::from(60_u64));
-        assert_eq!(custody_balance, Numeric::from(40_u64));
-    }
-
-    #[test]
-    fn initial_executor_allows_registering_opaque_asset_definition_without_domain_projection() {
-        let alice_id = ALICE_ID.clone();
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-
-        let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let asset_definition_id = AssetDefinitionId::from_uuid_bytes([
-            0x2e, 0x3d, 0x34, 0xbe, 0xb8, 0xa8, 0x42, 0x39, 0xb3, 0xd9, 0x59, 0x07, 0x70, 0xf1,
-            0x18, 0x9e,
-        ])
-        .expect("opaque asset definition id");
-        let instruction = InstructionBox::from(Register::asset_definition(
-            AssetDefinition::numeric(asset_definition_id.clone()).with_name("cbdc".to_owned()),
-        ));
-
-        let mut stx = block.transaction();
-        executor
-            .execute_instruction(&mut stx, &alice_id, instruction)
-            .expect("opaque asset definition should not require a domain projection");
-        assert!(
-            stx.world.asset_definition(&asset_definition_id).is_ok(),
-            "opaque asset definition must be inserted into world state"
-        );
-    }
-
-    #[test]
-    fn extract_transfer_asset_definition_ignores_register_asset_definition_instruction() {
-        let asset_definition_id: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("defs", "universal").expect("defs domain id"),
-            "bond".parse().expect("asset definition name"),
-        );
-        let instruction = InstructionBox::from(Register::asset_definition(
-            AssetDefinition::numeric(asset_definition_id).with_name("bond".to_owned()),
-        ));
-
-        assert!(
-            extract_transfer_asset_definition(&instruction).is_none(),
-            "register asset-definition instruction must not decode as transfer"
-        );
-    }
-
-    #[test]
-    fn extract_register_asset_definition_accepts_register_asset_definition_instruction() {
-        let asset_definition_id: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("defs", "universal").expect("defs domain id"),
-            "bond".parse().expect("asset definition name"),
-        );
-        let instruction = InstructionBox::from(Register::asset_definition(
-            AssetDefinition::numeric(asset_definition_id.clone()).with_name("bond".to_owned()),
-        ));
-
-        let reg = extract_register_asset_definition(&instruction)
-            .expect("expected to extract register asset-definition instruction");
-        assert_eq!(reg.object().id(), &asset_definition_id);
-    }
-
-    #[test]
-    fn initial_executor_denies_transfer_domain_without_ownership() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let foo_domain_id: DomainId = DomainId::try_new("foo", "universal").expect("foo domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let foo_domain = Domain::new(foo_domain_id.clone()).build(&user1);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-
-        let world = World::with(
-            [users_domain, foo_domain],
-            [alice_account, user1_account, user2_account],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let instruction = InstructionBox::from(Transfer::domain(
-            user1.clone(),
-            foo_domain_id,
-            user2.clone(),
-        ));
-        let transfer = extract_transfer_domain(&instruction)
-            .expect("expected to extract domain transfer from instruction");
-
-        let mut stx = block.transaction();
-        assert_eq!(
-            stx.world
-                .domain(&users_domain_id)
-                .expect("users domain should exist")
-                .owned_by(),
-            &user1
-        );
-        assert_eq!(
-            stx.world
-                .domain(transfer.object())
-                .expect("foo domain should exist")
-                .owned_by(),
-            &user1
-        );
-        let allowed = can_transfer_domain(&stx.world, &alice_id, &transfer)
-            .expect("domain transfer permission check");
-        assert!(
-            !allowed,
-            "alice should not be allowed to transfer foo domain"
-        );
-        assert!(
-            !(stx._curr_block.is_genesis() && stx.block_hashes.is_empty()),
-            "test must execute in non-genesis context"
-        );
-        let res = executor.execute_instruction(&mut stx, &alice_id, instruction);
-        assert!(
-            matches!(res, Err(ValidationFail::NotPermitted(_))),
-            "initial executor should deny domain transfer from another account, got: {res:?}"
-        );
-    }
-
-    #[test]
-    fn initial_executor_allows_transfer_asset_by_source_domain_owner() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-
-        let world = World::with(
-            [users_domain],
-            [alice_account, user1_account, user2_account],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let transfer_asset_id = AssetId::new(
-            iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("users", "universal").unwrap(),
-                "coin".parse().unwrap(),
-            ),
-            user1.clone(),
-        );
-        let instruction = InstructionBox::from(Transfer::asset_numeric(
-            transfer_asset_id,
-            1_u32,
-            user2.clone(),
-        ));
-        let transfer = extract_transfer_asset(&instruction)
-            .expect("expected to extract asset transfer from instruction");
-
-        let stx = block.transaction();
-        let allowed = can_transfer_asset(&stx.world, &alice_id, None, &transfer)
-            .expect("asset transfer permission check");
-        assert!(
-            allowed,
-            "source domain owner should be allowed to transfer account assets"
-        );
-    }
-
-    #[test]
-    fn initial_executor_denies_transfer_asset_without_owner_signature() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-
-        let world = World::with(
-            [users_domain],
-            [alice_account, user1_account, user2_account],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let transfer_asset_id = AssetId::new(
-            iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("users", "universal").unwrap(),
-                "coin".parse().unwrap(),
-            ),
-            user1.clone(),
-        );
-        let instruction = InstructionBox::from(Transfer::asset_numeric(
-            transfer_asset_id,
-            1_u32,
-            user2.clone(),
-        ));
-        let transfer = extract_transfer_asset(&instruction)
-            .expect("expected to extract asset transfer from instruction");
-
-        let mut stx = block.transaction();
-        let allowed = can_transfer_asset(&stx.world, &alice_id, None, &transfer)
-            .expect("asset transfer permission check");
-        assert!(
-            !allowed,
-            "alice should not be allowed to transfer user1's asset"
-        );
-        assert!(
-            !(stx._curr_block.is_genesis() && stx.block_hashes.is_empty()),
-            "test must execute in non-genesis context"
-        );
-        let res = executor.execute_instruction(&mut stx, &alice_id, instruction);
-        match res {
-            Err(ValidationFail::NotPermitted(msg)) => assert!(
-                msg.contains("source asset owner must sign the transaction"),
-                "unexpected rejection message: {msg}"
-            ),
-            other => panic!(
-                "initial executor should deny asset transfer without owner signature, got: {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn contract_runtime_context_allows_benefit_spend_asset_transfers_only_for_benefit_spend_entrypoints()
-     {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let defs_domain_id: DomainId =
-            DomainId::try_new("defs", "universal").expect("defs domain id");
-        let alice_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let defs_domain = Domain::new(defs_domain_id.clone()).build(&user1);
-        let alice_domain = Domain::new(alice_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-        let asset_definition_id: AssetDefinitionId =
-            AssetDefinitionId::new(defs_domain_id.clone(), "coin".parse().unwrap());
-        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name("coin".to_owned())
-            .build(&user1);
-        let transfer_asset_id = AssetId::new(asset_definition_id.clone(), user1.clone());
-        let source_balance = Asset::new(transfer_asset_id.clone(), Numeric::new(10, 0));
-
-        let world = World::with_assets(
-            [alice_domain, users_domain, defs_domain],
-            [alice_account, user1_account, user2_account],
-            [asset_definition],
-            [source_balance],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let instruction = InstructionBox::from(Transfer::asset_numeric(
-            transfer_asset_id,
-            1_u32,
-            user2.clone(),
-        ));
-        let contract_address = ContractAddress::derive(
-            iroha_config::parameters::defaults::common::chain_discriminant(),
-            &alice_id,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("benefit contract address");
-        let context = ContractRuntimeExecutionContext {
-            contract_subject: contract_address.subject_id(),
-            contract_address,
-            contract_alias: Some("benefit::benefit".parse().expect("benefit alias")),
-            entrypoint: "spend_to_merchant".to_owned(),
-        };
-
-        let mut stx = block.transaction();
-        executor
-            .execute_instruction_with_contract_runtime_context(
-                &mut stx,
-                &alice_id,
-                instruction,
-                Some(&context),
-            )
-            .expect("benefit spend runtime context should allow queued asset transfer");
-    }
-
-    #[test]
-    fn contract_runtime_context_does_not_bypass_non_benefit_spend_entrypoints() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let defs_domain_id: DomainId =
-            DomainId::try_new("defs", "universal").expect("defs domain id");
-        let alice_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let defs_domain = Domain::new(defs_domain_id.clone()).build(&user1);
-        let alice_domain = Domain::new(alice_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-        let asset_definition_id: AssetDefinitionId =
-            AssetDefinitionId::new(defs_domain_id.clone(), "coin".parse().unwrap());
-        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name("coin".to_owned())
-            .build(&user1);
-        let transfer_asset_id = AssetId::new(asset_definition_id.clone(), user1.clone());
-        let source_balance = Asset::new(transfer_asset_id.clone(), Numeric::new(10, 0));
-
-        let world = World::with_assets(
-            [alice_domain, users_domain, defs_domain],
-            [alice_account, user1_account, user2_account],
-            [asset_definition],
-            [source_balance],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let instruction = InstructionBox::from(Transfer::asset_numeric(
-            transfer_asset_id,
-            1_u32,
-            user2.clone(),
-        ));
-        let contract_address = ContractAddress::derive(
-            iroha_config::parameters::defaults::common::chain_discriminant(),
-            &alice_id,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("benefit contract address");
-        let context = ContractRuntimeExecutionContext {
-            contract_subject: contract_address.subject_id(),
-            contract_address,
-            contract_alias: Some("benefit::benefit".parse().expect("benefit alias")),
-            entrypoint: "create_tranche".to_owned(),
-        };
-
-        let mut stx = block.transaction();
-        let res = executor.execute_instruction_with_contract_runtime_context(
-            &mut stx,
-            &alice_id,
-            instruction,
-            Some(&context),
-        );
-        match res {
-            Err(ValidationFail::NotPermitted(msg)) => assert!(
-                msg.contains("source asset owner must sign the transaction"),
-                "unexpected rejection message: {msg}"
-            ),
-            other => panic!(
-                "non-spend contract runtime context must not bypass asset transfer checks, got: {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn initial_executor_denies_transfer_asset_definition_without_ownership() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let defs_domain_id: DomainId =
-            DomainId::try_new("defs", "universal").expect("defs domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-        let alice_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let defs_domain = Domain::new(defs_domain_id.clone()).build(&user1);
-        let alice_domain = Domain::new(alice_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-
-        let asset_definition_id: AssetDefinitionId = AssetDefinitionId::new(
-            defs_domain_id.clone(),
-            "bond".parse().expect("asset definition name"),
-        );
-        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name("bond".to_owned())
-            .build(&user1);
-
-        let world = World::with(
-            [alice_domain, users_domain, defs_domain],
-            [alice_account, user1_account, user2_account],
-            [asset_definition],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let instruction = InstructionBox::from(Transfer::asset_definition(
-            user1.clone(),
-            asset_definition_id.clone(),
-            user2.clone(),
-        ));
-        let transfer = extract_transfer_asset_definition(&instruction)
-            .expect("expected to extract asset-definition transfer from instruction");
-
-        let mut stx = block.transaction();
-        let allowed = can_transfer_asset_definition(&stx.world, &alice_id, &transfer)
-            .expect("asset-definition transfer permission check");
-        assert!(
-            !allowed,
-            "alice should not be allowed to transfer user1-owned asset definition"
-        );
-        let res = executor.execute_instruction(&mut stx, &alice_id, instruction);
-        match res {
-            Err(ValidationFail::NotPermitted(msg)) => assert!(
-                msg.contains("Can't transfer asset definition"),
-                "unexpected rejection message: {msg}"
-            ),
-            other => panic!(
-                "initial executor should deny asset-definition transfer from another account, got: {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn initial_executor_denies_transfer_asset_definition_by_definition_domain_owner() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let defs_domain_id: DomainId =
-            DomainId::try_new("defs", "universal").expect("defs domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-        let alice_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let defs_domain = Domain::new(defs_domain_id.clone()).build(&alice_id);
-        let alice_domain = Domain::new(alice_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-
-        let asset_definition_id: AssetDefinitionId = AssetDefinitionId::new(
-            defs_domain_id.clone(),
-            "bond".parse().expect("asset definition name"),
-        );
-        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name("bond".to_owned())
-            .build(&user1);
-
-        let world = World::with(
-            [alice_domain, users_domain, defs_domain],
-            [alice_account, user1_account, user2_account],
-            [asset_definition],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let instruction = InstructionBox::from(Transfer::asset_definition(
-            user1.clone(),
-            asset_definition_id.clone(),
-            user2.clone(),
-        ));
-        let transfer = extract_transfer_asset_definition(&instruction)
-            .expect("expected to extract asset-definition transfer from instruction");
-
-        let mut stx = block.transaction();
-        let allowed = can_transfer_asset_definition(&stx.world, &alice_id, &transfer)
-            .expect("asset-definition transfer permission check");
-        assert!(
-            !allowed,
-            "definition-domain ownership must not authorize transfer without source ownership"
-        );
-        let res = super::Executor::Initial.execute_instruction(&mut stx, &alice_id, instruction);
-        match res {
-            Err(ValidationFail::NotPermitted(msg)) => assert!(
-                msg.contains("Can't transfer asset definition"),
-                "unexpected rejection message: {msg}"
-            ),
-            other => panic!(
-                "initial executor should deny asset-definition transfer by non-source owner, got: {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn initial_executor_denies_transfer_nft_without_ownership() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-        let alice_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&user1);
-        let alice_domain = Domain::new(alice_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-        let nft_id: NftId = "ticket$users.universal".parse().expect("nft id");
-        let nft = Nft::new(nft_id.clone(), Metadata::default()).build(&user1);
-
-        let world = World::with_assets(
-            [alice_domain, users_domain],
-            [alice_account, user1_account, user2_account],
-            [],
-            [],
-            [nft],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let executor = super::Executor::Initial;
-        let instruction =
-            InstructionBox::from(Transfer::nft(user1.clone(), nft_id.clone(), user2.clone()));
-        let transfer = extract_transfer_nft(&instruction)
-            .expect("expected to extract nft transfer from instruction");
-
-        let mut stx = block.transaction();
-        let allowed = can_transfer_nft(&stx.world, &alice_id, &transfer)
-            .expect("nft transfer permission check");
-        assert!(
-            !allowed,
-            "alice should not be allowed to transfer user1-owned nft"
-        );
-        let res = executor.execute_instruction(&mut stx, &alice_id, instruction);
-        match res {
-            Err(ValidationFail::NotPermitted(msg)) => assert!(
-                msg.contains("Can't transfer NFT"),
-                "unexpected rejection message: {msg}"
-            ),
-            other => panic!(
-                "initial executor should deny nft transfer from another account, got: {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn initial_executor_allows_transfer_nft_by_nft_domain_owner() {
-        let alice_id = ALICE_ID.clone();
-        let users_domain_id: DomainId =
-            DomainId::try_new("users", "universal").expect("users domain id");
-        let user1 = AccountId::new(KeyPair::random().into_parts().0);
-        let user2 = AccountId::new(KeyPair::random().into_parts().0);
-        let alice_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-
-        let users_domain = Domain::new(users_domain_id.clone()).build(&alice_id);
-        let alice_domain = Domain::new(alice_domain_id.clone()).build(&alice_id);
-        let alice_account = Account::new(alice_id.clone()).build(&alice_id);
-        let user1_account = Account::new(user1.clone()).build(&user1);
-        let user2_account = Account::new(user2.clone()).build(&user2);
-        let nft_id: NftId = "ticket$users.universal".parse().expect("nft id");
-        let nft = Nft::new(nft_id.clone(), Metadata::default()).build(&user1);
-
-        let world = World::with_assets(
-            [alice_domain, users_domain],
-            [alice_account, user1_account, user2_account],
-            [],
-            [],
-            [nft],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        state
-            .block(genesis_header)
-            .commit()
-            .expect("commit bootstrap block");
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let instruction =
-            InstructionBox::from(Transfer::nft(user1.clone(), nft_id.clone(), user2.clone()));
-        let transfer = extract_transfer_nft(&instruction)
-            .expect("expected to extract nft transfer from instruction");
-
-        let mut stx = block.transaction();
-        let allowed = can_transfer_nft(&stx.world, &alice_id, &transfer)
-            .expect("nft transfer permission check");
-        assert!(
-            allowed,
-            "nft-domain owner should be allowed to transfer ownership"
-        );
-        let res = super::Executor::Initial.execute_instruction(&mut stx, &alice_id, instruction);
-        assert!(res.is_ok(), "expected transfer to succeed, got {res:?}");
-    }
-
-    #[test]
-    fn initial_executor_denies_nft_metadata_edit_in_transaction() {
-        let (bob_id, bob_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let bob_account = Account::new(bob_id.clone()).build(&bob_id);
-        let nft_id: NftId = "nft_owner_modify$wonderland.universal"
-            .parse()
-            .expect("nft id");
-        let nft = Nft::new(nft_id.clone(), Metadata::default()).build(&bob_id);
-
-        let world = World::with_assets([domain], [alice_account, bob_account], [], [], [nft]);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let instruction = SetKeyValue::nft(nft_id, "foo".parse().expect("key"), "value");
-        let tx = TransactionBuilder::new(chain, bob_id.clone())
-            .with_instructions([instruction])
-            .sign(bob_kp.private_key());
-
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        let mut stx = block.transaction();
-        let res = executor.execute_transaction(&mut stx, &bob_id, tx, &mut ivm_cache);
-        assert!(
-            matches!(res, Err(ValidationFail::NotPermitted(_))),
-            "initial executor should deny NFT metadata edits by non-domain owners"
-        );
-    }
-
-    #[test]
-    fn bench_profile_runs_without_logger() {
-        let authority = ALICE_ID.clone();
-        let account = Account::new(authority.clone()).build(&authority);
-        let world = World::with([], [account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
-        let mut tx = block.transaction();
-        let executor = super::Executor::default();
-        let instr: InstructionBox = Log::new(Level::INFO, "bench profile".to_owned()).into();
-
-        executor
-            .execute_instruction_with_profile(
-                &mut tx,
-                &authority,
-                instr,
-                InstructionExecutionProfile::Bench,
-            )
-            .expect("bench profile should execute without logger");
-    }
-
-    #[test]
-    fn nexus_fee_sponsor_rejected_when_disabled() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let sponsor_account = Account::new(sponsor_id.clone()).build(&sponsor_id);
-        let world = World::with([domain], [alice_account, sink_account, sponsor_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-        let nexus = state.nexus.get_mut();
-        nexus.enabled = true;
-        nexus.fees.base_fee = Numeric::from(1_u32);
-        nexus.fees.sponsorship_enabled = false;
-        nexus.fees.fee_asset_id = "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_string();
-        nexus.fees.fee_sink_account_id = sink_id.to_string();
-        nexus.fees.burn_from_unix_timestamp_ms = 0;
-
-        let mut metadata = iroha_data_model::metadata::Metadata::default();
-        metadata.insert(
-            Name::from_str("fee_sponsor").expect("static name"),
-            Json::new(sponsor_id.to_string()),
-        );
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(ALICE_KEYPAIR.private_key());
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        let mut stx = block.transaction();
-        let res = executor.execute_transaction(&mut stx, &ALICE_ID.clone(), tx, &mut ivm_cache);
-        assert!(
-            matches!(res, Err(ValidationFail::NotPermitted(_))),
-            "sponsorship should be rejected when disabled"
-        );
-    }
-
-    #[test]
-    fn nexus_fee_sponsor_rejected_without_permission() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sponsor_account = Account::new(sponsor_id.clone()).build(&sponsor_id);
-        let world = World::with([domain], [authority_account, sponsor_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-        let nexus = state.nexus.get_mut();
-        nexus.enabled = true;
-        nexus.fees.base_fee = Numeric::from(1_u32);
-        nexus.fees.sponsorship_enabled = true;
-        nexus.fees.fee_asset_id = "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_string();
-        nexus.fees.fee_sink_account_id = sink_id.to_string();
-        nexus.fees.burn_from_unix_timestamp_ms = 0;
-
-        let mut metadata = iroha_data_model::metadata::Metadata::default();
-        metadata.insert(
-            Name::from_str("fee_sponsor").expect("static name"),
-            Json::new(sponsor_id.to_string()),
-        );
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        let mut stx = block.transaction();
-        let res = executor.execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache);
-        assert!(
-            matches!(res, Err(ValidationFail::NotPermitted(_))),
-            "sponsorship should be rejected without permission"
-        );
-
-        let snap = crate::sumeragi::status::nexus_fee_snapshot();
-        assert_eq!(snap.sponsor_unauthorized_total, 1);
-    }
-
-    #[test]
-    fn nexus_fee_sponsor_allowed_with_permission() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sponsor_account = Account::new(sponsor_id.clone()).build(&sponsor_id);
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad: AssetDefinition = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&authority_id);
-        let sponsor_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sponsor_id.clone()),
-            Numeric::new(10_000, 0),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sink_id.clone()),
-            Numeric::new(0, 0),
-        );
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sponsor_account, sink_account],
-            [ad],
-            [sponsor_asset, sink_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.sponsorship_enabled = true;
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let permission = CanUseFeeSponsor {
-            sponsor: sponsor_id.clone(),
-        };
-        Grant::account_permission(permission, authority_id.clone())
-            .execute(&sponsor_id, &mut stx)
-            .expect("grant fee sponsor permission");
-
-        let mut metadata = iroha_data_model::metadata::Metadata::default();
-        metadata.insert(
-            Name::from_str("fee_sponsor").expect("static name"),
-            Json::new(sponsor_id.to_string()),
-        );
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache)
-            .expect("execution");
-
-        let sponsor_balance_after = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id.clone(), sponsor_id.clone()))
-            .expect("sponsor asset exists")
-            .0
-            .try_mantissa_u128()
-            .unwrap();
-        let sink_balance_after = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id.clone(), sink_id.clone()))
-            .expect("sink asset exists")
-            .0
-            .try_mantissa_u128()
-            .unwrap();
-        assert_eq!(sponsor_balance_after, 9_999);
-        assert_eq!(sink_balance_after, 0);
-
-        let snap = crate::sumeragi::status::nexus_fee_snapshot();
-        assert_eq!(snap.charged_total, 0);
-
-        stx.apply();
-
-        let snap = crate::sumeragi::status::nexus_fee_snapshot();
-        assert_eq!(snap.charged_total, 1);
-        assert_eq!(snap.charged_via_sponsor_total, 1);
-        assert_eq!(
-            snap.last_payer,
-            Some(crate::sumeragi::status::NexusFeePayer::Sponsor)
-        );
-    }
-
-    #[test]
-    fn nexus_fee_external_settled_sponsor_does_not_require_local_fee_asset() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sponsor_account = Account::new(sponsor_id.clone()).build(&sponsor_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let asset_definition = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&authority_id);
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sponsor_account],
-            [asset_definition],
-            [],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.sponsorship_enabled = true;
-            nexus.fees.external_settlement_enabled = true;
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sponsor_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        Grant::account_permission(
-            CanUseFeeSponsor {
-                sponsor: sponsor_id.clone(),
+    fn executor_verdict_rejects_guest_supplied_runtime_origin() {
+        let forged = ValidationFail::IvmFault(IvmFaultV1 {
+            kind: IvmFaultKindV1::PermissionDenied,
+            site: IvmFaultSiteV1 {
+                code_hash: Hash::new(b"unrelated artifact"),
+                selector: IvmInvocationSelectorV1::Entrypoint(3),
+                position: IvmFaultPositionV1::Execute { pc_offset: 16 },
             },
-            authority_id.clone(),
-        )
-        .execute(&sponsor_id, &mut stx)
-        .expect("grant fee sponsor permission");
-
-        let mut metadata = iroha_data_model::metadata::Metadata::default();
-        metadata.insert(
-            Name::from_str("fee_sponsor").expect("static name"),
-            Json::new(sponsor_id.to_string()),
-        );
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache)
-            .expect("external-settled sponsor should not require local fee asset");
-
+        });
         assert!(
-            stx.world
-                .assets()
-                .get(&AssetId::of(asset_def_id, sponsor_id))
-                .is_none(),
-            "external settlement must not create or debit a local sponsor asset"
+            matches!(validate_executor_rejection_origin(forged), ValidationFail::InternalError(message) if message.contains("cannot supply a runtime fault origin"))
         );
-    }
-
-    #[test]
-    fn nexus_fee_sponsor_is_burned_even_when_sponsor_is_fee_sink() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sponsor_account = Account::new(sponsor_id.clone()).build(&sponsor_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad: AssetDefinition = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&authority_id);
-        let sponsor_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sponsor_id.clone()),
-            Numeric::new(10_000, 0),
-        );
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sponsor_account],
-            [ad],
-            [sponsor_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.sponsorship_enabled = true;
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sponsor_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let permission = CanUseFeeSponsor {
-            sponsor: sponsor_id.clone(),
-        };
-        Grant::account_permission(permission, authority_id.clone())
-            .execute(&sponsor_id, &mut stx)
-            .expect("grant fee sponsor permission");
-
-        let mut metadata = iroha_data_model::metadata::Metadata::default();
-        metadata.insert(
-            Name::from_str("fee_sponsor").expect("static name"),
-            Json::new(sponsor_id.to_string()),
-        );
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache)
-            .expect("execution");
-
-        let sponsor_asset_id = AssetId::of(asset_def_id, sponsor_id);
-        let sponsor_balance_after = stx
-            .world
-            .assets()
-            .get(&sponsor_asset_id)
-            .expect("sponsor asset exists")
-            .0
-            .try_mantissa_u128()
-            .unwrap();
-        assert_eq!(sponsor_balance_after, 9_999);
-
-        stx.apply();
-        block.commit().expect("commit state block");
-
-        let committed_balance_after = state
-            .view()
-            .world()
-            .assets()
-            .get(&sponsor_asset_id)
-            .expect("sponsor asset exists after commit")
-            .0
-            .try_mantissa_u128()
-            .unwrap();
-        assert_eq!(committed_balance_after, 9_999);
-    }
-
-    #[test]
-    fn nexus_fee_sponsor_self_fee_is_legacy_noop_before_burn_activation() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sponsor_account = Account::new(sponsor_id.clone()).build(&sponsor_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let asset_definition = AssetDefinition::numeric(asset_def_id.clone())
-            .with_name(asset_def_id.name().to_string())
-            .build(&authority_id);
-        let sponsor_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sponsor_id.clone()),
-            Numeric::new(10_000, 0),
-        );
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sponsor_account],
-            [asset_definition],
-            [sponsor_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.sponsorship_enabled = true;
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sponsor_id.to_string();
-        }
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        Grant::account_permission(
-            CanUseFeeSponsor {
-                sponsor: sponsor_id.clone(),
-            },
-            authority_id.clone(),
-        )
-        .execute(&sponsor_id, &mut stx)
-        .expect("grant fee sponsor permission");
-
-        let mut metadata = iroha_data_model::metadata::Metadata::default();
-        metadata.insert(
-            Name::from_str("fee_sponsor").expect("static name"),
-            Json::new(sponsor_id.to_string()),
-        );
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        super::Executor::Initial
-            .execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache)
-            .expect("legacy self-fee execution");
-
-        let sponsor_balance_after = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id, sponsor_id))
-            .expect("sponsor asset exists")
-            .0
-            .try_mantissa_u128()
-            .unwrap();
-        assert_eq!(sponsor_balance_after, 10_000);
-    }
-
-    #[test]
-    fn nexus_fee_admission_accepts_non_universal_route_with_global_balance() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad: AssetDefinition = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&authority_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), authority_id.clone()),
-            Numeric::from(10_u32),
-        );
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sink_account],
-            [ad],
-            [payer_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-        let view = state.view();
-        check_external_nexus_fee_admission(
-            view.world(),
-            view.nexus(),
-            &tx,
-            0,
-            Some(DataSpaceId::new(10)),
-        )
-        .expect("private routes should admit fees against the authoritative global bucket");
-    }
-
-    #[test]
-    fn nexus_fee_non_universal_route_burns_global_fee_asset_bucket() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad = AssetDefinition::numeric(asset_def_id.clone())
-            .with_name(asset_def_id.name().to_string())
-            .build(&authority_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), authority_id.clone()),
-            Numeric::from(10_u32),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sink_id.clone()),
-            Numeric::zero(),
-        );
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sink_account],
-            [ad],
-            [payer_asset, sink_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut stx = block.transaction();
-        stx.current_dataspace_id = Some(DataSpaceId::new(10));
-        stx.world.current_dataspace_id = Some(DataSpaceId::new(10));
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        super::Executor::Initial
-            .execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache)
-            .expect("non-universal route should debit global fee bucket");
-
-        let payer_asset_id = AssetId::of(asset_def_id.clone(), authority_id);
-        let sink_asset_id = AssetId::of(asset_def_id, sink_id);
-        let payer_balance = stx
-            .world
-            .asset(&payer_asset_id)
-            .expect("payer asset")
-            .value()
-            .as_ref()
-            .clone();
-        let sink_balance = stx
-            .world
-            .asset(&sink_asset_id)
-            .expect("sink asset")
-            .value()
-            .as_ref()
-            .clone();
-        assert_eq!(payer_balance, Numeric::from(9_u32));
-        assert_eq!(sink_balance, Numeric::zero());
-    }
-
-    #[test]
-    fn nexus_fee_before_burn_activation_transfers_to_legacy_sink() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad = AssetDefinition::numeric(asset_def_id.clone())
-            .with_name(asset_def_id.name().to_string())
-            .build(&authority_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), authority_id.clone()),
-            Numeric::from(10_u32),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sink_id.clone()),
-            Numeric::zero(),
-        );
-        let world = World::with_assets(
-            [domain],
-            [authority_account, sink_account],
-            [ad],
-            [payer_asset, sink_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::zero();
-            nexus.fees.per_gas_unit_fee = Numeric::zero();
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-        }
-
-        let chain: iroha_data_model::ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id.clone())
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(authority_kp.private_key());
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut stx = block.transaction();
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        super::Executor::Initial
-            .execute_transaction(&mut stx, &authority_id, tx, &mut ivm_cache)
-            .expect("legacy fee transfer should execute");
-
-        let payer_balance = stx
-            .world
-            .asset(&AssetId::of(asset_def_id.clone(), authority_id))
-            .expect("payer asset")
-            .value()
-            .as_ref()
-            .clone();
-        let sink_balance = stx
-            .world
-            .asset(&AssetId::of(asset_def_id, sink_id))
-            .expect("sink asset")
-            .value()
-            .as_ref()
-            .clone();
-        assert_eq!(payer_balance, Numeric::from(9_u32));
-        assert_eq!(sink_balance, Numeric::from(1_u32));
-    }
-
-    #[test]
-    fn nexus_successful_claim_mint_bypasses_fee_admission_for_configured_authority() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (recipient_id, _recipient_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id = AssetDefinitionId::new(domain_id, "xor".parse().unwrap());
-        let asset_definition = AssetDefinition::numeric(asset_def_id.clone())
-            .with_name(asset_def_id.name().to_string())
-            .build(&authority_id);
-        let world = World::with(
-            [domain],
-            [authority_account, sink_account],
-            [asset_definition],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.per_instruction_fee = Numeric::from(1_u32);
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-            nexus
-                .fees
-                .successful_claim_fee_exempt_authorities
-                .push(authority_id.to_string());
-        }
-
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            Name::from_str(SORA_V2_CLAIM_TX_HASH_METADATA_KEY).expect("static name"),
-            Json::new(format!("0x{}", "11".repeat(32))),
-        );
-        metadata.insert(
-            Name::from_str(SORA_NEXUS_CLAIM_RECIPIENT_METADATA_KEY).expect("static name"),
-            Json::new(recipient_id.to_string()),
-        );
-        let instruction: InstructionBox =
-            Mint::asset_numeric(3_u32, AssetId::of(asset_def_id, recipient_id)).into();
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id)
-            .with_metadata(metadata)
-            .with_executable(Executable::from(core::iter::once(instruction)))
-            .sign(authority_kp.private_key());
-
-        let view = state.view();
-        check_external_nexus_fee_admission(&view.world, &view.nexus, &tx, 0, None)
-            .expect("configured successful claim mint should bypass fee admission");
-    }
-
-    #[test]
-    fn nexus_successful_claim_mint_requires_configured_authority() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (authority_id, authority_kp) = gen_account_in("wonderland");
-        let (recipient_id, _recipient_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain = Domain::new(domain_id.clone()).build(&authority_id);
-        let authority_account = Account::new(authority_id.clone()).build(&authority_id);
-        let sink_account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id = AssetDefinitionId::new(domain_id, "xor".parse().unwrap());
-        let asset_definition = AssetDefinition::numeric(asset_def_id.clone())
-            .with_name(asset_def_id.name().to_string())
-            .build(&authority_id);
-        let world = World::with(
-            [domain],
-            [authority_account, sink_account],
-            [asset_definition],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.per_instruction_fee = Numeric::from(1_u32);
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            Name::from_str(SORA_V2_CLAIM_TX_HASH_METADATA_KEY).expect("static name"),
-            Json::new(format!("0x{}", "22".repeat(32))),
-        );
-        metadata.insert(
-            Name::from_str(SORA_NEXUS_CLAIM_RECIPIENT_METADATA_KEY).expect("static name"),
-            Json::new(recipient_id.to_string()),
-        );
-        let instruction: InstructionBox =
-            Mint::asset_numeric(3_u32, AssetId::of(asset_def_id, recipient_id)).into();
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, authority_id)
-            .with_metadata(metadata)
-            .with_executable(Executable::from(core::iter::once(instruction)))
-            .sign(authority_kp.private_key());
-
-        let view = state.view();
-        let err = check_external_nexus_fee_admission(&view.world, &view.nexus, &tx, 0, None)
-            .expect_err("unconfigured claim authority should still need fee balance");
-        assert!(matches!(err, NexusFeeAdmissionError::Rejected(_)));
-    }
-
-    #[test]
-    fn nexus_fee_charged_event_is_recorded_on_apply() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (alice_id, alice_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let dom: Domain = Domain::new(domain_id.clone()).build(&alice_id);
-        let alice: Account = Account::new(alice_id.clone()).build(&alice_id);
-        let sink: Account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad: AssetDefinition = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&alice_id);
-        let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
-        let payer_balance = Asset::new(payer_asset, Numeric::new(10_000, 0));
-        let world = World::with_assets([dom], [alice, sink], [ad], [payer_balance], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::from(1_u32);
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-            alice_id.clone(),
-            "k".parse().unwrap(),
-            iroha_primitives::json::Json::new("v"),
-        )
-        .into();
-        let exec = Executable::from(core::iter::once(instruction));
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let tx = iroha_data_model::transaction::TransactionBuilder::new(chain, alice_id.clone())
-            .with_executable(exec)
-            .sign(alice_kp.private_key());
-
-        let executor = super::Executor::default();
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut stx = block.transaction();
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &alice_id, tx, &mut ivm_cache)
-            .expect("execution");
-
-        let snap = crate::sumeragi::status::nexus_fee_snapshot();
-        assert_eq!(snap.charged_total, 0);
-        assert!(snap.last_payer.is_none());
-
-        stx.apply();
-
-        let snap = crate::sumeragi::status::nexus_fee_snapshot();
-        assert_eq!(snap.charged_total, 1);
+        let native_permission = ValidationFail::NotPermitted("actual executor policy".into());
         assert_eq!(
-            snap.last_payer,
-            Some(crate::sumeragi::status::NexusFeePayer::Payer)
+            validate_executor_rejection_origin(native_permission.clone()),
+            native_permission
         );
+    }
+}
+#[cfg(test)]
+mod reputation_exemption_tests {
+    //! The stream-token reputation exemption reads the authority class, never the unsigned
+    //! bundle (`specs/account_id_commitment.md` section 5.2; review round 1, item 12).
+    use super::*;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy},
+        isi::Log,
+        transaction::{
+            FeePaymentIntent, SignedTransaction, TransactionBuilder,
+            signed::{MultisigSignature, MultisigSignatures, TransactionSignatureError},
+        },
+    };
+    use iroha_logger::Level;
+
+    /// The exemption's authority filter before the account-ID cutover: a bundle or an authority
+    /// that is not single-key Ed25519 excluded the transaction.
+    fn excluded_by_bundle_or_class(tx: &SignedTransaction) -> bool {
+        tx.multisig_signatures().is_some() || !Executor::is_single_ed25519_authority(tx.authority())
+    }
+    /// The filter now: the authority class alone.
+    fn excluded_by_class(tx: &SignedTransaction) -> bool {
+        !Executor::is_single_ed25519_authority(tx.authority())
     }
 
     #[test]
-    fn nexus_fee_transfer_cost_is_exactly_one_cent_xor() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (payer_id, payer_kp) = gen_account_in("wonderland");
-        let (recipient_id, _recipient_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let dom: Domain = Domain::new(domain_id.clone()).build(&payer_id);
-        let payer: Account = Account::new(payer_id.clone()).build(&payer_id);
-        let recipient: Account = Account::new(recipient_id.clone()).build(&recipient_id);
-        let sink: Account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad: AssetDefinition =
-            AssetDefinition::new(asset_def_id.clone(), NumericSpec::default())
-                .with_name("xor".to_owned())
-                .build(&payer_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), payer_id.clone()),
-            Numeric::from_str("10").unwrap(),
-        );
-        let recipient_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), recipient_id.clone()),
-            Numeric::zero(),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sink_id.clone()),
-            Numeric::zero(),
-        );
-        let world = World::with_assets(
-            [dom],
-            [payer, recipient, sink],
-            [ad],
-            [payer_asset, recipient_asset, sink_asset],
-            [],
-        );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::zero();
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::new(1, 3);
-            nexus.fees.per_gas_unit_fee = Numeric::new(5, 5);
-            nexus.fees.sponsorship_enabled = false;
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let instruction: InstructionBox = Transfer::asset_numeric(
-            AssetId::of(asset_def_id.clone(), payer_id.clone()),
-            Numeric::from(1_u32),
-            recipient_id.clone(),
+    fn the_class_filter_equals_the_bundle_filter_on_every_admitted_input() {
+        let network = crate::unit_test_support::synthetic_network_id("reputation exemption");
+        let single = |algorithm: Algorithm| {
+            let keys = KeyPair::try_random_with_algorithm(algorithm).expect("fixture key");
+            TransactionBuilder::new(
+                network,
+                AccountId::new(keys.public_key().clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "reputation exemption".into())])
+            .sign(keys.private_key())
+        };
+        let members = [Algorithm::Ed25519, Algorithm::Ed25519]
+            .map(|algorithm| KeyPair::try_random_with_algorithm(algorithm).expect("member key"));
+        let policy = MultisigPolicy::new(
+            2,
+            members
+                .iter()
+                .map(|member| MultisigMember::new(member.public_key().clone(), 1).unwrap())
+                .collect(),
         )
-        .into();
-        assert_eq!(
-            crate::gas::meter_instructions(std::slice::from_ref(&instruction)),
-            180
-        );
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, payer_id.clone())
-            .with_executable(Executable::from(core::iter::once(instruction)))
-            .sign(payer_kp.private_key());
-
-        let executor = super::Executor::default();
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut stx = block.transaction();
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &payer_id, tx, &mut ivm_cache)
-            .expect("execution");
-
-        let sink_balance = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id.clone(), sink_id.clone()))
-            .expect("sink asset exists")
-            .0
-            .to_string();
-        let payer_balance = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id.clone(), payer_id.clone()))
-            .expect("payer asset exists")
-            .0
-            .to_string();
-        let recipient_balance = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id, recipient_id))
-            .expect("recipient asset exists")
-            .0
-            .to_string();
-
-        assert_eq!(sink_balance, "0");
-        assert_eq!(payer_balance, "8.99");
-        assert_eq!(recipient_balance, "1");
-    }
-
-    #[test]
-    fn nexus_fee_set_account_kv_cost_is_scaled_from_transfer_anchor() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
-        crate::sumeragi::status::reset_nexus_economics_for_tests();
-
-        let (payer_id, payer_kp) = gen_account_in("wonderland");
-        let (sink_id, _sink_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let dom: Domain = Domain::new(domain_id.clone()).build(&payer_id);
-        let payer: Account = Account::new(payer_id.clone()).build(&payer_id);
-        let sink: Account = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_def_id: AssetDefinitionId = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let ad: AssetDefinition =
-            AssetDefinition::new(asset_def_id.clone(), NumericSpec::default())
-                .with_name("xor".to_owned())
-                .build(&payer_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), payer_id.clone()),
-            Numeric::from_str("10").unwrap(),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_def_id.clone(), sink_id.clone()),
-            Numeric::zero(),
-        );
-        let world = World::with_assets([dom], [payer, sink], [ad], [payer_asset, sink_asset], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-
-        {
-            let nexus = state.nexus.get_mut();
-            nexus.enabled = true;
-            nexus.fees.base_fee = Numeric::zero();
-            nexus.fees.per_byte_fee = Numeric::zero();
-            nexus.fees.per_instruction_fee = Numeric::new(1, 3);
-            nexus.fees.per_gas_unit_fee = Numeric::new(5, 5);
-            nexus.fees.sponsorship_enabled = false;
-            nexus.fees.fee_asset_id = asset_def_id.to_string();
-            nexus.fees.fee_sink_account_id = sink_id.to_string();
-            nexus.fees.burn_from_unix_timestamp_ms = 0;
-        }
-
-        let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-            payer_id.clone(),
-            "k".parse().unwrap(),
-            Json::new("v"),
+        .expect("a two-member policy");
+        let multisig = TransactionBuilder::new(
+            network,
+            AccountId::new_multisig(policy.clone()),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
-        .into();
-        assert_eq!(
-            crate::gas::meter_instructions(std::slice::from_ref(&instruction)),
-            67
-        );
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, payer_id.clone())
-            .with_executable(Executable::from(core::iter::once(instruction)))
-            .sign(payer_kp.private_key());
-
-        let executor = super::Executor::default();
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut stx = block.transaction();
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &payer_id, tx, &mut ivm_cache)
-            .expect("execution");
-
-        let payer_balance = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id.clone(), payer_id))
-            .expect("payer asset exists")
-            .0
-            .to_string();
-        let sink_balance = stx
-            .world
-            .assets()
-            .get(&AssetId::of(asset_def_id, sink_id))
-            .expect("sink asset exists")
-            .0
-            .to_string();
-        assert_eq!(payer_balance, "9.99565");
-        assert_eq!(sink_balance, "0");
-    }
-
-    #[cfg(feature = "telemetry")]
-    #[test]
-    fn block_fee_units_recorded_on_apply() {
-        let metrics = Arc::new(Metrics::default());
-        let telemetry = StateTelemetry::new(metrics.clone(), true);
-        let (payer_id, payer_kp) = gen_account_in("wonderland");
-        let (tech_id, _tech_kp) = gen_account_in("wonderland");
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let dom: Domain = Domain::new(domain_id.clone()).build(&payer_id);
-        let payer: Account = Account::new(payer_id.clone()).build(&payer_id);
-        let tech: Account = Account::new(tech_id.clone()).build(&tech_id);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "gas".parse().unwrap(),
-        );
-        let ad: AssetDefinition = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&payer_id);
-        let payer_asset = AssetId::of(asset_def_id.clone(), payer_id.clone());
-        let payer_balance = Asset::new(payer_asset, Numeric::new(10_000, 0));
-        let world = World::with_assets([dom], [payer, tech], [ad], [payer_balance], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let mut state = State::with_telemetry(world, kura, query_handle, telemetry);
-
-        {
-            let gas_cfg = &mut state.pipeline.gas;
-            gas_cfg.tech_account_id = tech_id.to_string();
-            gas_cfg.accepted_assets = vec![asset_def_id.to_string()];
-            gas_cfg.units_per_gas = vec![GasRate {
-                asset: asset_def_id.to_string(),
-                units_per_gas: 2,
-                twap_local_per_xor: Decimal::ONE,
-                liquidity: GasLiquidity::Tier1,
-                volatility: GasVolatility::Stable,
-            }];
-        }
-        state.nexus.get_mut().enabled = false;
-
-        let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-            payer_id.clone(),
-            "k".parse().unwrap(),
-            Json::new("v"),
-        )
-        .into();
-        let instructions = vec![instruction];
-        let used = crate::gas::meter_instructions(&instructions);
-        assert!(used > 0, "expected non-zero gas usage");
-
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            Name::from_str("gas_asset_id").expect("static name"),
-            Json::new(asset_def_id.to_string()),
-        );
-        let chain: ChainId = "test-chain".parse().unwrap();
-        let tx = TransactionBuilder::new(chain, payer_id.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(instructions.into()))
-            .sign(payer_kp.private_key());
-
-        let executor = super::Executor::default();
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut stx = block.transaction();
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-        executor
-            .execute_transaction(&mut stx, &payer_id, tx, &mut ivm_cache)
-            .expect("execution");
-
-        assert_eq!(metrics.block_fee_total_units.get(), 0);
-        assert_eq!(metrics.block_gas_used.get(), 0);
-
-        stx.apply();
-
-        let expected_fee =
-            u64::try_from(u128::from(used).saturating_mul(2).min(u128::from(u64::MAX)))
-                .unwrap_or(u64::MAX);
-        assert_eq!(metrics.block_fee_total_units.get(), expected_fee);
-        assert_eq!(metrics.block_gas_used.get(), used);
-    }
-
-    #[test]
-    fn multisig_account_direct_signing_is_rejected() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let chain: iroha_data_model::ChainId = "multisig-direct-sign".parse().unwrap();
-        let signer = KeyPair::random();
-        let member = iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
-            .expect("valid member");
-        let policy =
-            iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("policy");
-        let multisig_id = AccountId::new_multisig(policy);
-
-        let domain: Domain = Domain::new(domain_id.clone()).build(&multisig_id);
-        let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
-
-        let world = World::with([domain], [multisig_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-
-        let tx = TransactionBuilder::new(chain, multisig_id.clone())
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(signer.private_key());
-
-        let executor = super::Executor::Initial;
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        let mut stx = block.transaction();
-        let res = executor.execute_transaction(&mut stx, &multisig_id, tx, &mut ivm_cache);
-        match res {
-            Err(ValidationFail::NotPermitted(msg)) => assert!(
-                msg.contains("direct signing with multisig accounts is forbidden"),
-                "unexpected message: {msg}"
-            ),
-            other => panic!("expected multisig direct signing rejection, got {other:?}"),
-        }
-        #[cfg(feature = "telemetry")]
-        {
-            assert_eq!(
-                stx.telemetry
-                    .metrics_ref()
-                    .multisig_direct_sign_reject_total
-                    .get(),
-                1
-            );
-        }
-    }
-
-    // Shared test helpers for generating or loading executor bytecode
-    fn read_default_bytecode() -> Option<Vec<u8>> {
-        std::env::var_os("IROHA_TEST_USE_DEFAULT_EXECUTOR")?;
-        let path1 =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");
-        if let Ok(b) = std::fs::read(&path1) {
-            return Some(b);
-        }
-        if let Ok(b) = std::fs::read("defaults/executor.to") {
-            return Some(b);
-        }
-        None
-    }
-
-    fn build_program_from_encoded_result(result_bytes: &[u8]) -> Vec<u8> {
-        const LITERAL_HEADER_LEN: usize = 4 + 12;
-        use std::mem::size_of;
-
-        use ivm::{ProgramMetadata, encoding, instruction};
-
-        let len_size = size_of::<usize>();
-        let total_len = len_size
-            .checked_add(result_bytes.len())
-            .expect("encoded blob fits in usize");
-        let total_len_u64 = u64::try_from(total_len).expect("encoded blob fits in u64");
-        let mut data = total_len_u64.to_le_bytes()[..len_size].to_vec();
-        data.extend_from_slice(result_bytes);
-        let padded_len = (data.len() + 7) & !7;
-        data.resize(padded_len, 0);
-        let chunk_count = data.len() / 8;
-
-        let meta = ProgramMetadata {
-            version_major: 1,
-            version_minor: 0,
-            mode: 0,
-            vector_length: 0,
-            max_cycles: 1_000_000,
-            abi_version: 1,
-        };
-        let mut program = meta.encode();
-        program.extend_from_slice(&LITERAL_SECTION_MAGIC);
-        program.extend_from_slice(&(0u32).to_le_bytes()); // literal entries
-        program.extend_from_slice(&(0u32).to_le_bytes()); // post-pad
-        program.extend_from_slice(
-            &(u32::try_from(data.len()).expect("literal length fits")).to_le_bytes(),
-        );
-        program.extend_from_slice(&data);
-
-        let mut emit = |word: u32| program.extend_from_slice(&word.to_le_bytes());
-        emit(encoding::wide::encode_rr(
-            instruction::wide::arithmetic::ADD,
-            20,
-            10,
-            0,
-        ));
-        emit(encoding::wide::encode_rr(
-            instruction::wide::arithmetic::ADD,
-            21,
-            10,
-            0,
-        ));
-
-        let data_addr = i8::try_from(LITERAL_HEADER_LEN).expect("literal header fits i8");
-        emit(encoding::wide::encode_ri(
-            instruction::wide::arithmetic::ADDI,
-            22,
-            0,
-            data_addr,
-        ));
-
-        for _ in 0..chunk_count {
-            emit(encoding::wide::encode_load(
-                instruction::wide::memory::LOAD64,
-                23,
-                22,
-                0,
-            ));
-            emit(encoding::wide::encode_store(
-                instruction::wide::memory::STORE64,
-                21,
-                23,
-                0,
-            ));
-            emit(encoding::wide::encode_ri(
-                instruction::wide::arithmetic::ADDI,
-                22,
-                22,
-                8,
-            ));
-            emit(encoding::wide::encode_ri(
-                instruction::wide::arithmetic::ADDI,
-                21,
-                21,
-                8,
-            ));
-        }
-
-        emit(encoding::wide::encode_rr(
-            instruction::wide::arithmetic::ADD,
-            10,
-            20,
-            0,
-        ));
-        emit(encoding::wide::encode_halt());
-        program
-    }
-
-    fn generate_verdict_program(verdict: &Result<(), iroha_data_model::ValidationFail>) -> Vec<u8> {
-        use norito::codec::Encode as _;
-        let verdict_bytes = verdict.encode();
-        build_program_from_encoded_result(&verdict_bytes)
-    }
-
-    fn generate_migration_program(
-        verdict: &Result<ExecutorDataModel, iroha_data_model::ValidationFail>,
-    ) -> Vec<u8> {
-        use norito::codec::Encode as _;
-        let payload = match verdict {
-            Ok(model) => MigrationResultPayload::Ok(model.clone()),
-            Err(err) => MigrationResultPayload::Err(err.clone()),
-        };
-        let verdict_bytes = payload.encode();
-        build_program_from_encoded_result(&verdict_bytes)
-    }
-
-    fn generate_ok_program() -> Vec<u8> {
-        let verdict = Ok(());
-        generate_verdict_program(&verdict)
-    }
-
-    fn generate_denied_program(message: &str) -> Vec<u8> {
-        let verdict = Err(iroha_data_model::ValidationFail::NotPermitted(
-            message.to_owned(),
-        ));
-        generate_verdict_program(&verdict)
-    }
-
-    #[test]
-    fn execute_instruction_with_ivm() {
-        fn read_default_bytecode() -> Option<Vec<u8>> {
-            std::env::var_os("IROHA_TEST_USE_DEFAULT_EXECUTOR")?;
-            let path1 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../defaults/executor.to");
-            if let Ok(b) = std::fs::read(&path1) {
-                return Some(b);
-            }
-            if let Ok(b) = std::fs::read("defaults/executor.to") {
-                return Some(b);
-            }
-            None
-        }
-
-        let bytecode = read_default_bytecode().unwrap_or_else(generate_ok_program);
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let wonderland_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(wonderland_domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-
-        let domain_id: DomainId = DomainId::try_new("test", "universal").expect("domain id");
-        let instruction = Register::domain(Domain::new(domain_id.clone())).into();
-        executor
-            .execute_instruction(&mut state_tx, &ALICE_ID.clone(), instruction)
-            .expect("execution");
-        assert!(state_tx.world.domains.get(&domain_id).is_some());
-    }
-
-    #[test]
-    fn loaded_executor_stack_limit_tracks_gas_limit() {
-        let bytecode = generate_ok_program();
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let loaded = super::LoadedExecutor::load(raw).expect("load");
-
-        let small_limit = 10_000;
-        let large_limit = 50_000;
-
-        let vm_small = loaded
-            .clone_runtime_for_gas_limit(small_limit)
-            .expect("clone small");
-        assert_eq!(
-            vm_small.memory.stack_limit(),
-            super::stack_limit_for_gas(small_limit)
-        );
-
-        let vm_large = loaded
-            .clone_runtime_for_gas_limit(large_limit)
-            .expect("clone large");
-        assert_eq!(
-            vm_large.memory.stack_limit(),
-            super::stack_limit_for_gas(large_limit)
-        );
-    }
-
-    #[test]
-    fn parse_executor_additional_fuel_defaults_to_zero() {
-        let metadata = Metadata::default();
-        let fuel = parse_executor_additional_fuel(&metadata).expect("parse");
-        assert_eq!(fuel, 0);
-    }
-
-    #[test]
-    fn parse_executor_additional_fuel_rejects_invalid_value() {
-        let mut metadata = Metadata::default();
-        let key = Name::from_str(EXECUTOR_ADDITIONAL_FUEL_KEY).expect("static name");
-        metadata.insert(key, Json::new("not-a-number"));
-
-        let err = parse_executor_additional_fuel(&metadata).expect_err("should reject");
-        assert!(matches!(err, ValidationFail::NotPermitted(_)));
-    }
-
-    #[test]
-    fn execute_transaction_sets_executor_fuel_budget() {
-        let bytecode = generate_ok_program();
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let wonderland_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(wonderland_domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-        let base_fuel = state_tx.world.parameters.get().executor().fuel.get();
-
-        let additional_fuel = 123_u64;
-        let mut metadata = Metadata::default();
-        let key = Name::from_str(EXECUTOR_ADDITIONAL_FUEL_KEY).expect("static name");
-        metadata.insert(key, Json::new(additional_fuel));
-        let tx = TransactionBuilder::new(ChainId::from("test-chain"), ALICE_ID.clone())
-            .with_metadata(metadata)
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .sign(ALICE_KEYPAIR.private_key());
-        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
-
-        executor
-            .execute_transaction(&mut state_tx, &ALICE_ID.clone(), tx, &mut ivm_cache)
-            .expect("execution");
-
-        let remaining = state_tx.executor_fuel_remaining.expect("budget set");
-        assert_eq!(remaining, base_fuel.saturating_add(additional_fuel));
-    }
-
-    #[test]
-    fn configure_executor_fuel_budget_sets_remaining() {
-        let bytecode = generate_ok_program();
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let wonderland_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(wonderland_domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-        let base_fuel = state_tx.world.parameters.get().executor().fuel.get();
-
-        let additional_fuel = 321_u64;
-        let mut metadata = Metadata::default();
-        let key = Name::from_str(EXECUTOR_ADDITIONAL_FUEL_KEY).expect("static name");
-        metadata.insert(key, Json::new(additional_fuel));
-
-        configure_executor_fuel_budget(&executor, &mut state_tx, &metadata).expect("budget set");
-        let remaining = state_tx.executor_fuel_remaining.expect("budget set");
-        assert_eq!(remaining, base_fuel.saturating_add(additional_fuel));
-    }
-
-    #[test]
-    fn executor_validation_consumes_fuel_budget() {
-        let bytecode = generate_ok_program();
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let wonderland_domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain: Domain = Domain::new(wonderland_domain_id.clone()).build(&ALICE_ID);
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-        let base_fuel = state_tx.world.parameters.get().executor().fuel.get();
-        state_tx.executor_fuel_remaining = Some(base_fuel);
-
-        let instruction: InstructionBox = Log::new(Level::INFO, "executor fuel".to_owned()).into();
-        executor
-            .execute_instruction(&mut state_tx, &ALICE_ID.clone(), instruction)
-            .expect("execution");
-        let remaining = state_tx.executor_fuel_remaining.expect("budget set");
-        assert!(
-            remaining < base_fuel,
-            "expected executor fuel budget to decrease"
-        );
-    }
-
-    #[test]
-    fn executor_validation_rejects_when_budget_exhausted() {
-        let bytecode = generate_ok_program();
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-        state_tx.executor_fuel_remaining = Some(0);
-
-        let instruction: InstructionBox = Log::new(Level::INFO, "executor fuel".to_owned()).into();
-        let err = executor
-            .execute_instruction(&mut state_tx, &ALICE_ID.clone(), instruction)
-            .expect_err("expected fuel exhaustion");
-        assert!(
-            matches!(err, ValidationFail::TooComplex),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn validate_query_with_ivm() {
-        let bytecode = read_default_bytecode().unwrap_or_else(generate_ok_program);
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let state_tx = block.transaction();
-
-        let query = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters));
-        executor
-            .validate_query(&state_tx, &ALICE_ID.clone(), &query)
-            .expect("validation");
-    }
-
-    #[test]
-    fn validate_start_query_with_ivm() {
-        use iroha_data_model::query::{
-            QueryItemKind, QueryWithParams,
-            dsl::{CompoundPredicate, SelectorTuple},
-            parameters::QueryParams,
-        };
-        // Ensure the erased-query registry is initialized for iterable queries
-        iroha_data_model::query::set_query_registry(iroha_data_model::query_registry![
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::domain::Domain>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::account::Account>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::asset::value::Asset>,
-            iroha_data_model::query::ErasedIterQuery<
-                iroha_data_model::asset::definition::AssetDefinition,
-            >,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::nft::Nft>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::role::Role>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::role::RoleId>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::peer::PeerId>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::trigger::TriggerId>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::trigger::Trigger>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::query::CommittedTransaction>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::block::SignedBlock>,
-            iroha_data_model::query::ErasedIterQuery<iroha_data_model::block::BlockHeader>,
-        ]);
-        let bytecode = read_default_bytecode().unwrap_or_else(generate_ok_program);
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let state_tx = block.transaction();
-
-        let iter_query = QueryWithParams {
-            query: (),
-            query_payload: Vec::new(),
-            item: QueryItemKind::Domain,
-            predicate_bytes: norito::codec::Encode::encode(&CompoundPredicate::<Domain>::PASS),
-            selector_bytes: norito::codec::Encode::encode(&SelectorTuple::<Domain>::default()),
-            params: QueryParams::default(),
-        };
-        let query = QueryRequest::Start(iter_query);
-
-        executor
-            .validate_query(&state_tx, &ALICE_ID.clone(), &query)
-            .expect("validation");
-    }
-
-    #[test]
-    fn validate_query_rejected_by_executor() {
-        let bytecode = generate_denied_program("queries disabled");
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-        let executor =
-            super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
-
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let state_tx = block.transaction();
-
-        let query = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters));
-        let err = executor
-            .validate_query(&state_tx, &ALICE_ID.clone(), &query)
-            .expect_err("executor should deny the query");
-
-        assert!(
-            matches!(
-                err,
-                iroha_data_model::ValidationFail::NotPermitted(ref msg) if msg == "queries disabled"
-            ),
-            "unexpected validation failure: {err:?}"
-        );
-    }
-
-    #[test]
-    fn migrate_invokes_entrypoint_and_swaps_executor() {
-        // Use the default bundled executor bytecode when available; otherwise
-        // generate a minimal OK program deterministically.
-        let default_executor =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");
-        let mut bytecode = None;
-        for candidate in [
-            default_executor.as_path(),
-            std::path::Path::new("defaults/executor.to"),
+        .with_instructions([Log::new(Level::INFO, "reputation exemption".into())])
+        .sign_multisig_with_policy(&policy, members.each_ref().map(KeyPair::private_key));
+        // Every input admission accepts (steps W1 to W4, the bundle checks and S pass): the
+        // two filters agree on each.
+        for (case, tx) in [
+            ("single Ed25519", single(Algorithm::Ed25519)),
+            ("single secp256k1", single(Algorithm::Secp256k1)),
+            ("multisig with its bundle", multisig),
         ] {
-            if let Ok(bytes) = std::fs::read(candidate) {
-                let raw_candidate =
-                    data_model_executor::Executor::new(IvmBytecode::from_compiled(bytes.clone()));
-                if super::LoadedExecutor::load(raw_candidate).is_ok() {
-                    bytecode = Some(bytes);
-                    break;
-                }
-            }
+            tx.verify_signature().expect(case);
+            assert_eq!(
+                excluded_by_class(&tx),
+                excluded_by_bundle_or_class(&tx),
+                "{case}"
+            );
         }
-        let bytecode = bytecode.unwrap_or_else(generate_ok_program);
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-
-        // Start with the initial executor
-        let mut executor = super::Executor::Initial;
-
-        // Minimal state scaffolding
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-
-        // Perform migration
-        executor
-            .migrate(raw, &mut state_tx, &ALICE_ID.clone())
-            .expect("migration should succeed");
-
-        // Ensure executor has been swapped
-        match executor {
-            super::Executor::UserProvided(_) => {}
-            _ => panic!("expected UserProvided executor after migration"),
-        }
-    }
-
-    #[test]
-    fn migrate_applies_data_model_from_entrypoint() {
-        let mut permissions = BTreeSet::new();
-        permissions.insert("permission.can_control_domain_lives".to_owned());
-        let custom_parameters: BTreeMap<CustomParameterId, CustomParameter> = BTreeMap::new();
-        let data_model = ExecutorDataModel::new(
-            custom_parameters,
-            BTreeSet::new(),
-            permissions,
-            Json::new(()),
+        // The one input on which they differ, a bundle on a single-key Ed25519 authority, is
+        // refused at step W2b, so the exemption never sees it.
+        let original = single(Algorithm::Ed25519);
+        let extra = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).expect("extra key");
+        let mut stray = original.clone();
+        stray.set_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+            0,
+            iroha_crypto::SignatureOf::try_new(extra.private_key(), original.payload())
+                .expect("a signature"),
+        )]));
+        assert_ne!(
+            excluded_by_class(&stray),
+            excluded_by_bundle_or_class(&stray)
         );
-        let verdict = Ok(data_model.clone());
-        let bytecode = generate_migration_program(&verdict);
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(bytecode));
-
-        let mut executor = super::Executor::Initial;
-
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-
-        executor
-            .migrate(raw, &mut state_tx, &ALICE_ID.clone())
-            .expect("migration should succeed");
-
-        assert_eq!(*state_tx.world.executor_data_model.get(), data_model);
-        match executor {
-            super::Executor::UserProvided(_) => {}
-            _ => panic!("expected UserProvided executor after migration"),
-        }
-    }
-
-    #[test]
-    fn migrate_fails_on_invalid_bytecode() {
-        // Construct an invalid program (oversized code section) to trigger a VM error
-        let mut prog = Vec::new();
-        // Metadata header: IVM, version 1.0, mode 0, vector len 0, max_cycles 0, abi_version 0
-        prog.extend_from_slice(b"IVM\0");
-        prog.extend_from_slice(&[1, 0, 0, 0]);
-        prog.extend_from_slice(&0u64.to_le_bytes());
-        prog.push(0);
-        // Oversized code
-        let heap_start =
-            usize::try_from(ivm::Memory::HEAP_START).expect("HEAP_START fits within usize");
-        prog.extend(std::iter::repeat_n(0u8, heap_start + 8));
-
-        let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(prog));
-
-        let mut executor = super::Executor::Initial;
-
-        let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
-        let mut state_tx = block.transaction();
-
-        let res = executor.migrate(raw, &mut state_tx, &ALICE_ID.clone());
-        assert!(res.is_err(), "migration with invalid bytecode must fail");
-        // Ensure executor remains unchanged
-        matches!(executor, super::Executor::Initial);
+        assert_eq!(
+            stray.verify_signature(),
+            Err(TransactionSignatureError::UnexpectedMultisigSignatures)
+        );
     }
 }

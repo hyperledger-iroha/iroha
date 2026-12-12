@@ -1,22 +1,23 @@
 use iroha_data_model::events::EventBox;
 use iroha_data_model::prelude::DataEvent;
+/// Canonical backend, call-hash and envelope-hash filter lists.
+pub type NormalizedProofFilters = (
+    Option<Vec<String>>,
+    Option<Vec<[u8; 32]>>,
+    Option<Vec<[u8; 32]>>,
+);
 
 pub fn normalize_proof_filters(
     proof_backend: Option<Vec<String>>,
     proof_call_hash: Option<Vec<[u8; 32]>>,
     proof_envelope_hash: Option<Vec<[u8; 32]>>,
-) -> (
-    Option<Vec<String>>,
-    Option<Vec<[u8; 32]>>,
-    Option<Vec<[u8; 32]>>,
-) {
+) -> NormalizedProofFilters {
     (
         normalize_vec(proof_backend),
         normalize_vec(proof_call_hash),
         normalize_vec(proof_envelope_hash),
     )
 }
-
 pub fn has_any_proof_filters(
     proof_backend: Option<&Vec<String>>,
     proof_call_hash: Option<&Vec<[u8; 32]>>,
@@ -24,7 +25,6 @@ pub fn has_any_proof_filters(
 ) -> bool {
     has_values(proof_backend) || has_values(proof_call_hash) || has_values(proof_envelope_hash)
 }
-
 pub fn event_matches_proof_filters(
     event: &EventBox,
     proof_backend: Option<&Vec<String>>,
@@ -37,7 +37,6 @@ pub fn event_matches_proof_filters(
     let proof_envelope_hash = proof_envelope_hash.filter(|values| !values.is_empty());
     let has_filters =
         proof_backend.is_some() || proof_call_hash.is_some() || proof_envelope_hash.is_some();
-
     let proof_event = match event {
         EventBox::Data(ev) => match ev.as_ref() {
             DataEvent::Proof(pe) => pe,
@@ -45,61 +44,55 @@ pub fn event_matches_proof_filters(
         },
         _ => return !proof_only,
     };
-
     if !has_filters {
         return true;
     }
-
     match proof_event {
         iroha_data_model::events::data::proof::ProofEvent::Verified(v) => {
-            if let Some(backends) = proof_backend {
-                if !backends.contains(&v.id.backend) {
-                    return false;
-                }
+            if let Some(backends) = proof_backend
+                && !backends.contains(&v.id.backend)
+            {
+                return false;
             }
-            if let Some(call_hashes) = proof_call_hash {
-                if !v
+            if let Some(call_hashes) = proof_call_hash
+                && !v
                     .call_hash
                     .as_ref()
                     .is_some_and(|hash| call_hashes.contains(hash))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
-            if let Some(envelope_hashes) = proof_envelope_hash {
-                if !v
+            if let Some(envelope_hashes) = proof_envelope_hash
+                && !v
                     .envelope_hash
                     .as_ref()
                     .is_some_and(|hash| envelope_hashes.contains(hash))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
             true
         }
         iroha_data_model::events::data::proof::ProofEvent::Rejected(r) => {
-            if let Some(backends) = proof_backend {
-                if !backends.contains(&r.id.backend) {
-                    return false;
-                }
+            if let Some(backends) = proof_backend
+                && !backends.contains(&r.id.backend)
+            {
+                return false;
             }
-            if let Some(call_hashes) = proof_call_hash {
-                if !r
+            if let Some(call_hashes) = proof_call_hash
+                && !r
                     .call_hash
                     .as_ref()
                     .is_some_and(|hash| call_hashes.contains(hash))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
-            if let Some(envelope_hashes) = proof_envelope_hash {
-                if !r
+            if let Some(envelope_hashes) = proof_envelope_hash
+                && !r
                     .envelope_hash
                     .as_ref()
                     .is_some_and(|hash| envelope_hashes.contains(hash))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
             true
         }
@@ -107,32 +100,28 @@ pub fn event_matches_proof_filters(
             if proof_call_hash.is_some() || proof_envelope_hash.is_some() {
                 return false;
             }
-            if let Some(backends) = proof_backend {
-                if !backends.contains(&p.backend) {
-                    return false;
-                }
+            if let Some(backends) = proof_backend
+                && !backends.contains(&p.backend)
+            {
+                return false;
             }
             true
         }
     }
 }
-
 fn normalize_vec<T>(value: Option<Vec<T>>) -> Option<Vec<T>> {
     match value {
         Some(values) if values.is_empty() => None,
         other => other,
     }
 }
-
 fn has_values<T>(value: Option<&Vec<T>>) -> bool {
     value.is_some_and(|values| !values.is_empty())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use iroha_crypto::KeyPair;
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         account::AccountId,
         events::EventBox,
@@ -143,14 +132,12 @@ mod tests {
         prelude::DataEvent,
         proof::ProofId,
     };
-
     fn proof_id(backend: &str, proof_hash: [u8; 32]) -> ProofId {
         ProofId {
             backend: backend.to_string(),
             proof_hash,
         }
     }
-
     fn verified_event(
         backend: &str,
         call_hash: Option<[u8; 32]>,
@@ -167,7 +154,6 @@ mod tests {
             .into(),
         )
     }
-
     fn rejected_event(backend: &str, call_hash: Option<[u8; 32]>) -> EventBox {
         EventBox::Data(
             DataEvent::Proof(ProofEvent::Rejected(ProofRejected {
@@ -180,9 +166,24 @@ mod tests {
             .into(),
         )
     }
-
+    fn checked_prune_authority_fixture() -> AccountId {
+        AccountId::of(
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("generate checked proof-prune fixture authority keypair")
+                .public_key()
+                .clone(),
+        )
+    }
+    #[test]
+    fn prune_authority_fixture_uses_checked_ed25519_key_generation() {
+        let account = checked_prune_authority_fixture();
+        let algorithm = account
+            .single_key_algorithm()
+            .expect("fixture proof-prune authority is a single-key account");
+        assert_eq!(algorithm, Algorithm::Ed25519);
+    }
     fn pruned_event(backend: &str) -> EventBox {
-        let account = AccountId::of(KeyPair::random().public_key().clone());
+        let account = checked_prune_authority_fixture();
         EventBox::Data(
             DataEvent::Proof(ProofEvent::Pruned(ProofPruned {
                 backend: backend.to_string(),
@@ -198,7 +199,6 @@ mod tests {
             .into(),
         )
     }
-
     fn time_event() -> EventBox {
         EventBox::Time(TimeEvent {
             interval: TimeInterval {
@@ -207,14 +207,12 @@ mod tests {
             },
         })
     }
-
     #[test]
     fn proof_filters_match_verified_with_all_fields() {
         let event = verified_event("halo2/ipa", Some([0xAA; 32]), Some([0xBB; 32]));
         let proof_backend = Some(vec!["halo2/ipa".to_string()]);
         let proof_call_hash = Some(vec![[0xAA; 32]]);
         let proof_envelope_hash = Some(vec![[0xBB; 32]]);
-
         assert!(event_matches_proof_filters(
             &event,
             proof_backend.as_ref(),
@@ -223,12 +221,10 @@ mod tests {
             false,
         ));
     }
-
     #[test]
     fn proof_filters_drop_verified_without_call_hash() {
         let event = verified_event("halo2/ipa", None, Some([0xBB; 32]));
         let proof_call_hash = Some(vec![[0xAA; 32]]);
-
         assert!(!event_matches_proof_filters(
             &event,
             None,
@@ -237,12 +233,10 @@ mod tests {
             false,
         ));
     }
-
     #[test]
     fn proof_filters_drop_pruned_when_hash_filters_present() {
         let event = pruned_event("halo2/ipa");
         let proof_call_hash = Some(vec![[0xAA; 32]]);
-
         assert!(!event_matches_proof_filters(
             &event,
             None,
@@ -251,12 +245,10 @@ mod tests {
             false,
         ));
     }
-
     #[test]
     fn proof_filters_allow_pruned_with_backend_only() {
         let event = pruned_event("halo2/ipa");
         let proof_backend = Some(vec!["halo2/ipa".to_string()]);
-
         assert!(event_matches_proof_filters(
             &event,
             proof_backend.as_ref(),
@@ -265,12 +257,10 @@ mod tests {
             false,
         ));
     }
-
     #[test]
     fn proof_filters_gate_non_proof_events_when_proof_only() {
         let event = time_event();
         let proof_backend = Some(vec!["halo2/ipa".to_string()]);
-
         assert!(!event_matches_proof_filters(
             &event,
             proof_backend.as_ref(),
@@ -286,12 +276,10 @@ mod tests {
             false,
         ));
     }
-
     #[test]
     fn proof_filters_match_rejected_backend_only() {
         let event = rejected_event("halo2/ipa", Some([0x44; 32]));
         let proof_backend = Some(vec!["halo2/ipa".to_string()]);
-
         assert!(event_matches_proof_filters(
             &event,
             proof_backend.as_ref(),

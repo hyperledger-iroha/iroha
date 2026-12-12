@@ -1,265 +1,134 @@
 //! Derive macros for the `norito` serialization framework.
 //!
-//! These macros implement [`NoritoSerialize`] and [`NoritoDeserialize`] for
-//! user defined structs. The derive generates an `Archived` type alias and
-//! forwards serialization of each field to the corresponding implementation.
+//! Binary derives implement payload serialization and reconstruction for structs
+//! and enums. `NoritoSerialize` also generates an `Archived` type alias. Typed
+//! framing requires a separate [`NoritoSchema`] declaration; field codecs do not
+//! require frame identities.
 //!
 //! ```ignore
 //! use norito::core::*;
 //!
-//! #[derive(NoritoSerialize, NoritoDeserialize)]
+//! #[derive(norito::NoritoSerialize, norito::NoritoDeserialize, norito::NoritoSchema)]
+//! #[norito_schema(name = "example::Point")]
 //! struct Point { x: u32, y: bool }
 //!
 //! let bytes = to_bytes(&Point { x: 1, y: false }).unwrap();
 //! let archived = from_bytes::<Point>(&bytes).unwrap();
-//! let decoded = <Point as NoritoDeserialize>::deserialize(archived);
+//! let decoded = archived.deserialize();
 //! assert_eq!(decoded.x, 1);
 //! ```
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{ToTokens as _, format_ident, quote};
 use syn::{
     Attribute, Data, DataEnum, DeriveInput, Fields, Generics, Index, Result as SynResult, Token,
     Variant, parse_macro_input, parse_quote,
 };
 
-fn consume_unknown_meta(meta: syn::meta::ParseNestedMeta) -> SynResult<()> {
-    if meta.input.peek(syn::token::Paren) {
-        meta.parse_nested_meta(consume_unknown_meta)?
-    } else if meta.input.peek(Token![=]) {
-        meta.value()?.parse::<TokenStream2>()?;
-    }
-    Ok(())
+mod binary_decode;
+mod field_destination;
+use binary_decode::{derive_enum_deserialize, derive_struct_deserialize};
+
+mod decode_validation;
+mod schema_identity;
+mod slice_decode;
+
+#[cfg(test)]
+#[path = "../../../scripts/norito_schema_capture/derive_probe.rs"]
+mod capture_probe_tests;
+
+/// Declare a canonical schema identity independent of the Rust item location.
+#[proc_macro_derive(NoritoSchema, attributes(norito_schema))]
+pub fn derive_norito_schema(input: TokenStream) -> TokenStream {
+    schema_identity::expand(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
-/// Returns true if the container has `#[norito(decode_from_slice)]` attribute.
-fn has_decode_from_slice_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("norito") {
-            return false;
-        }
-        let mut found = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("decode_from_slice") {
-                found = true;
-            }
-            Ok(())
-        });
-        found
-    })
-}
+mod json_write_bounded;
+use json_write_bounded::{EnumAttr, VariantAttr, parse_helper_path};
 
-fn reuse_archived_alias(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("norito") {
-            return false;
-        }
-        let mut reuse = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("reuse_archived") {
-                reuse = true;
-            }
-            Ok(())
-        });
-        reuse
-    })
-}
-
-// ---- Type classification helpers for packed-struct hybrid layout ----
-// Fixed-size types either have a statically known serialized size or are
-// special-cased ([u8; N]). Returns Some(byte_len) when known (the value is
-// not used arithmetically in all call sites; Some(..) signifies fixed-size).
-fn is_fixed_size(ty: &syn::Type) -> Option<usize> {
-    match ty {
-        syn::Type::Path(tp) => {
-            let id = tp
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
-            match id.as_str() {
-                "u8" | "i8" | "bool" => Some(1),
-                "u16" | "i16" => Some(2),
-                "u32" | "i32" | "f32" => Some(4),
-                "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
-                "u128" | "i128" => Some(16),
-                "NonZeroU16" => Some(2),
-                "NonZeroU32" => Some(4),
-                "NonZeroU64" => Some(8),
-                "ContractCodeHash" | "ContractAbiHash" | "ProposalId" => Some(36),
-                "Dir" | "Role" => Some(4),
-                _ => None,
-            }
-        }
-        syn::Type::Array(arr) => {
-            if let syn::Type::Path(tp) = &*arr.elem
-                && tp.path.is_ident("u8")
-            {
-                // [u8; N] serialized as raw bytes; treat as fixed-size
-                return Some(0);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-// Self-delimiting types embed their own length or allow slice-based decoding
-// that consumes exactly the number of bytes they need.
-fn is_self_delimiting(ty: &syn::Type) -> bool {
-    match ty {
-        syn::Type::Path(tp) => {
-            let id = tp
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
-            // Conservative rule: only a tight allowlist of well-known
-            // primitives/wrappers that are guaranteed to carry their own
-            // length headers are considered self‑delimiting at the field
-            // boundary. This avoids requiring `DecodeFromSlice` on arbitrary
-            // user‑defined types (e.g., `*Id` newtypes/structs) which only
-            // implement Norito (de)serialization but not the strict slice API.
-            //
-            // Collections like Vec/Map/Set/Option/Result are self‑delimiting
-            // because they embed their own lengths.
-            if matches!(id.as_str(), "String" | "Cow" | "ViewChangeProofPayload") {
-                return true;
-            }
-            // A few specific data-model types are known to be self‑delimiting
-            // at their field boundary.
-            if matches!(
-                id.as_str(),
-                "Name"
-                    | "Metadata"
-                    | "ProofAttachment"
-                    | "VerifyingKeyId"
-                    | "ConstString"
-                    | "PhantomData"
-            ) {
-                return true;
-            }
-            if matches!(
-                id.as_str(),
-                "Vec"
-                    | "VecDeque"
-                    | "LinkedList"
-                    | "BinaryHeap"
-                    | "HashMap"
-                    | "BTreeMap"
-                    | "HashSet"
-                    | "BTreeSet"
-                    | "Option"
-                    | "Result"
-            ) {
-                return true;
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-// Treat cryptographic signature wrappers as staged-size (not self-delimiting), but
-// enable a precise `DecodeFromSlice` fast path during hybrid packed-struct decode.
-fn is_signature_like(ty: &syn::Type) -> bool {
-    match ty {
-        syn::Type::Path(tp) => tp
-            .path
-            .segments
-            .last()
-            .map(|s| {
-                let id = s.ident.to_string();
-                id == "Signature" || id == "SignatureOf" || id.ends_with("Signature")
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-// Dynamic wrappers that should always be staged-size under packed-struct
-// (i.e., require an explicit size header in the hybrid layout).
-fn is_staged_wrapper(ty: &syn::Type) -> bool {
-    match ty {
-        syn::Type::Path(tp) => tp
-            .path
-            .segments
-            .last()
-            .map(|s| {
-                let id = s.ident.to_string();
-                // Known dynamic wrappers in this workspace
-                id == "ConstVec" || id == "ConstString"
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-// Recognize `Option<..>` and `Result<..>` to enable slice-based enum decoding fast path
-fn is_option_or_result(ty: &syn::Type) -> bool {
-    match ty {
-        syn::Type::Path(tp) => tp
-            .path
-            .segments
-            .last()
-            .map(|s| {
-                let id = s.ident.to_string();
-                id == "Option" || id == "Result"
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-// Recognize `Vec<..>` to enable slice-based enum packed decode fast path
-fn is_vec_type(ty: &syn::Type) -> bool {
-    match ty {
-        syn::Type::Path(tp) => tp
-            .path
-            .segments
-            .last()
-            .map(|s| s.ident == "Vec")
-            .unwrap_or(false),
-        _ => false,
-    }
-}
+include!("attribute_helpers.rs");
 
 fn is_option_type(ty: &syn::Type) -> bool {
-    matches!(
-        ty,
-        syn::Type::Path(tp)
-            if tp
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident == "Option")
-                .unwrap_or(false)
-    )
-}
-
-fn option_inner_type(ty: &syn::Type) -> Option<syn::Type> {
-    if let syn::Type::Path(tp) = ty
-        && let Some(seg) = tp.path.segments.last()
-        && seg.ident == "Option"
-        && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
-    {
-        for arg in &args.args {
-            if let syn::GenericArgument::Type(inner) = arg {
-                return Some(inner.clone());
-            }
-        }
+    // Macro ty fragments introduce invisible groups; parentheses are equally transparent.
+    match ty {
+        syn::Type::Group(group) => is_option_type(&group.elem),
+        syn::Type::Paren(paren) => is_option_type(&paren.elem),
+        _ => type_ident(ty).is_some_and(|ident| ident == "Option"),
     }
-    None
 }
 
-/// Add a trait bound to the generated `where` clause.
-fn add_bound(generics: &mut Generics, ty: &syn::Type, bound: TokenStream2) {
+fn token_stream_mentions_generic(tokens: TokenStream2, generic_names: &[syn::Ident]) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => generic_names.contains(&ident),
+        proc_macro2::TokenTree::Group(group) => {
+            token_stream_mentions_generic(group.stream(), generic_names)
+        }
+        proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => false,
+    })
+}
+
+/// Add a trait bound to the generated `where` clause when the field type
+/// depends on one of the container's generic parameters. Construct the
+/// bound tokens only when the generated implementation actually needs them.
+///
+/// Concrete field types are checked directly while compiling the generated
+/// implementation, so repeating their trait obligations in a `where` clause
+/// is unnecessary. More importantly, such bounds turn a valid concrete
+/// recursive type such as `enum Expr { Nested(Box<Expr>) }` into the cyclic
+/// obligation `Box<Expr>: Trait -> Expr: Trait -> Box<Expr>: Trait`.
+fn add_bound(generics: &mut Generics, ty: &syn::Type, bound: fn() -> TokenStream2) {
+    add_bound_for_params(generics, ty, bound, true);
+}
+
+/// Like [`add_bound`], but only type and const parameters make a field generic.
+///
+/// Use this for traits without lifetime parameters, such as `JsonSerialize`:
+/// whether a field type implements such a trait does not depend on which
+/// lifetime it is instantiated with. A borrowed view with many lifetime-bound
+/// fields would otherwise get one `where` predicate per field, and the compiler
+/// re-checks that whole parameter environment for every obligation inside the
+/// generated implementation.
+fn add_type_param_bound(generics: &mut Generics, ty: &syn::Type, bound: fn() -> TokenStream2) {
+    add_bound_for_params(generics, ty, bound, false);
+}
+
+fn add_bound_for_params(
+    generics: &mut Generics,
+    ty: &syn::Type,
+    bound: fn() -> TokenStream2,
+    include_lifetimes: bool,
+) {
+    if generics.params.is_empty() {
+        return;
+    }
+    let generic_names = generics
+        .params
+        .iter()
+        .filter_map(|parameter| match parameter {
+            syn::GenericParam::Type(parameter) => Some(parameter.ident.clone()),
+            syn::GenericParam::Lifetime(parameter) => {
+                include_lifetimes.then(|| parameter.lifetime.ident.clone())
+            }
+            syn::GenericParam::Const(parameter) => Some(parameter.ident.clone()),
+        })
+        .collect::<Vec<_>>();
+    if generic_names.is_empty()
+        || !token_stream_mentions_generic(ty.to_token_stream(), &generic_names)
+    {
+        return;
+    }
     let where_clause = generics.make_where_clause();
+    let bound = bound();
     let pred: syn::WherePredicate = parse_quote!(#ty: #bound);
     where_clause.predicates.push(pred);
+}
+
+#[cfg(test)]
+mod generic_bound_tests {
+    include!("tests/generic_bounds.rs");
 }
 
 /// Validate `#[norito(...)]` attributes on fields for common misuse cases.
@@ -267,10 +136,8 @@ fn validate_field_attrs(fields: &Fields) -> Result<(), syn::Error> {
     match fields {
         Fields::Named(named) => {
             for f in &named.named {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if let Some(err) = attrs.error {
-                    return Err(err);
-                }
+                let attrs = FieldAttr::parse(&f.attrs)?;
+                validate_required_attr(f, &attrs, true)?;
                 if attrs.skip && attrs.default {
                     return Err(syn::Error::new_spanned(
                         f,
@@ -301,10 +168,8 @@ fn validate_field_attrs(fields: &Fields) -> Result<(), syn::Error> {
         }
         Fields::Unnamed(unnamed) => {
             for f in &unnamed.unnamed {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if let Some(err) = attrs.error {
-                    return Err(err);
-                }
+                let attrs = FieldAttr::parse(&f.attrs)?;
+                validate_required_attr(f, &attrs, false)?;
                 if attrs.rename.is_some() {
                     return Err(syn::Error::new_spanned(
                         f,
@@ -330,24 +195,230 @@ fn validate_field_attrs(fields: &Fields) -> Result<(), syn::Error> {
     Ok(())
 }
 
-/// Extract a custom discriminant from `#[codec(index = ...)]`.
-fn variant_index(variant: &Variant, default: usize) -> u32 {
+fn validate_required_attr(
+    field: &syn::Field,
+    attrs: &FieldAttr,
+    is_named: bool,
+) -> Result<(), syn::Error> {
+    if !attrs.required {
+        return Ok(());
+    }
+    let error = if !is_named {
+        Some("#[norito(required)] is only supported on named fields")
+    } else if !is_option_type(&field.ty) {
+        Some("#[norito(required)] can only be used on Option fields")
+    } else if attrs.default {
+        Some("#[norito(required)] cannot be combined with #[norito(default)]")
+    } else if attrs.skip {
+        Some("#[norito(required)] cannot be combined with #[norito(skip)]")
+    } else if attrs.flatten {
+        Some("#[norito(required)] cannot be combined with #[norito(flatten)]")
+    } else if attrs.skip_serializing_if.is_some() {
+        Some("#[norito(required)] cannot be combined with #[norito(skip_serializing_if = ...)]")
+    } else {
+        None
+    };
+    if let Some(message) = error {
+        return Err(syn::Error::new_spanned(field, message));
+    }
+    Ok(())
+}
+
+/// Validate field attributes for structs and for every enum-variant shape.
+fn validate_data_field_attrs(data: &Data) -> syn::Result<()> {
+    match data {
+        Data::Struct(data) => validate_field_attrs(&data.fields),
+        Data::Enum(data) => {
+            for variant in &data.variants {
+                validate_field_attrs(&variant.fields)?;
+            }
+            Ok(())
+        }
+        Data::Union(data) => Err(syn::Error::new_spanned(
+            data.union_token,
+            "Norito derives do not support unions",
+        )),
+    }
+}
+
+/// Extract a custom wire index from `#[codec(index = ...)]`.
+fn codec_variant_index(variant: &Variant) -> SynResult<Option<u32>> {
+    let mut result = None;
     for attr in &variant.attrs {
         if attr.path().is_ident("codec") {
-            let mut result = None;
-            let _ = attr.parse_nested_meta(|meta| {
+            attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("index") {
+                    if result.is_some() {
+                        return Err(meta.error("duplicate `codec(index = ...)` attribute"));
+                    }
                     let lit: syn::LitInt = meta.value()?.parse()?;
                     result = Some(lit.base10_parse::<u32>()?);
+                } else {
+                    consume_unknown_meta(meta)?;
                 }
                 Ok(())
-            });
-            if let Some(v) = result {
-                return v;
-            }
+            })?;
         }
     }
-    default as u32
+    Ok(result)
+}
+
+fn explicit_variant_discriminant(variant: &Variant) -> SynResult<Option<u32>> {
+    let Some((_, expression)) = &variant.discriminant else {
+        return Ok(None);
+    };
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(literal),
+        ..
+    }) = expression
+    else {
+        return Err(syn::Error::new_spanned(
+            expression,
+            "Norito enum discriminants must be integer literals in 0..=u32::MAX",
+        ));
+    };
+    literal.base10_parse::<u32>().map(Some).map_err(|_| {
+        syn::Error::new_spanned(
+            expression,
+            "Norito enum discriminants must be integer literals in 0..=u32::MAX",
+        )
+    })
+}
+
+/// Resolve the canonical `u32` wire index for every enum variant.
+///
+/// Rust discriminants participate in the usual implicit increment sequence.
+/// `#[codec(index = ...)]` may make an implicit Rust variant's wire index
+/// explicit, but it must agree when the Rust discriminant is also explicit.
+fn enum_variant_indices(data: &DataEnum) -> SynResult<Vec<u32>> {
+    let mut next_rust_discriminant = Some(0_u32);
+    let mut assigned = std::collections::BTreeMap::<u32, &syn::Ident>::new();
+    let mut indices = Vec::with_capacity(data.variants.len());
+
+    for variant in &data.variants {
+        let explicit = explicit_variant_discriminant(variant)?;
+        let rust_discriminant = match explicit {
+            Some(discriminant) => discriminant,
+            None => next_rust_discriminant.ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &variant.ident,
+                    "implicit Norito enum discriminant exceeds u32::MAX",
+                )
+            })?,
+        };
+        next_rust_discriminant = rust_discriminant.checked_add(1);
+
+        let codec_index = codec_variant_index(variant)?;
+        if let (Some(explicit), Some(codec_index)) = (explicit, codec_index)
+            && explicit != codec_index
+        {
+            return Err(syn::Error::new_spanned(
+                variant,
+                format!(
+                    "`#[codec(index = {codec_index})]` must match explicit Rust discriminant {explicit}"
+                ),
+            ));
+        }
+        let index = codec_index.unwrap_or(rust_discriminant);
+        if let Some(first) = assigned.insert(index, &variant.ident) {
+            return Err(syn::Error::new_spanned(
+                variant,
+                format!("duplicate Norito enum index {index}; first assigned to variant `{first}`"),
+            ));
+        }
+        indices.push(index);
+    }
+
+    Ok(indices)
+}
+
+#[cfg(test)]
+mod enum_variant_index_tests {
+    use super::*;
+
+    fn indices(input: DeriveInput) -> SynResult<Vec<u32>> {
+        let Data::Enum(data) = input.data else {
+            panic!("test input must be an enum");
+        };
+        enum_variant_indices(&data)
+    }
+
+    #[test]
+    fn byte_array_length_classifier_rejects_other_arrays() {
+        let bytes: syn::Type = syn::parse_quote!([u8; 32]);
+        let words: syn::Type = syn::parse_quote!([u16; 32]);
+        assert!(u8_array_len(&bytes).is_some());
+        assert!(u8_array_len(&words).is_none());
+    }
+    #[test]
+    fn explicit_discriminants_drive_implicit_successors() {
+        let input = syn::parse_quote! {
+            enum Phase {
+                Prepare = 4,
+                Commit,
+                NewView = 9,
+                Recovery,
+            }
+        };
+        assert_eq!(indices(input).expect("valid indices"), [4, 5, 9, 10]);
+    }
+
+    #[test]
+    fn codec_index_can_override_an_implicit_rust_discriminant() {
+        let input = syn::parse_quote! {
+            enum Message {
+                #[codec(index = 42)]
+                First,
+                Second,
+            }
+        };
+        assert_eq!(indices(input).expect("valid indices"), [42, 1]);
+    }
+
+    #[test]
+    fn duplicate_effective_index_is_rejected() {
+        let input = syn::parse_quote! {
+            enum Message {
+                #[codec(index = 1)]
+                First,
+                Second,
+            }
+        };
+        let error = indices(input).expect_err("duplicate index must fail");
+        assert_eq!(
+            error.to_string(),
+            "duplicate Norito enum index 1; first assigned to variant `First`"
+        );
+    }
+
+    #[test]
+    fn codec_index_must_match_explicit_discriminant() {
+        let input = syn::parse_quote! {
+            enum Phase {
+                #[codec(index = 2)]
+                Prepare = 1,
+            }
+        };
+        let error = indices(input).expect_err("mismatched explicit indices must fail");
+        assert_eq!(
+            error.to_string(),
+            "`#[codec(index = 2)]` must match explicit Rust discriminant 1"
+        );
+    }
+
+    #[test]
+    fn non_literal_discriminant_is_rejected() {
+        let input = syn::parse_quote! {
+            enum Phase {
+                Prepare = 1 << 2,
+            }
+        };
+        let error = indices(input).expect_err("non-literal discriminant must fail");
+        assert_eq!(
+            error.to_string(),
+            "Norito enum discriminants must be integer literals in 0..=u32::MAX"
+        );
+    }
 }
 
 /// Parsed helper attributes for a field.
@@ -358,20 +429,20 @@ struct FieldAttr {
     rename: Option<String>,
     /// Whether the field should be skipped entirely.
     skip: bool,
-    /// Use [`Default::default`] or a provided function when the field is missing.
+    /// Require this `Option` field's key to be present during JSON deserialization.
+    required: bool,
+    /// Use [`Default::default`] when the field is missing from JSON input.
     default: bool,
-    /// Optional function path to compute the default value.
+    /// Optional function path to compute a missing JSON field's default value.
     default_fn: Option<syn::Path>,
     /// Optional predicate to skip serialization when it returns true.
     skip_serializing_if: Option<syn::Path>,
-    /// Optional helper module providing `serialize`/`deserialize` functions for the field.
+    /// Optional ordinary and checked custom JSON helpers for the field.
     with: Option<syn::Path>,
-    /// Whether the field should be flattened into the surrounding map (unsupported).
+    bounded_with: Option<syn::Path>,
+    combined_json_helper: bool,
+    /// Whether the field should be flattened into the surrounding struct payload.
     flatten: bool,
-    /// Force packed-struct layout to emit an explicit size header for this field.
-    needs_size: bool,
-    /// Deferred parsing error propagated during validation.
-    error: Option<syn::Error>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,6 +604,14 @@ fn words(ident: &str) -> Vec<String> {
 #[derive(Default)]
 struct ContainerAttr {
     rename_all: Option<RenameRule>,
+    validate: Option<syn::Path>,
+    deny_unknown_fields: bool,
+    decode_from_slice: bool,
+    decode_fields: bool,
+    reuse_archived: bool,
+    no_fast_from_json: bool,
+    tag: Option<String>,
+    content: Option<String>,
 }
 
 impl ContainerAttr {
@@ -549,8 +628,72 @@ impl ContainerAttr {
                     if out.rename_all.replace(rule).is_some() {
                         return Err(meta.error("duplicate rename_all attribute"));
                     }
+                } else if meta.path.is_ident("schema_name") {
+                    return Err(meta.error(
+                        "schema_name is unsupported; declare identity once with NoritoSchema and #[norito_schema(name = \"...\")] (with frame = \"...\" for an explicit projection)",
+                    ));
+                } else if meta.path.is_ident("validate") {
+                    if out.validate.replace(parse_helper_path(&meta)?).is_some() {
+                        return Err(meta.error("duplicate `validate` attribute"));
+                    }
+                } else if meta.path.is_ident("deny_unknown_fields") {
+                    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                        return Err(meta.error("deny_unknown_fields does not take a value"));
+                    }
+                    if out.deny_unknown_fields {
+                        return Err(meta.error("duplicate deny_unknown_fields attribute"));
+                    }
+                    out.deny_unknown_fields = true;
+                } else if meta.path.is_ident("decode_fields") {
+                    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                        return Err(meta.error("decode_fields does not take a value"));
+                    }
+                    if out.decode_fields {
+                        return Err(meta.error("duplicate decode_fields attribute"));
+                    }
+                    out.decode_fields = true;
+                } else if meta.path.is_ident("decode_from_slice") {
+                    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                        return Err(
+                            meta.error("this `norito` container flag does not take a value")
+                        );
+                    }
+                    if out.decode_from_slice {
+                        return Err(meta.error("duplicate decode_from_slice attribute"));
+                    }
+                    out.decode_from_slice = true;
+                } else if meta.path.is_ident("reuse_archived") {
+                    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                        return Err(
+                            meta.error("this `norito` container flag does not take a value")
+                        );
+                    }
+                    if out.reuse_archived {
+                        return Err(meta.error("duplicate reuse_archived attribute"));
+                    }
+                    out.reuse_archived = true;
+                } else if meta.path.is_ident("no_fast_from_json") {
+                    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                        return Err(
+                            meta.error("this `norito` container flag does not take a value")
+                        );
+                    }
+                    if out.no_fast_from_json {
+                        return Err(meta.error("duplicate no_fast_from_json attribute"));
+                    }
+                    out.no_fast_from_json = true;
+                } else if meta.path.is_ident("tag") {
+                    let lit: syn::LitStr = meta.value()?.parse()?;
+                    if out.tag.replace(lit.value()).is_some() {
+                        return Err(meta.error("duplicate `tag` attribute"));
+                    }
+                } else if meta.path.is_ident("content") {
+                    let lit: syn::LitStr = meta.value()?.parse()?;
+                    if out.content.replace(lit.value()).is_some() {
+                        return Err(meta.error("duplicate `content` attribute"));
+                    }
                 } else {
-                    consume_unknown_meta(meta)?;
+                    return Err(meta.error("unknown `norito` container attribute"));
                 }
                 Ok(())
             })?;
@@ -579,799 +722,387 @@ impl ContainerAttr {
     }
 }
 
+#[cfg(test)]
+mod container_attr_tests {
+    use super::*;
+
+    #[test]
+    fn deny_unknown_fields_attribute_is_parsed() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(deny_unknown_fields, rename_all = "snake_case")]
+            struct Demo {
+                field_name: u32,
+            }
+        };
+
+        let attrs = ContainerAttr::parse(&input.attrs).expect("valid container attributes");
+        assert!(attrs.deny_unknown_fields);
+        assert_eq!(
+            attrs.rename_field(&syn::parse_quote!(field_name), &FieldAttr::default()),
+            "field_name"
+        );
+    }
+
+    #[test]
+    fn deny_unknown_fields_after_attributes_owned_by_other_derives_is_parsed() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(tag = "kind", content = "payload", deny_unknown_fields)]
+            enum Demo {
+                Unit,
+            }
+        };
+
+        let attrs = ContainerAttr::parse(&input.attrs).expect("valid mixed attributes");
+        assert!(attrs.deny_unknown_fields);
+    }
+
+    #[test]
+    fn schema_name_is_rejected_with_canonical_identity_guidance() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(schema_name = "stable", deny_unknown_fields)]
+            struct Demo {
+                value: u32,
+            }
+        };
+
+        let Err(error) = ContainerAttr::parse(&input.attrs) else {
+            panic!("framing attributes must not define a second identity owner");
+        };
+        assert_eq!(
+            error.to_string(),
+            "schema_name is unsupported; declare identity once with NoritoSchema and #[norito_schema(name = \"...\")] (with frame = \"...\" for an explicit projection)",
+        );
+    }
+
+    #[test]
+    fn duplicate_deny_unknown_fields_attribute_is_rejected() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(deny_unknown_fields, deny_unknown_fields)]
+            struct Demo {
+                value: u32,
+            }
+        };
+
+        let Err(error) = ContainerAttr::parse(&input.attrs) else {
+            panic!("duplicate flag must reject");
+        };
+        assert_eq!(error.to_string(), "duplicate deny_unknown_fields attribute");
+    }
+
+    #[test]
+    fn deny_unknown_fields_value_is_rejected() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(deny_unknown_fields = true)]
+            struct Demo {
+                value: u32,
+            }
+        };
+
+        let Err(error) = ContainerAttr::parse(&input.attrs) else {
+            panic!("valued flag must reject");
+        };
+        assert_eq!(
+            error.to_string(),
+            "deny_unknown_fields does not take a value"
+        );
+    }
+
+    #[test]
+    fn unknown_container_attribute_is_rejected() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(transparent)]
+            struct Demo(u32);
+        };
+
+        let Err(error) = ContainerAttr::parse(&input.attrs) else {
+            panic!("unknown key must reject");
+        };
+        assert_eq!(error.to_string(), "unknown `norito` container attribute");
+    }
+
+    #[test]
+    fn attributes_owned_by_other_norito_derives_are_accepted() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(
+                decode_from_slice,
+                reuse_archived,
+                no_fast_from_json,
+                tag = "kind",
+                content = "payload"
+            )]
+            enum Demo {
+                Unit,
+            }
+        };
+
+        ContainerAttr::parse(&input.attrs).expect("known shared container attributes");
+    }
+
+    #[test]
+    fn duplicate_shared_container_attribute_is_rejected() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[norito(decode_from_slice, decode_from_slice)]
+            struct Demo(u32);
+        };
+
+        let Err(error) = ContainerAttr::parse(&input.attrs) else {
+            panic!("duplicate shared flag must reject");
+        };
+        assert_eq!(error.to_string(), "duplicate decode_from_slice attribute");
+    }
+}
+
 impl FieldAttr {
     /// Parse `#[norito(...)]` attributes from a field definition.
-    fn parse(attrs: &[syn::Attribute]) -> Self {
+    fn parse(attrs: &[syn::Attribute]) -> syn::Result<Self> {
         let mut out = FieldAttr::default();
         for attr in attrs {
             if attr.path().is_ident("norito") {
-                let res = attr.parse_nested_meta(|meta| {
+                attr.parse_nested_meta(|meta| {
                     if meta.path.is_ident("rename") {
                         let lit: syn::LitStr = meta.value()?.parse()?;
-                        out.rename = Some(lit.value());
+                        if out.rename.replace(lit.value()).is_some() {
+                            return Err(meta.error("duplicate `rename` attribute"));
+                        }
                     } else if meta.path.is_ident("skip") {
+                        if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                            return Err(meta.error("`skip` does not take a value"));
+                        }
+                        if out.skip {
+                            return Err(meta.error("duplicate `skip` attribute"));
+                        }
                         out.skip = true;
+                    } else if meta.path.is_ident("required") {
+                        if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                            return Err(meta.error("`required` does not take a value"));
+                        }
+                        if out.required {
+                            return Err(meta.error("duplicate `required` attribute"));
+                        }
+                        out.required = true;
                     } else if meta.path.is_ident("default") {
+                        if out.default {
+                            return Err(meta.error("duplicate `default` attribute"));
+                        }
                         out.default = true;
-                        if !meta.input.is_empty() {
-                            let lit: syn::LitStr = meta.value()?.parse()?;
-                            match syn::parse_str::<syn::Path>(&lit.value()) {
-                                Ok(path) => out.default_fn = Some(path),
-                                Err(err) => {
-                                    out.error =
-                                        Some(meta.error(format!(
-                                            "invalid path `{}`: {err}",
-                                            lit.value()
-                                        )));
-                                }
-                            }
+                        if meta.input.peek(Token![=]) {
+                            out.default_fn = Some(parse_helper_path(&meta)?);
                         }
                     } else if meta.path.is_ident("skip_serializing_if") {
-                        let lit: syn::LitStr = meta.value()?.parse()?;
-                        match syn::parse_str::<syn::Path>(&lit.value()) {
-                            Ok(path) => out.skip_serializing_if = Some(path),
-                            Err(err) => {
-                                out.error = Some(
-                                    meta.error(format!("invalid path `{}`: {err}", lit.value())),
-                                );
-                            }
+                        let path = parse_helper_path(&meta)?;
+                        if out.skip_serializing_if.replace(path).is_some() {
+                            return Err(meta.error("duplicate `skip_serializing_if` attribute"));
                         }
                     } else if meta.path.is_ident("with") {
-                        let lit: syn::LitStr = meta.value()?.parse()?;
-                        match syn::parse_str::<syn::Path>(&lit.value()) {
-                            Ok(path) => {
-                                if out.with.is_some() {
-                                    out.error = Some(meta.error("duplicate `with` attribute"));
-                                } else {
-                                    out.with = Some(path);
-                                }
-                            }
-                            Err(err) => {
-                                out.error = Some(
-                                    meta.error(format!("invalid path `{}`: {err}", lit.value())),
-                                );
-                            }
-                        }
+                        out.parse_with(&meta)?;
+                    } else if meta.path.is_ident("json") {
+                        out.parse_json_helper(&meta)?;
+                    } else if meta.path.is_ident("bounded_with") {
+                        out.parse_bounded_with(&meta)?;
                     } else if meta.path.is_ident("flatten") {
+                        if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                            return Err(meta.error("`flatten` does not take a value"));
+                        }
+                        if out.flatten {
+                            return Err(meta.error("duplicate `flatten` attribute"));
+                        }
                         out.flatten = true;
-                    } else if meta.path.is_ident("needs_size") {
-                        out.needs_size = true;
                     } else {
-                        consume_unknown_meta(meta)?;
+                        return Err(meta.error("unknown `norito` field attribute"));
                     }
                     Ok(())
-                });
-                if let Err(err) = res {
-                    out.error = Some(err);
-                }
+                })?;
             }
-        }
-        out
-    }
-}
-
-impl FieldAttr {
-    fn require_json_serialize_bound(&self, generics: &mut Generics, ty: &syn::Type) {
-        if self.with.is_none() {
-            add_bound(generics, ty, quote!(norito::json::JsonSerialize));
-        }
-    }
-
-    fn require_json_deserialize_bound(&self, generics: &mut Generics, ty: &syn::Type) {
-        if self.with.is_none() {
-            add_bound(generics, ty, quote!(norito::json::JsonDeserialize));
-        }
-    }
-
-    fn serializer_call(&self, value: TokenStream2, out: TokenStream2) -> TokenStream2 {
-        if let Some(path) = &self.with {
-            quote! { #path::serialize(#value, #out); }
-        } else {
-            quote! { norito::json::JsonSerialize::json_serialize(#value, #out); }
-        }
-    }
-
-    fn deserializer_call(&self, ty: &syn::Type, parser: TokenStream2) -> TokenStream2 {
-        if let Some(path) = &self.with {
-            quote! { #path::deserialize(#parser)? }
-        } else {
-            quote! { <#ty as norito::json::JsonDeserialize>::json_deserialize(#parser)? }
-        }
-    }
-
-    fn deserialize_from_value(&self, ty: &syn::Type, value: TokenStream2) -> TokenStream2 {
-        let call = self.deserializer_call(ty, quote!(&mut __parser));
-        quote! {{
-            let __json = norito::json::to_json(&#value)?;
-            let mut __parser = norito::json::Parser::new(&__json);
-            #call
-        }}
-    }
-}
-
-#[cfg(test)]
-mod field_attr_tests {
-    use super::*;
-
-    #[test]
-    fn needs_size_attribute_is_parsed() {
-        let field: syn::Field = syn::parse_quote! {
-            #[norito(needs_size)]
-            demo: u32
-        };
-        let attrs = FieldAttr::parse(&field.attrs);
-        assert!(attrs.needs_size);
-    }
-}
-
-#[cfg(test)]
-mod self_delimiting_tests {
-    use super::*;
-
-    #[test]
-    fn allowlisted_types_are_self_delimiting() {
-        let ok_types: Vec<syn::Type> = vec![
-            syn::parse_quote!(String),
-            syn::parse_quote!(Cow<'static, str>),
-            syn::parse_quote!(ViewChangeProofPayload),
-            syn::parse_quote!(Name),
-            syn::parse_quote!(Metadata),
-            syn::parse_quote!(ProofAttachment),
-            syn::parse_quote!(VerifyingKeyId),
-            syn::parse_quote!(ConstString),
-            syn::parse_quote!(PhantomData<u8>),
-            syn::parse_quote!(Vec<u8>),
-            syn::parse_quote!(VecDeque<u8>),
-            syn::parse_quote!(LinkedList<u8>),
-            syn::parse_quote!(BinaryHeap<u8>),
-            syn::parse_quote!(HashMap<String, u8>),
-            syn::parse_quote!(BTreeMap<String, u8>),
-            syn::parse_quote!(HashSet<u8>),
-            syn::parse_quote!(BTreeSet<u8>),
-            syn::parse_quote!(Option<u32>),
-            syn::parse_quote!(Result<u8, u8>),
-        ];
-
-        for ty in ok_types {
-            assert!(is_self_delimiting(&ty), "expected self-delimiting: {ty:?}");
-        }
-    }
-
-    #[test]
-    fn non_allowlisted_types_are_not_self_delimiting() {
-        let bad_types: Vec<syn::Type> = vec![
-            syn::parse_quote!(u32),
-            syn::parse_quote!(Foo),
-            syn::parse_quote!(ConstVec<u8>),
-        ];
-
-        for ty in bad_types {
-            assert!(
-                !is_self_delimiting(&ty),
-                "unexpected self-delimiting: {ty:?}"
-            );
-        }
-    }
-}
-
-#[derive(Default)]
-struct EnumAttr {
-    tag: Option<String>,
-    content: Option<String>,
-    error: Option<syn::Error>,
-}
-
-impl EnumAttr {
-    fn parse(attrs: &[Attribute]) -> syn::Result<Self> {
-        let mut out = EnumAttr::default();
-        for attr in attrs {
-            if !attr.path().is_ident("norito") {
-                continue;
-            }
-            let res = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("tag") {
-                    let lit: syn::LitStr = meta.value()?.parse()?;
-                    if out.tag.is_some() {
-                        return Err(meta.error("duplicate `tag` attribute"));
-                    }
-                    out.tag = Some(lit.value());
-                } else if meta.path.is_ident("content") {
-                    let lit: syn::LitStr = meta.value()?.parse()?;
-                    if out.content.is_some() {
-                        return Err(meta.error("duplicate `content` attribute"));
-                    }
-                    out.content = Some(lit.value());
-                } else {
-                    consume_unknown_meta(meta)?;
-                }
-                Ok(())
-            });
-            if let Err(err) = res {
-                out.error = Some(err);
-            }
-        }
-        if let Some(err) = out.error {
-            Err(err)
-        } else {
-            Ok(out)
-        }
-    }
-}
-
-#[derive(Default)]
-struct VariantAttr {
-    rename: Option<String>,
-}
-
-impl VariantAttr {
-    fn parse(attrs: &[Attribute]) -> syn::Result<Self> {
-        let mut out = VariantAttr::default();
-        for attr in attrs {
-            if !attr.path().is_ident("norito") {
-                continue;
-            }
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("rename") {
-                    let lit: syn::LitStr = meta.value()?.parse()?;
-                    out.rename = Some(lit.value());
-                } else {
-                    consume_unknown_meta(meta)?;
-                }
-                Ok(())
-            })?;
         }
         Ok(out)
     }
+
+    /// Parse attributes after the derive entry point has validated every field.
+    fn parse_validated(attrs: &[syn::Attribute]) -> Self {
+        Self::parse(attrs).expect("field attributes must be validated before code generation")
+    }
 }
 
-/// Generate `NoritoSerialize` implementation for a struct.
-///
-/// Each field is serialized in definition order and the resulting
-/// implementation is bounded by that field's own `NoritoSerialize` trait.
-fn derive_struct_serialize(
-    ident: &syn::Ident,
-    generics: &Generics,
-    fields: &Fields,
-    container_attrs: &[Attribute],
-) -> TokenStream2 {
-    let mut r#gen = generics.clone();
-    let serialize_calls: Vec<_> = match fields {
+struct StructField<'a> {
+    field: &'a syn::Field,
+    attrs: FieldAttr,
+    member: syn::Member,
+}
+
+fn struct_fields(fields: &Fields) -> Vec<StructField<'_>> {
+    match fields {
         Fields::Named(named) => named
             .named
             .iter()
-            .filter_map(|f| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    return None;
-                }
-                let name = f.ident.as_ref().unwrap();
-                add_bound(&mut r#gen, &f.ty, quote!(norito::core::NoritoSerialize));
-                // AoS fast path for [u8; N]: write raw N bytes inside an outer field length
-                let is_u8_arr = matches!(&f.ty, syn::Type::Array(arr) if matches!(&*arr.elem, syn::Type::Path(tp) if tp.path.is_ident("u8")));
-                if is_u8_arr {
-                    Some(quote! {
-                        let __len_bytes = core::mem::size_of_val(&self.#name);
-                        norito::core::write_len(&mut writer, __len_bytes as u64)?;
-                        writer.write_all(&self.#name)?;
-                    })
-                } else {
-                    Some(quote! {
-                        norito::core::write_len_prefixed(
-                            &mut writer,
-                            &self.#name,
-                            &mut __norito_tmp,
-                        )?;
-                    })
-                }
+            .map(|field| StructField {
+                field,
+                attrs: FieldAttr::parse_validated(&field.attrs),
+                member: syn::Member::Named(
+                    field
+                        .ident
+                        .clone()
+                        .expect("named fields must have identifiers"),
+                ),
             })
             .collect(),
         Fields::Unnamed(unnamed) => unnamed
             .unnamed
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    return None;
-                }
-                let idx = Index::from(i);
-                add_bound(&mut r#gen, &f.ty, quote!(norito::core::NoritoSerialize));
-                // AoS fast path for [u8; N] unnamed tuple fields
-                let is_u8_arr = matches!(&f.ty, syn::Type::Array(arr) if matches!(&*arr.elem, syn::Type::Path(tp) if tp.path.is_ident("u8")));
-                if is_u8_arr {
-                    Some(quote! {
-                        let __len_bytes = core::mem::size_of_val(&self.#idx);
-                        norito::core::write_len(&mut writer, __len_bytes as u64)?;
-                        writer.write_all(&self.#idx)?;
-                    })
-                } else {
-                    Some(quote! {
-                        norito::core::write_len_prefixed(
-                            &mut writer,
-                            &self.#idx,
-                            &mut __norito_tmp,
-                        )?;
-                    })
-                }
+            .map(|(index, field)| StructField {
+                field,
+                attrs: FieldAttr::parse_validated(&field.attrs),
+                member: syn::Member::Unnamed(Index::from(index)),
             })
             .collect(),
         Fields::Unit => Vec::new(),
+    }
+}
+
+fn active_struct_fields<'fields, 'ast>(
+    fields: &'fields [StructField<'ast>],
+) -> impl Iterator<Item = &'fields StructField<'ast>> {
+    fields.iter().filter(|field| !field.attrs.skip)
+}
+
+#[cfg(test)]
+#[path = "tests/field_attrs.rs"]
+mod field_attr_tests;
+
+#[cfg(test)]
+#[path = "tests/variant_attrs.rs"]
+mod variant_attr_tests;
+
+#[derive(Clone, Copy)]
+enum EncodedLenKind {
+    Hint,
+    Exact,
+}
+
+fn enum_field_len_add(binding: &syn::Ident, ty: &syn::Type, kind: EncodedLenKind) -> TokenStream2 {
+    let method = match kind {
+        EncodedLenKind::Hint => format_ident!("encoded_len_hint"),
+        EncodedLenKind::Exact => format_ident!("encoded_len_exact"),
     };
-
-    // Field expressions for packed-struct path and specialized serializers
-    let mut packed_field_exprs: Vec<TokenStream2> = Vec::new();
-    let mut packed_field_ser_calls: Vec<TokenStream2> = Vec::new();
-    let mut packed_field_stage_stmts: Vec<TokenStream2> = Vec::new();
-    match fields {
-        Fields::Named(named) => {
-            for f in &named.named {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                let name = f.ident.as_ref().unwrap();
-                let ty = &f.ty;
-                let is_u8_array = matches!(&f.ty,
-                    syn::Type::Array(arr) if matches!(&*arr.elem, syn::Type::Path(tp) if tp.path.is_ident("u8"))
-                );
-                packed_field_exprs.push(quote! { &self.#name });
-                if is_u8_array {
-                    packed_field_ser_calls.push(quote! { writer.write_all(&self.#name)?; });
-                    packed_field_stage_stmts
-                        .push(quote! { __field_bufs.push((&self.#name).to_vec()); });
-                } else if is_self_delimiting(&f.ty) {
-                    // Self-delimiting fields already carry their own length header inside
-                    // their serialized payload. In the hybrid packed-struct layout we must
-                    // NOT add an extra prefix here; the decoder expects the field's own
-                    // header at the start of the field data.
-                    packed_field_ser_calls.push(quote! {
-                        norito::core::NoritoSerialize::serialize(&self.#name, &mut writer)?;
-                    });
-                    packed_field_stage_stmts.push(quote! {
-                        let mut __b: ::std::vec::Vec<u8> = ::std::vec::Vec::new();
-                        norito::core::NoritoSerialize::serialize(&self.#name, &mut __b)?;
-                        #[cfg(debug_assertions)]
-                        if norito::debug_trace_enabled() {
-                            eprintln!(
-                                "stage {}::{} packed bytes len={} ty={}",
-                                stringify!(#ident),
-                                stringify!(#name),
-                                __b.len(),
-                                core::any::type_name::<#ty>(),
-                            );
-                        }
-                        __field_bufs.push(__b);
-                    });
-                } else {
-                    // Signature-like proofs and other variable-length fields share the staging path to
-                    // compute accurate offsets before writing the packed payload.
-                    packed_field_ser_calls.push(quote! { norito::core::NoritoSerialize::serialize(&self.#name, &mut writer)?; });
-                    packed_field_stage_stmts.push(quote! {
-                        let mut __b: ::std::vec::Vec<u8> = ::std::vec::Vec::new();
-                        norito::core::NoritoSerialize::serialize(&self.#name, &mut __b)?;
-                        #[cfg(debug_assertions)]
-                        if norito::debug_trace_enabled() {
-                            eprintln!(
-                                "stage {}::{} packed bytes len={} ty={}",
-                                stringify!(#ident),
-                                stringify!(#name),
-                                __b.len(),
-                                core::any::type_name::<#ty>(),
-                            );
-                        }
-                        __field_bufs.push(__b);
-                    });
-                }
-            }
-        }
-        Fields::Unnamed(unnamed) => {
-            for (i, f) in unnamed.unnamed.iter().enumerate() {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                let idx = Index::from(i);
-                let ty = &f.ty;
-                let is_u8_array = matches!(&f.ty,
-                    syn::Type::Array(arr) if matches!(&*arr.elem, syn::Type::Path(tp) if tp.path.is_ident("u8"))
-                );
-                packed_field_exprs.push(quote! { &self.#idx });
-                if is_u8_array {
-                    packed_field_ser_calls.push(quote! { writer.write_all(&self.#idx)?; });
-                    packed_field_stage_stmts
-                        .push(quote! { __field_bufs.push((&self.#idx).to_vec()); });
-                } else if is_self_delimiting(&f.ty) {
-                    // Do not add an extra prefix for self-delimiting fields; write only the
-                    // field's serialized bytes.
-                    packed_field_ser_calls.push(quote! {
-                        norito::core::NoritoSerialize::serialize(&self.#idx, &mut writer)?;
-                    });
-                    packed_field_stage_stmts.push(quote! {
-                        let mut __b: ::std::vec::Vec<u8> = ::std::vec::Vec::new();
-                        norito::core::NoritoSerialize::serialize(&self.#idx, &mut __b)?;
-                        #[cfg(debug_assertions)]
-                        if norito::debug_trace_enabled() {
-                            eprintln!(
-                                "stage {}::{} packed bytes len={} ty={}",
-                                stringify!(#ident),
-                                stringify!(#idx),
-                                __b.len(),
-                                core::any::type_name::<#ty>(),
-                            );
-                        }
-                        __field_bufs.push(__b);
-                    });
-                } else {
-                    packed_field_ser_calls.push(quote! { norito::core::NoritoSerialize::serialize(&self.#idx, &mut writer)?; });
-                    packed_field_stage_stmts.push(quote! {
-                        let mut __b: ::std::vec::Vec<u8> = ::std::vec::Vec::new();
-                        norito::core::NoritoSerialize::serialize(&self.#idx, &mut __b)?;
-                        #[cfg(debug_assertions)]
-                        if norito::debug_trace_enabled() {
-                            eprintln!(
-                                "stage {}::{} packed bytes len={} ty={}",
-                                stringify!(#ident),
-                                stringify!(#idx),
-                                __b.len(),
-                                core::any::type_name::<#ty>(),
-                            );
-                        }
-                        __field_bufs.push(__b);
-                    });
-                }
-            }
-        }
-        Fields::Unit => {}
-    }
-    let packed_field_count: usize = packed_field_exprs.len();
-
-    // Classification helpers for packed-struct hybrid layout
-    fn is_fixed_size(ty: &syn::Type) -> Option<usize> {
-        match ty {
-            syn::Type::Path(tp) => {
-                let id = tp
-                    .path
-                    .segments
-                    .last()
-                    .map(|s| s.ident.to_string())
-                    .unwrap_or_default();
-                match id.as_str() {
-                    "u8" | "i8" | "bool" => Some(1),
-                    "u16" | "i16" => Some(2),
-                    "u32" | "i32" | "f32" => Some(4),
-                    "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
-                    "u128" | "i128" => Some(16),
-                    "NonZeroU16" => Some(2),
-                    "NonZeroU32" => Some(4),
-                    "NonZeroU64" => Some(8),
-                    "ContractCodeHash" | "ContractAbiHash" | "ProposalId" => Some(36),
-                    // Common small enums in Connect wire types; encoded as 4-byte tag
-                    "Dir" | "Role" => Some(4),
-                    _ => None,
-                }
-            }
-            syn::Type::Array(arr) => {
-                if let syn::Type::Path(tp) = &*arr.elem
-                    && tp.path.is_ident("u8")
-                {
-                    // [u8; N] is fixed-size N bytes
-                    // We can't compute to usize here easily; treat as fixed-size marker
-                    return Some(0); // marker; handled specially downstream
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    fn is_self_delimiting(ty: &syn::Type) -> bool {
-        match ty {
-            syn::Type::Path(tp) => {
-                let id = tp
-                    .path
-                    .segments
-                    .last()
-                    .map(|s| s.ident.to_string())
-                    .unwrap_or_default();
-                // Keep in sync with the top-level is_self_delimiting allowlist.
-                if matches!(id.as_str(), "String" | "Cow" | "ViewChangeProofPayload") {
-                    return true;
-                }
-                if matches!(
-                    id.as_str(),
-                    "Name"
-                        | "Metadata"
-                        | "ProofAttachment"
-                        | "VerifyingKeyId"
-                        | "ConstString"
-                        | "PhantomData"
-                ) {
-                    return true;
-                }
-                if matches!(
-                    id.as_str(),
-                    "Vec"
-                        | "VecDeque"
-                        | "LinkedList"
-                        | "BinaryHeap"
-                        | "HashMap"
-                        | "BTreeMap"
-                        | "HashSet"
-                        | "BTreeSet"
-                        | "Option"
-                        | "Result"
-                ) {
-                    return true;
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    // Build encoded_len_hint body: sum 8-byte prefixes plus field hints.
-    let len_hint_body: TokenStream2 = match fields {
-        Fields::Named(named) => {
-            let mut parts: Vec<TokenStream2> = Vec::new();
-            for f in &named.named {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                let name = f.ident.as_ref().unwrap();
-                parts.push(quote! {
-                    let __h = norito::core::NoritoSerialize::encoded_len_hint(&self.#name)?;
-                    __sum = __sum.saturating_add(8 + __h);
-                });
-            }
-            quote! { #(#parts)* }
-        }
-        Fields::Unnamed(unnamed) => {
-            let mut parts: Vec<TokenStream2> = Vec::new();
-            for (i, f) in unnamed.unnamed.iter().enumerate() {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                let idx = Index::from(i);
-                parts.push(quote! {
-                    let __h = norito::core::NoritoSerialize::encoded_len_hint(&self.#idx)?;
-                    __sum = __sum.saturating_add(8 + __h);
-                });
-            }
-            quote! { #(#parts)* }
-        }
-        Fields::Unit => quote! {},
+    let length = if u8_array_len(ty).is_some() {
+        quote! { Some(core::mem::size_of_val(#binding)) }
+    } else {
+        quote! { norito::core::SerializePayload::#method(#binding) }
     };
+    quote! { __sum = norito::core::add_framed_field_len(__sum, #length)?; }
+}
 
-    // Build encoded_len_exact body depending on layout:
-    // - packed-struct hybrid: bitset bytes + sum(exact) for self-delim or fixed +
-    //   sum(prefix_len(exact)+exact) for needs-size fields
-    // - compat: sum(prefix_len + exact) per field (compact lengths when enabled)
-    let len_exact_body: TokenStream2 = match fields {
-        Fields::Named(named) => {
-            let mut parts: Vec<TokenStream2> = Vec::new();
-            let mut count = 0usize;
-            for f in &named.named {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                count += 1;
-                let name = f.ident.as_ref().unwrap();
-                let needs_size = !(is_self_delimiting(&f.ty) || is_fixed_size(&f.ty).is_some());
-                let part = if needs_size {
-                    quote! {
-                        let __e = norito::core::NoritoSerialize::encoded_len_exact(&self.#name)?;
-                        let __prefix_len = norito::core::len_prefix_len(__e);
-                        __sum = __sum.saturating_add(__prefix_len + __e);
-                    }
-                } else {
-                    quote! {
-                        let __e = norito::core::NoritoSerialize::encoded_len_exact(&self.#name)?;
-                        #[cfg(feature = "packed-struct")]
-                        { __sum = __sum.saturating_add(__e); }
-                        #[cfg(not(feature = "packed-struct"))]
-                        { __sum = __sum.saturating_add(norito::core::len_prefix_len(__e) + __e); }
-                    }
+/// Stream one enum-variant field into its length-prefixed frame.
+///
+/// `[u8; N]` fields write their raw bytes; every other field delegates to its
+/// own `SerializePayload` implementation.
+fn enum_field_serialize(binding: &syn::Ident, ty: &syn::Type) -> TokenStream2 {
+    if u8_array_len(ty).is_some() {
+        quote! {
+            norito::core::write_len(writer, core::mem::size_of_val(#binding) as u64)?;
+            writer.write_all(&#binding[..])?;
+        }
+    } else {
+        quote! {
+            norito::core::write_len_prefixed(writer, #binding)?;
+        }
+    }
+}
+
+fn derive_struct_len_body(parsed_fields: &[StructField<'_>], kind: EncodedLenKind) -> TokenStream2 {
+    let method = match kind {
+        EncodedLenKind::Hint => format_ident!("encoded_len_hint"),
+        EncodedLenKind::Exact => format_ident!("encoded_len_exact"),
+    };
+    let parts = active_struct_fields(parsed_fields)
+        .map(|field| {
+            let member = &field.member;
+            if field.attrs.flatten {
+                return quote! {
+                    __sum = __sum.checked_add(norito::core::SerializePayload::#method(&self.#member)?)?;
                 };
-                parts.push(part);
             }
-            let bitset_len: usize = count.div_ceil(8).max(1);
-            quote! {
-                #[cfg(feature = "packed-struct")]
-                { __sum = __sum.saturating_add(#bitset_len); }
-                #(#parts)*
-            }
-        }
-        Fields::Unnamed(unnamed) => {
-            let mut parts: Vec<TokenStream2> = Vec::new();
-            let mut count = 0usize;
-            for (i, f) in unnamed.unnamed.iter().enumerate() {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                count += 1;
-                let idx = Index::from(i);
-                let needs_size = !(is_self_delimiting(&f.ty) || is_fixed_size(&f.ty).is_some());
-                let part = if needs_size {
-                    quote! {
-                        let __e = norito::core::NoritoSerialize::encoded_len_exact(&self.#idx)?;
-                        let __prefix_len = norito::core::len_prefix_len(__e);
-                        __sum = __sum.saturating_add(__prefix_len + __e);
-                    }
-                } else {
-                    quote! {
-                        let __e = norito::core::NoritoSerialize::encoded_len_exact(&self.#idx)?;
-                        #[cfg(feature = "packed-struct")]
-                        { __sum = __sum.saturating_add(__e); }
-                        #[cfg(not(feature = "packed-struct"))]
-                        { __sum = __sum.saturating_add(norito::core::len_prefix_len(__e) + __e); }
-                    }
-                };
-                parts.push(part);
-            }
-            let bitset_len: usize = count.div_ceil(8).max(1);
-            quote! {
-                #[cfg(feature = "packed-struct")]
-                { __sum = __sum.saturating_add(#bitset_len); }
-                #(#parts)*
-            }
-        }
-        Fields::Unit => quote! {},
-    };
-
-    let archived = format_ident!("Archived{}", ident);
-    let params = generics
-        .params
-        .iter()
-        .map(|param| match param {
-            syn::GenericParam::Type(ty) => {
-                let ident = &ty.ident;
-                quote! { #ident }
-            }
-            syn::GenericParam::Lifetime(lt) => {
-                let lt = &lt.lifetime;
-                quote! { #lt }
-            }
-            syn::GenericParam::Const(c) => {
-                let ident = &c.ident;
-                quote! { #ident }
-            }
+            let length = if u8_array_len(&field.field.ty).is_some() {
+                quote! { Some(core::mem::size_of_val(&self.#member)) }
+            } else {
+                quote! { norito::core::SerializePayload::#method(&self.#member) }
+            };
+            quote! { __sum = norito::core::add_framed_field_len(__sum, #length)?; }
         })
         .collect::<Vec<_>>();
-    let alias_generics = if params.is_empty() {
-        quote! {}
+    if parts.is_empty() {
+        return quote! { Some(0) };
+    }
+    quote! {
+        let mut __sum: usize = 0;
+        #(#parts)*
+        Some(__sum)
+    }
+}
+
+fn generic_arguments(generics: &Generics) -> TokenStream2 {
+    let params = generics.params.iter().map(|param| match param {
+        syn::GenericParam::Type(ty) => ty.ident.to_token_stream(),
+        syn::GenericParam::Lifetime(lifetime) => lifetime.lifetime.to_token_stream(),
+        syn::GenericParam::Const(constant) => constant.ident.to_token_stream(),
+    });
+    if generics.params.is_empty() {
+        TokenStream2::new()
     } else {
         quote! { < #( #params ),* > }
-    };
-    match fields {
-        Fields::Named(named) => {
-            for f in &named.named {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                if is_signature_like(&f.ty) || is_staged_wrapper(&f.ty) {
-                    add_bound(&mut r#gen, &f.ty, quote!(norito::codec::Decode));
-                }
-            }
-        }
-        Fields::Unnamed(unnamed) => {
-            for f in &unnamed.unnamed {
-                let attrs = FieldAttr::parse(&f.attrs);
-                if attrs.skip {
-                    continue;
-                }
-                if is_signature_like(&f.ty) || is_staged_wrapper(&f.ty) {
-                    add_bound(&mut r#gen, &f.ty, quote!(norito::codec::Decode));
-                }
-            }
-        }
-        Fields::Unit => {}
     }
-    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
-    let has_signature_like_field: bool = match fields {
-        Fields::Named(named) => named
-            .named
-            .iter()
-            .filter(|f| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                !(attrs.skip)
-            })
-            .any(|f| is_signature_like(&f.ty)),
-        Fields::Unnamed(unnamed) => unnamed
-            .unnamed
-            .iter()
-            .filter(|f| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                !(attrs.skip)
-            })
-            .any(|f| is_signature_like(&f.ty)),
-        Fields::Unit => false,
-    };
-    let field_bitset_enabled = if has_signature_like_field {
-        quote! { false }
-    } else {
-        quote! { norito::core::use_field_bitset() }
-    };
-    let field_bitset_enabled_encode = field_bitset_enabled;
-    // Build bitset and size write tokens for packed-struct hybrid
-    let (bitset_bytes, write_sizes_code, all_needs_false) = {
-        let mut needs: ::std::vec::Vec<bool> = ::std::vec::Vec::new();
-        match fields {
-            Fields::Named(named) => {
-                for f in &named.named {
-                    let attrs = FieldAttr::parse(&f.attrs);
-                    if attrs.skip {
-                        continue;
-                    }
-                    let need = if attrs.needs_size {
-                        true
-                    } else {
-                        is_staged_wrapper(&f.ty)
-                            || !(is_self_delimiting(&f.ty) || is_fixed_size(&f.ty).is_some())
-                    };
-                    needs.push(need);
-                }
-            }
-            Fields::Unnamed(unnamed) => {
-                for f in &unnamed.unnamed {
-                    let attrs = FieldAttr::parse(&f.attrs);
-                    if attrs.skip {
-                        continue;
-                    }
-                    let need = if attrs.needs_size {
-                        true
-                    } else {
-                        is_staged_wrapper(&f.ty)
-                            || !(is_self_delimiting(&f.ty) || is_fixed_size(&f.ty).is_some())
-                    };
-                    needs.push(need);
-                }
-            }
-            Fields::Unit => {}
-        }
-        let mut bytes: ::std::vec::Vec<u8> = ::std::vec::Vec::new();
-        let mut cur: u8 = 0;
-        let mut bit: u8 = 0;
-        for &need in needs.iter() {
-            if need {
-                cur |= 1u8 << bit;
-            }
-            bit += 1;
-            if bit == 8 {
-                bytes.push(cur);
-                cur = 0;
-                bit = 0;
-            }
-        }
-        if bit != 0 {
-            bytes.push(cur);
-        }
-        let bitset_lit = quote! { [ #( #bytes ),* ] };
-        // write sizes code: coalesce varint sizes into a single buffer
-        let mut stmts: ::std::vec::Vec<TokenStream2> = ::std::vec::Vec::new();
-        // Build: let mut __sizes_hdr = Vec::with_capacity(needs_count * 2);
-        let needs_count = needs.iter().filter(|&&n| n).count();
-        stmts.push(quote! { let mut __sizes_hdr: ::std::vec::Vec<u8> = ::std::vec::Vec::with_capacity(#needs_count * 2); });
-        for (i, need) in needs.into_iter().enumerate() {
-            if need {
-                stmts.push(quote! {
-                    let __field_len = __field_bufs[#i].len();
-                    norito::core::write_len_header_to_vec(&mut __sizes_hdr, __field_len as u64);
-                });
-            }
-        }
-        // Write once
-        stmts.push(quote! { writer.write_all(&__sizes_hdr)?; });
-        let sizes_code = quote! { #(#stmts)* };
-        let all_needs_false = bytes.is_empty() || bytes.iter().all(|b| *b == 0);
-        (bitset_lit, sizes_code, all_needs_false)
-    };
+}
 
-    let alias_decl = if reuse_archived_alias(container_attrs) {
+fn struct_serialize_calls(
+    fields: &[StructField<'_>],
+    generics: &mut Generics,
+) -> Vec<TokenStream2> {
+    active_struct_fields(fields)
+        .map(|field| {
+            let member = &field.member;
+            add_bound(generics, &field.field.ty, || {
+                quote!(norito::core::SerializePayload)
+            });
+            if field.attrs.flatten {
+                quote! {
+                    norito::core::SerializePayload::serialize(&self.#member, writer)?;
+                }
+            } else if u8_array_len(&field.field.ty).is_some() {
+                quote! {
+                    let __len_bytes = core::mem::size_of_val(&self.#member);
+                    norito::core::write_len(writer, __len_bytes as u64)?;
+                    writer.write_all(&self.#member)?;
+                }
+            } else {
+                quote! {
+                    norito::core::write_len_prefixed(writer, &self.#member)?;
+                }
+            }
+        })
+        .collect()
+}
+
+/// Generate payload serialization and, when requested, an archived alias.
+///
+/// Each field is serialized in definition order and the resulting
+/// implementation is bounded by that field's own `SerializePayload` trait.
+fn derive_struct_serialize(
+    ident: &syn::Ident,
+    generics: &Generics,
+    fields: &Fields,
+    container_attrs: &[Attribute],
+    generate_archived: bool,
+) -> TokenStream2 {
+    let parsed_fields = struct_fields(fields);
+    let mut r#gen = generics.clone();
+    let serialize_calls = struct_serialize_calls(&parsed_fields, &mut r#gen);
+    let len_hint_body = derive_struct_len_body(&parsed_fields, EncodedLenKind::Hint);
+    let len_exact_body = derive_struct_len_body(&parsed_fields, EncodedLenKind::Exact);
+
+    let archived = format_ident!("Archived{}", ident);
+    let alias_generics = generic_arguments(generics);
+    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+    let alias_decl = if !generate_archived || reuse_archived_alias(container_attrs) {
         quote! {}
     } else {
         let archived_doc = format!(
@@ -1385,1489 +1116,26 @@ fn derive_struct_serialize(
     };
     quote! {
         #alias_decl
-        impl #impl_generics norito::core::NoritoSerialize for #ident #ty_generics #where_clause {
-            #[inline]
-            fn schema_hash() -> [u8; 16] {
-                #[cfg(feature = "schema-structural")]
-                { norito::core::schema_hash_structural::<Self>() }
-                #[cfg(not(feature = "schema-structural"))]
-                { norito::core::type_name_schema_hash::<Self>() }
-            }
-            #[inline]
+        impl #impl_generics norito::core::SerializePayload for #ident #ty_generics #where_clause {
             fn encoded_len_hint(&self) -> Option<usize> {
-                let mut __sum: usize = 0;
+                let _norito_depth = norito::core::EncodeValueDepthGuard::enter().ok()?;
                 #len_hint_body
-                Some(__sum)
             }
-            #[inline]
             fn encoded_len_exact(&self) -> Option<usize> {
-                let mut __sum: usize = 0;
+                let _norito_depth = norito::core::EncodeValueDepthGuard::enter().ok()?;
                 #len_exact_body
-                Some(__sum)
             }
-            fn serialize<W: std::io::Write>(&self, mut writer: W) -> ::core::result::Result<(), norito::core::Error> {
-                use norito::core::WriteBytesExt;
-                if norito::core::use_packed_struct() {
-                    if #field_bitset_enabled_encode {
-                        norito::core::mark_field_bitset_used_if_encoding();
-                        // Hybrid packed-struct: write bitset + optional staged sizes before payload.
-                        if #all_needs_false {
-                            writer.write_all(&#bitset_bytes)?;
-                            // No sizes to emit
-                            #( #packed_field_ser_calls )*
-                            Ok(())
-                        } else {
-                            // Stage field payloads to compute sizes, then flush.
-                            let mut __field_bufs: ::std::vec::Vec<::std::vec::Vec<u8>> = ::std::vec::Vec::with_capacity(#packed_field_count);
-                            #(
-                                { #packed_field_stage_stmts }
-                            )*
-                            writer.write_all(&#bitset_bytes)?;
-                            {
-                                #write_sizes_code
-                            }
-                            for __b in __field_bufs { writer.write_all(&__b)?; }
-                            Ok(())
-                        }
-                    } else {
-                        // Compat packed-struct: emit per-field lengths (or offsets) followed by payload data.
-                        let mut __field_bufs: ::std::vec::Vec<::std::vec::Vec<u8>> = ::std::vec::Vec::with_capacity(#packed_field_count);
-                        #(
-                            { #packed_field_stage_stmts }
-                        )*
-                        let mut __acc: usize = 0;
-                        writer.write_u64::<norito::core::LittleEndian>(0)?;
-                        for __buf in &__field_bufs {
-                            __acc = __acc.saturating_add(__buf.len());
-                            writer.write_u64::<norito::core::LittleEndian>(__acc as u64)?;
-                        }
-                        for __buf in __field_bufs { writer.write_all(&__buf)?; }
-                        Ok(())
-                    }
-                } else {
-                    // Single-pass per-field into stack-backed buffer to avoid extra
-                    // allocations and a second encode pass.
-                    let mut __norito_tmp: norito::core::DeriveSmallBuf = norito::core::DeriveSmallBuf::new();
-                    #(#serialize_calls)*
-                    Ok(())
-                }
+            fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> ::core::result::Result<(), norito::core::Error> {
+                let _norito_depth = norito::core::EncodeValueDepthGuard::enter()?;
+                // Count each field before streaming it into its declared frame.
+                #(#serialize_calls)*
+                Ok(())
             }
         }
     }
 }
 
-/// Generate `NoritoDeserialize` implementation for a struct.
-///
-/// The produced code casts the archived bytes back to `Self` and
-/// recursively calls `NoritoDeserialize` on each field.
-fn derive_struct_deserialize(
-    ident: &syn::Ident,
-    generics: &Generics,
-    fields: &Fields,
-    container_attrs: &[Attribute],
-) -> TokenStream2 {
-    let mut r#gen = generics.clone();
-    // Helper: detect [u8; N] arrays for a fast path
-    fn u8_array_len(ty: &syn::Type) -> Option<syn::Expr> {
-        if let syn::Type::Array(arr) = ty
-            && let syn::Type::Path(tp) = &*arr.elem
-            && tp.path.is_ident("u8")
-        {
-            return Some(arr.len.clone());
-        }
-        None
-    }
-    let deserialize_fields: Vec<_> = match fields {
-        Fields::Named(named) => named
-            .named
-            .iter()
-            .map(|f| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                let name = f.ident.as_ref().unwrap();
-                let ty = &f.ty;
-                if attrs.skip {
-                    add_bound(&mut r#gen, ty, quote!(Default));
-                    return quote! { #name: Default::default() };
-                }
-
-                let fallback_expr = if let Some(path) = attrs.default_fn.as_ref() {
-                    Some(quote! { (#path)() })
-                } else if attrs.default {
-                    add_bound(&mut r#gen, ty, quote!(Default));
-                    Some(quote! { Default::default() })
-                } else {
-                    None
-                };
-
-                if let Some(len_expr) = u8_array_len(ty) {
-                    let decode_expr = quote! {
-                        (|| -> ::core::result::Result<_, norito::core::Error> {
-                            let (base, total) = norito::core::payload_ctx().ok_or(norito::core::Error::MissingPayloadContext)?;
-                            let start = (ptr as usize).saturating_sub(base);
-                            let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-                            if start + offset >= payload.len() {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let (field_len, hdr) =
-                                norito::core::read_len_dyn_slice(&payload[start + offset..])?;
-                            let expected_len: usize = #len_expr;
-                            if field_len != expected_len {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let data_start = start + offset + hdr;
-                            let data_end = data_start
-                                .checked_add(field_len)
-                                .ok_or(norito::core::Error::LengthMismatch)?;
-                            if data_end > payload.len() {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let mut value = [0u8; #len_expr];
-                            value.copy_from_slice(&payload[data_start..data_end]);
-                            offset += hdr + field_len;
-                            Ok(value)
-                        })()
-                    };
-                    if let Some(fallback) = fallback_expr {
-                        quote! {
-                            #name: {
-                                match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(norito::core::Error::LengthMismatch) => { #fallback }
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        }
-                    } else {
-                        quote! {
-                            #name: {
-                                match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    add_bound(&mut r#gen, ty, quote!(for<'__d> norito::core::NoritoDeserialize<'__d>));
-                    add_bound(&mut r#gen, ty, quote!(norito::core::NoritoSerialize));
-                    let decode_expr = quote! {
-                        (|| -> ::core::result::Result<#ty, norito::core::Error> {
-                            let (base, total) = norito::core::payload_ctx().ok_or(norito::core::Error::MissingPayloadContext)?;
-                            let start = (ptr as usize).saturating_sub(base);
-                            let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-                            if start + offset >= payload.len() {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let (field_len, hdr) =
-                                norito::core::read_len_dyn_slice(&payload[start + offset..])?;
-                            let data_start = offset
-                                .checked_add(hdr)
-                                .and_then(|s| start.checked_add(s))
-                                .ok_or(norito::core::Error::LengthMismatch)?;
-                            let data_end = data_start
-                                .checked_add(field_len)
-                                .ok_or(norito::core::Error::LengthMismatch)?;
-                            let field_data = payload
-                                .get(data_start..data_end)
-                                .ok_or(norito::core::Error::LengthMismatch)?;
-                            let (value, consumed) =
-                                norito::core::decode_field_canonical::<#ty>(field_data)?;
-                            #[cfg(feature = "compact-len")]
-                            {
-                                offset += hdr + consumed;
-                            }
-                            #[cfg(not(feature = "compact-len"))]
-                            {
-                                offset += hdr + consumed;
-                            }
-                            Ok(value)
-                        })()
-                    };
-                    if let Some(fallback) = fallback_expr {
-                        quote! {
-                            #name: {
-                                match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(norito::core::Error::LengthMismatch) => { #fallback }
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        }
-                    } else {
-                        quote! {
-                            #name: {
-                                match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            .collect(),
-        Fields::Unnamed(unnamed) => {
-            unnamed
-                .unnamed
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let attrs = FieldAttr::parse(&f.attrs);
-                    let idx_var = format_ident!("field{}", i);
-                    let ty = &f.ty;
-                    if attrs.skip {
-                        add_bound(&mut r#gen, ty, quote!(Default));
-                        return quote! {
-                            let #idx_var = Default::default();
-                        };
-                    }
-
-                    let fallback_expr = if let Some(path) = attrs.default_fn.as_ref() {
-                        Some(quote! { (#path)() })
-                    } else if attrs.default {
-                        add_bound(&mut r#gen, ty, quote!(Default));
-                        Some(quote! { Default::default() })
-                    } else {
-                        None
-                    };
-
-                    if let Some(len_expr) = u8_array_len(ty) {
-                        let decode_expr = quote! {
-                            (|| -> ::core::result::Result<_, norito::core::Error> {
-                                let (base, total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                    ctx
-                                } else {
-                                    return Err(norito::core::Error::MissingPayloadContext);
-                                };
-                                let start = (ptr as usize).saturating_sub(base);
-                                let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-                                if start + offset >= payload.len() {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                                let (field_len, hdr) =
-                                    norito::core::read_len_dyn_slice(&payload[start + offset..])?;
-                                let expected_len: usize = #len_expr;
-                                if field_len != expected_len {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                                let data_start = start + offset + hdr;
-                                let data_end = data_start
-                                    .checked_add(field_len)
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                if data_end > payload.len() {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                                let mut value = [0u8; #len_expr];
-                                value.copy_from_slice(&payload[data_start..data_end]);
-                                offset += hdr + field_len;
-                                Ok(value)
-                            })()
-                        };
-                        if let Some(fallback) = fallback_expr {
-                            quote! {
-                                let #idx_var = match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(norito::core::Error::LengthMismatch) => { #fallback },
-                                    Err(err) => return Err(err),
-                                };
-                            }
-                        } else {
-                            quote! {
-                                let #idx_var = match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(err) => return Err(err),
-                                };
-                            }
-                        }
-                    } else {
-                        add_bound(&mut r#gen, ty, quote!(for<'__d> norito::core::NoritoDeserialize<'__d>));
-                        add_bound(&mut r#gen, ty, quote!(norito::core::NoritoSerialize));
-                        let decode_expr = quote! {
-                            (|| -> ::core::result::Result<#ty, norito::core::Error> {
-                                let (base, total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                    ctx
-                                } else {
-                                    return Err(norito::core::Error::MissingPayloadContext);
-                                };
-                                let start = (ptr as usize).saturating_sub(base);
-                                let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-                                if start + offset >= payload.len() {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                                let (field_len, hdr) =
-                                    norito::core::read_len_dyn_slice(&payload[start + offset..])?;
-                                let data_start = offset
-                                    .checked_add(hdr)
-                                    .and_then(|s| start.checked_add(s))
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                let data_end = data_start
-                                    .checked_add(field_len)
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                let field_data = payload
-                                    .get(data_start..data_end)
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                let (value, consumed) =
-                                    norito::core::decode_field_canonical::<#ty>(field_data)?;
-                                #[cfg(feature = "compact-len")]
-                                {
-                                    offset += hdr + consumed;
-                                }
-                                #[cfg(not(feature = "compact-len"))]
-                                {
-                                    offset += hdr + consumed;
-                                }
-                                Ok(value)
-                            })()
-                        };
-                        if let Some(fallback) = fallback_expr {
-                            quote! {
-                                let #idx_var = match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(norito::core::Error::LengthMismatch) => { #fallback },
-                                    Err(err) => return Err(err),
-                                };
-                            }
-                        } else {
-                            quote! {
-                                let #idx_var = match #decode_expr {
-                                    Ok(value) => value,
-                                    Err(err) => return Err(err),
-                                };
-                            }
-                        }
-                    }
-                })
-                .collect()
-        }
-        Fields::Unit => Vec::new(),
-    };
-
-    let mut impl_gen = r#gen.clone();
-    impl_gen.params.insert(0, syn::parse_quote!('de));
-    let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
-    let (_, ty_generics, _) = r#gen.split_for_impl();
-
-    let has_signature_like_field: bool = match fields {
-        Fields::Named(named) => named
-            .named
-            .iter()
-            .filter(|f| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                !(attrs.skip)
-            })
-            .any(|f| is_signature_like(&f.ty)),
-        Fields::Unnamed(unnamed) => unnamed
-            .unnamed
-            .iter()
-            .filter(|f| {
-                let attrs = FieldAttr::parse(&f.attrs);
-                !(attrs.skip)
-            })
-            .any(|f| is_signature_like(&f.ty)),
-        Fields::Unit => false,
-    };
-    let field_bitset_enabled_decode = if has_signature_like_field {
-        quote! { false }
-    } else {
-        quote! { norito::core::use_field_bitset() }
-    };
-    let field_bitset_enabled_decode_named = field_bitset_enabled_decode.clone();
-    let field_bitset_enabled_decode_unnamed = field_bitset_enabled_decode;
-
-    match fields {
-        Fields::Named(_) => {
-            // Count non-skipped fields used in packed-struct layout
-            let packed_named_count: usize = match fields {
-                Fields::Named(named) => named
-                    .named
-                    .iter()
-                    .filter(|f| {
-                        let a = FieldAttr::parse(&f.attrs);
-                        !a.skip
-                    })
-                    .count(),
-                _ => 0,
-            };
-            // Build packed-struct named field initializers (compat offsets-based)
-            let packed_named_inits: Vec<TokenStream2> = match fields {
-                Fields::Named(named) => named
-                    .named
-                    .iter()
-                    .map(|f| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        let name = f.ident.as_ref().unwrap();
-                        let ty = &f.ty;
-                        if attrs.skip {
-                            quote! { #name: Default::default() }
-                        } else if let Some(path) = attrs.default_fn.as_ref() {
-                            quote! { #name: (#path)() }
-                        } else if attrs.default {
-                            quote! { #name: Default::default() }
-                        } else {
-                            quote! {
-                                #name: {
-                                    let __start = __offs[__i];
-                                    let __end = __offs[__i + 1];
-                                    __i += 1;
-                                    let __len = __end - __start;
-                                    #[cfg(debug_assertions)]
-                                    if norito::debug_trace_enabled() {
-                                        eprintln!(
-                                            "packed decode {}::{} start={} end={} len={} ty={}",
-                                            stringify!(#ident),
-                                            stringify!(#name),
-                                            __start,
-                                            __end,
-                                            __len,
-                                            core::any::type_name::<#ty>(),
-                                        );
-                                    }
-                                    unsafe {
-                                        let field_data = std::slice::from_raw_parts(data_base.add(__start), __len);
-                                        let (v, consumed) = norito::core::decode_field_canonical::<#ty>(field_data)?;
-                                        debug_assert_eq!(consumed, __len);
-                                        v
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            // Precompute bit positions for non-skipped fields (named)
-            let named_bit_positions: Vec<Option<usize>> = match fields {
-                Fields::Named(named) => {
-                    let mut pos = 0usize;
-                    named
-                        .named
-                        .iter()
-                        .map(|f| {
-                            let attrs = FieldAttr::parse(&f.attrs);
-                            if attrs.skip {
-                                None
-                            } else {
-                                let p = pos;
-                                pos += 1;
-                                Some(p)
-                            }
-                        })
-                        .collect()
-                }
-                _ => Vec::new(),
-            };
-            // Determine if any named field needs an explicit size (non self-delimiting, non fixed, not skipped/default)
-            let _named_any_needs_size: bool = match fields {
-                Fields::Named(named) => {
-                    let mut any = false;
-                    for f in &named.named {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip {
-                            continue;
-                        }
-                        let need = if attrs.needs_size {
-                            true
-                        } else {
-                            is_staged_wrapper(&f.ty)
-                                || !(is_self_delimiting(&f.ty) || is_fixed_size(&f.ty).is_some())
-                        };
-                        if need {
-                            any = true;
-                            break;
-                        }
-                    }
-                    any
-                }
-                _ => false,
-            };
-            // Build packed-struct named field initializers (hybrid bitset-based sequential decode)
-            let packed_named_inits_hybrid: Vec<TokenStream2> = match fields {
-                Fields::Named(named) => named
-                    .named
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        let name = f.ident.as_ref().unwrap();
-                        let ty = &f.ty;
-                        let fixed_size = is_fixed_size(ty);
-                        let compat_decode_named = if is_option_type(ty) {
-                            let inner_ty = option_inner_type(ty).expect("Option inner type");
-                            quote! {
-                                let ptr2 = unsafe { data_base.add(__data_off) };
-                                let remaining = total_rem
-                                    .checked_sub(__data_off)
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                let slice = unsafe { std::slice::from_raw_parts(ptr2, remaining) };
-                                if slice.len() < 4 {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                                let tag = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-                                match tag {
-                                    0 => {
-                                        __data_off += 4;
-                                        Default::default()
-                                    }
-                                    1 => {
-                                        let value_slice = &slice[4..];
-                                        let (inner, used) = match norito::core::decode_field_canonical::<#inner_ty>(value_slice) {
-                                            Ok(res) => res,
-                                            Err(err) => return Err(err),
-                                        };
-                                        __data_off += 4 + used;
-                                        Some(inner)
-                                    }
-                                    other => {
-                                        return Err(norito::core::Error::invalid_tag(
-                                            "Option::try_deserialize",
-                                            (other & 0xFF) as u8,
-                                        ));
-                                    }
-                                }
-                            }
-                        } else {
-                            quote! {
-                                let ptr2 = unsafe { data_base.add(__data_off) };
-                                let remaining = total_rem
-                                    .checked_sub(__data_off)
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                let slice = unsafe { std::slice::from_raw_parts(ptr2, remaining) };
-                                #[cfg(debug_assertions)]
-                                if norito::debug_trace_enabled() {
-                                    let preview_len = core::cmp::min(slice.len(), 16);
-                                    eprintln!(
-                                        "packed decode {}::{} compat slice_len={} preview={:?}",
-                                        stringify!(#ident),
-                                        stringify!(#name),
-                                        slice.len(),
-                                        &slice[..preview_len]
-                                    );
-                                }
-                                match norito::core::decode_field_prefix::<#ty>(slice) {
-                                    Ok((compat, used)) => {
-                                        __data_off += used;
-                                        compat
-                                    }
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        };
-                        let compat_decode_named_len_mismatch = compat_decode_named.clone();
-                        if attrs.skip {
-                            quote! { #name: Default::default() }
-                        } else if let Some(len_expr) = u8_array_len(ty) {
-                            quote!{
-                                #name: {
-                                    let mut __arr: [u8; #len_expr] = [0; #len_expr];
-                                    let __slice = unsafe { ::std::slice::from_raw_parts(data_base.add(__data_off), #len_expr) };
-                                    __arr.copy_from_slice(__slice);
-                                    __data_off += #len_expr;
-                                    __arr
-                                }
-                            }
-                        } else if is_self_delimiting(ty) {
-                            quote!{
-                                #name: {
-                                    // Self-delimiting fields determine their own boundary while decoding.
-                                    // This matters for packed sequences, maps, and `Option(Some)`, whose
-                                    // leading bytes are not a total-payload length header.
-                                    let data_ptr = unsafe { data_base.add(__data_off) };
-                                    let remaining = total_rem
-                                        .checked_sub(__data_off)
-                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                    let field_data = unsafe { std::slice::from_raw_parts(data_ptr, remaining) };
-                                    #[cfg(debug_assertions)]
-                                    if norito::debug_trace_enabled() {
-                                        let preview_len = core::cmp::min(field_data.len(), 16);
-                                        let preview = &field_data[..preview_len];
-                                        eprintln!(
-                                            "packed decode {}::{} self_delim slice_len={} preview={:?}",
-                                            stringify!(#ident),
-                                            stringify!(#name),
-                                            field_data.len(),
-                                            preview
-                                        );
-                                    }
-                                    let (value, used) = norito::core::decode_field_prefix::<#ty>(field_data)?;
-                                    __data_off += used;
-                                    value
-                                }
-                            }
-                        } else if let Some(fixed_len) = fixed_size {
-                            let fixed_len_lit = fixed_len;
-                            quote!{
-                                #name: {
-                                    // Copy exactly the fixed-size payload and deserialize
-                                    let __fsz: usize = #fixed_len_lit;
-                                    let ptr2 = unsafe { data_base.add(__data_off) };
-                                    __data_off += __fsz;
-                                    let field_data = unsafe { std::slice::from_raw_parts(ptr2, __fsz) };
-                                    let (v, consumed) = norito::core::decode_field_canonical::<#ty>(field_data)?;
-                                    debug_assert_eq!(consumed, __fsz);
-                                    v
-                                }
-                            }
-                        } else if is_signature_like(ty) {
-                            let __bitpos_val: usize = named_bit_positions[i].expect("bitpos");
-                            quote!{
-                                #name: {
-                                    let __need = (((*__bitset.get(#__bitpos_val / 8).unwrap_or(&0)) >> (((#__bitpos_val % 8) as u8)) ) & 1) != 0;
-                                    if __need {
-                                        let __len = *__sizes
-                                            .get(__sz_i)
-                                            .ok_or(norito::core::Error::LengthMismatch)?;
-                                        if norito::debug_trace_enabled() {
-                                            eprintln!("packed signature decode len={}", __len);
-                                        }
-                                        __sz_i += 1;
-                                        let ptr2 = unsafe { data_base.add(__data_off) };
-                                        __data_off += __len;
-                                        unsafe {
-                                            let layout = std::alloc::Layout::from_size_align(__len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                            let tmp_ptr = std::alloc::alloc(layout);
-                                            if tmp_ptr.is_null() {
-                                                std::alloc::handle_alloc_error(layout);
-                                            }
-                                            core::ptr::copy(ptr2, tmp_ptr, __len);
-                                            let tmp_slice = std::slice::from_raw_parts(tmp_ptr as *const u8, __len);
-                                            let _payload_guard = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                            let v_res: ::core::result::Result<#ty, norito::core::Error> = {
-                                                // Try direct archived decode first
-                                                match <#ty as norito::core::NoritoDeserialize>::try_deserialize(&*(tmp_ptr as *const norito::core::Archived<#ty>)) {
-                                                    Ok(val) => Ok(val),
-                                                    Err(err) => {
-                                                        #[cfg(feature = "compact-len")]
-                                                        {
-                                                            let fallback = Err(err);
-                                                            let compat = (|| {
-                                                                if let Ok((inner_len, inner_hdr)) = norito::core::read_len_from_slice(tmp_slice) {
-                                                                    if inner_hdr + inner_len == tmp_slice.len() {
-                                                                        // Strip outer varint and decode inner archived bytes.
-                                                                        let layout2 = std::alloc::Layout::from_size_align(inner_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                                        let tmp2 = std::alloc::alloc(layout2);
-                                                                        if tmp2.is_null() {
-                                                                            std::alloc::handle_alloc_error(layout2);
-                                                                        }
-                                                                        core::ptr::copy(tmp_slice.as_ptr().add(inner_hdr), tmp2, inner_len);
-                                                                        let inner_slice = std::slice::from_raw_parts(tmp2 as *const u8, inner_len);
-                                                                        let _g2 = norito::core::PayloadCtxGuard::enter(inner_slice);
-                                                                        let inner_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(&*(tmp2 as *const norito::core::Archived<#ty>));
-                                                                        std::alloc::dealloc(tmp2, layout2);
-                                                                        return Some(inner_res);
-                                                                    }
-                                                                }
-                                                                None
-                                                            })();
-                                                            compat.unwrap_or(fallback)
-                                                        }
-                                                        #[cfg(not(feature = "compact-len"))]
-                                                        {
-                                                            Err(err)
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                            std::alloc::dealloc(tmp_ptr, layout);
-                                            v_res?
-                                        }
-                                    } else {
-                                        #compat_decode_named_len_mismatch
-                                    }
-                                }
-                            }
-                        } else {
-                            let __bitpos_val: usize = named_bit_positions[i].expect("bitpos");
-                            quote!{
-                                #name: {
-                                    let __need = (((*__bitset.get(#__bitpos_val / 8).unwrap_or(&0)) >> (((#__bitpos_val % 8) as u8)) ) & 1) != 0;
-                                    if __need {
-                                        let __len = *__sizes
-                                            .get(__sz_i)
-                                            .ok_or(norito::core::Error::LengthMismatch)?;
-                                        __sz_i += 1;
-                                        let ptr2 = unsafe { data_base.add(__data_off) };
-                                        __data_off += __len;
-                                        unsafe {
-                                            let layout = std::alloc::Layout::from_size_align(__len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                            let tmp_ptr = std::alloc::alloc(layout);
-                                            if tmp_ptr.is_null() {
-                                                std::alloc::handle_alloc_error(layout);
-                                            }
-                                            core::ptr::copy(ptr2, tmp_ptr, __len);
-                                            let tmp_slice = std::slice::from_raw_parts(tmp_ptr as *const u8, __len);
-                                            let _payload_guard = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                            let v_res: ::core::result::Result<#ty, norito::core::Error> = match <#ty as norito::core::NoritoDeserialize>::try_deserialize(&*(tmp_ptr as *const norito::core::Archived<#ty>)) {
-                                                Ok(val) => Ok(val),
-                                                Err(err) => {
-                                                    #[cfg(feature = "compact-len")]
-                                                    {
-                                                        let fallback = Err(err);
-                                                        let compat = (|| {
-                                                            if let Ok((inner_len, inner_hdr)) = norito::core::read_len_from_slice(tmp_slice) {
-                                                                if inner_hdr + inner_len == tmp_slice.len() {
-                                                                    let layout2 = std::alloc::Layout::from_size_align(inner_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                                    let tmp2 = std::alloc::alloc(layout2);
-                                                                    if tmp2.is_null() {
-                                                                        std::alloc::handle_alloc_error(layout2);
-                                                                    }
-                                                                    core::ptr::copy(tmp_slice.as_ptr().add(inner_hdr), tmp2, inner_len);
-                                                                    let inner_slice = std::slice::from_raw_parts(tmp2 as *const u8, inner_len);
-                                                                    let _g2 = norito::core::PayloadCtxGuard::enter(inner_slice);
-                                                                    let inner_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(&*(tmp2 as *const norito::core::Archived<#ty>));
-                                                                    std::alloc::dealloc(tmp2, layout2);
-                                                                    return Some(inner_res);
-                                                                }
-                                                            }
-                                                            None
-                                                        })();
-                                                        compat.unwrap_or(fallback)
-                                                    }
-                                                    #[cfg(not(feature = "compact-len"))]
-                                                    {
-                                                        Err(err)
-                                                    }
-                                                }
-                                            };
-                                            std::alloc::dealloc(tmp_ptr, layout);
-                                            v_res?
-                                        }
-                                    } else { #compat_decode_named }
-                                }
-                            }
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            // Build per-field size-read statements for fields that require explicit sizes
-            let read_sizes_stmts_named: Vec<TokenStream2> = match fields {
-                Fields::Named(named) => named
-                    .named
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, f)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip { return None; }
-                        let name = f.ident.as_ref().unwrap();
-                        let bp_val: usize = named_bit_positions[i].expect("bitpos");
-                        Some(quote!{
-                            if (((*__bitset.get(#bp_val / 8).unwrap_or(&0)) >> ((#bp_val % 8) as u8)) & 1) != 0 {
-                                match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(__o)) } {
-                                    Ok((sz, hdr)) => {
-                                        __o += hdr;
-                                        #[cfg(debug_assertions)]
-                                        if norito::debug_trace_enabled() {
-                                            eprintln!(
-                                                "packed decode {}::{} size header={}",
-                                                stringify!(#ident),
-                                                stringify!(#name),
-                                                sz
-                                            );
-                                        }
-                                        __sizes.push(sz);
-                                    }
-                                    Err(err) => {
-                                        #[cfg(debug_assertions)]
-                                        if norito::debug_trace_enabled() {
-                                            eprintln!(
-                                                "packed decode {}::{} missing size header: {err:?}",
-                                                stringify!(#ident),
-                                                stringify!(#name)
-                                            );
-                                        }
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                        })
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let __decode_from_slice_impl = if has_decode_from_slice_attr(container_attrs) {
-                let (impl_generics2, ty_generics2, where_clause2) = r#gen.split_for_impl();
-                quote! {
-                    impl<'a> #impl_generics2 norito::core::DecodeFromSlice<'a> for #ident #ty_generics2 #where_clause2 {
-                        #[inline]
-                        fn decode_from_slice(bytes: &'a [u8]) -> ::core::result::Result<(Self, usize), norito::core::Error> {
-                            let __logical_len = bytes.len();
-                            let __min_size = ::core::mem::size_of::<norito::core::Archived<Self>>();
-                            if __min_size > 0 && __logical_len == 0 {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let __decode_bytes: ::std::borrow::Cow<'a, [u8]> =
-                                if __min_size > 0 && __logical_len < __min_size {
-                                    let mut __pad = ::std::vec::Vec::with_capacity(__min_size);
-                                    __pad.extend_from_slice(bytes);
-                                    __pad.resize(__min_size, 0);
-                                    ::std::borrow::Cow::Owned(__pad)
-                                } else {
-                                    ::std::borrow::Cow::Borrowed(bytes)
-                                };
-                            let __archived = norito::core::archived_from_slice::<Self>(__decode_bytes.as_ref())?;
-                            let __archived_bytes = __archived.bytes();
-                            let _pg = norito::core::PayloadCtxGuard::enter_with_len(__archived_bytes, __logical_len);
-                            let value = <Self as norito::core::NoritoDeserialize>::try_deserialize(__archived.archived())?;
-                            Ok((value, __logical_len))
-                        }
-                    }
-                }
-            } else {
-                quote! {}
-            };
-
-            quote! {
-                impl #impl_generics norito::core::NoritoDeserialize<'de> for #ident #ty_generics #where_clause {
-                    #[inline]
-                    fn schema_hash() -> [u8; 16] {
-                        #[cfg(feature = "schema-structural")]
-                        { norito::core::schema_hash_structural::<Self>() }
-                        #[cfg(not(feature = "schema-structural"))]
-                        { norito::core::type_name_schema_hash::<Self>() }
-                    }
-                    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
-                        match Self::try_deserialize(archived) {
-                            Ok(value) => value,
-                            Err(err) => panic!(
-                                concat!(
-                                    "norito: fallible deserialize failed for ",
-                                    stringify!(#ident),
-                                    ": {:?}"
-                                ),
-                                err
-                            ),
-                        }
-                    }
-                    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
-                        let ptr = archived as *const _ as *const u8;
-                        if norito::debug_trace_enabled() {
-                            if let Some((__base, __total)) = norito::core::payload_ctx() {
-                                eprintln!(
-                                    "decode struct {} ptr_off={} total={}",
-                                    stringify!(#ident),
-                                    (ptr as usize).saturating_sub(__base),
-                                    __total
-                                );
-                            }
-                            if let Some((__base_dbg, __total_dbg)) = norito::core::payload_ctx() {
-                                let __start_dbg = (ptr as usize).saturating_sub(__base_dbg);
-                                let __payload_dbg = unsafe {
-                                    std::slice::from_raw_parts(__base_dbg as *const u8, __total_dbg)
-                                };
-                                let __available_dbg = __payload_dbg.len().saturating_sub(__start_dbg);
-                                let __preview_dbg = __available_dbg.min(32);
-                                let __view_dbg =
-                                    &__payload_dbg[__start_dbg..__start_dbg + __preview_dbg];
-                                eprintln!(
-                                    "decode struct {} payload preview {:?}",
-                                    stringify!(#ident),
-                                    __view_dbg
-                                );
-                            }
-                        }
-                        let __value = if norito::core::use_packed_struct() {
-                            let mut __o = 0usize;
-                            let __count: usize = #packed_named_count;
-                            // Hybrid packed-struct is indicated by the field-bitset flag.
-                            // Packed-struct sizes follow COMPACT_LEN; packed-seq offsets
-                            // are fixed-width in v1.
-                            if #field_bitset_enabled_decode_named {
-                                // Hybrid: read bitset, then sizes for needed fields; decode sequentially.
-                                let __bitset_len: usize = (#packed_named_count).div_ceil(8);
-                                let mut __bitset = ::std::vec::Vec::with_capacity(__bitset_len);
-                                unsafe {
-                                    __bitset.extend_from_slice(::std::slice::from_raw_parts(ptr.add(__o), __bitset_len));
-                                }
-                                if norito::debug_trace_enabled() {
-                                    eprintln!(
-                                        "decode struct {} bitset bytes={:?}",
-                                        stringify!(#ident),
-                                        __bitset
-                                    );
-                                }
-                                __o += __bitset_len;
-                                // Read sizes for fields that require explicit sizes
-                                let mut __sizes: ::std::vec::Vec<usize> = ::std::vec::Vec::new();
-                                // Read sizes in field order for those that require explicit size
-                                { #(#read_sizes_stmts_named)* }
-                                let data_base = unsafe { ptr.add(__o) };
-                                let (base, total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                    ctx
-                                } else {
-                                    return Err(norito::core::Error::MissingPayloadContext);
-                                };
-                                let base_off = (data_base as usize).saturating_sub(base);
-                                let total_rem = total.saturating_sub(base_off);
-                                let mut __data_off = 0usize;
-                                let mut __sz_i = 0usize;
-                                // Initialize fields in order
-                                Self { #(#packed_named_inits_hybrid),* }
-                            } else {
-                                // Compat: read offsets or sizes into offsets array
-                                let mut __offs: ::std::vec::Vec<usize> = ::std::vec::Vec::new();
-                                let mut __packed_data_len: usize = 0;
-                                let mut __packed_tail_len: usize = 0;
-                                if __count == 0 {
-                                    __offs.push(0);
-                                } else {
-                                    let (ctx_base, ctx_total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                        ctx
-                                    } else {
-                                        return Err(norito::core::Error::MissingPayloadContext);
-                                    };
-                                    let struct_start =
-                                        (ptr as usize).saturating_sub(ctx_base);
-                                    let payload_bytes = unsafe {
-                                        ::std::slice::from_raw_parts(
-                                            ctx_base as *const u8,
-                                            ctx_total,
-                                        )
-                                    };
-                                    let offsets_slice = payload_bytes
-                                        .get(struct_start + __o..)
-                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                    let (computed_offs, used_offs, data_len, tail_len) =
-                                        norito::core::decode_packed_offsets_slice(
-                                            offsets_slice,
-                                            __count,
-                                        )?;
-                                    __packed_data_len = data_len;
-                                    __packed_tail_len = tail_len;
-                                    __offs = computed_offs;
-                                    __o += used_offs;
-                                    #[cfg(debug_assertions)]
-                                    if norito::debug_trace_enabled() {
-                                        eprintln!(
-                                            "decode struct {} offsets {:?} used={} count={} data_len={} tail_len={}",
-                                            stringify!(#ident),
-                                            __offs,
-                                            used_offs,
-                                            __count,
-                                            __packed_data_len,
-                                            __packed_tail_len
-                                        );
-                                    }
-                                }
-                                let data_base = unsafe { ptr.add(__o) };
-                                let __packed_data_len_local = __packed_data_len;
-                                let __packed_tail_len_local = __packed_tail_len;
-                                let mut __i = 0usize;
-                                let __value = Self { #(#packed_named_inits),* };
-                                __o = __o
-                                    .checked_add(__packed_data_len_local)
-                                    .and_then(|v| v.checked_add(__packed_tail_len_local))
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                __value
-                            }
-                        } else {
-                            let mut offset = 0usize;
-                            let __value = Self { #(#deserialize_fields),* };
-                            if let Some((__base, __total)) = norito::core::payload_ctx() {
-                                if __total != 0 {
-                                    let __ptr_us = ptr as usize;
-                                    if __ptr_us < __base {
-                                        return Err(norito::core::Error::LengthMismatch);
-                                    }
-                                    let __start = __ptr_us - __base;
-                                    if __start > __total {
-                                        return Err(norito::core::Error::LengthMismatch);
-                                    }
-                                    let __payload = unsafe {
-                                        std::slice::from_raw_parts(__base as *const u8, __total)
-                                    };
-                                    let __remaining = __payload
-                                        .get(__start..)
-                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                    if offset != __remaining.len() {
-                                        return Err(norito::core::Error::LengthMismatch);
-                                    }
-                                    norito::core::note_payload_access(__remaining, offset);
-                                } else if offset != 0 {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                            } else {
-                                return Err(norito::core::Error::MissingPayloadContext);
-                            }
-                            __value
-                        };
-                        Ok(__value)
-                    }
-                }
-                #__decode_from_slice_impl
-            }
-        }
-        Fields::Unnamed(unnamed) => {
-            let vars: Vec<_> = (0..unnamed.unnamed.len())
-                .map(|i| format_ident!("field{}", i))
-                .collect();
-            let packed_unnamed_count: usize = match fields {
-                Fields::Unnamed(unnamed) => unnamed
-                    .unnamed
-                    .iter()
-                    .filter(|f| {
-                        let a = FieldAttr::parse(&f.attrs);
-                        !a.skip
-                    })
-                    .count(),
-                _ => 0,
-            };
-            // Build packed-struct unnamed field statements (compat offsets-based)
-            let packed_unnamed_stmts: Vec<TokenStream2> = match fields {
-                Fields::Unnamed(unnamed) => unnamed
-                    .unnamed
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        let idx_var = format_ident!("field{}", i);
-                        let ty = &f.ty;
-                        if attrs.skip {
-                            quote! { let #idx_var = Default::default(); }
-                        } else if let Some(path) = attrs.default_fn.as_ref() {
-                            quote! { let #idx_var = (#path)(); }
-                        } else if attrs.default {
-                            quote! { let #idx_var = Default::default(); }
-                        } else {
-                            quote! {
-                                let #idx_var = {
-                                    let __start = __offs[__i];
-                                    let __end = __offs[__i + 1];
-                                    __i += 1;
-                                    let __len = __end - __start;
-                                    unsafe {
-                                        let layout = std::alloc::Layout::from_size_align(__len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                        let tmp_ptr = std::alloc::alloc(layout);
-                                        if tmp_ptr.is_null() {
-                                            std::alloc::handle_alloc_error(layout);
-                                        }
-                                        core::ptr::copy(data_base.add(__start), tmp_ptr, __len);
-                                        let tmp_slice = std::slice::from_raw_parts(tmp_ptr as *const u8, __len);
-                                        let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                        let v_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(&*(tmp_ptr as *const norito::core::Archived<#ty>));
-                                        std::alloc::dealloc(tmp_ptr, layout);
-                                        v_res?
-                                    }
-                                };
-                            }
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            // Determine if any unnamed field needs an explicit size
-            let _unnamed_any_needs_size: bool = match fields {
-                Fields::Unnamed(unnamed) => {
-                    let mut any = false;
-                    for f in &unnamed.unnamed {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip {
-                            continue;
-                        }
-                        let need = if attrs.needs_size {
-                            true
-                        } else {
-                            is_staged_wrapper(&f.ty)
-                                || !(is_self_delimiting(&f.ty) || is_fixed_size(&f.ty).is_some())
-                        };
-                        if need {
-                            any = true;
-                            break;
-                        }
-                    }
-                    any
-                }
-                _ => false,
-            };
-            // Precompute bit positions for non-skipped fields (unnamed)
-            let unnamed_bit_positions: Vec<Option<usize>> = match fields {
-                Fields::Unnamed(unnamed) => {
-                    let mut pos = 0usize;
-                    unnamed
-                        .unnamed
-                        .iter()
-                        .map(|f| {
-                            let attrs = FieldAttr::parse(&f.attrs);
-                            if attrs.skip {
-                                None
-                            } else {
-                                let p = pos;
-                                pos += 1;
-                                Some(p)
-                            }
-                        })
-                        .collect()
-                }
-                _ => Vec::new(),
-            };
-            // Build packed-struct unnamed field statements (hybrid bitset-based)
-            let packed_unnamed_stmts_hybrid: Vec<TokenStream2> = match fields {
-                Fields::Unnamed(unnamed) => unnamed
-                    .unnamed
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        let idx_var = format_ident!("field{}", i);
-                        let ty = &f.ty;
-                        let fixed_size = is_fixed_size(ty);
-                        if attrs.skip {
-                            quote! { let #idx_var = Default::default(); }
-                        } else if let Some(path) = attrs.default_fn.as_ref() {
-                            quote! { let #idx_var = (#path)(); }
-                        } else if attrs.default {
-                            quote! { let #idx_var = Default::default(); }
-                        } else if let Some(len_expr) = u8_array_len(ty) {
-                            quote! {
-                                let #idx_var = {
-                                    let mut __arr: [u8; #len_expr] = [0; #len_expr];
-                                    let __slice = unsafe { ::std::slice::from_raw_parts(data_base.add(__data_off), #len_expr) };
-                                    __arr.copy_from_slice(__slice);
-                                    __data_off += #len_expr;
-                                    __arr
-                                };
-                            }
-                        } else if is_self_delimiting(ty) {
-                            quote! {
-                                let #idx_var = {
-                                    let data_ptr = unsafe { data_base.add(__data_off) };
-                                    let remaining = total_rem
-                                        .checked_sub(__data_off)
-                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                    let field_data =
-                                        unsafe { std::slice::from_raw_parts(data_ptr, remaining) };
-                                    let (value, used) =
-                                        norito::core::decode_field_canonical::<#ty>(field_data)?;
-                                    __data_off += used;
-                                    value
-                                };
-                            }
-                        } else if let Some(fixed_len) = fixed_size {
-                            let fixed_len_lit = fixed_len;
-                            quote! {
-                                let #idx_var = {
-                                    let __fsz: usize = #fixed_len_lit;
-                                    let ptr2 = unsafe { data_base.add(__data_off) };
-                                    __data_off += __fsz;
-                                    unsafe {
-                                        let layout = std::alloc::Layout::from_size_align(__fsz.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                        let tmp_ptr = std::alloc::alloc(layout);
-                                        if tmp_ptr.is_null() {
-                                            std::alloc::handle_alloc_error(layout);
-                                        }
-                                        core::ptr::copy(ptr2, tmp_ptr, __fsz);
-                                        let tmp_slice = std::slice::from_raw_parts(tmp_ptr as *const u8, __fsz);
-                                        let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                        let v_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(&*(tmp_ptr as *const norito::core::Archived<#ty>));
-                                        std::alloc::dealloc(tmp_ptr, layout);
-                                        v_res?
-                                    }
-                                };
-                            }
-                        } else {
-                            let __ubitpos_val: usize = unnamed_bit_positions[i].expect("ubitpos");
-                            quote!{
-                                let #idx_var = {
-                                    let __need = (((*__bitset.get(#__ubitpos_val / 8).unwrap_or(&0)) >> (((#__ubitpos_val % 8) as u8)) ) & 1) != 0;
-                                    if __need {
-                                        let __len = *__sizes
-                                            .get(__sz_i)
-                                            .ok_or(norito::core::Error::LengthMismatch)?;
-                                        __sz_i += 1;
-                                        let ptr2 = unsafe { data_base.add(__data_off) };
-                                        __data_off += __len;
-                                        unsafe {
-                                            let layout = std::alloc::Layout::from_size_align(__len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                            let tmp_ptr = std::alloc::alloc(layout);
-                                            if tmp_ptr.is_null() {
-                                                std::alloc::handle_alloc_error(layout);
-                                            }
-                                            core::ptr::copy(ptr2, tmp_ptr, __len);
-                                            let tmp_slice = std::slice::from_raw_parts(tmp_ptr as *const u8, __len);
-                                            let (v, _used) = norito::core::decode_field_canonical::<#ty>(tmp_slice)?;
-                                            std::alloc::dealloc(tmp_ptr, layout);
-                                            v
-                                        }
-                                    } else {
-                                        let ptr2 = unsafe { data_base.add(__data_off) };
-                                        let remaining = total_rem
-                                            .checked_sub(__data_off)
-                                            .ok_or(norito::core::Error::LengthMismatch)?;
-                                        let slice = unsafe { std::slice::from_raw_parts(ptr2, remaining) };
-                                        let (value, used) = norito::core::decode_field_prefix::<#ty>(slice)?;
-                                        __data_off += used;
-                                        value
-                                    }
-                                };
-                            }
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let read_sizes_stmts_unnamed: Vec<TokenStream2> = match fields {
-                Fields::Unnamed(unnamed) => unnamed
-                    .unnamed
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, f)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip { return None; }
-                        let bp_val: usize = unnamed_bit_positions[i].expect("ubitpos");
-                        Some(quote!{
-                            if (((*__bitset.get(#bp_val / 8).unwrap_or(&0)) >> ((#bp_val % 8) as u8)) & 1) != 0 {
-                                let (mut __sz, mut __hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(__o)) } {
-                                    Ok(res) => res,
-                                    Err(err) => return Err(err),
-                                };
-                                if __sz == 0 && __hdr == 1 {
-                                    let mut __fallback = [0u8; 8];
-                                    unsafe {
-                                        __fallback.copy_from_slice(::std::slice::from_raw_parts(ptr.add(__o), 8));
-                                    }
-                                    let __len64 = u64::from_le_bytes(__fallback) as usize;
-                                    if __len64 != 0 {
-                                        __sz = __len64;
-                                        __hdr = 8;
-                                    }
-                                }
-                                __o += __hdr;
-                                __sizes.push(__sz);
-                            }
-                        })
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let __decode_from_slice_impl = if has_decode_from_slice_attr(container_attrs) {
-                let (impl_generics2, ty_generics2, where_clause2) = r#gen.split_for_impl();
-                quote! {
-                    impl<'a> #impl_generics2 norito::core::DecodeFromSlice<'a> for #ident #ty_generics2 #where_clause2 {
-                        #[inline]
-                        fn decode_from_slice(bytes: &'a [u8]) -> ::core::result::Result<(Self, usize), norito::core::Error> {
-                            let __logical_len = bytes.len();
-                            let __min_size = ::core::mem::size_of::<norito::core::Archived<Self>>();
-                            if __min_size > 0 && __logical_len == 0 {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let __decode_bytes: ::std::borrow::Cow<'a, [u8]> =
-                                if __min_size > 0 && __logical_len < __min_size {
-                                    let mut __pad = ::std::vec::Vec::with_capacity(__min_size);
-                                    __pad.extend_from_slice(bytes);
-                                    __pad.resize(__min_size, 0);
-                                    ::std::borrow::Cow::Owned(__pad)
-                                } else {
-                                    ::std::borrow::Cow::Borrowed(bytes)
-                                };
-                            let __archived = norito::core::archived_from_slice::<Self>(__decode_bytes.as_ref())?;
-                            let __archived_bytes = __archived.bytes();
-                            let _pg = norito::core::PayloadCtxGuard::enter_with_len(__archived_bytes, __logical_len);
-                            let value = <Self as norito::core::NoritoDeserialize>::try_deserialize(__archived.archived())?;
-                            Ok((value, __logical_len))
-                        }
-                    }
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                impl #impl_generics norito::core::NoritoDeserialize<'de> for #ident #ty_generics #where_clause {
-                    #[inline]
-                    fn schema_hash() -> [u8; 16] {
-                        #[cfg(feature = "schema-structural")]
-                        { norito::core::schema_hash_structural::<Self>() }
-                        #[cfg(not(feature = "schema-structural"))]
-                        { norito::core::type_name_schema_hash::<Self>() }
-                    }
-                    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
-                        match Self::try_deserialize(archived) {
-                            Ok(value) => value,
-                            Err(err) => panic!(
-                                concat!(
-                                    "norito: fallible deserialize failed for ",
-                                    stringify!(#ident),
-                                    ": {:?}"
-                                ),
-                                err
-                            ),
-                        }
-                    }
-                    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
-                        let ptr = archived as *const _ as *const u8;
-                        let __value = if norito::core::use_packed_struct() {
-                            let mut __o = 0usize;
-                            let __count: usize = #packed_unnamed_count;
-                            // Hybrid packed-struct is signaled by FIELD_BITSET; packed-seq
-                            // offset flags are reserved and unused for structs.
-                            if #field_bitset_enabled_decode_unnamed {
-                                // Read the presence bitset for unnamed fields (hybrid decoding)
-                                let __bitset_len: usize = __count.div_ceil(8);
-                                let mut __bitset = ::std::vec::Vec::with_capacity(__bitset_len);
-                                unsafe {
-                                    __bitset.extend_from_slice(::std::slice::from_raw_parts(ptr.add(__o), __bitset_len));
-                                }
-                                __o += __bitset_len;
-                                // Read sizes for variable-length fields that are present
-                                let mut __sizes: ::std::vec::Vec<usize> = ::std::vec::Vec::new();
-                                { #(#read_sizes_stmts_unnamed)* }
-                                // Decode payload sequentially
-                                let data_base = unsafe { ptr.add(__o) };
-                                let (base, total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                    ctx
-                                } else {
-                                    return Err(norito::core::Error::MissingPayloadContext);
-                                };
-                                let base_off = (data_base as usize).saturating_sub(base);
-                                let total_rem = total.saturating_sub(base_off);
-                                let mut __data_off = 0usize;
-                                let mut __sz_i = 0usize;
-                                #(#packed_unnamed_stmts_hybrid)*
-                                Self( #(#vars),* )
-                            } else {
-                                let mut __offs: ::std::vec::Vec<usize> = ::std::vec::Vec::new();
-                                let mut __packed_data_len: usize = 0;
-                                let mut __packed_tail_len: usize = 0;
-                                if __count == 0 {
-                                    __offs.push(0);
-                                } else {
-                                    let (ctx_base, ctx_total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                        ctx
-                                    } else {
-                                        return Err(norito::core::Error::MissingPayloadContext);
-                                    };
-                                    let struct_start =
-                                        (ptr as usize).saturating_sub(ctx_base);
-                                    let payload_bytes = unsafe {
-                                        ::std::slice::from_raw_parts(
-                                            ctx_base as *const u8,
-                                            ctx_total,
-                                        )
-                                    };
-                                    let offsets_slice = payload_bytes
-                                        .get(struct_start + __o..)
-                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                    let (computed_offs, used_offs, data_len, tail_len) =
-                                        norito::core::decode_packed_offsets_slice(
-                                            offsets_slice,
-                                            __count,
-                                        )?;
-                                    __packed_data_len = data_len;
-                                    __packed_tail_len = tail_len;
-                                    __offs = computed_offs;
-                                    __o += used_offs;
-                                    #[cfg(debug_assertions)]
-                                    if norito::debug_trace_enabled() {
-                                        eprintln!(
-                                            "decode struct {} offsets {:?} used={} count={} data_len={} tail_len={}",
-                                            stringify!(#ident),
-                                            __offs,
-                                            used_offs,
-                                            __count,
-                                            __packed_data_len,
-                                            __packed_tail_len
-                                        );
-                                    }
-                                }
-                                let data_base = unsafe { ptr.add(__o) };
-                                let __packed_data_len_local = __packed_data_len;
-                                let __packed_tail_len_local = __packed_tail_len;
-                                let mut __i = 0usize;
-                                #(#packed_unnamed_stmts)*
-                                __o = __o
-                                    .checked_add(__packed_data_len_local)
-                                    .and_then(|v| v.checked_add(__packed_tail_len_local))
-                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                Self( #(#vars),* )
-                            }
-                        } else {
-                            let mut offset = 0usize;
-                            #(#deserialize_fields)*
-                            let __value = Self( #(#vars),* );
-                            if let Some((__base, __total)) = norito::core::payload_ctx() {
-                                if __total != 0 {
-                                    let __ptr_us = ptr as usize;
-                                    if __ptr_us < __base {
-                                        return Err(norito::core::Error::LengthMismatch);
-                                    }
-                                    let __start = __ptr_us - __base;
-                                    if __start > __total {
-                                        return Err(norito::core::Error::LengthMismatch);
-                                    }
-                                    let __payload = unsafe {
-                                        std::slice::from_raw_parts(__base as *const u8, __total)
-                                    };
-                                    let __remaining = __payload
-                                        .get(__start..)
-                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                    if offset != __remaining.len() {
-                                        return Err(norito::core::Error::LengthMismatch);
-                                    }
-                                    norito::core::note_payload_access(__remaining, offset);
-                                } else if offset != 0 {
-                                    return Err(norito::core::Error::LengthMismatch);
-                                }
-                            } else {
-                                return Err(norito::core::Error::MissingPayloadContext);
-                            }
-                            __value
-                        };
-                        Ok(__value)
-                    }
-                }
-                #__decode_from_slice_impl
-            }
-        }
-        Fields::Unit => {
-            let __decode_from_slice_impl = if has_decode_from_slice_attr(container_attrs) {
-                let (impl_generics2, ty_generics2, where_clause2) = r#gen.split_for_impl();
-                quote! {
-                    impl<'a> #impl_generics2 norito::core::DecodeFromSlice<'a> for #ident #ty_generics2 #where_clause2 {
-                        #[inline]
-                        fn decode_from_slice(bytes: &'a [u8]) -> ::core::result::Result<(Self, usize), norito::core::Error> {
-                            let __logical_len = bytes.len();
-                            let __min_size = ::core::mem::size_of::<norito::core::Archived<Self>>();
-                            if __min_size > 0 && __logical_len == 0 {
-                                return Err(norito::core::Error::LengthMismatch);
-                            }
-                            let __decode_bytes: ::std::borrow::Cow<'a, [u8]> =
-                                if __min_size > 0 && __logical_len < __min_size {
-                                    let mut __pad = ::std::vec::Vec::with_capacity(__min_size);
-                                    __pad.extend_from_slice(bytes);
-                                    __pad.resize(__min_size, 0);
-                                    ::std::borrow::Cow::Owned(__pad)
-                                } else {
-                                    ::std::borrow::Cow::Borrowed(bytes)
-                                };
-                            let __archived = norito::core::archived_from_slice::<Self>(__decode_bytes.as_ref())?;
-                            let __archived_bytes = __archived.bytes();
-                            let _pg = norito::core::PayloadCtxGuard::enter_with_len(__archived_bytes, __logical_len);
-                            let value = <Self as norito::core::NoritoDeserialize>::try_deserialize(__archived.archived())?;
-                            Ok((value, __logical_len))
-                        }
-                    }
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                impl #impl_generics norito::core::NoritoDeserialize<'de> for #ident #ty_generics #where_clause {
-                    #[inline]
-                    fn schema_hash() -> [u8; 16] {
-                        #[cfg(feature = "schema-structural")]
-                        { norito::core::schema_hash_structural::<Self>() }
-                        #[cfg(not(feature = "schema-structural"))]
-                        { norito::core::type_name_schema_hash::<Self>() }
-                    }
-                    fn deserialize(_archived: &'de norito::core::Archived<Self>) -> Self {
-                        Self
-                    }
-                }
-                #__decode_from_slice_impl
-            }
-        }
-    }
-}
-
-/// Generate `NoritoSerialize` implementation for an enum.
+/// Generate enum payload serialization and, when requested, an archived alias.
 ///
 /// Each variant is preceded by a `u32` discriminant followed by its fields.
 fn derive_enum_serialize(
@@ -2875,290 +1143,21 @@ fn derive_enum_serialize(
     generics: &Generics,
     data: &DataEnum,
     container_attrs: &[Attribute],
+    generate_archived: bool,
 ) -> TokenStream2 {
     let mut r#gen = generics.clone();
     let mut arms = Vec::new();
     let mut hint_arms = Vec::new();
     let mut exact_arms = Vec::new();
-
-    for (idx, variant) in data.variants.iter().enumerate() {
-        let v_ident = &variant.ident;
-        let disc = variant_index(variant, idx);
-        match &variant.fields {
-            Fields::Unit => {
-                arms.push(quote! {
-                    Self::#v_ident => {
-                        norito::core::NoritoSerialize::serialize(&(#disc as u32), &mut writer)?;
-                    }
-                });
-                hint_arms.push(quote! { Self::#v_ident => Some(4) });
-                exact_arms.push(quote! { Self::#v_ident => Some(4) });
-            }
-            Fields::Unnamed(fields) => {
-                let bindings: Vec<_> = (0..fields.unnamed.len())
-                    .map(|i| format_ident!("field{}", i))
-                    .collect();
-                let serialize_calls = fields
-                    .unnamed
-                    .iter()
-                    .zip(bindings.iter())
-                    .filter_map(|(f, b)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip {
-                            return None;
-                        }
-                        add_bound(&mut r#gen, &f.ty, quote!(norito::core::NoritoSerialize));
-                        let is_sd = is_self_delimiting(&f.ty);
-                        let is_fixed = is_fixed_size(&f.ty).is_some();
-                        let is_u8_array = matches!(&f.ty, syn::Type::Array(arr) if matches!(&*arr.elem, syn::Type::Path(tp) if tp.path.is_ident("u8")));
-                        let ser = if is_sd || is_fixed {
-                            if is_u8_array {
-                                quote! {
-                                    if __norito_packed {
-                                        writer.write_all(&#b[..])?;
-                                    } else {
-                                        let __len_bytes = core::mem::size_of_val(#b);
-                                        norito::core::write_len(&mut writer, __len_bytes as u64)?;
-                                        writer.write_all(&#b[..])?;
-                                    }
-                                }
-                            } else {
-                                quote! {
-                                    if __norito_packed {
-                                        norito::core::NoritoSerialize::serialize(#b, &mut writer)?;
-                                    } else {
-                                        norito::core::write_len_prefixed(
-                                            &mut writer,
-                                            #b,
-                                            &mut __norito_tmp,
-                                        )?;
-                                    }
-                                }
-                            }
-                        } else {
-                            quote! {
-                                // Non self-delimiting, non-fixed types keep outer length framing even in packed builds
-                                norito::core::write_len_prefixed(
-                                    &mut writer,
-                                    #b,
-                                    &mut __norito_tmp,
-                                )?;
-                            }
-                        };
-                        Some(ser)
-                    });
-
-                // Serialization calls without per-field outer length for needs-size fields
-                let _serialize_calls_nohdr =
-                    fields
-                        .unnamed
-                        .iter()
-                        .zip(bindings.iter())
-                        .filter_map(|(f, b)| {
-                            let attrs = FieldAttr::parse(&f.attrs);
-                            if attrs.skip {
-                                return None;
-                            }
-                            let is_sd = is_self_delimiting(&f.ty);
-                            let is_fixed = is_fixed_size(&f.ty).is_some();
-                            let ser = if is_sd || is_fixed {
-                                quote! {
-                                    if __norito_packed {
-                                        norito::core::NoritoSerialize::serialize(#b, &mut writer)?;
-                                    } else {
-                                        norito::core::write_len_prefixed(
-                                            &mut writer,
-                                            #b,
-                                            &mut __norito_tmp,
-                                        )?;
-                                    }
-                                }
-                            } else {
-                                quote! {
-                                    norito::core::write_len_prefixed(
-                                        &mut writer,
-                                        #b,
-                                        &mut __norito_tmp,
-                                    )?;
-                                }
-                            };
-                            Some(ser)
-                        });
-                arms.push(quote! {
-                    Self::#v_ident(#(#bindings),*) => {
-                        let __norito_packed = norito::core::use_packed_struct();
-                        norito::core::NoritoSerialize::serialize(&(#disc as u32), &mut writer)?;
-                        let mut __norito_tmp: norito::core::DeriveSmallBuf = norito::core::DeriveSmallBuf::new();
-                        #(#serialize_calls)*
-                    }
-                });
-                let mut adds = Vec::new();
-                for b in &bindings {
-                    adds.push(quote! { __sum = __sum.saturating_add(8 + norito::core::NoritoSerialize::encoded_len_hint(#b)?); });
-                }
-                hint_arms.push(quote! {
-                    Self::#v_ident(#(#bindings),*) => { let mut __sum: usize = 4; #(#adds)* Some(__sum) }
-                });
-
-                // exact arms
-                let mut exact_adds = Vec::new();
-                for (i, _b) in bindings.iter().enumerate() {
-                    let b = &bindings[i];
-                    let ty = &fields.unnamed[i].ty;
-                    let is_sd = is_self_delimiting(ty);
-                    let is_fixed = is_fixed_size(ty).is_some();
-                    let add = if is_sd || is_fixed {
-                        quote! {
-                            let __e = norito::core::NoritoSerialize::encoded_len_exact(#b)?;
-                            if norito::core::use_packed_struct() {
-                                __sum = __sum.saturating_add(__e);
-                            } else {
-                                __sum = __sum.saturating_add(norito::core::len_prefix_len(__e) + __e);
-                            }
-                        }
-                    } else {
-                        quote! {
-                            let __e = norito::core::NoritoSerialize::encoded_len_exact(#b)?;
-                            let __prefix_len = norito::core::len_prefix_len(__e);
-                            __sum = __sum.saturating_add(__prefix_len + __e);
-                        }
-                    };
-                    exact_adds.push(add);
-                }
-                exact_arms.push(quote! {
-                    Self::#v_ident( #( #bindings ),* ) => {
-                        let mut __sum: usize = 4;
-                        #(#exact_adds)*
-                        Some(__sum)
-                    }
-                });
-            }
-            Fields::Named(fields) => {
-                let names: Vec<_> = fields
-                    .named
-                    .iter()
-                    .map(|f| f.ident.as_ref().unwrap())
-                    .collect();
-                let serialize_calls = fields.named.iter().filter_map(|f| {
-                    let attrs = FieldAttr::parse(&f.attrs);
-                    if attrs.skip {
-                        return None;
-                    }
-                    let name = f.ident.as_ref().unwrap();
-                    add_bound(&mut r#gen, &f.ty, quote!(norito::core::NoritoSerialize));
-                    let is_sd = is_self_delimiting(&f.ty);
-                    let is_fixed = is_fixed_size(&f.ty).is_some();
-                    let is_u8_array = matches!(&f.ty, syn::Type::Array(arr) if matches!(&*arr.elem, syn::Type::Path(tp) if tp.path.is_ident("u8")));
-                    let ser = if is_sd || is_fixed {
-                        if is_u8_array {
-                            quote! {
-                                if __norito_packed {
-                                    writer.write_all(&#name[..])?;
-                                } else {
-                                    let __len_bytes = core::mem::size_of_val(#name);
-                                    norito::core::write_len(&mut writer, __len_bytes as u64)?;
-                                    writer.write_all(&#name[..])?;
-                                }
-                            }
-                        } else {
-                            quote! {
-                                if __norito_packed {
-                                    norito::core::NoritoSerialize::serialize(#name, &mut writer)?;
-                                } else {
-                                    norito::core::write_len_prefixed(
-                                        &mut writer,
-                                        #name,
-                                        &mut __norito_tmp,
-                                    )?;
-                                }
-                            }
-                        }
-                    } else {
-                        // Non self-delimiting, non-fixed: always write an outer length header
-                        // for named enum fields (both in packed and non-packed modes).
-                        quote! {
-                            norito::core::write_len_prefixed(
-                                &mut writer,
-                                #name,
-                                &mut __norito_tmp,
-                            )?;
-                        }
-                    };
-                    Some(ser)
-                });
-                arms.push(quote! {
-                    Self::#v_ident { #(#names),* } => {
-                        let __norito_packed = norito::core::use_packed_struct();
-                        norito::core::NoritoSerialize::serialize(&(#disc as u32), &mut writer)?;
-                        let mut __norito_tmp: norito::core::DeriveSmallBuf = norito::core::DeriveSmallBuf::new();
-                        #(#serialize_calls)*
-                    }
-                });
-                let mut adds = Vec::new();
-                for name in &names {
-                    adds.push(quote! { __sum = __sum.saturating_add(8 + norito::core::NoritoSerialize::encoded_len_hint(#name)?); });
-                }
-                hint_arms.push(quote! {
-                    Self::#v_ident { #(#names),* } => { let mut __sum: usize = 4; #(#adds)* Some(__sum) }
-                });
-
-                // exact arm
-                let mut exact_adds = Vec::new();
-                for (i, name) in names.iter().enumerate() {
-                    let ty = &fields.named[i].ty;
-                    let is_sd = is_self_delimiting(ty);
-                    let is_fixed = is_fixed_size(ty).is_some();
-                    let add = if is_sd || is_fixed {
-                        quote! {
-                            let __e = norito::core::NoritoSerialize::encoded_len_exact(#name)?;
-                            if norito::core::use_packed_struct() {
-                                __sum = __sum.saturating_add(__e);
-                            } else {
-                                __sum = __sum.saturating_add(norito::core::len_prefix_len(__e) + __e);
-                            }
-                        }
-                    } else {
-                        quote! {
-                            let __e = norito::core::NoritoSerialize::encoded_len_exact(#name)?;
-                            let __prefix_len = norito::core::len_prefix_len(__e);
-                            __sum = __sum.saturating_add(__prefix_len + __e);
-                        }
-                    };
-                    exact_adds.push(add);
-                }
-                exact_arms.push(quote! {
-                    Self::#v_ident { #( #names ),* } => { let mut __sum: usize = 4; #(#exact_adds)* Some(__sum) }
-                });
-            }
-        }
-    }
-
-    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
-    let params = r#gen
-        .params
-        .iter()
-        .map(|param| match param {
-            syn::GenericParam::Type(ty) => {
-                let ident = &ty.ident;
-                quote! { #ident }
-            }
-            syn::GenericParam::Lifetime(lt) => {
-                let lt = &lt.lifetime;
-                quote! { #lt }
-            }
-            syn::GenericParam::Const(c) => {
-                let ident = &c.ident;
-                quote! { #ident }
-            }
-        })
-        .collect::<Vec<_>>();
-    let alias_generics = if params.is_empty() {
-        quote! {}
-    } else {
-        quote! { < #( #params ),* > }
+    let discriminants = match enum_variant_indices(data) {
+        Ok(discriminants) => discriminants,
+        Err(error) => return error.to_compile_error(),
     };
+
+    let alias_generics = generic_arguments(generics);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let archived = format_ident!("Archived{}", ident);
-    let alias_decl = if reuse_archived_alias(container_attrs) {
+    let alias_decl = if !generate_archived || reuse_archived_alias(container_attrs) {
         quote! {}
     } else {
         let archived_doc = format!(
@@ -3170,26 +1169,172 @@ fn derive_enum_serialize(
             pub type #archived #alias_generics = norito::core::Archived<#ident #ty_generics>;
         }
     };
+    if !data.variants.is_empty()
+        && data
+            .variants
+            .iter()
+            .all(|v| matches!(v.fields, Fields::Unit))
+    {
+        let variants = data.variants.iter().map(|v| &v.ident);
+        let tag = quote! { match self { #(Self::#variants => #discriminants),* } };
+        return quote! {
+            #alias_decl
+            impl #impl_generics norito::core::SerializePayload for #ident #ty_generics #where_clause {
+                fn encoded_len_hint(&self) -> Option<usize> {
+                    <Self as norito::core::SerializePayload>::encoded_len_exact(self)
+                }
+                fn encoded_len_exact(&self) -> Option<usize> {
+                    let _norito_depth = norito::core::EncodeValueDepthGuard::enter().ok()?;
+                    Some(norito::core::enum_tag_len(#tag))
+                }
+                fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> ::core::result::Result<(), norito::core::Error> {
+                    let _norito_depth = norito::core::EncodeValueDepthGuard::enter()?;
+                    norito::core::write_enum_tag(writer, #tag)
+                }
+            }
+        };
+    }
+
+    for (variant, disc) in data.variants.iter().zip(discriminants) {
+        let v_ident = &variant.ident;
+        match &variant.fields {
+            Fields::Unit => {
+                arms.push(quote! {
+                    Self::#v_ident => {
+                        norito::core::write_enum_tag(writer, #disc as u32)?;
+                    }
+                });
+                hint_arms.push(quote! {
+                    Self::#v_ident => Some(norito::core::enum_tag_len(#disc as u32))
+                });
+                exact_arms.push(quote! {
+                    Self::#v_ident => Some(norito::core::enum_tag_len(#disc as u32))
+                });
+            }
+            Fields::Unnamed(fields) => {
+                let bindings: Vec<_> = (0..fields.unnamed.len())
+                    .map(|i| format_ident!("field{}", i))
+                    .collect();
+                let ignored_bindings = fields
+                    .unnamed
+                    .iter()
+                    .zip(&bindings)
+                    .filter_map(|(field, binding)| {
+                        FieldAttr::parse_validated(&field.attrs)
+                            .skip
+                            .then_some(quote! { let _ = #binding; })
+                    })
+                    .collect::<Vec<_>>();
+                let serialize_calls =
+                    fields
+                        .unnamed
+                        .iter()
+                        .zip(bindings.iter())
+                        .filter_map(|(f, b)| {
+                            if FieldAttr::parse_validated(&f.attrs).skip {
+                                return None;
+                            }
+                            add_bound(&mut r#gen, &f.ty, || quote!(norito::core::SerializePayload));
+                            Some(enum_field_serialize(b, &f.ty))
+                        });
+
+                arms.push(quote! {
+                    Self::#v_ident(#(#bindings),*) => {
+                        norito::core::write_enum_tag(writer, #disc as u32)?;
+                        #(#ignored_bindings)*
+                        #(#serialize_calls)*
+                    }
+                });
+                for (kind, length_arms) in [
+                    (EncodedLenKind::Hint, &mut hint_arms),
+                    (EncodedLenKind::Exact, &mut exact_arms),
+                ] {
+                    let adds = fields
+                        .unnamed
+                        .iter()
+                        .zip(&bindings)
+                        .filter(|(field, _)| !FieldAttr::parse_validated(&field.attrs).skip)
+                        .map(|(field, binding)| enum_field_len_add(binding, &field.ty, kind))
+                        .collect::<Vec<_>>();
+                    length_arms.push(quote! {
+                        Self::#v_ident(#(#bindings),*) => {
+                            let mut __sum: usize = norito::core::enum_tag_len(#disc as u32);
+                            #(#ignored_bindings)*
+                            #(#adds)*
+                            Some(__sum)
+                        }
+                    });
+                }
+            }
+            Fields::Named(fields) => {
+                let names: Vec<_> = fields
+                    .named
+                    .iter()
+                    .map(|f| f.ident.as_ref().unwrap())
+                    .collect();
+                let ignored_names = fields
+                    .named
+                    .iter()
+                    .zip(&names)
+                    .filter_map(|(field, name)| {
+                        FieldAttr::parse_validated(&field.attrs)
+                            .skip
+                            .then_some(quote! { let _ = #name; })
+                    })
+                    .collect::<Vec<_>>();
+                let serialize_calls = fields.named.iter().filter_map(|f| {
+                    if FieldAttr::parse_validated(&f.attrs).skip {
+                        return None;
+                    }
+                    let name = f.ident.as_ref().unwrap();
+                    add_bound(&mut r#gen, &f.ty, || quote!(norito::core::SerializePayload));
+                    Some(enum_field_serialize(name, &f.ty))
+                });
+                arms.push(quote! {
+                    Self::#v_ident { #(#names),* } => {
+                        norito::core::write_enum_tag(writer, #disc as u32)?;
+                        #(#ignored_names)*
+                        #(#serialize_calls)*
+                    }
+                });
+                for (kind, length_arms) in [
+                    (EncodedLenKind::Hint, &mut hint_arms),
+                    (EncodedLenKind::Exact, &mut exact_arms),
+                ] {
+                    let adds = fields
+                        .named
+                        .iter()
+                        .zip(&names)
+                        .filter(|(field, _)| !FieldAttr::parse_validated(&field.attrs).skip)
+                        .map(|(field, name)| enum_field_len_add(name, &field.ty, kind))
+                        .collect::<Vec<_>>();
+                    length_arms.push(quote! {
+                        Self::#v_ident { #(#names),* } => {
+                            let mut __sum: usize = norito::core::enum_tag_len(#disc as u32);
+                            #(#ignored_names)*
+                            #(#adds)*
+                            Some(__sum)
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
     quote! {
         #alias_decl
-        impl #impl_generics norito::core::NoritoSerialize for #ident #ty_generics #where_clause {
-            #[inline]
-            fn schema_hash() -> [u8; 16] {
-                #[cfg(feature = "schema-structural")]
-                { norito::core::schema_hash_structural::<Self>() }
-                #[cfg(not(feature = "schema-structural"))]
-                { norito::core::type_name_schema_hash::<Self>() }
-            }
-            #[inline]
+        impl #impl_generics norito::core::SerializePayload for #ident #ty_generics #where_clause {
             fn encoded_len_hint(&self) -> Option<usize> {
+                let _norito_depth = norito::core::EncodeValueDepthGuard::enter().ok()?;
                 match self { #( #hint_arms ),* }
             }
-            #[inline]
             fn encoded_len_exact(&self) -> Option<usize> {
+                let _norito_depth = norito::core::EncodeValueDepthGuard::enter().ok()?;
                 match self { #( #exact_arms ),* }
             }
-            fn serialize<W: std::io::Write>(&self, mut writer: W) -> ::core::result::Result<(), norito::core::Error> {
-                use norito::core::WriteBytesExt;
+            fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> ::core::result::Result<(), norito::core::Error> {
+                let _norito_depth = norito::core::EncodeValueDepthGuard::enter()?;
                 match self {
                     #(#arms),*
                 }
@@ -3199,744 +1344,64 @@ fn derive_enum_serialize(
     }
 }
 
-/// Generate `NoritoDeserialize` implementation for an enum.
-fn derive_enum_deserialize(
-    ident: &syn::Ident,
-    generics: &Generics,
-    data: &DataEnum,
-    container_attrs: &[Attribute],
-) -> TokenStream2 {
-    let mut r#gen = generics.clone();
-    let mut arms = Vec::new();
-
-    // Helper to detect [u8; N] array length for specialized AoS path
-    fn u8_array_len(ty: &syn::Type) -> Option<syn::Expr> {
-        if let syn::Type::Array(arr) = ty
-            && let syn::Type::Path(tp) = &*arr.elem
-            && tp.path.is_ident("u8")
-        {
-            return Some(arr.len.clone());
-        }
-        None
-    }
-
-    for (idx, variant) in data.variants.iter().enumerate() {
-        let v_ident = &variant.ident;
-        let disc = variant_index(variant, idx);
-        match &variant.fields {
-            Fields::Unit => arms.push(quote! {
-                #disc => {
-                    let offset = 4usize;
-                    let __payload = norito::core::payload_slice_from_ptr(ptr)?;
-                    if offset != __payload.len() {
-                        return Err(norito::core::Error::LengthMismatch);
-                    }
-                    norito::core::note_payload_access(__payload, offset);
-                    Self::#v_ident
-                }
-            }),
-            Fields::Unnamed(fields) => {
-                let deser_stmts: Vec<TokenStream2> = fields
-                    .unnamed
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        let ty = &f.ty;
-                        let idx_var = format_ident!("field{}", i);
-                        if attrs.skip {
-                            add_bound(&mut r#gen, ty, quote!(Default));
-                            quote! {
-                                let #idx_var = Default::default();
-                            }
-                        } else if let Some(path) = attrs.default_fn.as_ref() {
-                            quote! {
-                                let #idx_var = (#path)();
-                            }
-                        } else if attrs.default {
-                            add_bound(&mut r#gen, ty, quote!(Default));
-                            quote! {
-                                let #idx_var = Default::default();
-                            }
-                        } else {
-                            add_bound(&mut r#gen, ty, quote!(for<'__d> norito::core::NoritoDeserialize<'__d>));
-                            add_bound(&mut r#gen, ty, quote!(norito::core::NoritoSerialize));
-                            let is_sd = is_self_delimiting(&f.ty);
-                            let fixed_size = is_fixed_size(&f.ty);
-                            let is_fixed = fixed_size.is_some();
-                            if is_sd || is_fixed {
-                                if let Some(len_expr) = u8_array_len(ty) {
-                                    quote! {
-                                        let #idx_var = {
-                                            if norito::core::use_packed_struct() {
-                                                let __slice = unsafe { std::slice::from_raw_parts(ptr.add(offset), #len_expr as usize) };
-                                                let mut __arr: [u8; #len_expr] = [0; #len_expr];
-                                                __arr.copy_from_slice(__slice);
-                                                offset += #len_expr as usize;
-                                                __arr
-                                            } else {
-                                                let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                    Ok(res) => res,
-                                                    Err(err) => return Err(err),
-                                                };
-                                                let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                let field_data = unsafe { std::slice::from_raw_parts(data_ptr, field_len) };
-                                                let (value, consumed) = norito::core::decode_field_canonical::<#ty>(field_data)?;
-                                                #[cfg(feature = "compact-len")]
-                                                { offset += hdr + consumed; }
-                                                #[cfg(not(feature = "compact-len"))]
-                                                { offset += hdr + consumed; }
-                                                value
-                                            }
-                                        };
-                                    }
-                                } else {
-                                    // Distinguish self-delimiting vs fixed-size for packed enums.
-                                    if is_sd {
-                                        quote! {
-                                            let #idx_var = {
-                                                if norito::core::use_packed_struct() {
-                                                    // Self-delimiting fields in packed enums do not carry an outer
-                                                    // size header. Decode from the remaining payload and advance by
-                                                    // the exact number of bytes the field consumed.
-                                                    let __payload = norito::core::payload_slice_from_ptr(ptr)?;
-                                                    let field_data = __payload
-                                                        .get(offset..)
-                                                        .ok_or(norito::core::Error::LengthMismatch)?;
-                                                    let (val, used) = norito::core::decode_field_prefix::<#ty>(field_data)?;
-                                                    offset += used;
-                                                    val
-                                                } else {
-                                                    // AoS: length-prefixed outer framing (pointer-based)
-                                                    let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                        Ok(res) => res,
-                                                        Err(err) => return Err(err),
-                                                    };
-                                                    let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                    let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                    let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                    if tmp_ptr.is_null() {
-                                                        std::alloc::handle_alloc_error(layout);
-                                                    }
-                                                    unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                    let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                    let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                    let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                    unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                    let value = value_res?;
-                                                    #[cfg(feature = "compact-len")]
-                                                    { offset += hdr + field_len; }
-                                                    #[cfg(not(feature = "compact-len"))]
-                                                    { offset += hdr + field_len; }
-                                                    value
-                                                }
-                                            };
-                                        }
-                                    } else {
-                                    // Fixed-size (non [u8;N]) unnamed variant field
-                                    let fixed_len_lit = fixed_size.expect("fixed-size field");
-                                    quote! {
-                                            let #idx_var = {
-                                                if norito::core::use_packed_struct() {
-                                                    let __fsz: usize = #fixed_len_lit;
-                                                    let data = unsafe { std::slice::from_raw_parts(ptr.add(offset), __fsz) };
-                                                    let layout = std::alloc::Layout::from_size_align(__fsz.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                    let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                    if tmp_ptr.is_null() {
-                                                        std::alloc::handle_alloc_error(layout);
-                                                    }
-                                                    unsafe { std::ptr::copy(data.as_ptr(), tmp_ptr, __fsz); }
-                                                    let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, __fsz) };
-                                                    let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                    let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                    unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                    let value = value_res?;
-                                                    offset += __fsz;
-                                                    value
-                                                } else {
-                                                    // AoS outer length + payload (pointer-based)
-                                                    let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                        Ok(res) => res,
-                                                        Err(err) => return Err(err),
-                                                    };
-                                                    let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                    let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                    let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                    if tmp_ptr.is_null() {
-                                                        std::alloc::handle_alloc_error(layout);
-                                                    }
-                                                    unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                    let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                    let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                    let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                    unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                    let value = value_res?;
-                                                    #[cfg(feature = "compact-len")]
-                                                    { offset += hdr + field_len; }
-                                                    #[cfg(not(feature = "compact-len"))]
-                                                    { offset += hdr + field_len; }
-                                                    value
-                                                }
-                                            };
-                                        }
-                                    }
-                                }
-                            } else {
-                                let is_opt_res = is_option_or_result(ty);
-                                if is_opt_res {
-                                    quote! {
-                                        let #idx_var = {
-                                            // Unnamed variant Option/Result: read outer size, then decode bounded window
-                                            let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                Ok(res) => res,
-                                                Err(err) => return Err(err),
-                                            };
-                                            let raw = unsafe { std::slice::from_raw_parts(ptr.add(offset + hdr), field_len) };
-                                            let (val, used) = norito::core::decode_field_canonical::<#ty>(raw)?;
-                                            debug_assert_eq!(used, field_len);
-                                            offset += hdr + field_len;
-                                            val
-                                        };
-                                    }
-                                } else if is_vec_type(ty) {
-                                    quote! {
-                                        let #idx_var = {
-                                            if norito::core::use_packed_struct() {
-                                                // Unnamed variant Vec: read outer size, then decode bounded window
-                                                let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                    Ok(res) => res,
-                                                    Err(err) => return Err(err),
-                                                };
-                                                match norito::core::decode_field_canonical::<#ty>(unsafe { std::slice::from_raw_parts(ptr.add(offset + hdr), field_len) }) {
-                                                    Ok((val, used)) => { debug_assert_eq!(used, field_len); offset += hdr + used; val }
-                                                    Err(_e) => {
-                                                        // Archived fallback
-                                                        let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                        let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                        let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                        if tmp_ptr.is_null() {
-                                                            std::alloc::handle_alloc_error(layout);
-                                                        }
-                                                        unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                        let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                        let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                        let val_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                        unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                        let val = val_res?;
-                                                        offset += hdr + field_len;
-                                                        val
-                                                    }
-                                                }
-                                            } else {
-                                                let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                    Ok(res) => res,
-                                                    Err(err) => return Err(err),
-                                                };
-                                                let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                if tmp_ptr.is_null() {
-                                                    std::alloc::handle_alloc_error(layout);
-                                                }
-                                                unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                let val_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                let val = val_res?;
-                                                #[cfg(feature = "compact-len")]
-                                                { offset += hdr + field_len; }
-                                                #[cfg(not(feature = "compact-len"))]
-                                                { offset += hdr + field_len; }
-                                                val
-                                            }
-                                        };
-                                    }
-                                } else {
-                                    quote! {
-                                        let #idx_var = {
-                                            let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                Ok(res) => res,
-                                                Err(err) => return Err(err),
-                                            };
-                                            #[cfg(debug_assertions)]
-                                            if norito::debug_trace_enabled() {
-                                                eprintln!(
-                                                    "decode enum {}::{} field{} size header={} hdr={}",
-                                                    stringify!(#ident),
-                                                    stringify!(#v_ident),
-                                                    #i,
-                                                    field_len,
-                                                    hdr
-                                                );
-                                            }
-                                            let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                            let mut __used = field_len;
-                                            let mut __decoded: ::core::option::Option<#ty> = ::core::option::Option::None;
-                                            {
-                                                let (ctx_base, ctx_total) = if let Some(ctx) = norito::core::payload_ctx() {
-                                                    ctx
-                                                } else {
-                                                    return Err(norito::core::Error::MissingPayloadContext);
-                                                };
-                                                let struct_start = (ptr as usize).saturating_sub(ctx_base);
-                                                let field_start = struct_start
-                                                    .checked_add(offset)
-                                                    .and_then(|v| v.checked_add(hdr))
-                                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                                if field_start <= ctx_total {
-                                                    let available = ctx_total - field_start;
-                                                    #[cfg(debug_assertions)]
-                                                    if norito::debug_trace_enabled() {
-                                                        eprintln!(
-                                                            "decode enum {}::{} field{} canonical attempt header={} ctx_total={} available={}",
-                                                            stringify!(#ident),
-                                                            stringify!(#v_ident),
-                                                            #i,
-                                                            field_len,
-                                                            ctx_total,
-                                                            available
-                                                        );
-                                                    }
-                                                    let full_slice = unsafe {
-                                                        std::slice::from_raw_parts(data_ptr, available)
-                                                    };
-                                                    match norito::core::decode_field_canonical::<#ty>(full_slice) {
-                                                        Ok((val, used)) => {
-                                                            __used = used;
-                                                            __decoded = ::core::option::Option::Some(val);
-                                                            #[cfg(debug_assertions)]
-                                                            if norito::debug_trace_enabled() {
-                                                                eprintln!(
-                                                                    "decode enum {}::{} field{} canonical used={}",
-                                                                    stringify!(#ident),
-                                                                    stringify!(#v_ident),
-                                                                    #i,
-                                                                    used
-                                                                );
-                                                            }
-                                                        }
-                                                        Err(err) => {
-                                                            #[cfg(debug_assertions)]
-                                                            if norito::debug_trace_enabled() {
-                                                                eprintln!(
-                                                                    "decode enum {}::{} field{} canonical failed: {err:?}",
-                                                                    stringify!(#ident),
-                                                                    stringify!(#v_ident),
-                                                                    #i
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            let (val, used_total) = if let ::core::option::Option::Some(value) = __decoded {
-                                                #[cfg(debug_assertions)]
-                                                if norito::debug_trace_enabled() && __used != field_len {
-                                                    eprintln!(
-                                                        "decode enum {}::{} field{} canonical len mismatch header={} used={}",
-                                                        stringify!(#ident),
-                                                        stringify!(#v_ident),
-                                                        #i,
-                                                        field_len,
-                                                        __used
-                                                    );
-                                                }
-                                                (value, __used)
-                                            } else {
-                                                let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                if tmp_ptr.is_null() {
-                                                    std::alloc::handle_alloc_error(layout);
-                                                }
-                                                unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                #[cfg(debug_assertions)]
-                                                if norito::debug_trace_enabled() {
-                                                    let preview_len = core::cmp::min(tmp_slice.len(), 16);
-                                                    eprintln!(
-                                                        "decode enum {}::{} field{} payload preview {:?}",
-                                                        stringify!(#ident),
-                                                        stringify!(#v_ident),
-                                                        #i,
-                                                        &tmp_slice[..preview_len]
-                                                    );
-                                                }
-                                                let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                let value = value_res?;
-                                                (value, field_len)
-                                            };
-                                            offset += hdr + used_total;
-                                            val
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .collect();
-                let vars: Vec<_> = (0..fields.unnamed.len())
-                    .map(|i| format_ident!("field{}", i))
-                    .collect();
-                arms.push(quote! {
-                    #disc => {
-                        let mut offset = 4usize;
-                        #(#deser_stmts)*
-                        let __value = Self::#v_ident(#(#vars),*);
-                        let __payload = norito::core::payload_slice_from_ptr(ptr)?;
-                        if offset != __payload.len() {
-                            return Err(norito::core::Error::LengthMismatch);
-                        }
-                        norito::core::note_payload_access(__payload, offset);
-                        __value
-                    }
-                });
-            }
-            Fields::Named(fields) => {
-                let deser_stmts: Vec<TokenStream2> = fields
-                    .named
-                    .iter()
-                    .map(|f| {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        let name = f.ident.as_ref().unwrap();
-                        let ty = &f.ty;
-                        if attrs.skip {
-                            add_bound(&mut r#gen, ty, quote!(Default));
-                            quote! {
-                                let #name = Default::default();
-                            }
-                        } else if let Some(path) = attrs.default_fn.as_ref() {
-                            quote! {
-                                let #name = (#path)();
-                            }
-                        } else if attrs.default {
-                            add_bound(&mut r#gen, ty, quote!(Default));
-                            quote! {
-                                let #name = Default::default();
-                            }
-                        } else {
-                            add_bound(&mut r#gen, ty, quote!(for<'__d> norito::core::NoritoDeserialize<'__d>));
-                            add_bound(&mut r#gen, ty, quote!(norito::core::NoritoSerialize));
-                            let is_sd = is_self_delimiting(&f.ty);
-                            let fixed_size = is_fixed_size(&f.ty);
-                            let is_fixed = fixed_size.is_some();
-                            if is_sd || is_fixed {
-                                if let Some(len_expr) = u8_array_len(ty) {
-                                    quote! {
-                                        let #name = {
-                                            if norito::core::use_packed_struct() {
-                                                let __slice = unsafe { std::slice::from_raw_parts(ptr.add(offset), #len_expr as usize) };
-                                                let mut __arr: [u8; #len_expr] = [0; #len_expr];
-                                                __arr.copy_from_slice(__slice);
-                                                offset += #len_expr as usize;
-                                                __arr
-                                            } else {
-                                                let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                    Ok(res) => res,
-                                                    Err(err) => return Err(err),
-                                                };
-                                                let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                if tmp_ptr.is_null() {
-                                                    std::alloc::handle_alloc_error(layout);
-                                                }
-                                                unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                let value = value_res?;
-                                                #[cfg(feature = "compact-len")]
-                                                { offset += hdr + field_len; }
-                                                #[cfg(not(feature = "compact-len"))]
-                                                { offset += hdr + field_len; }
-                                                value
-                                            }
-                                        };
-                                    }
-                                } else if is_sd {
-                                    quote! {
-                                        let #name = {
-                                            if norito::core::use_packed_struct() {
-                                                // Packed enum fields that are self-delimiting own their boundary.
-                                                // There is no outer size header here, so decode from the remaining
-                                                // payload and use the canonical consumed byte count.
-                                                let __payload = norito::core::payload_slice_from_ptr(ptr)?;
-                                                let field_data = __payload
-                                                    .get(offset..)
-                                                    .ok_or(norito::core::Error::LengthMismatch)?;
-                                                let (value, used) = norito::core::decode_field_prefix::<#ty>(field_data)?;
-                                                offset += used;
-                                                value
-                                            } else {
-                                                // AoS: outer field length wraps the self-delimiting payload.
-                                                let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                    Ok(res) => res,
-                                                    Err(err) => return Err(err),
-                                                };
-                                                let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                if tmp_ptr.is_null() {
-                                                    std::alloc::handle_alloc_error(layout);
-                                                }
-                                                unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                let value = value_res?;
-                                                #[cfg(feature = "compact-len")]
-                                                { offset += hdr + field_len; }
-                                                #[cfg(not(feature = "compact-len"))]
-                                                { offset += hdr + field_len; }
-                                                value
-                                            }
-                                        };
-                                    }
-                                } else { // fixed-size, non-[u8;N]
-                                    let fixed_len_lit = fixed_size.expect("fixed-size field");
-                                    quote! {
-                                        let #name = {
-                                            if norito::core::use_packed_struct() {
-                                                let __fsz: usize = #fixed_len_lit;
-                                                let data = unsafe { std::slice::from_raw_parts(ptr.add(offset), __fsz) };
-                                                let layout = std::alloc::Layout::from_size_align(__fsz.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                if tmp_ptr.is_null() {
-                                                    std::alloc::handle_alloc_error(layout);
-                                                }
-                                                unsafe { std::ptr::copy(data.as_ptr(), tmp_ptr, __fsz); }
-                                                let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, __fsz) };
-                                                let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                let value = value_res?;
-                                                offset += __fsz;
-                                                value
-                                            } else {
-                                                let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                    Ok(res) => res,
-                                                    Err(err) => return Err(err),
-                                                };
-                                                let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                if tmp_ptr.is_null() {
-                                                    std::alloc::handle_alloc_error(layout);
-                                                }
-                                                unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                let value = value_res?;
-                                                #[cfg(feature = "compact-len")]
-                                                { offset += hdr + field_len; }
-                                                #[cfg(not(feature = "compact-len"))]
-                                                { offset += hdr + field_len; }
-                                                value
-                                            }
-                                        };
-                                    }
-                                }
-                            } else {
-                                let is_opt_res = is_option_or_result(ty);
-                                if is_opt_res {
-                                    quote! {
-                                        let #name = {
-                                            // Option/Result fields in enum named-variants carry an outer [len] header.
-                                            let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                Ok(res) => res,
-                                                Err(err) => return Err(err),
-                                            };
-                                            let sub = unsafe { std::slice::from_raw_parts(ptr.add(offset + hdr), field_len) };
-                                            let (value, used) = norito::core::decode_field_canonical::<#ty>(sub)?;
-                                            debug_assert_eq!(used, field_len);
-                                            offset += hdr + field_len;
-                                            value
-                                        };
-                                    }
-                                } else if is_vec_type(ty) {
-                                    quote! {
-                                        let #name = {
-                                            // Vec in enum named-variant: outer size present; use pointer-bounded window
-                                            let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                Ok(res) => res,
-                                                Err(err) => return Err(err),
-                                            };
-                                            match norito::core::decode_field_canonical::<#ty>(unsafe { std::slice::from_raw_parts(ptr.add(offset + hdr), field_len) }) {
-                                                Ok((value, used)) => { debug_assert_eq!(used, field_len); offset += hdr + used; value }
-                                                Err(_e) => {
-                                                    // Archived fallback
-                                                    let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                                    let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                                    let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                                    if tmp_ptr.is_null() {
-                                                        std::alloc::handle_alloc_error(layout);
-                                                    }
-                                                    unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                                    let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                                    let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                                    let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                                    unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                                    let value = value_res?;
-                                                    offset += hdr + field_len;
-                                                    value
-                                                }
-                                            }
-                                        };
-                                    }
-                                } else {
-                                    quote! {
-                                        let #name = {
-                                            // Enum named-variants do not use a hybrid FIELD_BITSET header.
-                                            // Read the outer field length at the current pointer and decode a bounded window.
-                                            let (field_len, hdr) = match unsafe { norito::core::try_read_len_ptr_unchecked(ptr.add(offset)) } {
-                                                Ok(res) => res,
-                                                Err(err) => return Err(err),
-                                            };
-                                            let data_ptr = unsafe { ptr.add(offset + hdr) };
-                                            let layout = std::alloc::Layout::from_size_align(field_len.max(1), core::mem::align_of::<norito::core::Archived<#ty>>()).unwrap();
-                                            let tmp_ptr = unsafe { std::alloc::alloc(layout) };
-                                            if tmp_ptr.is_null() {
-                                                std::alloc::handle_alloc_error(layout);
-                                            }
-                                            unsafe { std::ptr::copy(data_ptr, tmp_ptr, field_len); }
-                                            let tmp_slice = unsafe { std::slice::from_raw_parts(tmp_ptr as *const u8, field_len) };
-                                            let _g = norito::core::PayloadCtxGuard::enter(tmp_slice);
-                                            let value_res = <#ty as norito::core::NoritoDeserialize>::try_deserialize(unsafe { &*(tmp_ptr as *const norito::core::Archived<#ty>) });
-                                            unsafe { std::alloc::dealloc(tmp_ptr, layout); }
-                                            let value = value_res?;
-                                            #[cfg(feature = "compact-len")]
-                                            { offset += hdr + field_len; }
-                                            #[cfg(not(feature = "compact-len"))]
-                                            { offset += hdr + field_len; }
-                                            value
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .collect();
-                let names: Vec<_> = fields
-                    .named
-                    .iter()
-                    .map(|f| f.ident.as_ref().unwrap())
-                    .collect();
-                arms.push(quote! {
-                    #disc => {
-                        let mut offset = 4usize;
-
-                        #(#deser_stmts)*
-
-                        let __value = Self::#v_ident { #(#names),* };
-                        let __payload = norito::core::payload_slice_from_ptr(ptr)?;
-                        if offset != __payload.len() {
-                            return Err(norito::core::Error::LengthMismatch);
-                        }
-                        norito::core::note_payload_access(__payload, offset);
-                        __value
-                    }
-                });
-            }
-        }
-    }
-
-    let mut impl_gen = r#gen.clone();
-    impl_gen.params.insert(0, syn::parse_quote!('de));
-    let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
-    let (_, ty_generics, _) = r#gen.split_for_impl();
-    let __decode_from_slice_impl = if has_decode_from_slice_attr(container_attrs) {
-        let (impl_generics2, ty_generics2, where_clause2) = r#gen.split_for_impl();
-        quote! {
-            impl<'a> #impl_generics2 norito::core::DecodeFromSlice<'a> for #ident #ty_generics2 #where_clause2 {
-                #[inline]
-                fn decode_from_slice(bytes: &'a [u8]) -> ::core::result::Result<(Self, usize), norito::core::Error> {
-                    let __logical_len = bytes.len();
-                    let __min_size = ::core::mem::size_of::<norito::core::Archived<Self>>();
-                    if __min_size > 0 && __logical_len == 0 {
-                        return Err(norito::core::Error::LengthMismatch);
-                    }
-                    let __decode_bytes: ::std::borrow::Cow<'a, [u8]> =
-                        if __min_size > 0 && __logical_len < __min_size {
-                            let mut __pad = ::std::vec::Vec::with_capacity(__min_size);
-                            __pad.extend_from_slice(bytes);
-                            __pad.resize(__min_size, 0);
-                            ::std::borrow::Cow::Owned(__pad)
-                        } else {
-                            ::std::borrow::Cow::Borrowed(bytes)
-                        };
-                    let __archived = norito::core::archived_from_slice::<Self>(__decode_bytes.as_ref())?;
-                    let __archived_bytes = __archived.bytes();
-                    let _pg = norito::core::PayloadCtxGuard::enter_with_len(__archived_bytes, __logical_len);
-                    let value = <Self as norito::core::NoritoDeserialize>::try_deserialize(__archived.archived())?;
-                    Ok((value, __logical_len))
-                }
-            }
-        }
-    } else {
-        quote! {}
-    };
-    quote! {
-        impl #impl_generics norito::core::NoritoDeserialize<'de> for #ident #ty_generics #where_clause {
-            fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
-                match Self::try_deserialize(archived) {
-                    Ok(value) => value,
-                    Err(err) => panic!(
-                        concat!(
-                            "norito: fallible deserialize failed for ",
-                            stringify!(#ident),
-                            ": {:?}"
-                        ),
-                        err
-                    ),
-                }
-            }
-
-            fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
-                let ptr = archived as *const _ as *const u8;
-                // Read tag without assuming alignment
-                let mut __tag_bytes = [0u8; 4];
-                unsafe { __tag_bytes.copy_from_slice(std::slice::from_raw_parts(ptr, 4)); }
-                let tag = u32::from_le_bytes(__tag_bytes);
-                let value = match tag {
-                    #(#arms,)*
-                    _ => {
-                        return Err(norito::core::Error::Message(
-                            "invalid enum discriminant".into(),
-                        ))
-                    }
-                };
-                Ok(value)
-            }
-        }
-        #__decode_from_slice_impl
-    }
+#[cfg(test)]
+mod deserialize_codegen_tests {
+    include!("tests/deserialize_codegen.rs");
 }
 
 #[proc_macro_derive(NoritoSerialize, attributes(codec, norito))]
-/// Entry point for the `#[derive(NoritoSerialize)]` macro.
+/// Derive payload serialization and an archived alias.
+///
+/// Typed framing is supplied by the blanket `NoritoSerialize` implementation
+/// when this type also has a separate `NoritoSchema` declaration.
+/// A payload implementation alone does not grant typed frame ownership.
+///
+/// ```compile_fail
+/// #[derive(norito::NoritoSerialize)]
+/// struct Field(u32);
+/// let _ = norito::to_bytes(&Field(7));
+/// ```
 pub fn derive_norito_serialize(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
+    expand_serialize(parse_macro_input!(input as DeriveInput), true)
+}
+
+/// Derive only object-safe bare payload serialization, without a frame identity.
+#[proc_macro_derive(SerializePayload, attributes(codec, norito))]
+pub fn derive_serialize_payload(input: TokenStream) -> TokenStream {
+    expand_serialize(parse_macro_input!(input as DeriveInput), false)
+}
+
+fn expand_serialize(input: DeriveInput, generate_archived: bool) -> TokenStream {
+    if let Err(error) = validate_data_field_attrs(&input.data) {
+        return error.to_compile_error().into();
+    }
+    if let Err(error) = ContainerAttr::parse(&input.attrs) {
+        return error.to_compile_error().into();
+    }
     match &input.data {
-        Data::Struct(data) => match validate_field_attrs(&data.fields) {
-            Ok(()) => {
-                derive_struct_serialize(&input.ident, &input.generics, &data.fields, &input.attrs)
-                    .into()
-            }
-            Err(e) => e.to_compile_error().into(),
-        },
-        Data::Enum(data) => {
-            derive_enum_serialize(&input.ident, &input.generics, data, &input.attrs).into()
-        }
+        Data::Struct(data) => derive_struct_serialize(
+            &input.ident,
+            &input.generics,
+            &data.fields,
+            &input.attrs,
+            generate_archived,
+        )
+        .into(),
+        Data::Enum(data) => derive_enum_serialize(
+            &input.ident,
+            &input.generics,
+            data,
+            &input.attrs,
+            generate_archived,
+        )
+        .into(),
         _ => syn::Error::new_spanned(
             &input.ident,
-            "NoritoSerialize only supports structs and enums",
+            if generate_archived {
+                "NoritoSerialize only supports structs and enums"
+            } else {
+                "SerializePayload only supports structs and enums"
+            },
         )
         .to_compile_error()
         .into(),
@@ -3944,23 +1409,67 @@ pub fn derive_norito_serialize(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro_derive(NoritoDeserialize, attributes(codec, norito))]
-/// Entry point for the `#[derive(NoritoDeserialize)]` macro.
+/// Derive payload reconstruction.
+///
+/// Typed framing is supplied by the blanket `NoritoDeserialize` implementation
+/// when this type also has a separate `NoritoSchema` declaration.
+///
+/// `#[norito(validate = "Self::validate_decoded")]` calls the supplied function
+/// once after successful binary reconstruction. The function consumes `Self`
+/// and returns `Result<Self, norito::Error>`; errors propagate unchanged. It must
+/// preserve the decoded canonical fields rather than normalize external input.
+/// The hook also runs for generated slice decoders. It does not run during
+/// serialization or JSON decoding.
+/// A payload implementation alone does not grant typed frame ownership.
+///
+/// ```compile_fail
+/// #[derive(norito::NoritoSerialize, norito::NoritoDeserialize)]
+/// struct Field(u32);
+/// let _ = norito::from_bytes::<Field>(&[]);
+/// ```
 pub fn derive_norito_deserialize(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
+    expand_deserialize(
+        parse_macro_input!(input as DeriveInput),
+        "NoritoDeserialize",
+    )
+}
+
+/// Derive payload reconstruction without a typed frame identity.
+///
+/// Validation and exact field-consumption checks are shared with the typed
+/// decoder. Frame identities belong exclusively to `NoritoSchema`.
+///
+/// ```compile_fail
+/// #[derive(norito::DeserializePayload)]
+/// #[norito(schema_name = "not.a.payload.property")]
+/// struct Field(u32);
+/// ```
+#[proc_macro_derive(DeserializePayload, attributes(codec, norito))]
+pub fn derive_deserialize_payload(input: TokenStream) -> TokenStream {
+    expand_deserialize(
+        parse_macro_input!(input as DeriveInput),
+        "DeserializePayload",
+    )
+}
+
+fn expand_deserialize(input: DeriveInput, derive_name: &str) -> TokenStream {
+    if let Err(error) = validate_data_field_attrs(&input.data) {
+        return error.to_compile_error().into();
+    }
+    if let Err(error) = ContainerAttr::parse(&input.attrs) {
+        return error.to_compile_error().into();
+    }
     match &input.data {
-        Data::Struct(data) => match validate_field_attrs(&data.fields) {
-            Ok(()) => {
-                derive_struct_deserialize(&input.ident, &input.generics, &data.fields, &input.attrs)
-                    .into()
-            }
-            Err(e) => e.to_compile_error().into(),
-        },
+        Data::Struct(data) => {
+            derive_struct_deserialize(&input.ident, &input.generics, &data.fields, &input.attrs)
+                .into()
+        }
         Data::Enum(data) => {
             derive_enum_deserialize(&input.ident, &input.generics, data, &input.attrs).into()
         }
         _ => syn::Error::new_spanned(
             &input.ident,
-            "NoritoDeserialize only supports structs and enums",
+            format!("{derive_name} only supports structs and enums"),
         )
         .to_compile_error()
         .into(),
@@ -3969,23 +1478,32 @@ pub fn derive_norito_deserialize(input: TokenStream) -> TokenStream {
 
 // ===== FastJson (prototype) =====
 
-fn derive_fast_json_struct_flatten(
-    ident: &syn::Ident,
+struct JsonFlattenParts {
+    generics: Generics,
+    inits: Vec<TokenStream2>,
+    parses: Vec<TokenStream2>,
+    flattens: Vec<TokenStream2>,
+    finals: Vec<TokenStream2>,
+}
+
+fn json_flatten_parts(
     generics: &Generics,
     named: &syn::FieldsNamed,
     container_attrs: &ContainerAttr,
-) -> syn::Result<TokenStream2> {
-    let mut r#gen = generics.clone();
-    let mut init_stmts = Vec::new();
-    let mut parse_stmts = Vec::new();
-    let mut flatten_stmts = Vec::new();
+    fast: bool,
+) -> syn::Result<JsonFlattenParts> {
+    let mut generics = generics.clone();
+    let mut inits = Vec::new();
+    let mut parses = Vec::new();
+    let mut flattens = Vec::new();
     let mut finals = Vec::new();
-
-    for field in named.named.iter() {
-        let attrs = FieldAttr::parse(&field.attrs);
-        if let Some(err) = attrs.error {
-            return Err(err);
-        }
+    let error = if fast {
+        quote!(norito::Error)
+    } else {
+        quote!(norito::json::Error)
+    };
+    for field in &named.named {
+        let attrs = FieldAttr::parse(&field.attrs)?;
         let field_ident = field.ident.as_ref().unwrap();
         let ty = &field.ty;
         if attrs.skip {
@@ -3995,88 +1513,109 @@ fn derive_fast_json_struct_flatten(
                     "#[norito(skip)] cannot be combined with #[norito(default)]",
                 ));
             }
-            add_bound(&mut r#gen, &field.ty, quote!(::core::default::Default));
+            add_bound(&mut generics, ty, || quote!(::core::default::Default));
             finals.push(quote! { #field_ident: ::core::default::Default::default() });
             continue;
         }
-
-        attrs.require_json_deserialize_bound(&mut r#gen, ty);
-        if attrs.flatten {
-            attrs.require_json_serialize_bound(&mut r#gen, ty);
+        attrs.require_json_deserialize_bound(&mut generics, ty);
+        if fast && attrs.flatten {
+            attrs.require_json_serialize_bound(&mut generics, ty);
         }
-
-        let var_ident = format_ident!("__norito_field_{}", field_ident);
-        init_stmts.push(quote! {
-            let mut #var_ident: ::core::option::Option<#ty> = ::core::option::Option::None;
+        let variable = format_ident!("__norito_field_{}", field_ident);
+        inits.push(quote! {
+            let mut #variable: ::core::option::Option<#ty> =
+                ::core::option::Option::None;
         });
-
         if attrs.flatten {
-            let parse_expr = attrs
+            let parse = attrs
                 .deserialize_from_value(ty, quote!(norito::json::Value::Object(__map.clone())));
-            flatten_stmts.push(quote! {
-                let parsed = #parse_expr;
+            flattens.push(quote! {
+                let parsed = #parse;
                 let __used = norito::json::to_value(&parsed)?;
                 if let norito::json::Value::Object(__used_map) = __used {
                     for __key in __used_map.keys() {
                         __map.remove(__key);
                     }
                 } else {
-                    return Err(norito::Error::Message(
+                    return Err(#error::Message(
                         "#[norito(flatten)] field must deserialize to an object".into(),
                     ));
                 }
-                #var_ident = ::core::option::Option::Some(parsed);
+                #variable = ::core::option::Option::Some(parsed);
             });
         } else {
             let key = container_attrs.rename_field(field_ident, &attrs);
-            let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-            let parse_expr = attrs.deserialize_from_value(ty, quote!(value));
-            parse_stmts.push(quote! {
-                if let ::core::option::Option::Some(value) = __map.remove(#key_lit) {
-                    let parsed = #parse_expr;
-                    #var_ident = ::core::option::Option::Some(parsed);
+            let key = syn::LitStr::new(&key, proc_macro2::Span::call_site());
+            let parse = attrs.deserialize_from_value(ty, quote!(value));
+            parses.push(quote! {
+                if let ::core::option::Option::Some(value) = __map.remove(#key) {
+                    let parsed = #parse;
+                    #variable = ::core::option::Option::Some(parsed);
                 }
             });
         }
-
         let missing_key = container_attrs.rename_field(field_ident, &attrs);
-        let missing_msg = syn::LitStr::new(
-            &format!("missing field `{missing_key}`"),
-            proc_macro2::Span::call_site(),
-        );
-        let default_expr = if let Some(path) = &attrs.default_fn {
+        let missing_key = syn::LitStr::new(&missing_key, proc_macro2::Span::call_site());
+        let default = if let Some(path) = &attrs.default_fn {
             Some(quote! { (#path)() })
         } else if attrs.default {
-            add_bound(&mut r#gen, &field.ty, quote!(::core::default::Default));
+            add_bound(&mut generics, ty, || quote!(::core::default::Default));
             Some(quote! { ::core::default::Default::default() })
         } else {
             None
         };
-        if is_option_type(&field.ty) {
-            if let Some(expr) = default_expr {
-                finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
-            } else {
-                finals.push(quote! {
-                    #field_ident: #var_ident.unwrap_or(::core::option::Option::None)
-                });
-            }
-        } else if let Some(expr) = default_expr {
-            finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
+        let value = if is_option_type(ty) && !attrs.required {
+            default.map_or_else(
+                || quote! { #variable.unwrap_or(::core::option::Option::None) },
+                |default| quote! { #variable.unwrap_or_else(|| #default) },
+            )
+        } else if let Some(default) = default {
+            quote! { #variable.unwrap_or_else(|| #default) }
         } else {
-            finals.push(quote! {
-                #field_ident: #var_ident
-                    .ok_or_else(|| norito::Error::Message(#missing_msg.into()))?
-            });
-        }
+            quote! { norito::json::required_field(#variable, #missing_key)? }
+        };
+        finals.push(quote! { #field_ident: #value });
     }
+    Ok(JsonFlattenParts {
+        generics,
+        inits,
+        parses,
+        flattens,
+        finals,
+    })
+}
+
+fn derive_fast_json_struct_flatten(
+    ident: &syn::Ident,
+    generics: &Generics,
+    named: &syn::FieldsNamed,
+    container_attrs: &ContainerAttr,
+) -> syn::Result<TokenStream2> {
+    let JsonFlattenParts {
+        generics: r#gen,
+        inits: init_stmts,
+        parses: parse_stmts,
+        flattens: flatten_stmts,
+        finals,
+    } = json_flatten_parts(generics, named, container_attrs, true)?;
 
     let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+    let reject_unknown_fields = if container_attrs.deny_unknown_fields {
+        quote! {
+            if let ::core::option::Option::Some(__key) = __map.keys().next() {
+                return Err(norito::json::Error::unknown_field(__key.clone()).into());
+            }
+        }
+    } else {
+        TokenStream2::new()
+    };
     Ok(quote! {
         impl<'a> #impl_generics norito::json::FastFromJson<'a> for #ident #ty_generics #where_clause {
             fn parse<'arena>(
                 w: &mut norito::json::TapeWalker<'a>,
                 _arena: &'arena mut norito::json::Arena,
             ) -> ::core::result::Result<Self, norito::Error> {
+                w.ensure_document_depth()?;
                 let mut parser = norito::json::Parser::new_at(w.input(), w.raw_pos());
                 let value = norito::json::Value::json_deserialize(&mut parser)?;
                 w.sync_to_raw(parser.position());
@@ -4089,10 +1628,228 @@ fn derive_fast_json_struct_flatten(
                 #(#init_stmts)*
                 #(#parse_stmts)*
                 #(#flatten_stmts)*
+                #reject_unknown_fields
                 Ok(Self { #(#finals),* })
             }
         }
     })
+}
+
+fn type_ident(ty: &syn::Type) -> Option<&syn::Ident> {
+    match ty {
+        // Macro-forwarded type fragments and parentheses preserve the inner type.
+        syn::Type::Group(group) => type_ident(&group.elem),
+        syn::Type::Paren(paren) => type_ident(&paren.elem),
+        syn::Type::Path(path) => path.path.segments.last().map(|segment| &segment.ident),
+        _ => None,
+    }
+}
+
+fn single_type_argument(path: &syn::TypePath) -> Option<&syn::Type> {
+    let arguments = &path.path.segments.last()?.arguments;
+    let syn::PathArguments::AngleBracketed(arguments) = arguments else {
+        return None;
+    };
+    if arguments.args.len() != 1 {
+        return None;
+    }
+    match arguments.args.first()? {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    }
+}
+
+fn fast_json_assign_field(
+    name: &syn::Ident,
+    key: &syn::LitStr,
+    bitmask: u128,
+    value: TokenStream2,
+) -> TokenStream2 {
+    quote! {
+        let v = #value;
+        if (__seen & #bitmask) != 0 {
+            return Err(norito::Error::Message(
+                concat!("duplicate field `", #key, "`").into(),
+            ));
+        }
+        __seen |= #bitmask;
+        #name = Some(v);
+    }
+}
+
+fn fast_json_parser_field(
+    ty: &syn::Type,
+    name: &syn::Ident,
+    key: &syn::LitStr,
+    bitmask: u128,
+) -> TokenStream2 {
+    let value = quote! {{
+        let s_in = w.input();
+        let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
+        let parsed: #ty =
+            <#ty as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
+        w.sync_to_raw(p.position());
+        parsed
+    }};
+    fast_json_assign_field(name, key, bitmask, value)
+}
+
+fn fast_json_vec_field(
+    inner: &syn::Type,
+    name: &syn::Ident,
+    key: &syn::LitStr,
+    bitmask: u128,
+) -> TokenStream2 {
+    let value = match type_ident(inner).map(ToString::to_string).as_deref() {
+        Some("u64") => quote! { w.parse_u64_inline()? },
+        Some("u32") => quote! {{
+            let value = w.parse_u64_inline()?;
+            u32::try_from(value)
+                .map_err(|_| norito::Error::Message("u32 overflow".into()))?
+        }},
+        Some("u128") => quote! { w.parse_u128_inline()? },
+        Some("i64") => quote! { w.parse_i64_inline()? },
+        Some("f64") => quote! { w.parse_f64_inline()? },
+        Some("bool") => quote! { w.parse_bool_inline()? },
+        Some("String") => quote! { w.parse_string_ref_inline(arena)?.to_string() },
+        _ => quote! { <#inner as norito::json::FastFromJson>::parse(w, arena)? },
+    };
+    quote! {
+        w.skip_ws();
+        if let Some((off, b'[')) = w.peek_struct() {
+            let _ = w.next_struct();
+            w.sync_to_raw(off + 1);
+        } else {
+            return Err(norito::Error::Message("expected array".into()));
+        }
+        let mut tmp: ::std::vec::Vec<#inner> = ::std::vec::Vec::new();
+        loop {
+            w.skip_ws();
+            let __raw = w.raw_pos();
+            let __bytes = w.input().as_bytes();
+            if __raw < __bytes.len() && __bytes[__raw] == b']' {
+                if let Some((off, ch)) = w.peek_struct() {
+                    if ch == b']' && off == __raw {
+                        let _ = w.next_struct();
+                        w.sync_to_raw(off + 1);
+                    } else {
+                        w.sync_to_raw(__raw + 1);
+                    }
+                } else {
+                    w.sync_to_raw(__raw + 1);
+                }
+                break;
+            }
+            let v = #value;
+            tmp.push(v);
+            let _ = w.consume_comma_if_present()?;
+        }
+        if (__seen & #bitmask) != 0 {
+            return Err(norito::Error::Message(
+                concat!("duplicate field `", #key, "`").into(),
+            ));
+        }
+        __seen |= #bitmask;
+        #name = Some(tmp);
+    }
+}
+
+fn fast_json_option_field(
+    inner: &syn::Type,
+    name: &syn::Ident,
+    key: &syn::LitStr,
+    bitmask: u128,
+) -> Option<TokenStream2> {
+    let value = match type_ident(inner).map(ToString::to_string).as_deref()? {
+        "u64" => quote! { w.parse_u64_inline()? },
+        "u32" => quote! {{
+            let value = w.parse_u64_inline()?;
+            u32::try_from(value)
+                .map_err(|_| norito::Error::Message("u32 overflow".into()))?
+        }},
+        "u128" => quote! { w.parse_u128_inline()? },
+        "i64" => quote! { w.parse_i64_inline()? },
+        "f64" => quote! { w.parse_f64_inline()? },
+        "bool" => quote! { w.parse_bool_inline()? },
+        "String" => quote! { w.parse_string_ref_inline(arena)?.to_string() },
+        _ => return None,
+    };
+    let option = quote! {{
+        w.skip_ws();
+        let bytes = w.input().as_bytes();
+        if w.raw_pos() + 4 <= bytes.len()
+            && &bytes[w.raw_pos()..w.raw_pos() + 4] == b"null"
+        {
+            w.sync_to_raw(w.raw_pos() + 4);
+            None
+        } else {
+            Some(#value)
+        }
+    }};
+    Some(fast_json_assign_field(name, key, bitmask, option))
+}
+
+fn fast_json_field_parser(
+    ty: &syn::Type,
+    name: &syn::Ident,
+    key: &syn::LitStr,
+    bitmask: u128,
+) -> TokenStream2 {
+    match ty {
+        syn::Type::Path(path) => match type_ident(ty).map(ToString::to_string).as_deref() {
+            Some("String") => fast_json_assign_field(
+                name,
+                key,
+                bitmask,
+                quote! { w.parse_string_ref_inline(arena)?.to_string() },
+            ),
+            Some("bool") => {
+                fast_json_assign_field(name, key, bitmask, quote! { w.parse_bool_inline()? })
+            }
+            Some("u64") => {
+                fast_json_assign_field(name, key, bitmask, quote! { w.parse_u64_inline()? })
+            }
+            Some("u32") => fast_json_assign_field(
+                name,
+                key,
+                bitmask,
+                quote! {{
+                    let value = w.parse_u64_inline()?;
+                    u32::try_from(value)
+                        .map_err(|_| norito::Error::Message("u32 overflow".into()))?
+                }},
+            ),
+            Some("Vec") => single_type_argument(path).map_or_else(
+                || fast_json_parser_field(ty, name, key, bitmask),
+                |inner| fast_json_vec_field(inner, name, key, bitmask),
+            ),
+            Some("StrRef") => fast_json_assign_field(
+                name,
+                key,
+                bitmask,
+                quote! { w.parse_string_ref_inline(arena)? },
+            ),
+            Some("Option") => single_type_argument(path)
+                .and_then(|inner| fast_json_option_field(inner, name, key, bitmask))
+                .unwrap_or_else(|| fast_json_parser_field(ty, name, key, bitmask)),
+            _ => fast_json_parser_field(ty, name, key, bitmask),
+        },
+        syn::Type::Reference(reference) if matches!(&*reference.elem, syn::Type::Path(path) if path.path.is_ident("str")) => {
+            fast_json_assign_field(
+                name,
+                key,
+                bitmask,
+                quote! {{
+                    let sref = w.parse_string_ref_inline(arena)?;
+                    match sref {
+                        norito::json::StrRef::Borrowed(value) => value,
+                        norito::json::StrRef::Owned(value) => value,
+                    }
+                }},
+            )
+        }
+        _ => fast_json_parser_field(ty, name, key, bitmask),
+    }
 }
 
 #[proc_macro_derive(FastJson, attributes(norito))]
@@ -4104,21 +1861,21 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
         generics,
         ..
     } = parse_macro_input!(input);
+    if let Err(error) = validate_data_field_attrs(&data) {
+        return error.to_compile_error().into();
+    }
     let container_attrs = match ContainerAttr::parse(&attrs) {
         Ok(attrs) => attrs,
         Err(err) => return err.to_compile_error().into(),
     };
     let body = match data {
         Data::Struct(ds) => {
-            if let Err(e) = validate_field_attrs(&ds.fields) {
-                return e.to_compile_error().into();
-            }
             match ds.fields {
                 Fields::Named(named) => {
                     if named
                         .named
                         .iter()
-                        .any(|f| FieldAttr::parse(&f.attrs).flatten)
+                        .any(|f| FieldAttr::parse_validated(&f.attrs).flatten)
                     {
                         match derive_fast_json_struct_flatten(
                             &ident,
@@ -4137,10 +1894,19 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                         let mut inits = Vec::new();
                         let mut cases = Vec::new();
                         let mut finals = Vec::new();
+                        let reject_unknown_field = if container_attrs.deny_unknown_fields {
+                            quote! {
+                                return Err(norito::json::Error::unknown_field(w.last_key()).into());
+                            }
+                        } else {
+                            quote! {
+                                w.skip_value()?;
+                            }
+                        };
 
                         for (idx, f) in named.named.iter().enumerate() {
                             let name = f.ident.as_ref().unwrap();
-                            let attrs = FieldAttr::parse(&f.attrs);
+                            let attrs = FieldAttr::parse_validated(&f.attrs);
                             let key = container_attrs.rename_field(name, &attrs);
                             let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
                             // Precompute 64-bit key hash at compile-time to match TapeWalker
@@ -4150,476 +1916,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                             inits.push(quote! { let mut #name = None; });
 
                             let bitmask: u128 = 1u128 << idx;
-                            let parse_body = match &f.ty {
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("String".into()) =>
-                                {
-                                    quote! {
-                                        // Inline string parse via TapeWalker
-                                        let sref = w.parse_string_ref_inline(arena)?;
-                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                        __seen |= #bitmask;
-                                        #name = Some(sref.to_string());
-                                    }
-                                }
-                                syn::Type::Reference(rf) => {
-                                    let is_str = matches!(&*rf.elem, syn::Type::Path(tp2) if tp2.path.is_ident("str"));
-                                    if is_str {
-                                        quote! {
-                                            let sref = w.parse_string_ref_inline(arena)?;
-                                            let v: &str = match sref { norito::json::StrRef::Borrowed(s) => s, norito::json::StrRef::Owned(s) => s };
-                                            if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                            __seen |= #bitmask;
-                                            #name = Some(v);
-                                        }
-                                    } else {
-                                        quote! {
-                                            let s_in = w.input();
-                                            let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                                            let v: #rf = <#rf as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-                                            w.sync_to_raw(p.position());
-                                            if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                            __seen |= #bitmask;
-                                            #name = Some(v);
-                                        }
-                                    }
-                                }
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("bool".into()) =>
-                                {
-                                    quote! {
-                                        let v = w.parse_bool_inline()?;
-                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                        __seen |= #bitmask;
-                                        #name = Some(v);
-                                    }
-                                }
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("u64".into()) =>
-                                {
-                                    quote! {
-                                        let v = w.parse_u64_inline()?;
-                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                        __seen |= #bitmask;
-                                        #name = Some(v);
-                                    }
-                                }
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("u32".into()) =>
-                                {
-                                    quote! {
-                                        let v64 = w.parse_u64_inline()?;
-                                        let v = u32::try_from(v64).map_err(|_| norito::Error::Message("u32 overflow".into()))?;
-                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                        __seen |= #bitmask;
-                                        #name = Some(v);
-                                    }
-                                }
-                                // Inline Vec<T> fast path using TapeWalker
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("Vec".into()) =>
-                                {
-                                    // Extract inner type T from Vec<T>
-                                    let inner_ty = match &tp.path.segments.last().unwrap().arguments
-                                    {
-                                        syn::PathArguments::AngleBracketed(ab) => {
-                                            ab.args.first().cloned()
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(syn::GenericArgument::Type(it)) = inner_ty {
-                                        // Generate specialized loops for a few primitives; else defer to FastFromJson
-                                        let is_u64 = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "u64");
-                                        let is_u32 = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "u32");
-                                        let is_u128 = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "u128");
-                                        let is_i64 = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "i64");
-                                        let is_f64 = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "f64");
-                                        let is_bool = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "bool");
-                                        let is_string = matches!(&it, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "String");
-                                        if is_u64 {
-                                            quote! {
-                                                // Expect array start
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<u64> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v = w.parse_u64_inline()?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else if is_u32 {
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v64 = w.parse_u64_inline()?; let v = u32::try_from(v64).map_err(|_| norito::Error::Message("u32 overflow".into()))?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else if is_u128 {
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<u128> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v = w.parse_u128_inline()?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else if is_i64 {
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<i64> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v = w.parse_i64_inline()?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else if is_f64 {
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<f64> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v = w.parse_f64_inline()?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else if is_bool {
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<bool> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v = w.parse_bool_inline()?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else if is_string {
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<String> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let sref = w.parse_string_ref_inline(arena)?; tmp.push(sref.to_string());
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        } else {
-                                            // Assume FastFromJson for inner type
-                                            quote! {
-                                                w.skip_ws();
-                                                if let Some((off, b'[')) = w.peek_struct() { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { return Err(norito::Error::Message("expected array".into())); }
-                                                let mut tmp: ::std::vec::Vec<#it> = ::std::vec::Vec::new();
-                                                loop {
-                                                    w.skip_ws();
-                                                    let __raw = w.raw_pos();
-                                                    let __bytes = w.input().as_bytes();
-                                                    if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                                                        if let Some((off, ch)) = w.peek_struct() {
-                                                            if ch == b']' && off == __raw { let _ = w.next_struct(); w.sync_to_raw(off + 1); } else { w.sync_to_raw(__raw + 1); }
-                                                        } else { w.sync_to_raw(__raw + 1); }
-                                                        break;
-                                                    }
-                                                    let v = <#it as norito::json::FastFromJson>::parse(w, arena)?; tmp.push(v);
-                                                    let _ = w.consume_comma_if_present()?;
-                                                }
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask; #name = Some(tmp);
-                                            }
-                                        }
-                                    } else {
-                                        // Fallback to Parser when Vec<T> cannot be analyzed
-                                        quote! {
-                                            let s_in = w.input();
-                                            let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                                            let v: #tp = <#tp as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-                                            w.sync_to_raw(p.position());
-                                            if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                            __seen |= #bitmask;
-                                            #name = Some(v);
-                                        }
-                                    }
-                                }
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("StrRef".into()) =>
-                                {
-                                    quote! {
-                                        let sref = w.parse_string_ref_inline(arena)?;
-                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                        __seen |= #bitmask;
-                                        #name = Some(sref);
-                                    }
-                                }
-                                // Special-case Option<primitive> to avoid Parser
-                                syn::Type::Path(tp)
-                                    if tp.path.segments.last().map(|s| s.ident.to_string())
-                                        == Some("Option".into()) =>
-                                {
-                                    // Extract inner type for a few primitives we fast-path
-                                    let inner = match &tp.path.segments.last().unwrap().arguments {
-                                        syn::PathArguments::AngleBracketed(ab) => {
-                                            if ab.args.len() == 1 {
-                                                Some(ab.args.first().unwrap())
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(syn::GenericArgument::Type(inner_ty)) = inner {
-                                        if let syn::Type::Path(itp) = inner_ty {
-                                            let id =
-                                                itp.path.segments.last().unwrap().ident.to_string();
-                                            if id == "u64" {
-                                                quote! {
-                                                    // null => None; else parse u64
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let v = w.parse_u64_inline()?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(v));
-                                                    }
-                                                }
-                                            } else if id == "u32" {
-                                                quote! {
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let v64 = w.parse_u64_inline()?;
-                                                        let v = u32::try_from(v64).map_err(|_| norito::Error::Message("u32 overflow".into()))?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(v));
-                                                    }
-                                                }
-                                            } else if id == "u128" {
-                                                quote! {
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let v = w.parse_u128_inline()?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(v));
-                                                    }
-                                                }
-                                            } else if id == "i64" {
-                                                quote! {
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let v = w.parse_i64_inline()?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(v));
-                                                    }
-                                                }
-                                            } else if id == "f64" {
-                                                quote! {
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let v = w.parse_f64_inline()?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(v));
-                                                    }
-                                                }
-                                            } else if id == "bool" {
-                                                quote! {
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let v = w.parse_bool_inline()?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(v));
-                                                    }
-                                                }
-                                            } else if id == "String" {
-                                                quote! {
-                                                    w.skip_ws();
-                                                    let bytes = w.input().as_bytes();
-                                                    if w.raw_pos() + 4 <= bytes.len() && &bytes[w.raw_pos()..w.raw_pos()+4] == b"null" {
-                                                        w.sync_to_raw(w.raw_pos() + 4);
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(None);
-                                                    } else {
-                                                        let sref = w.parse_string_ref_inline(arena)?;
-                                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                        __seen |= #bitmask;
-                                                        #name = Some(Some(sref.to_string()));
-                                                    }
-                                                }
-                                            } else {
-                                                // Fallback generic Option<T> via Parser
-                                                quote! {
-                                                    let s_in = w.input();
-                                                    let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                                                    let v: #tp = <#tp as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-                                                    w.sync_to_raw(p.position());
-                                                    if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                    __seen |= #bitmask;
-                                                    #name = Some(v);
-                                                }
-                                            }
-                                        } else {
-                                            // Inner type isn't a Path; fallback to generic parser for the Option field
-                                            quote! {
-                                                let s_in = w.input();
-                                                let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                                                let v: #tp = <#tp as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-                                                w.sync_to_raw(p.position());
-                                                if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                                __seen |= #bitmask;
-                                                #name = Some(v);
-                                            }
-                                        }
-                                    } else {
-                                        // No inner type found; fallback to generic parser
-                                        quote! {
-                                            let s_in = w.input();
-                                            let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                                            let v: #tp = <#tp as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-                                            w.sync_to_raw(p.position());
-                                            if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                            __seen |= #bitmask;
-                                            #name = Some(v);
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    let ty = &f.ty;
-                                    quote! {
-                                        let s_in = w.input();
-                                        let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                                        let v: #ty = <#ty as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-                                        w.sync_to_raw(p.position());
-                                        if (__seen & #bitmask) != 0 { return Err(norito::Error::Message(concat!("duplicate field `", #key_lit, "`").into())); }
-                                        __seen |= #bitmask;
-                                        #name = Some(v);
-                                    }
-                                }
-                            };
+                            let parse_body = fast_json_field_parser(&f.ty, name, &key_lit, bitmask);
 
                             let default_expr = if let Some(path) = &attrs.default_fn {
                                 quote! { #path() }
@@ -4632,26 +1929,30 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                     if w.last_key() == #key_lit {
                                         #parse_body
                                     } else {
-                                        // Hash collision: skip this value deterministically
-                                        w.skip_value()?;
+                                        // A hash collision remains an unknown key after the
+                                        // exact key comparison.
+                                        #reject_unknown_field
                                     }
                                 }
                             });
                             // Required vs optional: for Option<T> fields, absence should map to None
-                            let is_option = matches!(&f.ty, syn::Type::Path(tp) if tp.path.segments.last().map(|s| s.ident == "Option").unwrap_or(false));
+                            let is_option = is_option_type(&f.ty);
                             if attrs.default {
                                 finals
                                     .push(quote! { #name: #name.unwrap_or_else(|| #default_expr) });
-                            } else if is_option {
+                            } else if is_option && !attrs.required {
                                 finals.push(quote! { #name: #name.unwrap_or(None) });
                             } else {
-                                finals.push(quote! { #name: #name.ok_or_else(|| norito::Error::Message(format!("missing field `{}`", stringify!(#name))))? });
+                                finals.push(quote! {
+                                    #name: norito::json::required_field(#name, #key_lit)?
+                                });
                             }
                         }
 
                         quote! {
                             impl<'a> norito::json::FastFromJson<'a> for #ident {
                                 fn parse<'arena>(w: &mut norito::json::TapeWalker<'a>, arena: &'arena mut norito::json::Arena) -> ::core::result::Result<Self, norito::Error> {
+                                    w.ensure_document_depth()?;
                                     w.expect_object_start()?;
                                     #(#inits)*
                                     let mut __seen: u128 = 0;
@@ -4662,8 +1963,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                         match __kh {
                                             #(#cases),*,
                                             _ => {
-                                                // Unknown key: skip its value
-                                                w.skip_value()?;
+                                                #reject_unknown_field
                                             }
                                         }
                                         let _ = w.consume_comma_if_present()?;
@@ -4712,6 +2012,24 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                 syn::parse_quote! { norito::json::key_hash_const(#tag_lit) };
             let content_hash_expr: syn::Expr =
                 syn::parse_quote! { norito::json::key_hash_const(#content_lit) };
+            let reject_unknown_variant_field = if container_attrs.deny_unknown_fields {
+                quote! {
+                    return Err(norito::json::Error::unknown_field(key).into());
+                }
+            } else {
+                quote! {
+                    __parser.skip_value()?;
+                }
+            };
+            let reject_unknown_envelope_field = if container_attrs.deny_unknown_fields {
+                quote! {
+                    return Err(norito::json::Error::unknown_field(w.last_key()).into());
+                }
+            } else {
+                quote! {
+                    w.skip_value()?;
+                }
+            };
 
             let mut tag_match_arms = Vec::new();
             let mut parse_arms = Vec::new();
@@ -4748,10 +2066,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                     }
                     Fields::Unnamed(fields) => {
                         for field in fields.unnamed.iter() {
-                            let attrs = FieldAttr::parse(&field.attrs);
-                            if let Some(err) = attrs.error {
-                                return err.to_compile_error().into();
-                            }
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             if attrs.skip {
                                 return syn::Error::new_spanned(
                                     field,
@@ -4772,7 +2087,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
 
                         if fields.unnamed.len() == 1 {
                             let field = &fields.unnamed[0];
-                            let attrs = FieldAttr::parse(&field.attrs);
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             let ty = &field.ty;
                             let deserialize_call =
                                 attrs.deserializer_call(ty, quote!(&mut __parser));
@@ -4796,7 +2111,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                             let mut match_tokens = Vec::new();
                             let mut finals = Vec::new();
                             for (tuple_idx, field) in fields.unnamed.iter().enumerate() {
-                                let attrs = FieldAttr::parse(&field.attrs);
+                                let attrs = FieldAttr::parse_validated(&field.attrs);
                                 let ty = &field.ty;
                                 let binding = format_ident!("__norito_variant_{tuple_idx}");
                                 inits.push(quote! {
@@ -4870,10 +2185,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                     }
                     Fields::Named(fields) => {
                         for field in fields.named.iter() {
-                            let attrs = FieldAttr::parse(&field.attrs);
-                            if let Some(err) = attrs.error {
-                                return err.to_compile_error().into();
-                            }
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             if attrs.skip {
                                 return syn::Error::new_spanned(
                                     field,
@@ -4896,7 +2208,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                         let mut match_tokens = Vec::new();
                         let mut finals = Vec::new();
                         for field in fields.named.iter() {
-                            let attrs = FieldAttr::parse(&field.attrs);
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             let field_ident = field.ident.as_ref().unwrap();
                             let key = container_attrs.rename_field(field_ident, &attrs);
                             let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
@@ -4907,21 +2219,19 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                 format!("duplicate field `{key}` in variant `{variant_name}`");
                             let duplicate_msg =
                                 syn::LitStr::new(&duplicate_text, proc_macro2::Span::call_site());
+                            let deserialize_call =
+                                attrs.deserializer_call(ty, quote!(&mut __parser));
                             match_tokens.push(quote! {
                                 #key_lit => {
                                     if #var_ident.is_some() {
                                         return Err(norito::Error::Message(#duplicate_msg.into()));
                                     }
-                                    let value = <#ty as norito::json::JsonDeserialize>::json_deserialize(&mut __parser)?;
+                                    let value = #deserialize_call;
                                     #var_ident = ::core::option::Option::Some(value);
                                 }
                             });
-                            let missing_text =
-                                format!("missing field `{key}` in variant `{variant_name}`");
-                            let missing_msg =
-                                syn::LitStr::new(&missing_text, proc_macro2::Span::call_site());
                             finals.push(quote! {
-                                #field_ident: #var_ident.ok_or_else(|| norito::Error::Message(#missing_msg.into()))?
+                                #field_ident: norito::json::required_field(#var_ident, #key_lit)?
                             });
                         }
                         parse_arms.push(quote! {
@@ -4944,7 +2254,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                         match key.as_str() {
                                             #( #match_tokens ),*,
                                             _ => {
-                                                __parser.skip_value()?;
+                                                #reject_unknown_variant_field
                                             }
                                         }
                                         __parser.skip_ws();
@@ -4972,10 +2282,6 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                 &format!("unknown variant `{{}}` for {ident}"),
                 proc_macro2::Span::call_site(),
             );
-            let duplicate_tag_msg =
-                syn::LitStr::new("duplicate tag field", proc_macro2::Span::call_site());
-            let duplicate_content_msg =
-                syn::LitStr::new("duplicate content field", proc_macro2::Span::call_site());
             let missing_tag_msg =
                 syn::LitStr::new("missing tag field", proc_macro2::Span::call_site());
             let missing_content_msg =
@@ -4994,6 +2300,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                         w: &mut norito::json::TapeWalker<'a>,
                         arena: &'arena mut norito::json::Arena,
                     ) -> ::core::result::Result<Self, norito::Error> {
+                        w.ensure_document_depth()?;
                         let __input = w.input();
                         w.expect_object_start()?;
                         let mut __variant_idx: ::core::option::Option<u8> = ::core::option::Option::None;
@@ -5003,9 +2310,9 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                         while !w.peek_object_end()? {
                             let __kh = w.read_key_hash()?;
                             w.expect_colon_resync()?;
-                            if __kh == #tag_hash_expr {
+                            if __kh == #tag_hash_expr && w.last_key() == #tag_lit {
                                 if __variant_idx.is_some() {
-                                    return Err(norito::Error::Message(#duplicate_tag_msg.into()));
+                                    return Err(norito::json::Error::duplicate_field(#tag_lit).into());
                                 }
                                 let __tag_ref = w.parse_string_ref_inline(arena)?;
                                 let __tag_str: &str = match __tag_ref {
@@ -5027,9 +2334,9 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                     }?;
                                     __result = Some(__value);
                                 }
-                            } else if __kh == #content_hash_expr {
+                            } else if __kh == #content_hash_expr && w.last_key() == #content_lit {
                                 if __content_slice.is_some() || __result.is_some() {
-                                    return Err(norito::Error::Message(#duplicate_content_msg.into()));
+                                    return Err(norito::json::Error::duplicate_field(#content_lit).into());
                                 }
                                 let __start = w.raw_pos();
                                 let mut __parser = norito::json::Parser::new_at(__input, __start);
@@ -5048,7 +2355,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                     __content_slice = Some(__slice);
                                 }
                             } else {
-                                w.skip_value()?;
+                                #reject_unknown_envelope_field
                             }
                             let _ = w.consume_comma_if_present()?;
                         }
@@ -5081,154 +2388,186 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
         attrs,
         ..
     } = parse_macro_input!(input as DeriveInput);
+    if let Err(error) = validate_data_field_attrs(&data) {
+        return error.to_compile_error().into();
+    }
     let container_attrs = match ContainerAttr::parse(&attrs) {
         Ok(attrs) => attrs,
         Err(err) => return err.to_compile_error().into(),
     };
     match data {
-        Data::Struct(ds) => {
-            if let Err(e) = validate_field_attrs(&ds.fields) {
-                return e.to_compile_error().into();
-            }
-            match ds.fields {
-                Fields::Named(named) => {
-                    let mut r#gen = generics.clone();
-                    let mut writers = Vec::new();
-                    for f in named.named.iter() {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip {
-                            continue;
-                        }
-                        attrs.require_json_serialize_bound(&mut r#gen, &f.ty);
-                        let fname = f.ident.as_ref().unwrap();
-                        let key = container_attrs.rename_field(fname, &attrs);
-                        let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-                        let serialize_call =
-                            attrs.serializer_call(quote!(&self.#fname), quote!(out));
-                        let flatten_tokens = quote! {
-                            let __value = norito::json::to_value(&self.#fname)
-                                .expect("flatten field must serialize to JSON value");
-                            if let norito::json::Value::Object(__map) = __value {
-                                for (__key, __val) in __map.into_iter() {
-                                    if !__norito_first {
-                                        out.push(',');
-                                    } else {
-                                        __norito_first = false;
+        Data::Struct(ds) => match ds.fields {
+            Fields::Named(named) => {
+                let mut r#gen = generics.clone();
+                let mut writers = Vec::new();
+                let mut fixed_keys = Vec::new();
+                let mut has_dynamic_fields = false;
+                for f in named.named.iter() {
+                    let attrs = FieldAttr::parse_validated(&f.attrs);
+                    if attrs.skip {
+                        continue;
+                    }
+                    attrs.require_json_serialize_bound(&mut r#gen, &f.ty);
+                    let fname = f.ident.as_ref().unwrap();
+                    has_dynamic_fields |= attrs.flatten || attrs.skip_serializing_if.is_some();
+                    if attrs.flatten {
+                        let bounded_flatten = if let Some(path) = &attrs.bounded_with {
+                            quote! { #path(&self.#fname, out, &mut __norito_first) }
+                        } else {
+                            quote! {
+                                ::core::result::Result::Err(
+                                    norito::json::BoundedJsonError::Unsupported,
+                                )
+                            }
+                        };
+                        writers.push(quote! {
+                            (if let ::core::option::Option::Some(out) =
+                                norito::json::JsonWriteSink::unbounded_output(out)
+                            {
+                                let __value = norito::json::to_value(&self.#fname)
+                                    .expect("flatten field must serialize to JSON value");
+                                if let norito::json::Value::Object(__map) = __value {
+                                    for (__key, __val) in __map.into_iter() {
+                                        if !__norito_first {
+                                            out.push(',');
+                                        } else {
+                                            __norito_first = false;
+                                        }
+                                        out.push('"');
+                                        out.push_str(&__key);
+                                        out.push_str("\":");
+                                        norito::json::JsonSerialize::json_serialize(&__val, out);
                                     }
-                                    out.push('"');
-                                    out.push_str(&__key);
-                                    out.push_str("\":");
-                                    norito::json::JsonSerialize::json_serialize(&__val, out);
+                                    ::core::result::Result::Ok(())
+                                } else {
+                                    panic!("#[norito(flatten)] field must serialize to an object");
                                 }
                             } else {
-                                panic!("#[norito(flatten)] field must serialize to an object");
-                            }
-                        };
-                        let render = if attrs.flatten {
-                            flatten_tokens
-                        } else if let Some(predicate) = &attrs.skip_serializing_if {
-                            quote! {
-                                if !(#predicate)(&self.#fname) {
-                                    if !__norito_first {
-                                        out.push(',');
-                                    } else {
-                                        __norito_first = false;
-                                    }
-                                    out.push('"');
-                                    out.push_str(#key_lit);
-                                    out.push_str("\":");
-                                    #serialize_call
-                                }
-                            }
-                        } else {
-                            quote! {
-                                if !__norito_first {
-                                    out.push(',');
-                                } else {
-                                    __norito_first = false;
-                                }
-                                out.push('"');
-                                out.push_str(#key_lit);
-                                out.push_str("\":");
-                                #serialize_call
-                            }
-                        };
-                        writers.push(render);
+                                #bounded_flatten
+                            })?;
+                        });
+                        continue;
                     }
-                    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
-                    quote! {
+
+                    let key = container_attrs.rename_field(fname, &attrs);
+                    let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
+                    fixed_keys.push(key_lit);
+                    let write_field = attrs.named_field_writer(&key, quote!(&self.#fname));
+                    let render = if let Some(predicate) = &attrs.skip_serializing_if {
+                        quote! { if !(#predicate)(&self.#fname) { #write_field } }
+                    } else {
+                        write_field
+                    };
+                    writers.push(render);
+                }
+                let field_order = if has_dynamic_fields {
+                    quote! { ::core::option::Option::None }
+                } else {
+                    quote! { ::core::option::Option::Some(&[#(#fixed_keys),*]) }
+                };
+                let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+                quote! {
+                        #[automatically_derived]
                         impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                            fn write_json(&self, out: &mut String) {
-                                out.push('{');
-                                let mut __norito_first = true;
-                                #(#writers)*
-                                out.push('}');
+                            fn json_object_field_order() -> ::core::option::Option<&'static [&'static str]> {
+                                #field_order
+                            }
+
+                            fn write_json(&self, out: &mut ::std::string::String) {
+                                norito::json::write_json_unbounded(self, out);
+                            }
+
+                            fn write_json_to(
+                                &self,
+                                out: &mut dyn norito::json::JsonWriteSink,
+                            ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
+                                norito::json::write_json_container(out, '{', '}', |out| {
+                                    let mut __norito_first = true;
+                                    #(#writers)*
+                                    ::core::result::Result::Ok(())
+                                })
                             }
                         }
                     }
                     .into()
-                }
-                Fields::Unnamed(unnamed) => {
-                    let mut r#gen = generics.clone();
-                    let mut writers = Vec::new();
-                    for (idx, f) in unnamed.unnamed.iter().enumerate() {
-                        let attrs = FieldAttr::parse(&f.attrs);
-                        if attrs.skip {
-                            continue;
-                        }
-                        attrs.require_json_serialize_bound(&mut r#gen, &f.ty);
-                        let index = Index::from(idx);
-                        let serialize_call =
-                            attrs.serializer_call(quote!(&self.#index), quote!(out));
-                        if let Some(predicate) = &attrs.skip_serializing_if {
-                            writers.push(quote! {
-                                if !(#predicate)(&self.#index) {
-                                    if !__norito_first {
-                                        out.push(',');
-                                    } else {
-                                        __norito_first = false;
-                                    }
-                                    #serialize_call
-                                }
-                            });
-                        } else {
-                            writers.push(quote! {
-                                if !__norito_first {
-                                    out.push(',');
-                                } else {
-                                    __norito_first = false;
-                                }
-                                #serialize_call
-                            });
-                        }
-                    }
-                    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
-                    quote! {
-                        impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                            fn write_json(&self, out: &mut String) {
-                                out.push('[');
-                                let mut __norito_first = true;
-                                #(#writers)*
-                                out.push(']');
-                            }
-                        }
-                    }
-                    .into()
-                }
-                Fields::Unit => {
-                    let r#gen = generics.clone();
-                    let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
-                    quote! {
-                        impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                            fn write_json(&self, out: &mut String) {
-                                out.push_str("null");
-                            }
-                        }
-                    }
-                    .into()
-                }
             }
-        }
+            Fields::Unnamed(unnamed) => {
+                let mut r#gen = generics.clone();
+                let mut writers = Vec::new();
+                for (idx, f) in unnamed.unnamed.iter().enumerate() {
+                    let attrs = FieldAttr::parse_validated(&f.attrs);
+                    if attrs.skip {
+                        continue;
+                    }
+                    attrs.require_json_serialize_bound(&mut r#gen, &f.ty);
+                    let index = Index::from(idx);
+                    let serialize_call =
+                        attrs.bounded_serializer_call(quote!(&self.#index), quote!(out));
+                    if let Some(predicate) = &attrs.skip_serializing_if {
+                        writers.push(quote! {
+                            if !(#predicate)(&self.#index) {
+                                if !__norito_first {
+                                    out.push(',')?;
+                                } else {
+                                    __norito_first = false;
+                                }
+                                #serialize_call?;
+                            }
+                        });
+                    } else {
+                        writers.push(quote! {
+                            if !__norito_first {
+                                out.push(',')?;
+                            } else {
+                                __norito_first = false;
+                            }
+                            #serialize_call?;
+                        });
+                    }
+                }
+                let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+                quote! {
+                        #[automatically_derived]
+                        impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
+                            fn write_json(&self, out: &mut ::std::string::String) {
+                                norito::json::write_json_unbounded(self, out);
+                            }
+
+                            fn write_json_to(
+                                &self,
+                                out: &mut dyn norito::json::JsonWriteSink,
+                            ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
+                                norito::json::write_json_container(out, '[', ']', |out| {
+                                    let mut __norito_first = true;
+                                    #(#writers)*
+                                    ::core::result::Result::Ok(())
+                                })
+                            }
+                        }
+                    }
+                    .into()
+            }
+            Fields::Unit => {
+                let r#gen = generics.clone();
+                let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+                quote! {
+                        #[automatically_derived]
+                        impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
+                            fn write_json(&self, out: &mut ::std::string::String) {
+                                norito::json::write_json_unbounded(self, out);
+                            }
+
+                            fn write_json_to(
+                                &self,
+                                out: &mut dyn norito::json::JsonWriteSink,
+                            ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
+                                out.push_str("null")
+                            }
+                        }
+                    }
+                    .into()
+            }
+        },
         Data::Enum(de) => {
             let enum_attr = match EnumAttr::parse(&attrs) {
                 Ok(attr) => attr,
@@ -5259,7 +2598,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
             let tag_lit = syn::LitStr::new(&tag, proc_macro2::Span::call_site());
             let content_lit = syn::LitStr::new(&content, proc_macro2::Span::call_site());
             let mut r#gen = generics.clone();
-            let mut arms = Vec::new();
+            let mut variants = Vec::new();
             for variant in de.variants.iter() {
                 let v_ident = &variant.ident;
                 let v_attr = match VariantAttr::parse(&variant.attrs) {
@@ -5268,123 +2607,52 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                 };
                 let variant_name = container_attrs.rename_variant(v_ident, &v_attr);
                 let variant_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
-                match &variant.fields {
-                    Fields::Unit => {
-                        arms.push(quote! {
-                            Self::#v_ident => {
-                                out.push('{');
-                                out.push('"');
-                                out.push_str(#tag_lit);
-                                out.push_str("\":");
-                                norito::json::write_json_string(#variant_lit, out);
-                                out.push(',');
-                                out.push('"');
-                                out.push_str(#content_lit);
-                                out.push_str("\":null");
-                                out.push('}');
-                            }
-                        });
+                // All variants share the outer object and its cleanup. A payload
+                // arm owns only the child container it enters.
+                let (pattern, payload) = match &variant.fields {
+                    Fields::Unit => (quote!(Self::#v_ident), None),
+                    Fields::Unnamed(fields) if fields.unnamed.is_empty() => {
+                        (quote!(Self::#v_ident()), None)
                     }
                     Fields::Unnamed(fields) => {
-                        if fields.unnamed.is_empty() {
-                            arms.push(quote! {
-                                Self::#v_ident => {
-                                    out.push('{');
-                                    out.push('"');
-                                    out.push_str(#tag_lit);
-                                    out.push_str("\":");
-                                    norito::json::write_json_string(#variant_lit, out);
-                                    out.push(',');
-                                    out.push('"');
-                                    out.push_str(#content_lit);
-                                    out.push_str("\":null");
-                                    out.push('}');
-                                }
-                            });
-                            continue;
-                        }
-                        if fields.unnamed.len() == 1 {
-                            let attrs = FieldAttr::parse(&fields.unnamed[0].attrs);
+                        let mut bindings = Vec::new();
+                        let mut serializers = Vec::new();
+                        for (idx, field) in fields.unnamed.iter().enumerate() {
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             if attrs.skip {
                                 return syn::Error::new_spanned(
-                                    &fields.unnamed[0],
+                                    field,
                                     "#[norito(skip)] is not supported on enum tuple variants",
                                 )
                                 .to_compile_error()
                                 .into();
                             }
-                            let ty = &fields.unnamed[0].ty;
-                            attrs.require_json_serialize_bound(&mut r#gen, ty);
-                            let binding = format_ident!("__norito_field");
-                            let serialize_call =
-                                attrs.serializer_call(quote!(#binding), quote!(out));
-                            arms.push(quote! {
-                                Self::#v_ident(#binding) => {
-                                    out.push('{');
-                                    out.push('"');
-                                    out.push_str(#tag_lit);
-                                    out.push_str("\":");
-                                    norito::json::write_json_string(#variant_lit, out);
-                                    out.push(',');
-                                    out.push('"');
-                                    out.push_str(#content_lit);
-                                    out.push_str("\":");
-                                    #serialize_call
-                                    out.push('}');
-                                }
-                            });
-                        } else {
-                            let mut bindings = Vec::new();
-                            let mut serializers = Vec::new();
-                            for (idx, field) in fields.unnamed.iter().enumerate() {
-                                let attrs = FieldAttr::parse(&field.attrs);
-                                if attrs.skip {
-                                    return syn::Error::new_spanned(
-                                        field,
-                                        "#[norito(skip)] is not supported on enum tuple variants",
-                                    )
-                                    .to_compile_error()
-                                    .into();
-                                }
-                                attrs.require_json_serialize_bound(&mut r#gen, &field.ty);
-                                let binding = format_ident!("__norito_v{idx}");
-                                let serialize_call =
-                                    attrs.serializer_call(quote!(#binding), quote!(out));
-                                serializers.push(quote! {
-                                    if !__norito_first {
-                                        out.push(',');
-                                    } else {
-                                        __norito_first = false;
-                                    }
-                                    #serialize_call
-                                });
-                                bindings.push(binding);
+                            attrs.require_json_serialize_bound(&mut r#gen, &field.ty);
+                            let binding = format_ident!("__norito_v{idx}");
+                            let call = attrs.bounded_serializer_call(quote!(#binding), quote!(out));
+                            bindings.push(binding);
+                            if idx != 0 {
+                                serializers.push(quote! { out.push(',')?; });
                             }
-                            let ref_bindings: Vec<_> = bindings.iter().collect();
-                            arms.push(quote! {
-                                Self::#v_ident( #( #ref_bindings ),* ) => {
-                                    out.push('{');
-                                    out.push('"');
-                                    out.push_str(#tag_lit);
-                                    out.push_str("\":");
-                                    norito::json::write_json_string(#variant_lit, out);
-                                    out.push(',');
-                                    out.push('"');
-                                    out.push_str(#content_lit);
-                                    out.push_str("\":[");
-                                    let mut __norito_first = true;
-                                    #(#serializers)*
-                                    out.push(']');
-                                    out.push('}');
-                                }
-                            });
+                            serializers.push(quote! { #call?; });
                         }
+                        let payload = if fields.unnamed.len() == 1 {
+                            quote!(#(#serializers)*)
+                        } else {
+                            quote! {
+                                norito::json::write_json_container(out, '[', ']', |out| {
+                                    #(#serializers)*
+                                    ::core::result::Result::Ok(())
+                                })?;
+                            }
+                        };
+                        (quote!(Self::#v_ident(#(#bindings),*)), Some(payload))
                     }
                     Fields::Named(fields) => {
-                        let mut field_writers = Vec::new();
-                        let mut ref_idents = Vec::new();
-                        for field in fields.named.iter() {
-                            let attrs = FieldAttr::parse(&field.attrs);
+                        let mut patterns = Vec::new();
+                        let mut writers = Vec::new();
+                        for (idx, field) in fields.named.iter().enumerate() {
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             if attrs.skip {
                                 return syn::Error::new_spanned(
                                     field,
@@ -5395,49 +2663,63 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                             }
                             attrs.require_json_serialize_bound(&mut r#gen, &field.ty);
                             let fname = field.ident.as_ref().unwrap();
-                            ref_idents.push(fname.clone());
+                            let binding = format_ident!("__norito_v{idx}");
+                            patterns.push(quote!(#fname: #binding));
                             let key = attrs.rename.clone().unwrap_or_else(|| fname.to_string());
-                            let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-                            let serialize_call = attrs.serializer_call(quote!(#fname), quote!(out));
-                            field_writers.push(quote! {
-                                if !__norito_first_inner {
-                                    out.push(',');
-                                } else {
-                                    __norito_first_inner = false;
-                                }
-                                out.push('"');
-                                out.push_str(#key_lit);
-                                out.push_str("\":");
-                                #serialize_call
-                            });
+                            writers.push(attrs.named_field_writer(&key, quote!(#binding)));
                         }
-                        arms.push(quote! {
-                            Self::#v_ident { #( #ref_idents ),* } => {
-                                out.push('{');
-                                out.push('"');
-                                out.push_str(#tag_lit);
-                                out.push_str("\":");
-                                norito::json::write_json_string(#variant_lit, out);
-                                out.push(',');
-                                out.push('"');
-                                out.push_str(#content_lit);
-                                out.push_str("\":{");
-                                let mut __norito_first_inner = true;
-                                #(#field_writers)*
-                                out.push('}');
-                                out.push('}');
-                            }
-                        });
+                        let payload = quote! {
+                            norito::json::write_json_container(out, '{', '}', |out| {
+                                let mut __norito_first = true;
+                                #(#writers)*
+                                ::core::result::Result::Ok(())
+                            })?;
+                        };
+                        (quote!(Self::#v_ident { #(#patterns),* }), Some(payload))
                     }
-                }
+                };
+                variants.push((pattern, variant_lit, payload));
             }
+            let write_container = if variants.iter().all(|(_, _, payload)| payload.is_none()) {
+                let names = variants
+                    .iter()
+                    .map(|(pattern, name, _)| quote!(#pattern => #name));
+                quote! {
+                    let variant = match *self { #(#names),* };
+                    norito::json::write_json_unit_variant(out, #tag_lit, variant, #content_lit)
+                }
+            } else {
+                let arms = variants.iter().map(|(pattern, name, payload)| {
+                    let null_payload = payload.is_none();
+                    quote! {
+                        #pattern => {
+                            norito::json::write_json_variant_header(
+                                out, #tag_lit, #name, #content_lit, #null_payload,
+                            )?;
+                            #payload
+                        }
+                    }
+                });
+                quote! {
+                    norito::json::write_json_container(out, '{', '}', |out| {
+                        match self { #(#arms),* }
+                        ::core::result::Result::Ok(())
+                    })
+                }
+            };
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
             quote! {
+                #[automatically_derived]
                 impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                    fn write_json(&self, out: &mut String) {
-                        match self {
-                            #( #arms ),*
-                        }
+                    fn write_json(&self, out: &mut ::std::string::String) {
+                        norito::json::write_json_unbounded(self, out);
+                    }
+
+                    fn write_json_to(
+                        &self,
+                        out: &mut dyn norito::json::JsonWriteSink,
+                    ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
+                        #write_container
                     }
                 }
             }
@@ -5460,29 +2742,52 @@ fn derive_struct_json_deserialize(
     data: &syn::DataStruct,
     container_attrs: &ContainerAttr,
 ) -> syn::Result<TokenStream2> {
-    validate_field_attrs(&data.fields)?;
+    if container_attrs.deny_unknown_fields && !matches!(&data.fields, Fields::Named(_)) {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "#[norito(deny_unknown_fields)] requires a struct with named fields",
+        ));
+    }
     let mut r#gen = generics.clone();
     match &data.fields {
         Fields::Named(named) => {
-            if named
-                .named
-                .iter()
-                .any(|f| FieldAttr::parse(&f.attrs).flatten)
-            {
-                return derive_struct_json_deserialize_flatten(
-                    ident,
-                    generics,
-                    named,
-                    container_attrs,
-                );
+            let mut fields = Vec::with_capacity(named.named.len());
+            for field in &named.named {
+                let attrs = FieldAttr::parse_validated(&field.attrs);
+                if attrs.flatten {
+                    return derive_struct_json_deserialize_flatten(
+                        ident,
+                        generics,
+                        named,
+                        container_attrs,
+                    );
+                }
+                let key = container_attrs.rename_field(field.ident.as_ref().unwrap(), &attrs);
+                fields.push((field, attrs, key));
             }
+            let unknown_field_arm = if container_attrs.deny_unknown_fields {
+                quote! {
+                    _ => {
+                        Err(norito::json::Error::unknown_field(key.as_str()))
+                    }
+                }
+            } else {
+                quote! {
+                    _ => {
+                        parser.skip_value_lexical()
+                    }
+                }
+            };
+            let decoded_fields = fields.iter().filter(|(_, attrs, _)| !attrs.skip);
+            let field_count = decoded_fields.clone().count();
+            let name_bytes: usize = decoded_fields.map(|(_, _, key)| key.len()).sum();
+            let indexed = (2..=usize::from(u16::MAX)).contains(&field_count)
+                && name_bytes <= usize::from(u16::MAX);
             let mut inits = Vec::new();
             let mut arms = Vec::new();
             let mut finals = Vec::new();
-            for f in named.named.iter() {
-                let attrs = FieldAttr::parse(&f.attrs);
+            for (f, attrs, key) in fields {
                 let field_ident = f.ident.as_ref().unwrap();
-                let key = container_attrs.rename_field(field_ident, &attrs);
                 let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
                 let var_ident = format_ident!("__norito_field_{}", field_ident);
                 if attrs.skip {
@@ -5493,81 +2798,97 @@ fn derive_struct_json_deserialize(
                         ));
                     }
                     // Skipped fields are filled from Default
-                    add_bound(&mut r#gen, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut r#gen, &f.ty, || quote!(::core::default::Default));
                     finals.push(quote! { #field_ident: ::core::default::Default::default() });
                     continue;
                 }
                 attrs.require_json_deserialize_bound(&mut r#gen, &f.ty);
                 let ty = &f.ty;
                 inits.push(quote! { let mut #var_ident: ::core::option::Option<#ty> = ::core::option::Option::None; });
-                let duplicate_msg = syn::LitStr::new(
-                    &format!("duplicate field `{key}`"),
-                    proc_macro2::Span::call_site(),
-                );
-                let deserialize_call = attrs.deserializer_call(ty, quote!(parser));
-                arms.push(quote! {
-                    #key_lit => {
-                        if #var_ident.is_some() {
-                            return Err(norito::json::Error::Message(#duplicate_msg.into()));
+                let read_field = if attrs.with.is_some() {
+                    let deserialize_call = attrs.deserializer_call(ty, quote!(parser));
+                    let duplicate_check = (!indexed).then(|| {
+                        quote! {
+                            if #var_ident.is_some() {
+                                return Err(norito::json::Error::duplicate_field(key.as_str()));
+                            }
                         }
+                    });
+                    quote! {
+                        #duplicate_check
                         let value = #deserialize_call;
                         #var_ident = ::core::option::Option::Some(value);
+                        Ok(())
                     }
-                });
-                let missing_msg = syn::LitStr::new(
-                    &format!("missing field `{key}`"),
-                    proc_macro2::Span::call_site(),
-                );
-                let default_expr = if let Some(path) = &attrs.default_fn {
-                    Some(quote! { (#path)() })
-                } else if attrs.default {
-                    add_bound(&mut r#gen, &f.ty, quote!(::core::default::Default));
-                    Some(quote! { ::core::default::Default::default() })
+                } else if indexed {
+                    quote! { parser.parse_field_value(&mut #var_ident) }
                 } else {
-                    None
+                    quote! { parser.parse_named_field(&mut #var_ident, key.as_str()) }
                 };
-                if is_option_type(&f.ty) {
-                    if let Some(expr) = default_expr {
-                        finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
-                    } else {
-                        finals.push(quote! { #field_ident: #var_ident.unwrap_or(::core::option::Option::None) });
-                    }
-                } else if let Some(expr) = default_expr {
-                    finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
+                arms.push((key, read_field));
+                let value = if let Some(path) = &attrs.default_fn {
+                    quote! { #var_ident.unwrap_or_else(|| (#path)()) }
+                } else if attrs.default {
+                    add_bound(&mut r#gen, &f.ty, || quote!(::core::default::Default));
+                    quote! { #var_ident.unwrap_or_default() }
+                } else if is_option_type(&f.ty) && !attrs.required {
+                    quote! { #var_ident.unwrap_or(::core::option::Option::None) }
                 } else {
-                    finals.push(quote! {
-                        #field_ident: #var_ident.ok_or_else(|| norito::json::Error::Message(#missing_msg.into()))?
-                    });
-                }
+                    quote! { norito::json::required_field(#var_ident, #key_lit)? }
+                };
+                finals.push(quote! { #field_ident: #value });
             }
+            let field_loop = if arms.is_empty() && container_attrs.deny_unknown_fields {
+                quote! {
+                    parser.visit_object_fields(&mut |_, key| {
+                        Err(norito::json::Error::unknown_field(key.as_str()))
+                    })?;
+                }
+            } else if indexed {
+                let mut by_name = std::collections::BTreeMap::new();
+                let mut names = String::with_capacity(name_bytes);
+                let mut ends = Vec::with_capacity(arms.len());
+                let mut cases = Vec::with_capacity(arms.len());
+                for (key, read) in &arms {
+                    // As in a string match, the first field with a given wire name wins.
+                    if let std::collections::btree_map::Entry::Vacant(entry) = by_name.entry(key) {
+                        let index = ends.len() as u16;
+                        entry.insert(index);
+                        names.push_str(key);
+                        ends.push(names.len() as u16);
+                        cases.push(quote!(#index => { #read }));
+                    }
+                }
+                let seen_words = ends.len().div_ceil(64);
+                let entries = ends
+                    .into_iter()
+                    .zip(by_name.into_values())
+                    .map(|(end, index)| quote!((#end, #index)));
+                let deny_unknown_fields = container_attrs.deny_unknown_fields;
+                quote! {
+                    parser.visit_indexed_object_fields(#names, &[#(#entries),*], #deny_unknown_fields, &mut [0; #seen_words], &mut |parser, key| {
+                        match key {
+                            #(#cases,)*
+                            _ => ::core::unreachable!("invalid derived JSON field index"),
+                        }
+                    })?;
+                }
+            } else {
+                let cases = arms.iter().map(|(key, read)| quote!(#key => { #read }));
+                quote! {
+                    parser.visit_object_fields(&mut |parser, key| {
+                        match key.as_str() { #(#cases,)* #unknown_field_arm }
+                    })?;
+                }
+            };
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
             let result = quote! {
+                #[automatically_derived]
                 impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
                     #[allow(clippy::useless_let_if_seq)]
                     fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
-                        parser.skip_ws();
-                        parser.expect(b'{')?;
-                        parser.skip_ws();
                         #(#inits)*
-                        if !parser.try_consume_char(b'}')? {
-                            loop {
-                                parser.skip_ws();
-                                let key = parser.parse_string()?;
-                                parser.expect(b':')?;
-                                match key.as_str() {
-                                    #( #arms ),*,
-                                    _ => {
-                                        parser.skip_value()?;
-                                    }
-                                }
-                                parser.skip_ws();
-                                if parser.try_consume_char(b',')? {
-                                    continue;
-                                }
-                                parser.expect(b'}')?;
-                                break;
-                            }
-                        }
+                        #field_loop
                         Ok(Self { #( #finals ),* })
                     }
                 }
@@ -5580,14 +2901,14 @@ fn derive_struct_json_deserialize(
             let mut finals = Vec::new();
             let mut gen_local = r#gen.clone();
             for (idx, f) in unnamed.unnamed.iter().enumerate() {
-                let attrs = FieldAttr::parse(&f.attrs);
+                let attrs = FieldAttr::parse_validated(&f.attrs);
                 let var_ident = format_ident!("__norito_tuple_{idx}");
                 if attrs.skip {
-                    add_bound(&mut gen_local, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut gen_local, &f.ty, || quote!(::core::default::Default));
                     finals.push(quote! { ::core::default::Default::default() });
                     match_arms.push(quote! {
                         #idx => {
-                            parser.skip_value()?;
+                            parser.skip_value_lexical()?;
                         }
                     });
                     continue;
@@ -5609,7 +2930,7 @@ fn derive_struct_json_deserialize(
                 let default_expr = if let Some(path) = &attrs.default_fn {
                     Some(quote! { (#path)() })
                 } else if attrs.default {
-                    add_bound(&mut gen_local, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut gen_local, &f.ty, || quote!(::core::default::Default));
                     Some(quote! { ::core::default::Default::default() })
                 } else {
                     None
@@ -5631,6 +2952,7 @@ fn derive_struct_json_deserialize(
             let (impl_generics, ty_generics, where_clause) = gen_local.split_for_impl();
             let len = unnamed.unnamed.len();
             let result = quote! {
+                #[automatically_derived]
                 impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
                     #[allow(clippy::useless_let_if_seq)]
                     fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
@@ -5649,7 +2971,7 @@ fn derive_struct_json_deserialize(
                                 match __norito_index {
                                     #( #match_arms ),*,
                                     _ => {
-                                        parser.skip_value()?;
+                                        parser.skip_value_lexical()?;
                                         return Err(norito::json::Error::Message(format!("too many elements for tuple struct `{}`", stringify!(#ident)).into()));
                                     }
                                 }
@@ -5672,6 +2994,7 @@ fn derive_struct_json_deserialize(
         Fields::Unit => {
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
             Ok(quote! {
+                #[automatically_derived]
                 impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
                     #[allow(clippy::useless_let_if_seq)]
                     fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
@@ -5690,95 +3013,26 @@ fn derive_struct_json_deserialize_flatten(
     named: &syn::FieldsNamed,
     container_attrs: &ContainerAttr,
 ) -> syn::Result<TokenStream2> {
-    let mut r#gen = generics.clone();
-    let mut init_stmts = Vec::new();
-    let mut parse_stmts = Vec::new();
-    let mut flatten_stmts = Vec::new();
-    let mut finals = Vec::new();
-
-    for field in named.named.iter() {
-        let attrs = FieldAttr::parse(&field.attrs);
-        let field_ident = field.ident.as_ref().unwrap();
-        let ty = &field.ty;
-        if attrs.skip {
-            if attrs.default || attrs.default_fn.is_some() {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "#[norito(skip)] cannot be combined with #[norito(default)]",
-                ));
-            }
-            add_bound(&mut r#gen, &field.ty, quote!(::core::default::Default));
-            finals.push(quote! { #field_ident: ::core::default::Default::default() });
-            continue;
-        }
-
-        attrs.require_json_deserialize_bound(&mut r#gen, ty);
-        let var_ident = format_ident!("__norito_field_{}", field_ident);
-        init_stmts.push(quote! {
-            let mut #var_ident: ::core::option::Option<#ty> = ::core::option::Option::None;
-        });
-
-        if attrs.flatten {
-            let parse_expr = attrs
-                .deserialize_from_value(ty, quote!(norito::json::Value::Object(__map.clone())));
-            flatten_stmts.push(quote! {
-                let parsed = #parse_expr;
-                let __used = norito::json::to_value(&parsed)?;
-                if let norito::json::Value::Object(__used_map) = __used {
-                    for __key in __used_map.keys() {
-                        __map.remove(__key);
-                    }
-                } else {
-                    return Err(norito::json::Error::Message(
-                        "#[norito(flatten)] field must deserialize to an object".into(),
-                    ));
-                }
-                #var_ident = ::core::option::Option::Some(parsed);
-            });
-        } else {
-            let key = container_attrs.rename_field(field_ident, &attrs);
-            let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-            let parse_expr = attrs.deserialize_from_value(ty, quote!(value));
-            parse_stmts.push(quote! {
-                if let ::core::option::Option::Some(value) = __map.remove(#key_lit) {
-                    let parsed = #parse_expr;
-                    #var_ident = ::core::option::Option::Some(parsed);
-                }
-            });
-        }
-
-        let missing_key = container_attrs.rename_field(field_ident, &attrs);
-        let missing_msg = syn::LitStr::new(
-            &format!("missing field `{missing_key}`"),
-            proc_macro2::Span::call_site(),
-        );
-        let default_expr = if let Some(path) = &attrs.default_fn {
-            Some(quote! { (#path)() })
-        } else if attrs.default {
-            add_bound(&mut r#gen, &field.ty, quote!(::core::default::Default));
-            Some(quote! { ::core::default::Default::default() })
-        } else {
-            None
-        };
-        if is_option_type(&field.ty) {
-            if let Some(expr) = default_expr {
-                finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
-            } else {
-                finals.push(quote! {
-                    #field_ident: #var_ident.unwrap_or(::core::option::Option::None)
-                });
-            }
-        } else if let Some(expr) = default_expr {
-            finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
-        } else {
-            finals.push(quote! {
-                #field_ident: #var_ident.ok_or_else(|| norito::json::Error::Message(#missing_msg.into()))?
-            });
-        }
-    }
+    let JsonFlattenParts {
+        generics: r#gen,
+        inits: init_stmts,
+        parses: parse_stmts,
+        flattens: flatten_stmts,
+        finals,
+    } = json_flatten_parts(generics, named, container_attrs, false)?;
 
     let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+    let reject_unknown_fields = if container_attrs.deny_unknown_fields {
+        quote! {
+            if let ::core::option::Option::Some(__key) = __map.keys().next() {
+                return Err(norito::json::Error::unknown_field(__key.clone()));
+            }
+        }
+    } else {
+        TokenStream2::new()
+    };
     let result = quote! {
+        #[automatically_derived]
         impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
             #[allow(clippy::useless_let_if_seq)]
             fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
@@ -5794,6 +3048,7 @@ fn derive_struct_json_deserialize_flatten(
                 #(#init_stmts)*
                 #(#parse_stmts)*
                 #(#flatten_stmts)*
+                #reject_unknown_fields
                 Ok(Self { #(#finals),* })
             }
         }
@@ -5820,27 +3075,50 @@ fn derive_enum_json_deserialize(
     })?;
     let tag_lit = syn::LitStr::new(&tag, proc_macro2::Span::call_site());
     let content_lit = syn::LitStr::new(&content, proc_macro2::Span::call_site());
+    let unknown_variant_field = if container_attrs.deny_unknown_fields {
+        quote! {
+            _ => {
+                return Err(norito::json::Error::unknown_field(key.as_str()));
+            }
+        }
+    } else {
+        quote! {
+            _ => {
+                __parser.skip_value_lexical()?;
+            }
+        }
+    };
 
     let mut r#gen = generics.clone();
     let mut arms = Vec::new();
+    let mut unit_constructors = Vec::new();
 
+    let unit_only = !data.variants.is_empty()
+        && data
+            .variants
+            .iter()
+            .all(|variant| matches!(variant.fields, Fields::Unit));
     for variant in data.variants.iter() {
         let v_ident = &variant.ident;
         let v_attr = VariantAttr::parse(&variant.attrs)?;
         let variant_name = container_attrs.rename_variant(v_ident, &v_attr);
         let variant_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
         match &variant.fields {
+            Fields::Unit if unit_only => {
+                let index = arms.len();
+                arms.push(quote!(#variant_lit => #index));
+                // Every accepted tag has a declaration index. The last arm
+                // covers the sole remaining index without a panic path.
+                if index + 1 == data.variants.len() {
+                    unit_constructors.push(quote!(_ => Self::#v_ident));
+                } else {
+                    unit_constructors.push(quote!(#index => Self::#v_ident));
+                }
+            }
             Fields::Unit => {
                 arms.push(quote! {
                     #variant_lit => {
-                        let mut __parser = norito::json::Parser::new(__norito_content_str);
-                        __parser.parse_null()?;
-                        __parser.skip_ws();
-                        if !__parser.eof() {
-                            return Err(norito::json::Error::Message(
-                                format!("unexpected content for unit variant `{}`", #variant_lit).into(),
-                            ));
-                        }
+                        norito::json::Parser::parse_unit_variant(__norito_content_str, #variant_lit)?;
                         Ok(Self::#v_ident)
                     }
                 });
@@ -5849,7 +3127,7 @@ fn derive_enum_json_deserialize(
                 let count = fields.unnamed.len();
                 if count == 1 {
                     let field = &fields.unnamed[0];
-                    let attrs = FieldAttr::parse(&field.attrs);
+                    let attrs = FieldAttr::parse(&field.attrs)?;
                     if attrs.skip {
                         return Err(syn::Error::new_spanned(
                             field,
@@ -5878,7 +3156,7 @@ fn derive_enum_json_deserialize(
                     let mut match_tokens = Vec::new();
                     let mut finals = Vec::new();
                     for (idx, field) in fields.unnamed.iter().enumerate() {
-                        let attrs = FieldAttr::parse(&field.attrs);
+                        let attrs = FieldAttr::parse(&field.attrs)?;
                         if attrs.skip {
                             return Err(syn::Error::new_spanned(
                                 field,
@@ -5925,7 +3203,7 @@ fn derive_enum_json_deserialize(
                                     match __idx {
                                         #( #match_tokens ),*,
                                         _ => {
-                                            __parser.skip_value()?;
+                                            __parser.skip_value_lexical()?;
                                             return Err(norito::json::Error::Message(format!(
                                                 "too many elements for variant `{}`", #variant_lit
                                             ).into()));
@@ -5956,7 +3234,7 @@ fn derive_enum_json_deserialize(
                 let mut finals = Vec::new();
                 let mut gen_local = r#gen.clone();
                 for field in fields.named.iter() {
-                    let attrs = FieldAttr::parse(&field.attrs);
+                    let attrs = FieldAttr::parse(&field.attrs)?;
                     if attrs.skip {
                         return Err(syn::Error::new_spanned(
                             field,
@@ -5966,11 +3244,7 @@ fn derive_enum_json_deserialize(
                     let field_ident = field.ident.as_ref().unwrap();
                     let key = container_attrs.rename_field(field_ident, &attrs);
                     let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-                    add_bound(
-                        &mut gen_local,
-                        &field.ty,
-                        quote!(norito::json::JsonDeserialize),
-                    );
+                    attrs.require_json_deserialize_bound(&mut gen_local, &field.ty);
                     let var_ident = format_ident!("__norito_variant_field_{}", field_ident);
                     let ty = &field.ty;
                     inits.push(quote! { let mut #var_ident: ::core::option::Option<#ty> = ::core::option::Option::None; });
@@ -5978,26 +3252,25 @@ fn derive_enum_json_deserialize(
                         format!("duplicate field `{key}` in variant `{variant_name}`");
                     let duplicate_msg =
                         syn::LitStr::new(&duplicate_text, proc_macro2::Span::call_site());
+                    let deserialize_call = attrs.deserializer_call(ty, quote!(&mut __parser));
                     match_tokens.push(quote! {
                         #key_lit => {
                             if #var_ident.is_some() {
                                 return Err(norito::json::Error::Message(#duplicate_msg.into()));
                             }
-                            let value = <#ty as norito::json::JsonDeserialize>::json_deserialize(&mut __parser)?;
+                            let value = #deserialize_call;
                             #var_ident = ::core::option::Option::Some(value);
                         }
                     });
-                    let missing_text = format!("missing field `{key}` in variant `{variant_name}`");
-                    let missing_msg =
-                        syn::LitStr::new(&missing_text, proc_macro2::Span::call_site());
                     finals.push(quote! {
-                        #field_ident: #var_ident.ok_or_else(|| norito::json::Error::Message(#missing_msg.into()))?
+                        #field_ident: norito::json::required_field(#var_ident, #key_lit)?
                     });
                 }
                 arms.push(quote! {
                     #variant_lit => {
                         let mut __parser = norito::json::Parser::new(__norito_content_str);
                         __parser.skip_ws();
+                        __parser.preflight_object_entries()?;
                         if !__parser.try_consume_char(b'{')? {
                             return Err(norito::json::Error::Message(format!(
                                 "expected object for variant `{}`", #variant_lit
@@ -6008,13 +3281,10 @@ fn derive_enum_json_deserialize(
                         if !__parser.try_consume_char(b'}')? {
                             loop {
                                 __parser.skip_ws();
-                                let key = __parser.parse_string()?;
-                                __parser.expect(b':')?;
+                                let key = __parser.parse_key()?;
                                 match key.as_str() {
                                     #( #match_tokens ),*,
-                                    _ => {
-                                        __parser.skip_value()?;
-                                    }
+                                    #unknown_variant_field
                                 }
                                 __parser.skip_ws();
                                 if __parser.try_consume_char(b',')? {
@@ -6039,53 +3309,30 @@ fn derive_enum_json_deserialize(
     }
 
     let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
+    let deny_unknown_fields = container_attrs.deny_unknown_fields;
+    let unknown = quote!(norito::json::Error::Message(
+        "unknown JSON enum variant".into()
+    ));
+    let dispatch = if unit_only {
+        quote! {
+            let tag = (match tag.as_str() {
+                #(#arms,)*
+                _ => return Err(#unknown),
+            }, tag.as_str());
+            norito::json::Parser::parse_unit_variant(__norito_content_str, tag.1)?;
+            Ok(match tag.0 { #(#unit_constructors,)* })
+        }
+    } else {
+        quote! { match tag.as_str() { #(#arms,)* _ => Err(#unknown) } }
+    };
     let result = quote! {
+        #[automatically_derived]
         impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
             #[allow(clippy::useless_let_if_seq)]
             fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
-                parser.skip_ws();
-                parser.expect(b'{')?;
-                parser.skip_ws();
-                let mut __norito_tag: ::core::option::Option<String> = ::core::option::Option::None;
-                let mut __norito_raw: ::core::option::Option<String> = ::core::option::Option::None;
-                if !parser.try_consume_char(b'}')? {
-                    loop {
-                        parser.skip_ws();
-                        let key = parser.parse_string()?;
-                        parser.expect(b':')?;
-                        if key == #tag_lit {
-                            let value = parser.parse_string()?;
-                            __norito_tag = ::core::option::Option::Some(value);
-                        } else if key == #content_lit {
-                            let raw = norito::json::RawValue::json_deserialize(parser)?;
-                            __norito_raw = ::core::option::Option::Some(raw.into_string());
-                        } else {
-                            parser.skip_value()?;
-                        }
-                        parser.skip_ws();
-                        if parser.try_consume_char(b',')? {
-                            continue;
-                        }
-                        parser.expect(b'}')?;
-                        break;
-                    }
-                }
-                let tag = __norito_tag.ok_or_else(|| norito::json::Error::Message(
-                    format!("missing `{}` field", #tag_lit).into(),
-                ))?;
-                let content_buf;
-                if let Some(raw) = __norito_raw {
-                    content_buf = raw;
-                } else {
-                    content_buf = "null".to_owned();
-                }
-                let __norito_content_str = content_buf.as_str();
-                match tag.as_str() {
-                    #( #arms ),*,
-                    other => Err(norito::json::Error::Message(
-                        format!("unknown variant `{}`", other).into(),
-                    )),
-                }
+                let (tag, __norito_content_str) =
+                    parser.parse_tagged_fields(#tag_lit, #content_lit, #deny_unknown_fields)?;
+                #dispatch
             }
         }
     };
@@ -6093,48 +3340,43 @@ fn derive_enum_json_deserialize(
 }
 fn derive_fast_from_json_fallback(input: &DeriveInput) -> TokenStream2 {
     let ident = &input.ident;
-    let generics = input.generics.clone();
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let mut implementation = input.generics.clone();
+    // Reuse the actual derived obligation, including skipped/default and custom-helper fields.
+    implementation
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(Self: norito::json::JsonDeserialize));
+    let (impl_generics, _, where_clause) = implementation.split_for_impl();
+    let (_, ty_generics, _) = input.generics.split_for_impl();
     quote! {
-        impl<'a> #impl_generics norito::json::FastFromJson<'a> for #ident #ty_generics #where_clause {
-            fn parse<'arena>(
-                w: &mut norito::json::TapeWalker<'a>,
-                _arena: &'arena mut norito::json::Arena,
+        impl #impl_generics norito::json::FastFromJson<'_> for #ident #ty_generics #where_clause {
+            fn parse(
+                w: &mut norito::json::TapeWalker<'_>,
+                _: &mut norito::json::Arena,
             ) -> ::core::result::Result<Self, norito::Error> {
-                let input = w.input();
-                let mut parser = norito::json::Parser::new_at(input, w.raw_pos());
-                let value = <Self as norito::json::JsonDeserialize>::json_deserialize(&mut parser)
-                    .map_err(norito::Error::from)?;
-                w.sync_to_raw(parser.position());
-                Ok(value)
+                w.deserialize_value()
             }
         }
     }
 }
 
-fn has_no_fast_from_json_attr(attrs: &[syn::Attribute]) -> bool {
-    let mut flag = false;
-    for attr in attrs {
-        if attr.path().is_ident("norito") {
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("no_fast_from_json") {
-                    flag = true;
-                }
-                Ok(())
-            });
-        }
-    }
-    flag
-}
-
 #[proc_macro_derive(JsonDeserialize, attributes(norito))]
+/// Derive Norito JSON deserialization.
+///
+/// Named structs and tagged enums may opt into closed object schemas with
+/// `#[norito(deny_unknown_fields)]`. The option rejects unknown object keys;
+/// nested types remain responsible for selecting the same policy when their
+/// schemas are also closed.
 pub fn derive_json_deserialize(input: TokenStream) -> TokenStream {
     let parsed = parse_macro_input!(input as DeriveInput);
+    if let Err(error) = validate_data_field_attrs(&parsed.data) {
+        return error.to_compile_error().into();
+    }
     let container_attrs = match ContainerAttr::parse(&parsed.attrs) {
         Ok(attrs) => attrs,
         Err(err) => return err.to_compile_error().into(),
     };
-    let fast_impl = if has_no_fast_from_json_attr(&parsed.attrs) {
+    let fast_impl = if container_attrs.no_fast_from_json {
         None
     } else {
         Some(derive_fast_from_json_fallback(&parsed))

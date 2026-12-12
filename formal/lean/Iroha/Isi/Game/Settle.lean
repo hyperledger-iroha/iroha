@@ -1,0 +1,251 @@
+import Iroha.Isi.Game.Awards
+
+/-! `SettleGameSessionV1` and `ExpireGameSessionV1`. -/
+
+namespace Iroha.Isi.Game
+variable {A : Type}
+
+def historyOf (s : Session) : History :=
+  ⟨s.checkpoint.map (·.body), s.anchors, s.batches, s.players, s.epoch⟩
+
+/-- The terminal certificate that a session without forced batches must prove. -/
+def certificateMatches (s : Session) (p : Proof) (o : Outcome) : Bool :=
+  !s.batches.isEmpty || s.checkpoint.any (fun c => c.body.terminal &&
+    p.statement.transcript == c.body.transcript && o.tick == c.body.tick)
+
+/-- `validate_statement`. -/
+def statementGuards (ctx : Ctx A) (s : Session) (p : Proof) (o : Outcome) : Guards :=
+  [ (s.admission.valid ctx.crypto.sizes, .policy),
+    (s.rosterHash == ctx.crypto.rosterHash s.network s.id s.admission, .policy),
+    (p.version == 1 && p.profile == s.profile && p.statement.network == s.network &&
+      p.statement.session == s.id && p.statement.roster == s.rosterHash &&
+      p.statement.manifest == s.manifestHash && p.statement.dispute == s.disputeRoot &&
+      p.statement.outcome == ctx.crypto.outcomeHash s.network o &&
+      decide (o.tick ≤ s.manifest.maxTicks) && decide (o.result.length ≤ 65536) &&
+      o.winners.all (fun i => decide (i < s.players.length)) &&
+      decide (o.winners.Pairwise (· < ·)), .verification),
+    (certificateMatches s p o, .verification) ]
+
+def settleGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (p : Proof) (o : Outcome) :
+    Guards :=
+  [(s.phase == .proof || s.phase == .commit || s.phase == .reveal, .policy)] ++
+  statementGuards ctx s p o ++
+  [(ctx.crypto.verifyHistory p s.manifest o (historyOf s), .verification)] ++
+  itemAwardGuards ctx l f.nft s o.winners
+
+def settleRecipients (s : Session) (o : Outcome) : List Nat :=
+  if o.winners.isEmpty then List.range s.players.length else o.winners
+
+def settledSession (ctx : Ctx A) (t : Session) (p : Proof) (o : Outcome) : Session :=
+  { itemsAwarded ctx t o.winners with
+    verification := some (receiptId ctx p)
+    terminalAt := some ctx.height
+    phase := .settled
+    result := some o }
+
+def withReleases (f : State A) (s : Session) (winners : List Nat) : State A :=
+  { f with nft := f.nft.releaseAll (itemReleases s winners) }
+
+def settle (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) : Prog (State A) Unit := do
+  let s ← load id
+  let w ← view
+  checkAll (settleGuards ctx w.fam w.ledger s p o)
+  setFam (withReceipt ctx w.fam p)
+  let t ← payout ctx s (settleRecipients s o) o.winners.isEmpty
+  modifyFam fun f => withReleases f s o.winners
+  save ctx (settledSession ctx t p o)
+
+theorem settle_ok {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
+    {u : Unit} :
+    (settle ctx id p o).run w = .ok (u, w') ↔
+      ∃ s t m, w.fam.sessions id = some s ∧ Passed (settleGuards ctx w.fam w.ledger s p o) ∧
+        PaidOut ctx s (settleRecipients s o) o.winners.isEmpty
+          { w with fam := withReceipt ctx w.fam p } t m ∧
+        Savable ctx (withReleases m.fam s o.winners) (settledSession ctx t p o) ∧
+        w' = { m with
+          fam := stored (withReleases m.fam s o.winners) (sealed ctx (settledSession ctx t p o)) } := by
+  unfold settle
+  constructor
+  · intro r0
+    obtain ⟨s, _, a1, r1⟩ := bind_ok_iff.1 r0
+    obtain ⟨hs, rfl⟩ := load_ok.1 a1
+    obtain ⟨_, _, a2, r2⟩ := bind_ok_iff.1 r1
+    obtain ⟨rfl, rfl⟩ := view_ok_iff.1 a2
+    obtain ⟨_, _, a3, r3⟩ := bind_ok_iff.1 r2
+    obtain ⟨hg, rfl⟩ := checkAll_ok.1 a3
+    obtain ⟨_, _, a4, r4⟩ := bind_ok_iff.1 r3
+    obtain rfl := setFam_ok_iff.1 a4
+    obtain ⟨t, m, a5, r5⟩ := bind_ok_iff.1 r4
+    obtain ⟨_, _, a6, r6⟩ := bind_ok_iff.1 r5
+    obtain rfl := modifyFam_ok_iff.1 a6
+    obtain ⟨hv, rfl⟩ := save_ok.1 r6
+    exact ⟨s, t, m, hs, hg, payout_ok.1 a5, hv, rfl⟩
+  · rintro ⟨s, t, m, hs, hg, hp, hv, rfl⟩
+    exact bind_ok_iff.2 ⟨s, w, load_ok.2 ⟨hs, rfl⟩, bind_ok_iff.2 ⟨w, w, view_ok_iff.2 ⟨rfl, rfl⟩,
+      bind_ok_iff.2 ⟨(), w, checkAll_ok.2 ⟨hg, rfl⟩, bind_ok_iff.2 ⟨(), _, setFam_ok_iff.2 rfl,
+        bind_ok_iff.2 ⟨t, m, payout_ok.2 hp, bind_ok_iff.2 ⟨(), _, modifyFam_ok_iff.2 rfl,
+          save_ok.2 ⟨hv, rfl⟩⟩⟩⟩⟩⟩⟩
+
+theorem settle_within (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) :
+    (settle ctx id p o).Within custodyEffects := by
+  unfold settle
+  exact .bind (load_within id) fun _ => .bind .view fun _ => .bind (checkAll_within _) fun _ =>
+    .bind (.setFam rfl _) fun _ => .bind (payout_within ..) fun _ => .bind (.modifyFam rfl _)
+      fun _ => save_within rfl ctx _
+
+theorem settle_conserves {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
+    (h : (settle ctx id p o).run w = .ok ((), w')) : w'.ledger.supply = w.ledger.supply :=
+  conserves (settle_within ctx id p o) h
+
+/-- Nobody settles without a proof of this exact session: admission, manifest, dispute history and
+outcome are all bound, and the compiled relation accepted the retained history. -/
+theorem settle_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
+    (h : (settle ctx id p o).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ (s.phase = .proof ∨ s.phase = .commit ∨ s.phase = .reveal) ∧
+      p.statement.session = s.id ∧ p.statement.network = s.network ∧
+      p.statement.dispute = s.disputeRoot ∧ p.statement.roster = s.rosterHash ∧
+      p.statement.outcome = ctx.crypto.outcomeHash s.network o ∧
+      ctx.crypto.verifyHistory p s.manifest o (historyOf s) = true := by
+  obtain ⟨s, t, m, hs, hg, _⟩ := settle_ok.1 h
+  simp only [settleGuards, statementGuards, List.cons_append, List.nil_append, passed_cons,
+    Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq] at hg
+  obtain ⟨hph, _, _, hst, _, hv, _⟩ := hg
+  exact ⟨s, hs, hph.elim (fun h => h.elim .inl fun h => .inr (.inl h)) fun h => .inr (.inr h),
+    hst.1.1.1.1.1.1.1.1.2, hst.1.1.1.1.1.1.1.1.1.2, hst.1.1.1.1.1.2, hst.1.1.1.1.1.1.1.2,
+    hst.1.1.1.1.2, hv⟩
+
+isi "iroha.instruction.v1::game::SettleGameSessionV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
+    "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
+    "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_releases_v1"]
+  model := settle
+  characterization := [settle_ok]
+  effects := [settle_within]
+  authority := [settle_authority]
+  conservation := [settle_conserves]
+
+/-! ## Lobby expiry -/
+
+def expireGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) : Guards :=
+  [(s.phase == .lobby && decide (s.deadline < ctx.height) &&
+    decide (s.players.length < s.manifest.minPlayers), .policy)] ++
+  itemAwardGuards ctx l f.nft s []
+
+def cancelledSession (ctx : Ctx A) (t : Session) : Session :=
+  { itemsAwarded ctx t [] with
+    phase := .cancelled
+    terminalAt := some ctx.height
+    rosterHash := ctx.crypto.rosterHash t.network t.id (itemsAwarded ctx t []).admission }
+
+/-- The refund of an unstartable lobby. -/
+def refund (ctx : Ctx A) (s : Session) : P A Session :=
+  if s.players.isEmpty then pure s else payout ctx s (List.range s.players.length) true
+
+def Refunded (ctx : Ctx A) (s : Session) (w : World (State A)) (t : Session)
+    (m : World (State A)) : Prop :=
+  (s.players = [] ∧ t = s ∧ m = w) ∨
+  (s.players ≠ [] ∧ PaidOut ctx s (List.range s.players.length) true w t m)
+
+theorem refund_ok {ctx : Ctx A} {s t : Session} {w m : World (State A)} :
+    (refund ctx s).run w = .ok (t, m) ↔ Refunded ctx s w t m := by
+  unfold refund Refunded
+  by_cases h : s.players = []
+  · rw [if_pos (by simp [h]), pure_ok_iff]
+    constructor
+    · rintro ⟨rfl, rfl⟩; exact .inl ⟨h, rfl, rfl⟩
+    · rintro (⟨_, rfl, rfl⟩ | ⟨h0, _⟩)
+      · exact ⟨rfl, rfl⟩
+      · exact absurd h h0
+  · rw [if_neg (by simp [h]), payout_ok]
+    constructor
+    · exact fun hp => .inr ⟨h, hp⟩
+    · rintro (⟨h0, _⟩ | ⟨_, hp⟩)
+      · exact absurd h0 h
+      · exact hp
+
+theorem refund_within (ctx : Ctx A) (s : Session) : (refund ctx s).Within custodyEffects := by
+  unfold refund
+  split
+  · exact .pure _
+  · exact payout_within ..
+
+def expire (ctx : Ctx A) (id : Nat) : Prog (State A) Unit := do
+  let s ← load id
+  let w ← view
+  checkAll (expireGuards ctx w.fam w.ledger s)
+  let t ← refund ctx s
+  modifyFam fun f => withReleases f s []
+  require ((cancelledSession ctx t).admission.valid ctx.crypto.sizes) .policy
+  save ctx (cancelledSession ctx t)
+
+theorem expire_ok {ctx : Ctx A} {id : Nat} {w w' : World (State A)} {u : Unit} :
+    (expire ctx id).run w = .ok (u, w') ↔
+      ∃ s t m, w.fam.sessions id = some s ∧ Passed (expireGuards ctx w.fam w.ledger s) ∧
+        Refunded ctx s w t m ∧ (cancelledSession ctx t).admission.valid ctx.crypto.sizes = true ∧
+        Savable ctx (withReleases m.fam s []) (cancelledSession ctx t) ∧
+        w' = { m with
+          fam := stored (withReleases m.fam s []) (sealed ctx (cancelledSession ctx t)) } := by
+  unfold expire
+  constructor
+  · intro r0
+    obtain ⟨s, _, a1, r1⟩ := bind_ok_iff.1 r0
+    obtain ⟨hs, rfl⟩ := load_ok.1 a1
+    obtain ⟨_, _, a2, r2⟩ := bind_ok_iff.1 r1
+    obtain ⟨rfl, rfl⟩ := view_ok_iff.1 a2
+    obtain ⟨_, _, a3, r3⟩ := bind_ok_iff.1 r2
+    obtain ⟨hg, rfl⟩ := checkAll_ok.1 a3
+    obtain ⟨t, m, a4, r4⟩ := bind_ok_iff.1 r3
+    obtain ⟨_, _, a5, r5⟩ := bind_ok_iff.1 r4
+    obtain rfl := modifyFam_ok_iff.1 a5
+    obtain ⟨_, _, a6, r6⟩ := bind_ok_iff.1 r5
+    obtain ⟨hv, rfl⟩ := require_ok_iff.1 a6
+    obtain ⟨hs', rfl⟩ := save_ok.1 r6
+    exact ⟨s, t, m, hs, hg, refund_ok.1 a4, hv, hs', rfl⟩
+  · rintro ⟨s, t, m, hs, hg, hp, hv, hs', rfl⟩
+    exact bind_ok_iff.2 ⟨s, w, load_ok.2 ⟨hs, rfl⟩, bind_ok_iff.2 ⟨w, w, view_ok_iff.2 ⟨rfl, rfl⟩,
+      bind_ok_iff.2 ⟨(), w, checkAll_ok.2 ⟨hg, rfl⟩, bind_ok_iff.2 ⟨t, m, refund_ok.2 hp,
+        bind_ok_iff.2 ⟨(), _, modifyFam_ok_iff.2 rfl, bind_ok_iff.2 ⟨(), _,
+          require_ok_iff.2 ⟨hv, rfl⟩, save_ok.2 ⟨hs', rfl⟩⟩⟩⟩⟩⟩⟩
+
+theorem expire_within (ctx : Ctx A) (id : Nat) : (expire ctx id).Within custodyEffects := by
+  unfold expire
+  exact .bind (load_within id) fun _ => .bind .view fun _ => .bind (checkAll_within _) fun _ =>
+    .bind (refund_within ..) fun _ => .bind (.modifyFam rfl _) fun _ =>
+      .bind (.require _ _) fun _ => save_within rfl ctx _
+
+theorem expire_conserves {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
+    (h : (expire ctx id).run w = .ok ((), w')) : w'.ledger.supply = w.ledger.supply :=
+  conserves (expire_within ctx id) h
+
+/-- Only a lobby that can no longer start is refunded. -/
+theorem expire_unstartable {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
+    (h : (expire ctx id).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧ s.deadline < ctx.height ∧
+      s.players.length < s.manifest.minPlayers := by
+  obtain ⟨s, t, m, hs, hg, _⟩ := expire_ok.1 h
+  simp only [expireGuards, List.cons_append, List.nil_append, passed_cons, Bool.and_eq_true,
+    beq_iff_eq, decide_eq_true_eq] at hg
+  exact ⟨s, hs, hg.1.1.1, hg.1.1.2, hg.1.2⟩
+
+theorem expire_permissionless (ctx : Ctx A) (id : Nat) (w m : World (State A)) {s t : Session}
+    (hs : w.fam.sessions id = some s) (hg : Passed (expireGuards ctx w.fam w.ledger s))
+    (hr : Refunded ctx s w t m)
+    (ha : (cancelledSession ctx t).admission.valid ctx.crypto.sizes = true)
+    (hv : Savable ctx (withReleases m.fam s []) (cancelledSession ctx t)) :
+    ∃ w', (expire ctx id).run w = .ok ((), w') :=
+  ⟨_, expire_ok.2 ⟨s, t, m, hs, hg, hr, ha, hv, rfl⟩⟩
+
+isi "iroha.instruction.v1::game::ExpireGameSessionV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for ExpireGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn refund_amounts"]
+  model := expire
+  characterization := [expire_ok]
+  effects := [expire_within]
+  authority := [expire_permissionless]
+  conservation := [expire_conserves]
+  invariant := [expire_unstartable]
+
+end Iroha.Isi.Game

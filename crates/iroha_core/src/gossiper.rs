@@ -1,134 +1,196 @@
 //! Gossiper actor responsible for transaction gossiping.
-
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::Write,
-    num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
-    time::{Duration, Instant},
+#[cfg(all(feature = "bench", feature = "iroha-core-tests"))]
+pub mod benchmark;
+use crate::execution_attempt::ExecutionDeferred;
+use crate::retained_gossip::RetainedGossip;
+use crate::{
+    IrohaNetwork, NetworkMessage,
+    queue::{
+        GossipAdmission, GossipBatchEntry, Queue, RoutingDecision, RoutingPlan,
+        resolve_routing_decision, resolve_routing_plan_against_catalogs,
+    },
+    state::{State, StatelessValidationContext, TransactionsReadOnly},
+    tx::{AcceptedTransaction, PreparedTransactionMetadata},
 };
-
-use iroha_config::parameters::actual::{
-    DataspaceGossip, DataspaceGossipFallback, LaneConfig as LaneGeometry, Network as NetworkConfig,
-    RestrictedPublicPayload, TransactionGossiper as Config,
+use iroha_config::parameters::{
+    actual::{
+        DataspaceGossip, LaneConfig as LaneGeometry, Network as NetworkConfig, Nexus,
+        TransactionGossiper as Config,
+    },
+    defaults::network::TRANSACTION_GOSSIP_MAX_SIZE,
 };
-use iroha_crypto::{HashOf, KeyPair};
+use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    ChainId, DataSpaceId,
-    account::AccountId,
-    isi::InstructionBox,
-    nexus::{LaneCatalog, LaneId, LaneVisibility},
-    peer::PeerId,
-    transaction::SignedTransaction,
+    NetworkId,
+    nexus::{DataSpaceCatalog, LaneCatalog, LaneVisibility},
+    transaction::{SignedTransaction, signed::TransactionEntrypoint},
 };
-use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal};
+use iroha_futures::supervisor::{Child, ShutdownSignal};
+use iroha_model_base::peer::PeerId;
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_p2p::{Broadcast, Post, Priority};
+use iroha_primitives::time::TimeSource;
 use norito::{
-    NoritoDeserialize, NoritoSerialize,
+    DeserializePayload, NoritoSerialize, SerializePayload,
     codec::{Decode, Encode},
     core as ncore,
 };
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU32, NonZeroUsize},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 
-use crate::{
-    IrohaNetwork, NetworkMessage,
-    queue::{GossipBatchEntry, Queue, RoutingDecision},
-    state::{State, TransactionsReadOnly},
-    tx::AcceptedTransaction,
-};
-
-/// Grouped gossip entries and the lanes they originated from.
-#[derive(Default)]
-struct DataspaceBatch {
-    entries: Vec<GossipBatchEntry>,
-    lanes: BTreeSet<LaneId>,
+mod restricted;
+mod signature_batches;
+mod worker;
+#[doc(hidden)]
+pub use signature_batches::ChunkVerdict;
+/// Check configured Ed25519 chunks on the node's existing pipeline worker pool.
+/// Returns one verdict per chunk in input order. The first failing index is relative
+/// to that chunk so each ingress surface can preserve its own per-entry outcomes; a chunk
+/// that established no failing equation is [`ChunkVerdict::Unverified`].
+/// With no worker pool, the caller completes all chunks in order on its own thread.
+/// An optional issuer takes the original tuple index and may return an independently
+/// established equation. Incomplete evidence uses the original complete chunk verifier.
+///
+/// # Panics
+///
+/// The message, signature and key columns must contain the same number of entries.
+#[doc(hidden)]
+pub fn verify_ingress_ed25519_batches(
+    state: Option<&State>,
+    messages: &[&[u8]],
+    signatures: &[&[u8]],
+    public_keys: &[iroha_crypto::Ed25519ParsedPublicKey],
+    batch_cap: NonZeroUsize,
+    issue: Option<&(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync)>,
+) -> Vec<ChunkVerdict> {
+    assert_eq!(messages.len(), signatures.len());
+    assert_eq!(messages.len(), public_keys.len());
+    let pool = state
+        .filter(|_| messages.len() > batch_cap.get())
+        .and_then(|state| state.pipeline_parallelism().pool());
+    signature_batches::verify(
+        messages,
+        signatures,
+        public_keys,
+        batch_cap,
+        pool.as_deref(),
+        issue,
+    )
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum RestrictedTargetPlan {
-    Send {
-        targets: Vec<PeerId>,
-        fallback_used: bool,
-        fallback_surface: Option<&'static str>,
-        reason: Option<&'static str>,
-    },
-    Drop {
-        reason: &'static str,
-        fallback_used: bool,
-        fallback_surface: Option<&'static str>,
-        targets: Vec<PeerId>,
-    },
+type EntrypointHash = HashOf<TransactionEntrypoint>;
+/// Inbound gossip inputs admitted under one lifecycle fence and committed view.
+///
+/// A chunk bounds how long one inbound batch holds the fence that Torii admission and lane
+/// lifecycle publication also take, while still replacing per-input views with one.
+const GOSSIP_ADMISSION_CHUNK: usize = 64;
+/// Gossip metadata of one accepted input, kept for its outcome after queue admission.
+struct AcceptedGossipInput {
+    route: GossipRoute,
+    advertised_plan: RoutingPlan,
+    entrypoint_hash: EntrypointHash,
 }
-
 const DROP_REASON_NO_RESTRICTED_TARGETS: &str = "no_restricted_targets";
-const DROP_REASON_PUBLIC_OVERLAY_REFUSED: &str = "restricted_public_overlay_refused";
 const DROP_REASON_ROUTE_MISMATCH: &str = "route_mismatch";
+const DROP_REASON_NONCANONICAL_ROUTING_PLAN: &str = "noncanonical_routing_plan";
+const DROP_REASON_INACTIVE_LANE: &str = "inactive_lane";
 const DROP_REASON_PEER_RECENT_SUPPRESSION: &str = "peer_recent_suppression";
-const OUTCOME_PUBLIC_OVERLAY_FORWARD: &str = "restricted_public_overlay_forward";
-const SURFACE_PUBLIC_OVERLAY: &str = "public_overlay";
+const OUTCOME_PEER_RECENT_SUPPRESSION_REPLAY: &str = "peer_recent_suppression_replay";
 const GOSSIP_SEED_PUBLIC_DOMAIN: u64 = 0x5055_424C_4943_5F00;
 const GOSSIP_SEED_RESTRICTED_DOMAIN: u64 = 0x5245_5354_5249_4354;
 const GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS: usize = 8;
-
+// A large complete admission input occupies the relay for longer than an ordinary
+// default-sized gossip frame. Pace retries by the bytes actually posted to peers.
+const GOSSIP_RESEND_PACING_QUANTUM_BYTES: usize = 256 * 1024;
+// Spend up to four ordinary retry windows on a large frame. Above that delay,
+// retain the existing one-tick-per-quantum allowance for very large frames.
+const MAX_GOSSIP_RESEND_WINDOWS: u64 = 4;
+fn tx_gossip_relay_drop_count() -> u64 {
+    iroha_p2p::network::subscriber_queue_full_count()
+        .saturating_add(iroha_p2p::network::post_overflow_tx_gossip_count())
+}
+fn active_gossip_lane_ids(state: &State, nexus: &Nexus) -> BTreeSet<LaneId> {
+    nexus
+        .lane_catalog
+        .lanes()
+        .iter()
+        .filter_map(|lane| {
+            state
+                .is_lane_active_for_authority(lane.id)
+                .then_some(lane.id)
+        })
+        .collect()
+}
 #[derive(Debug, Clone)]
 struct PeerRecentSuppressionEntry {
     peer_id: PeerId,
-    tx_hash: HashOf<SignedTransaction>,
+    key: PeerRecentSendKey,
     expires_tick: u64,
 }
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerRecentSendKey {
+    entrypoint_hash: EntrypointHash,
+}
+impl PeerRecentSendKey {
+    const fn new(entrypoint_hash: EntrypointHash) -> Self {
+        Self { entrypoint_hash }
+    }
+}
+/// Count canonical `NetworkMessage` framing before asking the P2P owner to count
+/// its authenticated relay and Data envelopes. No transaction bytes or signatures
+/// are constructed for sizing; the variant retains its Arc-owned field framing.
+fn tx_gossip_data_frame_len(
+    self_peer_id: &PeerId,
+    target: Option<&PeerId>,
+    gossip_len: usize,
+) -> Option<usize> {
+    let flags = ncore::default_encode_flags();
+    // Norito Arc<T> length-delimits its owned T. The enum variant then
+    // length-delimits that Arc field, so both prefixes belong to the frame.
+    let owned_len = ncore::len_prefix_len_with_flags(gossip_len, flags).checked_add(gossip_len)?;
+    let payload_len = core::mem::size_of::<u32>()
+        .checked_add(ncore::len_prefix_len_with_flags(owned_len, flags))?
+        .checked_add(owned_len)?;
+    let frame_len = iroha_p2p::network::data_frame_wire_len_from_payload_len::<NetworkMessage>(
+        self_peer_id,
+        target,
+        payload_len,
+    );
+    // The canonical P2P owner uses MAX for invalid identities or overflow.
+    (frame_len != usize::MAX).then_some(frame_len)
+}
 fn tx_gossip_frame_payload_cap(
     network_cfg: &NetworkConfig,
-    chain_id: &ChainId,
     self_peer_id: &PeerId,
     max_peer_id: &PeerId,
 ) -> usize {
     let plaintext_cap = network_cfg
         .max_frame_bytes_tx_gossip
         .min(iroha_p2p::frame_plaintext_cap(network_cfg.max_frame_bytes));
-    if plaintext_cap == 0 {
-        return 0;
+    let mut low = 0usize;
+    let mut high = plaintext_cap;
+    // The complete canonical envelope is monotone, including every compact
+    // length-prefix transition. A small probe cannot supply constant overhead
+    // for a larger frame. At most usize::BITS count-only steps are needed.
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let fits = tx_gossip_data_frame_len(self_peer_id, Some(max_peer_id), mid)
+            .zip(tx_gossip_data_frame_len(self_peer_id, None, mid))
+            .is_some_and(|(direct, broadcast)| direct.max(broadcast) <= plaintext_cap);
+        if fits {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
     }
-    let dummy_keypair = KeyPair::random();
-    let dummy_authority = AccountId::new(dummy_keypair.public_key().clone());
-    let dummy_signed =
-        iroha_data_model::transaction::TransactionBuilder::new(chain_id.clone(), dummy_authority)
-            .with_instructions(std::iter::empty::<InstructionBox>())
-            .sign(dummy_keypair.private_key());
-    let probe_payload_len = plaintext_cap;
-    let payload = Arc::new(vec![0u8; probe_payload_len]);
-    let probe_gossip = TransactionGossip {
-        txs: vec![GossipTransaction::with_encoded(dummy_signed, payload)],
-        routes: vec![GossipRoute {
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-        }],
-        plane: GossipPlane::Public,
-    };
-    let gossip_len = probe_gossip
-        .encoded_len_exact()
-        .or_else(|| probe_gossip.encoded_len_hint())
-        .unwrap_or(0);
-    let payload = NetworkMessage::TransactionGossiper(Arc::new(probe_gossip));
-    let direct_len = iroha_p2p::network::data_frame_wire_len(
-        self_peer_id,
-        Some(max_peer_id),
-        network_cfg.relay_ttl,
-        Priority::Low,
-        &payload,
-    );
-    let broadcast_len = iroha_p2p::network::data_frame_wire_len(
-        self_peer_id,
-        None,
-        network_cfg.relay_ttl,
-        Priority::Low,
-        &payload,
-    );
-    let envelope_len = direct_len.max(broadcast_len).saturating_sub(gossip_len);
-    plaintext_cap.saturating_sub(envelope_len)
+    low
 }
-
 fn splitmix64(mut state: u64) -> u64 {
     state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = state;
@@ -136,14 +198,12 @@ fn splitmix64(mut state: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
-
 #[derive(Debug)]
 struct GossipTargetSeed {
     seed: u64,
     last_reshuffle: Instant,
     reshuffle_period: Duration,
 }
-
 impl GossipTargetSeed {
     fn new(seed: u64, reshuffle_period: Duration, now: Instant) -> Self {
         Self {
@@ -152,7 +212,6 @@ impl GossipTargetSeed {
             reshuffle_period,
         }
     }
-
     fn current(&mut self, now: Instant) -> u64 {
         if now.saturating_duration_since(self.last_reshuffle) >= self.reshuffle_period {
             self.seed = splitmix64(self.seed);
@@ -161,22 +220,34 @@ impl GossipTargetSeed {
         self.seed
     }
 }
-
 /// [`TransactionGossiper`] actor handle.
 #[derive(Clone)]
 pub struct TransactionGossiperHandle {
-    message_sender: mpsc::Sender<Arc<TransactionGossip>>,
+    message_sender: Option<mpsc::Sender<RetainedGossip<Arc<TransactionGossip>>>>,
 }
-
 impl TransactionGossiperHandle {
+    /// Construct the inert handle used by emergency Fast mode.
+    ///
+    /// Transaction admission is closed in that mode, so retaining an actor,
+    /// timer, queue, topology clone, or network fanout path would only consume
+    /// outage-recovery resources.
+    #[must_use]
+    pub fn emergency_fast_disabled() -> Self {
+        Self {
+            message_sender: None,
+        }
+    }
     /// Send [`TransactionGossip`] to actor.
     ///
     /// Messages are best-effort: if the queue is full, the gossip is dropped
     /// to avoid blocking consensus traffic.
-    pub fn gossip(&self, gossip: Arc<TransactionGossip>) {
-        let txs = gossip.txs.len();
-        let plane = gossip_plane_label(gossip.plane);
-        match self.message_sender.try_send(gossip) {
+    pub fn gossip(&self, gossip: RetainedGossip<Arc<TransactionGossip>>) {
+        let Some(message_sender) = self.message_sender.as_ref() else {
+            return;
+        };
+        let txs = gossip.payload().txs.len();
+        let plane = gossip_plane_label(gossip.payload().plane);
+        match message_sender.try_send(gossip) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 iroha_logger::debug!(
@@ -195,71 +266,113 @@ impl TransactionGossiperHandle {
         }
     }
 }
-
 #[cfg(test)]
 mod handle_tests {
-    use tokio::sync::mpsc;
-
     use super::*;
+    use tokio::sync::mpsc;
 
     #[test]
     fn gossip_drops_when_queue_full() {
         let (message_sender, mut message_receiver) = mpsc::channel(1);
-        let handle = TransactionGossiperHandle { message_sender };
-
+        let handle = TransactionGossiperHandle {
+            message_sender: Some(message_sender),
+        };
         let msg1 = TransactionGossip {
             txs: Vec::new(),
             routes: Vec::new(),
+            plans: Vec::new(),
             plane: GossipPlane::Public,
         };
         let msg2 = TransactionGossip {
             txs: Vec::new(),
             routes: Vec::new(),
+            plans: Vec::new(),
             plane: GossipPlane::Restricted,
         };
-
+        let (first, first_count) = RetainedGossip::with_count_for_test(Arc::new(msg1));
+        let (second, second_count) = RetainedGossip::with_count_for_test(Arc::new(msg2));
         handle
             .message_sender
-            .try_send(Arc::new(msg1))
+            .as_ref()
+            .expect("ordinary test handle has a sender")
+            .try_send(first)
             .expect("queue has space");
-        handle.gossip(Arc::new(msg2));
-
+        handle.gossip(second);
+        assert_eq!(
+            first_count.available_permits(),
+            0,
+            "queued owner survives sender return"
+        );
+        assert_eq!(
+            second_count.available_permits(),
+            1,
+            "rejected owner is released exactly once"
+        );
         let received = message_receiver
             .try_recv()
             .expect("expected queued message");
-        assert_eq!(received.plane, GossipPlane::Public);
+        assert_eq!(received.payload().plane, GossipPlane::Public);
+        received.with_payload(|payload| {
+            assert_eq!(first_count.available_permits(), 0);
+            assert_eq!(payload.plane, GossipPlane::Public);
+        });
+        assert_eq!(first_count.available_permits(), 1);
         assert!(matches!(
             message_receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
     }
+    #[test]
+    fn emergency_fast_handle_has_no_actor_queue() {
+        let handle = TransactionGossiperHandle::emergency_fast_disabled();
+        assert!(handle.message_sender.is_none());
+        handle.gossip(RetainedGossip::synthetic_for_test(Arc::new(
+            TransactionGossip {
+                txs: Vec::new(),
+                routes: Vec::new(),
+                plans: Vec::new(),
+                plane: GossipPlane::Public,
+            },
+        )));
+    }
 }
-
+/// Invalid execution context for the transaction-gossip actor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TransactionGossiperStartError {
+    /// No Tokio runtime is active on the calling thread.
+    #[error("transaction gossip requires an active Tokio runtime")]
+    MissingRuntime,
+    /// The runtime cannot hand off an executor core during synchronous durable work.
+    #[error("transaction gossip requires a multithreaded Tokio runtime")]
+    UnsupportedRuntime,
+    /// A zero interval cannot define bounded periodic scheduling.
+    #[error("transaction gossip period must be positive")]
+    ZeroPeriod,
+}
 /// Actor which gossips transactions and receives transaction gossips
 pub struct TransactionGossiper {
-    /// Unique id of the blockchain. Used for simple replay attack protection.
-    chain_id: ChainId,
     /// The time between gossip messages. More frequent gossiping shortens
     /// the time to sync, but can overload the network.
     gossip_period: Duration,
-    /// Maximum size of a batch that is being gossiped. Smaller size leads
-    /// to longer time to synchronise, useful if you have high packet loss.
+    /// Maximum transaction count for both outgoing and accepted gossip batches. Smaller values
+    /// reduce synchronization throughput and bound per-message verification work.
     gossip_size: NonZeroU32,
     /// Number of gossip periods to wait before re-sending the same transactions.
     gossip_resend_ticks: NonZeroU32,
     /// Monotonic tick counter for gossip resend pacing.
     gossip_tick: u64,
     /// Deferred gossip hashes bucketed by resend tick.
-    gossip_deferred: Vec<Vec<HashOf<SignedTransaction>>>,
-    /// Recently-sent transaction hashes tracked per peer to suppress duplicate fanout.
-    peer_recently_sent: BTreeMap<PeerId, HashMap<HashOf<SignedTransaction>, u64>>,
+    gossip_deferred: Vec<Vec<HashOf<TransactionEntrypoint>>>,
+    /// Recently-sent wire identities tracked per peer to suppress duplicate fanout.
+    peer_recently_sent: BTreeMap<PeerId, BTreeMap<PeerRecentSendKey, u64>>,
     /// Expiry ring for per-peer suppression entries (tick-based TTL).
     peer_recent_ring: Vec<Vec<PeerRecentSuppressionEntry>>,
-    /// Subscriber-queue drop counter at the last backpressure observation.
+    /// Subscriber and outbound `TxGossip` drop counter at the last backpressure observation.
     last_drop_count: u64,
-    /// Timestamp of the last observed subscriber-queue drop.
+    /// Timestamp of the last observed relay drop.
     last_drop_at: Option<Instant>,
     network: IrohaNetwork,
+    self_peer_id: PeerId,
     queue: Arc<Queue>,
     state: Arc<State>,
     tx_frame_cap: usize,
@@ -267,24 +380,27 @@ pub struct TransactionGossiper {
     public_seed: GossipTargetSeed,
     restricted_seed: GossipTargetSeed,
 }
-
 impl TransactionGossiper {
-    /// Start [`Self`] actor.
-    pub fn start(self, shutdown_signal: ShutdownSignal) -> (TransactionGossiperHandle, Child) {
+    /// Start the sole gossip worker, retaining each physical operation until return.
+    ///
+    /// # Errors
+    /// Rejects a zero period or a runtime that cannot hand off blocking work.
+    pub fn start(
+        self,
+        shutdown_signal: ShutdownSignal,
+    ) -> Result<(TransactionGossiperHandle, Child), TransactionGossiperStartError> {
         let (message_sender, message_receiver) = mpsc::channel(1);
-        (
-            TransactionGossiperHandle { message_sender },
-            Child::new(
-                tokio::task::spawn(self.run(message_receiver, shutdown_signal)),
-                OnShutdown::Abort,
-            ),
-        )
+        let child = worker::start(self.gossip_period, message_receiver, shutdown_signal, self)?;
+        Ok((
+            TransactionGossiperHandle {
+                message_sender: Some(message_sender),
+            },
+            child,
+        ))
     }
-
-    /// Construct [`Self`] from configuration
+    /// Construct [`Self`], deriving target seeds from the state's exact network identity.
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     pub fn from_config(
-        chain_id: ChainId,
         Config {
             gossip_period,
             gossip_size,
@@ -298,23 +414,39 @@ impl TransactionGossiper {
         queue: Arc<Queue>,
         state: Arc<State>,
     ) -> Self {
+        assert!(
+            gossip_size <= TRANSACTION_GOSSIP_MAX_SIZE,
+            "configured transaction gossip size {gossip_size} exceeds the canonical per-message maximum {TRANSACTION_GOSSIP_MAX_SIZE}"
+        );
         let now = Instant::now();
         let dataspace_cfg = dataspace;
-        let public_seed =
-            GossipTargetSeed::new(rand::random(), dataspace_cfg.public_target_reshuffle, now);
+        let network_id = *state.network_id_ref();
+        let public_seed = GossipTargetSeed::new(
+            Self::initial_target_seed(
+                &network_id,
+                &self_peer_id,
+                &max_peer_id,
+                GOSSIP_SEED_PUBLIC_DOMAIN,
+            ),
+            dataspace_cfg.public_target_reshuffle,
+            now,
+        );
         let restricted_seed = GossipTargetSeed::new(
-            rand::random(),
+            Self::initial_target_seed(
+                &network_id,
+                &self_peer_id,
+                &max_peer_id,
+                GOSSIP_SEED_RESTRICTED_DOMAIN,
+            ),
             dataspace_cfg.restricted_target_reshuffle,
             now,
         );
         // Keep gossip batches below the plaintext per-topic cap while respecting the encrypted
         // frame ceiling and the P2P message envelope overhead.
-        let tx_frame_cap =
-            tx_gossip_frame_payload_cap(network_cfg, &chain_id, &self_peer_id, &max_peer_id);
+        let tx_frame_cap = tx_gossip_frame_payload_cap(network_cfg, &self_peer_id, &max_peer_id);
         let gossip_deferred = vec![Vec::new(); gossip_resend_ticks.get() as usize];
         let peer_recent_ring = vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS];
         Self {
-            chain_id,
             gossip_period,
             gossip_size,
             gossip_resend_ticks,
@@ -322,9 +454,10 @@ impl TransactionGossiper {
             gossip_deferred,
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring,
-            last_drop_count: 0,
+            last_drop_count: tx_gossip_relay_drop_count(),
             last_drop_at: None,
             network,
+            self_peer_id,
             queue,
             state,
             tx_frame_cap,
@@ -333,28 +466,6 @@ impl TransactionGossiper {
             restricted_seed,
         }
     }
-
-    async fn run(
-        mut self,
-        mut message_receiver: mpsc::Receiver<Arc<TransactionGossip>>,
-        shutdown_signal: ShutdownSignal,
-    ) {
-        let mut gossip_period = tokio::time::interval(self.gossip_period);
-        loop {
-            tokio::select! {
-                _ = gossip_period.tick() => self.gossip_transactions(),
-                Some(transaction_gossip) = message_receiver.recv() => {
-                    self.handle_transaction_gossip(transaction_gossip);
-                }
-                () = shutdown_signal.receive() => {
-                    iroha_logger::debug!("Shutting down transactions gossiper");
-                    break;
-                },
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-
     fn deferred_index(&self) -> usize {
         let len = u64::from(self.gossip_resend_ticks.get());
         let len_usize = usize::try_from(len).expect("gossip_resend_ticks fits usize");
@@ -366,15 +477,13 @@ impl TransactionGossiper {
         );
         usize::try_from(self.gossip_tick % len).expect("gossip_resend_ticks fits usize")
     }
-
     fn backpressure_cooldown(&self) -> Duration {
         self.gossip_period
             .checked_mul(self.gossip_resend_ticks.get())
             .unwrap_or(self.gossip_period)
     }
-
     fn gossip_backpressure_active(&mut self, now: Instant) -> bool {
-        let current = iroha_p2p::network::subscriber_queue_full_count();
+        let current = tx_gossip_relay_drop_count();
         if current > self.last_drop_count {
             self.last_drop_count = current;
             self.last_drop_at = Some(now);
@@ -383,7 +492,6 @@ impl TransactionGossiper {
         self.last_drop_at
             .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
     }
-
     fn release_deferred_gossip(&mut self) {
         if self.gossip_deferred.is_empty() {
             return;
@@ -395,23 +503,25 @@ impl TransactionGossiper {
         }
         self.queue.requeue_gossip_hashes(hashes);
     }
-
-    fn defer_gossip_hashes(&mut self, hashes: impl IntoIterator<Item = HashOf<SignedTransaction>>) {
+    fn defer_gossip_hashes(&mut self, hashes: impl IntoIterator<Item = EntrypointHash>) {
         if self.gossip_deferred.is_empty() {
             return;
         }
         let index = self.deferred_index();
-        self.gossip_deferred[index].extend(hashes);
+        let slot = &mut self.gossip_deferred[index];
+        let mut seen: BTreeSet<_> = slot.iter().copied().collect();
+        for hash in hashes {
+            if seen.insert(hash) {
+                slot.push(hash);
+            }
+        }
     }
-
-    fn retry_public_broadcast_hashes(&mut self, hashes: Vec<HashOf<SignedTransaction>>) {
+    fn retry_public_broadcast_hashes(&mut self, hashes: Vec<HashOf<TransactionEntrypoint>>) {
         self.defer_gossip_hashes(hashes);
     }
-
     fn advance_gossip_tick(&mut self) {
         self.gossip_tick = self.gossip_tick.wrapping_add(1);
     }
-
     fn peer_recent_slot_for_tick(&self, tick: u64) -> usize {
         let slots = self.peer_recent_ring.len();
         if slots == 0 {
@@ -420,7 +530,6 @@ impl TransactionGossiper {
         let slots_u64 = u64::try_from(slots).expect("peer_recent_ring length fits u64");
         usize::try_from(tick % slots_u64).expect("slot index fits usize")
     }
-
     fn expire_peer_recent_suppression(&mut self) {
         if self.peer_recent_ring.is_empty() {
             return;
@@ -435,19 +544,21 @@ impl TransactionGossiper {
         for entry in expiring {
             let peer_id = entry.peer_id.clone();
             if let Some(peer_map) = self.peer_recently_sent.get_mut(&peer_id) {
-                let should_remove = peer_map.get(&entry.tx_hash).copied().is_some_and(|expiry| {
-                    expiry == entry.expires_tick && expiry <= self.gossip_tick
-                });
-                if should_remove {
-                    peer_map.remove(&entry.tx_hash);
-                } else {
-                    deferred.push(entry);
+                match peer_map.get(&entry.key).copied() {
+                    Some(expiry) if expiry == entry.expires_tick && expiry <= self.gossip_tick => {
+                        peer_map.remove(&entry.key);
+                    }
+                    Some(expiry) if expiry == entry.expires_tick => {
+                        deferred.push(entry);
+                    }
+                    Some(_) | None => {
+                        // A newer send replaced this peer/hash expiry, or the
+                        // hash was already removed. Drop the stale ring entry.
+                    }
                 }
                 if peer_map.is_empty() {
                     empty_peers.insert(peer_id);
                 }
-            } else {
-                deferred.push(entry);
             }
         }
         for peer in empty_peers {
@@ -458,70 +569,143 @@ impl TransactionGossiper {
             self.peer_recent_ring[deferred_slot].push(entry);
         }
     }
-
-    fn peer_recently_seen_all_hashes(
-        &self,
-        peer_id: &PeerId,
-        tx_hashes: &[HashOf<SignedTransaction>],
-    ) -> bool {
+    fn peer_recently_seen_all_keys(&self, peer_id: &PeerId, keys: &[PeerRecentSendKey]) -> bool {
         self.peer_recently_sent
             .get(peer_id)
-            .is_some_and(|seen| tx_hashes.iter().all(|hash| seen.contains_key(hash)))
+            .is_some_and(|seen| keys.iter().all(|key| seen.contains_key(key)))
     }
-
+    /// A peer's recent-send set applies to individual inputs, not an entire batch. A newly
+    /// arrived small input must not carry a previously posted large input back into its relay.
+    fn unsent_gossip_for_peer(
+        &self,
+        peer_id: &PeerId,
+        message: &Arc<TransactionGossip>,
+        keys: &[PeerRecentSendKey],
+        encoded_len: usize,
+    ) -> Option<(Arc<TransactionGossip>, Vec<PeerRecentSendKey>, usize)> {
+        debug_assert_eq!(message.txs.len(), keys.len());
+        debug_assert_eq!(message.routes.len(), keys.len());
+        debug_assert_eq!(message.plans.len(), keys.len());
+        let Some(seen) = self.peer_recently_sent.get(peer_id) else {
+            return Some((Arc::clone(message), keys.to_vec(), encoded_len));
+        };
+        let unsent = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(index, key)| (!seen.contains_key(key)).then_some(index))
+            .collect::<Vec<_>>();
+        if unsent.is_empty() {
+            return None;
+        }
+        if unsent.len() == keys.len() {
+            return Some((Arc::clone(message), keys.to_vec(), encoded_len));
+        }
+        let filtered = TransactionGossip {
+            txs: unsent.iter().map(|&i| message.txs[i].clone()).collect(),
+            routes: unsent.iter().map(|&i| message.routes[i]).collect(),
+            plans: unsent.iter().map(|&i| message.plans[i].clone()).collect(),
+            plane: message.plane,
+        };
+        let filtered_len = filtered.encoded_len_exact()?;
+        Some((
+            Arc::new(filtered),
+            unsent.iter().map(|&i| keys[i]).collect(),
+            filtered_len,
+        ))
+    }
+    fn post_unsent_gossip_to_peer(
+        &mut self,
+        peer_id: &PeerId,
+        message: &Arc<TransactionGossip>,
+        keys: &[PeerRecentSendKey],
+        encoded_len: usize,
+        priority: Priority,
+    ) -> Option<(usize, usize)> {
+        let (message, sent_keys, frame_bytes) =
+            self.unsent_gossip_for_peer(peer_id, message, keys, encoded_len)?;
+        let sent_count = sent_keys.len();
+        let overflow_before = iroha_p2p::network::post_overflow_tx_gossip_count();
+        self.network.post(Post {
+            data: NetworkMessage::TransactionGossiper(message),
+            peer_id: peer_id.clone(),
+            priority,
+        });
+        // Best-effort P2P post has no return value. Its synchronous overflow counter is the
+        // only acknowledgement available here; a rejected post must stay eligible for retry.
+        if iroha_p2p::network::post_overflow_tx_gossip_count() != overflow_before {
+            return None;
+        }
+        self.remember_peer_recent_sends(std::slice::from_ref(peer_id), &sent_keys, frame_bytes);
+        Some((sent_count, frame_bytes))
+    }
     fn filter_targets_by_peer_recent_suppression(
         &self,
         targets: Vec<PeerId>,
-        tx_hashes: &[HashOf<SignedTransaction>],
+        keys: &[PeerRecentSendKey],
     ) -> (Vec<PeerId>, usize) {
-        if tx_hashes.is_empty() || targets.is_empty() {
+        if keys.is_empty() || targets.is_empty() {
             return (targets, 0);
         }
         let mut filtered = Vec::with_capacity(targets.len());
         let mut suppressed = 0usize;
-        for peer in targets {
-            if self.peer_recently_seen_all_hashes(&peer, tx_hashes) {
+        for peer in &targets {
+            if self.peer_recently_seen_all_keys(peer, keys) {
                 suppressed = suppressed.saturating_add(1);
             } else {
-                filtered.push(peer);
+                filtered.push(peer.clone());
             }
         }
         (filtered, suppressed)
     }
-
+    fn filter_targets_or_replay_recent_suppressed(
+        &self,
+        targets: Vec<PeerId>,
+        keys: &[PeerRecentSendKey],
+    ) -> (Vec<PeerId>, usize, bool) {
+        if keys.is_empty() || targets.is_empty() {
+            return (targets, 0, false);
+        }
+        let (targets, suppressed) = self.filter_targets_by_peer_recent_suppression(targets, keys);
+        (targets, suppressed, false)
+    }
+    fn peer_recent_ttl_ticks(&self, frame_bytes: usize) -> u64 {
+        let base = u64::try_from(self.peer_recent_ring.len()).expect("ring length fits u64");
+        let frames = frame_bytes
+            .max(1)
+            .div_ceil(GOSSIP_RESEND_PACING_QUANTUM_BYTES);
+        let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+        frames.max(base.saturating_mul(frames.min(MAX_GOSSIP_RESEND_WINDOWS)))
+    }
     fn remember_peer_recent_sends(
         &mut self,
         targets: &[PeerId],
-        tx_hashes: &[HashOf<SignedTransaction>],
+        keys: &[PeerRecentSendKey],
+        frame_bytes: usize,
     ) {
-        if targets.is_empty() || tx_hashes.is_empty() || self.peer_recent_ring.is_empty() {
+        if targets.is_empty() || keys.is_empty() || self.peer_recent_ring.is_empty() {
             return;
         }
-        let ttl_ticks =
-            u64::try_from(self.peer_recent_ring.len()).expect("peer_recent_ring length fits u64");
+        let ttl_ticks = self.peer_recent_ttl_ticks(frame_bytes);
         let expires_tick = self.gossip_tick.saturating_add(ttl_ticks);
         let slot_idx = self.peer_recent_slot_for_tick(expires_tick);
         let slot = &mut self.peer_recent_ring[slot_idx];
         for peer_id in targets {
             let peer_map = self.peer_recently_sent.entry(peer_id.clone()).or_default();
-            for tx_hash in tx_hashes {
-                peer_map.insert(tx_hash.clone(), expires_tick);
-                slot.push(PeerRecentSuppressionEntry {
-                    peer_id: peer_id.clone(),
-                    tx_hash: tx_hash.clone(),
-                    expires_tick,
-                });
+            for key in keys {
+                if peer_map.insert(*key, expires_tick) != Some(expires_tick) {
+                    slot.push(PeerRecentSuppressionEntry {
+                        peer_id: peer_id.clone(),
+                        key: *key,
+                        expires_tick,
+                    });
+                }
             }
         }
     }
-
     #[allow(clippy::too_many_lines)]
     fn gossip_transactions(&mut self) {
         let now = Instant::now();
-        let queue_active_len = self.queue.active_len();
-        let targeted_backlog_active =
-            Self::targeted_backlog_requires_gossip(self.gossip_size, queue_active_len);
-        if self.gossip_backpressure_active(now) && !targeted_backlog_active {
+        if self.gossip_backpressure_active(now) {
             iroha_logger::trace!(
                 drops = self.last_drop_count,
                 cooldown_ms = self.backpressure_cooldown().as_millis(),
@@ -529,47 +713,48 @@ impl TransactionGossiper {
             );
             return;
         }
-        if targeted_backlog_active && self.last_drop_at.is_some() {
-            iroha_logger::debug!(
-                queue_active_len,
-                gossip_size = self.gossip_size.get(),
-                drops = self.last_drop_count,
-                cooldown_ms = self.backpressure_cooldown().as_millis(),
-                "transaction gossiper continuing under targeted backlog despite relay backpressure"
-            );
-        }
         self.expire_peer_recent_suppression();
         self.release_deferred_gossip();
-        let (entries, lane_config, lane_catalog, commit_topology) = {
+        if !self.queue.has_gossip_candidates() {
+            self.advance_gossip_tick();
+            return;
+        }
+        let (entries, lane_config, lane_catalog, dataspace_catalog, active_lane_ids) = {
             let nexus = self.state.nexus_snapshot();
             let lane_config = nexus.lane_config.clone();
             let lane_catalog = nexus.lane_catalog.clone();
+            let dataspace_catalog = nexus.dataspace_catalog.clone();
+            let active_lane_ids = active_gossip_lane_ids(&self.state, &nexus);
             let entries = self
                 .queue
                 .gossip_batch_with_state(self.gossip_size.get(), &self.state);
-            let commit_topology = self.state.commit_topology_snapshot();
-            (entries, lane_config, lane_catalog, commit_topology)
+            (
+                entries,
+                lane_config,
+                lane_catalog,
+                dataspace_catalog,
+                active_lane_ids,
+            )
         };
-
         if entries.is_empty() {
             self.advance_gossip_tick();
             return;
         }
         let public_seed = self.public_seed.current(now);
         let restricted_seed = self.restricted_seed.current(now);
-
         #[cfg(feature = "telemetry")]
         {
             self.record_gossip_caps();
         }
-
-        let mut grouped: BTreeMap<DataSpaceId, DataspaceBatch> = BTreeMap::new();
+        let mut validated = Vec::with_capacity(entries.len());
         for entry in entries {
             let route = GossipRoute {
                 lane_id: entry.routing.lane_id,
                 dataspace_id: entry.routing.dataspace_id,
             };
-            if let Err(reason) = validate_route(&lane_catalog, route) {
+            if let Err(reason) =
+                validate_route(&lane_catalog, &dataspace_catalog, &active_lane_ids, route)
+            {
                 iroha_logger::warn!(
                     lane_id = %route.lane_id,
                     dataspace_id = %route.dataspace_id,
@@ -583,8 +768,6 @@ impl TransactionGossiper {
                     route.dataspace_id,
                     &[route.lane_id],
                     reason,
-                    false,
-                    None,
                     &[],
                     self.target_cap_for_plane(plane),
                     0,
@@ -592,16 +775,10 @@ impl TransactionGossiper {
                 );
                 continue;
             }
-
-            let entry_slot = grouped.entry(entry.routing.dataspace_id).or_default();
-            entry_slot.lanes.insert(route.lane_id);
-            entry_slot.entries.push(entry);
+            validated.push(entry);
         }
-
-        for (dataspace_id, batch) in grouped {
-            let mut lane_ids = Vec::with_capacity(batch.lanes.len());
-            lane_ids.extend(batch.lanes.iter().copied());
-            let entries = batch.entries;
+        for ((dataspace_id, lane_id), entries) in restricted::group_by_route(validated) {
+            let lane_ids = [lane_id];
             let plane = dataspace_plane(&lane_config, dataspace_id).or({
                 if self.dataspace_cfg.drop_unknown_dataspace {
                     None
@@ -609,20 +786,17 @@ impl TransactionGossiper {
                     Some(GossipPlane::Restricted)
                 }
             });
-
             let Some(plane) = plane else {
                 iroha_logger::warn!(
                     dataspace = %dataspace_id,
                     "dataspace missing from lane catalog; requeueing gossip batch"
                 );
-                self.defer_gossip_hashes(entries.iter().map(|entry| entry.tx.as_ref().hash()));
+                self.defer_gossip_hashes(entries.iter().map(|entry| entry.hash));
                 self.record_drop_metric(
                     GossipPlane::Restricted,
                     dataspace_id,
                     &lane_ids,
                     "unknown_dataspace",
-                    false,
-                    None,
                     &[],
                     self.target_cap_for_plane(GossipPlane::Restricted),
                     entries.len(),
@@ -630,23 +804,25 @@ impl TransactionGossiper {
                 );
                 continue;
             };
-
             match plane {
                 GossipPlane::Public => {
                     self.gossip_public(dataspace_id, &lane_ids, entries, public_seed);
                 }
-                GossipPlane::Restricted => self.gossip_restricted(
-                    dataspace_id,
-                    &lane_ids,
-                    entries,
-                    &commit_topology,
-                    restricted_seed,
-                ),
+                GossipPlane::Restricted => {
+                    self.gossip_restricted(dataspace_id, lane_id, entries, restricted_seed)
+                }
             }
         }
         self.advance_gossip_tick();
     }
-
+    fn gossip_priority(&self) -> Priority {
+        let pressure = self.queue.pressure_snapshot();
+        if pressure.saturated_by_age || pressure.saturated_by_count {
+            Priority::High
+        } else {
+            Priority::Low
+        }
+    }
     #[allow(clippy::too_many_lines)]
     fn gossip_public(
         &mut self,
@@ -660,6 +836,7 @@ impl TransactionGossiper {
         }
         let PartitionedGossipBatch {
             message,
+            hashes: sent_hashes,
             requeue,
             encoded_len,
         } = partition_gossip_batch(
@@ -668,11 +845,9 @@ impl TransactionGossiper {
             GossipPlane::Public,
             entries,
         );
-
         if !requeue.is_empty() {
             self.defer_gossip_hashes(requeue);
         }
-
         if message.txs.is_empty() {
             iroha_logger::debug!(
                 frame_cap = self.tx_frame_cap,
@@ -683,8 +858,6 @@ impl TransactionGossiper {
                 dataspace_id,
                 lane_ids,
                 "frame_cap_too_small",
-                false,
-                None,
                 &[],
                 self.target_cap_for_plane(GossipPlane::Public),
                 0,
@@ -692,29 +865,32 @@ impl TransactionGossiper {
             );
             return;
         }
-
-        let mut sent_hashes = Vec::with_capacity(message.txs.len());
-        for tx in &message.txs {
-            sent_hashes.push(tx.as_signed().hash());
-        }
+        let sent_keys = sent_hashes
+            .iter()
+            .copied()
+            .map(PeerRecentSendKey::new)
+            .collect::<Vec<_>>();
         let batch_txs = message.txs.len();
         let frame_bytes = encoded_len;
-
         let targets: Vec<PeerId> = self
             .network
             .online_peers(|online| online.iter().map(|peer| peer.id().clone()).collect());
+        let total_online = targets.len();
         let seed = Self::seed_for_plane(gossip_seed, dataspace_id, GOSSIP_SEED_PUBLIC_DOMAIN);
-        let public_target_cap = Self::effective_public_target_cap(
-            self.dataspace_cfg.public_target_cap,
-            self.gossip_size,
-            self.queue.active_len(),
-            self.queue.current_backpressure().is_saturated(),
-        );
-        let (targets, total_online) =
-            Self::select_targets_with_seed(targets, public_target_cap, seed);
-        let (targets, suppressed_targets) =
-            self.filter_targets_by_peer_recent_suppression(targets, &sent_hashes);
-
+        let priority = { self.gossip_priority() };
+        let public_target_cap = if matches!(priority, Priority::High) {
+            None
+        } else {
+            Self::effective_public_target_cap(
+                self.dataspace_cfg.public_target_cap,
+                self.gossip_size,
+                self.queue.active_len(),
+                self.queue.current_backpressure().is_saturated(),
+            )
+        };
+        let (targets, suppressed_targets, replaying_suppressed_targets) =
+            self.filter_targets_or_replay_recent_suppressed(targets, &sent_keys);
+        let (targets, _) = Self::select_targets_with_seed(targets, public_target_cap, seed);
         if targets.is_empty() {
             iroha_logger::debug!(
                 tx_count = batch_txs,
@@ -728,8 +904,6 @@ impl TransactionGossiper {
                 dataspace_id,
                 lane_ids,
                 DROP_REASON_PEER_RECENT_SUPPRESSION,
-                false,
-                None,
                 &[],
                 self.target_cap_for_plane(GossipPlane::Public),
                 batch_txs,
@@ -737,108 +911,130 @@ impl TransactionGossiper {
             );
             return;
         }
-
         let message = Arc::new(message);
         if public_target_cap.is_some() {
             iroha_logger::debug!(
                 tx_count = batch_txs,
                 size_bytes = encoded_len,
                 targets = targets.len(),
+                high_priority = matches!(priority, Priority::High),
                 suppressed_targets,
+                replaying_suppressed_targets,
                 online_peers = total_online,
                 dataspace = %dataspace_id,
                 "gossiping public transaction batch to capped target set"
             );
-            let payload = NetworkMessage::TransactionGossiper(Arc::clone(&message));
             for peer_id in &targets {
-                self.network.post(Post {
-                    data: payload.clone(),
-                    peer_id: peer_id.clone(),
-                    priority: Priority::Low,
-                });
+                if let Some((sent_count, sent_bytes)) = self.post_unsent_gossip_to_peer(
+                    peer_id,
+                    &message,
+                    &sent_keys,
+                    frame_bytes,
+                    priority,
+                ) {
+                    self.record_sent_metric(
+                        GossipPlane::Public,
+                        dataspace_id,
+                        lane_ids,
+                        std::slice::from_ref(peer_id),
+                        public_target_cap,
+                        sent_count,
+                        sent_bytes,
+                        replaying_suppressed_targets
+                            .then_some(OUTCOME_PEER_RECENT_SUPPRESSION_REPLAY),
+                    );
+                }
             }
-            self.record_sent_metric(
-                GossipPlane::Public,
-                dataspace_id,
-                lane_ids,
-                &targets,
-                public_target_cap,
-                batch_txs,
-                frame_bytes,
-                false,
-                None,
-                None,
-            );
-            self.remember_peer_recent_sends(&targets, &sent_hashes);
             // Re-enqueue sent hashes when we gossip to a capped target set so the batch can
             // continue spreading to other peers in subsequent rounds.
             self.defer_gossip_hashes(sent_hashes);
         } else {
-            if suppressed_targets == 0 {
+            let every_target_needs_full_batch = targets.iter().all(|peer_id| {
+                self.peer_recently_sent
+                    .get(peer_id)
+                    .is_none_or(|seen| sent_keys.iter().all(|key| !seen.contains_key(key)))
+            });
+            if suppressed_targets == 0 && every_target_needs_full_batch {
                 iroha_logger::debug!(
                     tx_count = batch_txs,
                     size_bytes = encoded_len,
+                    high_priority = matches!(priority, Priority::High),
                     online_peers = total_online,
                     dataspace = %dataspace_id,
                     "broadcasting transaction gossip batch"
                 );
+                let overflow_before = iroha_p2p::network::post_overflow_tx_gossip_count();
                 self.network.broadcast(Broadcast {
                     data: NetworkMessage::TransactionGossiper(Arc::clone(&message)),
-                    priority: Priority::Low,
+                    priority,
                 });
+                if iroha_p2p::network::post_overflow_tx_gossip_count() == overflow_before {
+                    self.record_sent_metric(
+                        GossipPlane::Public,
+                        dataspace_id,
+                        lane_ids,
+                        &targets,
+                        public_target_cap,
+                        batch_txs,
+                        frame_bytes,
+                        None,
+                    );
+                    self.remember_peer_recent_sends(&targets, &sent_keys, frame_bytes);
+                }
             } else {
                 iroha_logger::debug!(
                     tx_count = batch_txs,
                     size_bytes = encoded_len,
                     targets = targets.len(),
+                    high_priority = matches!(priority, Priority::High),
                     suppressed_targets,
+                    replaying_suppressed_targets,
                     online_peers = total_online,
                     dataspace = %dataspace_id,
                     "gossiping public transaction batch to unsuppressed peer subset"
                 );
-                let payload = NetworkMessage::TransactionGossiper(Arc::clone(&message));
                 for peer_id in &targets {
-                    self.network.post(Post {
-                        data: payload.clone(),
-                        peer_id: peer_id.clone(),
-                        priority: Priority::Low,
-                    });
+                    if let Some((sent_count, sent_bytes)) = self.post_unsent_gossip_to_peer(
+                        peer_id,
+                        &message,
+                        &sent_keys,
+                        frame_bytes,
+                        priority,
+                    ) {
+                        self.record_sent_metric(
+                            GossipPlane::Public,
+                            dataspace_id,
+                            lane_ids,
+                            std::slice::from_ref(peer_id),
+                            public_target_cap,
+                            sent_count,
+                            sent_bytes,
+                            replaying_suppressed_targets
+                                .then_some(OUTCOME_PEER_RECENT_SUPPRESSION_REPLAY),
+                        );
+                    }
                 }
             }
-            self.record_sent_metric(
-                GossipPlane::Public,
-                dataspace_id,
-                lane_ids,
-                &targets,
-                public_target_cap,
-                batch_txs,
-                frame_bytes,
-                false,
-                None,
-                None,
-            );
-            self.remember_peer_recent_sends(&targets, &sent_hashes);
             // Broadcast is best-effort during startup and under targeted ingress load. Keep
             // pending transactions on the resend ring until consensus removes them from the queue.
             self.retry_public_broadcast_hashes(sent_hashes);
         }
     }
-
     #[allow(clippy::too_many_lines)]
     fn gossip_restricted(
         &mut self,
         dataspace_id: DataSpaceId,
-        lane_ids: &[LaneId],
+        lane_id: LaneId,
         entries: Vec<GossipBatchEntry>,
-        commit_topology: &[PeerId],
         gossip_seed: u64,
     ) {
+        let lane_ids = &[lane_id];
         if entries.is_empty() {
             return;
         }
-
         let PartitionedGossipBatch {
             message,
+            hashes: sent_hashes,
             requeue,
             encoded_len,
         } = partition_gossip_batch(
@@ -847,11 +1043,9 @@ impl TransactionGossiper {
             GossipPlane::Restricted,
             entries,
         );
-
         if !requeue.is_empty() {
             self.defer_gossip_hashes(requeue);
         }
-
         if message.txs.is_empty() {
             iroha_logger::debug!(
                 frame_cap = self.tx_frame_cap,
@@ -863,8 +1057,6 @@ impl TransactionGossiper {
                 dataspace_id,
                 lane_ids,
                 "frame_cap_too_small",
-                false,
-                None,
                 &[],
                 self.target_cap_for_plane(GossipPlane::Restricted),
                 0,
@@ -872,38 +1064,32 @@ impl TransactionGossiper {
             );
             return;
         }
-
         let batch_txs = message.txs.len();
         let frame_bytes = encoded_len;
-        let mut sent_hashes = Vec::with_capacity(message.txs.len());
-        for tx in &message.txs {
-            sent_hashes.push(tx.as_signed().hash());
-        }
-
+        let sent_keys = sent_hashes
+            .iter()
+            .copied()
+            .map(PeerRecentSendKey::new)
+            .collect::<Vec<_>>();
         let seed = Self::seed_for_plane(gossip_seed, dataspace_id, GOSSIP_SEED_RESTRICTED_DOMAIN);
-        let plan = self.restricted_target_plan(commit_topology, batch_txs, seed);
-        let (targets, fallback_used, fallback_surface, reason) = match plan {
-            RestrictedTargetPlan::Send {
-                targets,
-                fallback_used,
-                fallback_surface,
-                reason,
-            } => (targets, fallback_used, fallback_surface, reason),
-            RestrictedTargetPlan::Drop {
-                reason,
-                fallback_used,
-                fallback_surface,
-                targets,
-            } => {
+        let priority = { self.gossip_priority() };
+        let targets = match self.restricted_target_plan(
+            GossipRoute {
+                lane_id,
+                dataspace_id,
+            },
+            seed,
+            matches!(priority, Priority::High),
+        ) {
+            Ok(targets) => targets,
+            Err(reason) => {
                 self.defer_gossip_hashes(sent_hashes);
                 self.record_drop_metric(
                     GossipPlane::Restricted,
                     dataspace_id,
                     lane_ids,
                     reason,
-                    fallback_used,
-                    fallback_surface,
-                    &targets,
+                    &[],
                     self.target_cap_for_plane(GossipPlane::Restricted),
                     batch_txs,
                     encoded_len,
@@ -911,8 +1097,8 @@ impl TransactionGossiper {
                 return;
             }
         };
-        let (targets, suppressed_targets) =
-            self.filter_targets_by_peer_recent_suppression(targets, &sent_hashes);
+        let (targets, suppressed_targets, replaying_suppressed_targets) =
+            self.filter_targets_or_replay_recent_suppressed(targets, &sent_keys);
         if targets.is_empty() {
             self.defer_gossip_hashes(sent_hashes);
             self.record_drop_metric(
@@ -920,8 +1106,6 @@ impl TransactionGossiper {
                 dataspace_id,
                 lane_ids,
                 DROP_REASON_PEER_RECENT_SUPPRESSION,
-                fallback_used,
-                fallback_surface,
                 &[],
                 self.target_cap_for_plane(GossipPlane::Restricted),
                 batch_txs,
@@ -929,41 +1113,43 @@ impl TransactionGossiper {
             );
             return;
         }
-
         let message = Arc::new(message);
-        let payload = NetworkMessage::TransactionGossiper(Arc::clone(&message));
         for peer_id in &targets {
-            self.network.post(Post {
-                data: payload.clone(),
-                peer_id: peer_id.clone(),
-                priority: Priority::Low,
-            });
+            if let Some((sent_count, sent_bytes)) = self.post_unsent_gossip_to_peer(
+                peer_id,
+                &message,
+                &sent_keys,
+                frame_bytes,
+                priority,
+            ) {
+                self.record_sent_metric(
+                    GossipPlane::Restricted,
+                    dataspace_id,
+                    lane_ids,
+                    std::slice::from_ref(peer_id),
+                    self.dataspace_cfg.restricted_target_cap,
+                    sent_count,
+                    sent_bytes,
+                    if replaying_suppressed_targets {
+                        Some(OUTCOME_PEER_RECENT_SUPPRESSION_REPLAY)
+                    } else {
+                        None
+                    },
+                );
+            }
         }
-
         iroha_logger::debug!(
             tx_count = message.txs.len(),
             size_bytes = encoded_len,
             targets = targets.len(),
+            high_priority = matches!(priority, Priority::High),
             suppressed_targets,
+            replaying_suppressed_targets,
             %dataspace_id,
-            "gossiping restricted transactions to online commit topology"
+            "gossiping restricted transactions to the committed native lane committee"
         );
-        self.record_sent_metric(
-            GossipPlane::Restricted,
-            dataspace_id,
-            lane_ids,
-            &targets,
-            self.dataspace_cfg.restricted_target_cap,
-            batch_txs,
-            frame_bytes,
-            fallback_used,
-            fallback_surface,
-            reason,
-        );
-        self.remember_peer_recent_sends(&targets, &sent_hashes);
         self.defer_gossip_hashes(sent_hashes);
     }
-
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     #[allow(clippy::unused_self)]
     #[allow(clippy::too_many_arguments)]
@@ -973,8 +1159,6 @@ impl TransactionGossiper {
         dataspace: DataSpaceId,
         lane_ids: &[LaneId],
         reason: &str,
-        fallback_used: bool,
-        fallback_surface: Option<&str>,
         targets: &[PeerId],
         target_cap: Option<NonZeroUsize>,
         batch_txs: usize,
@@ -984,19 +1168,12 @@ impl TransactionGossiper {
             %dataspace,
             reason,
             plane = gossip_plane_label(plane),
-            fallback_used,
             lanes = ?lane_ids,
             "transaction gossip drop recorded for dataspace"
         );
         #[cfg(not(feature = "telemetry"))]
         {
-            let _ = (
-                fallback_surface,
-                targets,
-                target_cap,
-                batch_txs,
-                frame_bytes,
-            );
+            let _ = (targets, target_cap, batch_txs, frame_bytes);
         }
         #[cfg(feature = "telemetry")]
         {
@@ -1008,14 +1185,11 @@ impl TransactionGossiper {
                 target_cap,
                 false,
                 Some(reason),
-                fallback_used,
-                fallback_surface,
                 batch_txs,
                 frame_bytes,
             );
         }
     }
-
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     #[allow(clippy::unused_self)]
     #[allow(clippy::too_many_arguments)]
@@ -1028,21 +1202,18 @@ impl TransactionGossiper {
         target_cap: Option<NonZeroUsize>,
         batch_txs: usize,
         frame_bytes: usize,
-        fallback_used: bool,
-        fallback_surface: Option<&str>,
         reason: Option<&str>,
     ) {
         iroha_logger::debug!(
             %dataspace,
             targets = targets.len(),
             plane = gossip_plane_label(plane),
-            fallback_used,
             lanes = ?lane_ids,
             "transaction gossip sent metric recorded"
         );
         #[cfg(not(feature = "telemetry"))]
         {
-            let _ = (target_cap, batch_txs, frame_bytes, fallback_surface, reason);
+            let _ = (target_cap, batch_txs, frame_bytes, reason);
         }
         #[cfg(feature = "telemetry")]
         {
@@ -1054,14 +1225,11 @@ impl TransactionGossiper {
                 target_cap,
                 true,
                 reason,
-                fallback_used,
-                fallback_surface,
                 batch_txs,
                 frame_bytes,
             );
         }
     }
-
     #[cfg(feature = "telemetry")]
     fn record_gossip_caps(&self) {
         self.state.telemetry.record_tx_gossip_caps(
@@ -1071,20 +1239,16 @@ impl TransactionGossiper {
                 .restricted_target_cap
                 .map(NonZeroUsize::get),
             self.dataspace_cfg.drop_unknown_dataspace,
-            self.dataspace_cfg.restricted_fallback,
-            self.dataspace_cfg.restricted_public_payload,
             self.dataspace_cfg.public_target_reshuffle,
             self.dataspace_cfg.restricted_target_reshuffle,
         );
     }
-
     fn target_cap_for_plane(&self, plane: GossipPlane) -> Option<NonZeroUsize> {
         match plane {
             GossipPlane::Public => self.dataspace_cfg.public_target_cap,
             GossipPlane::Restricted => self.dataspace_cfg.restricted_target_cap,
         }
     }
-
     fn effective_public_target_cap(
         configured_cap: Option<NonZeroUsize>,
         gossip_size: NonZeroU32,
@@ -1095,7 +1259,6 @@ impl TransactionGossiper {
         if queue_saturated {
             return None;
         }
-
         let backlog_threshold = (gossip_size.get() as usize)
             .max(configured_cap.get())
             .saturating_mul(2);
@@ -1105,16 +1268,44 @@ impl TransactionGossiper {
             Some(configured_cap)
         }
     }
-
-    fn targeted_backlog_requires_gossip(gossip_size: NonZeroU32, queue_active_len: usize) -> bool {
-        let backlog_threshold = (gossip_size.get() as usize).saturating_mul(2);
-        queue_active_len >= backlog_threshold
-    }
-
     fn seed_for_plane(seed: u64, dataspace_id: DataSpaceId, domain: u64) -> u64 {
         splitmix64(seed ^ dataspace_id.as_u64() ^ domain)
     }
-
+    fn initial_target_seed(
+        network_id: &NetworkId,
+        self_peer_id: &PeerId,
+        max_peer_id: &PeerId,
+        domain: u64,
+    ) -> u64 {
+        let self_peer = self_peer_id.encode();
+        let max_peer = max_peer_id.encode();
+        let mut material = Vec::with_capacity(
+            b"iroha:tx-gossip-target-seed:v2\0".len()
+                + Hash::LENGTH
+                + core::mem::size_of::<u64>() * 3
+                + self_peer.len()
+                + max_peer.len(),
+        );
+        material.extend_from_slice(b"iroha:tx-gossip-target-seed:v2\0");
+        material.extend_from_slice(network_id.as_bytes());
+        material.extend_from_slice(&domain.to_be_bytes());
+        material.extend_from_slice(
+            &u64::try_from(self_peer.len())
+                .expect("canonical peer id length fits in u64")
+                .to_be_bytes(),
+        );
+        material.extend_from_slice(&self_peer);
+        material.extend_from_slice(
+            &u64::try_from(max_peer.len())
+                .expect("canonical peer id length fits in u64")
+                .to_be_bytes(),
+        );
+        material.extend_from_slice(&max_peer);
+        let digest = Hash::new(&material);
+        let mut seed = [0_u8; 8];
+        seed.copy_from_slice(&digest.as_ref()[..8]);
+        u64::from_le_bytes(seed)
+    }
     /// Deterministically shuffle targets by seed and return a capped subset.
     fn select_targets_with_seed(
         mut targets: Vec<PeerId>,
@@ -1143,11 +1334,22 @@ impl TransactionGossiper {
         }
         (targets, total)
     }
-
     /// Stable score for a peer keyed by the gossip seed.
     fn peer_target_score(peer_id: &PeerId, seed: u64) -> u64 {
-        let (algorithm, payload) = peer_id.public_key().to_bytes();
-        let mut state = seed ^ u64::from(algorithm as u8);
+        let mut state = seed;
+        let payload = if let Ok((algorithm, payload)) = peer_id.public_key().try_to_bytes() {
+            state ^= u64::from(algorithm as u8);
+            payload
+        } else {
+            state ^= u64::from(u8::MAX);
+            let marker = peer_id.public_key().to_string();
+            for chunk in marker.as_bytes().chunks(8) {
+                let mut buf = [0u8; 8];
+                buf[..chunk.len()].copy_from_slice(chunk);
+                state = splitmix64(state ^ u64::from_le_bytes(buf));
+            }
+            return splitmix64(state);
+        };
         for chunk in payload.chunks(8) {
             let mut buf = [0u8; 8];
             buf[..chunk.len()].copy_from_slice(chunk);
@@ -1155,429 +1357,171 @@ impl TransactionGossiper {
         }
         splitmix64(state)
     }
-
-    fn restricted_target_plan_with_targets(
-        commit_topology: Vec<PeerId>,
-        fallback_targets: Vec<PeerId>,
-        target_cap: Option<NonZeroUsize>,
-        fallback_policy: DataspaceGossipFallback,
-        payload_policy: RestrictedPublicPayload,
-        tx_count: usize,
-        seed: u64,
-    ) -> RestrictedTargetPlan {
-        let online: BTreeSet<_> = fallback_targets.iter().cloned().collect();
-        let mut filtered_commit = Vec::with_capacity(commit_topology.len());
-        for peer in commit_topology {
-            if online.contains(&peer) {
-                filtered_commit.push(peer);
-            }
-        }
-        let commit_topology = filtered_commit;
-        let (capped_commit, _) = Self::select_targets_with_seed(commit_topology, target_cap, seed);
-        if !capped_commit.is_empty() {
-            return RestrictedTargetPlan::Send {
-                targets: capped_commit,
-                fallback_used: false,
-                fallback_surface: None,
-                reason: None,
-            };
-        }
-
-        let (capped_fallback, _) =
-            Self::select_targets_with_seed(fallback_targets, target_cap, seed);
-        decide_restricted_target_plan(capped_fallback, fallback_policy, payload_policy, tx_count)
-    }
-
     fn restricted_target_plan(
         &self,
-        commit_topology: &[PeerId],
-        tx_count: usize,
+        route: GossipRoute,
         seed: u64,
-    ) -> RestrictedTargetPlan {
-        let fallback_targets: Vec<PeerId> = self.network.online_peers(|online| {
-            let mut peers = Vec::with_capacity(online.len());
-            for peer in online {
-                peers.push(peer.id().clone());
-            }
-            peers
-        });
-        Self::restricted_target_plan_with_targets(
-            commit_topology.to_vec(),
-            fallback_targets,
-            self.dataspace_cfg.restricted_target_cap,
-            self.dataspace_cfg.restricted_fallback,
-            self.dataspace_cfg.restricted_public_payload,
-            tx_count,
+        urgent_gossip: bool,
+    ) -> Result<Vec<PeerId>, &'static str> {
+        let online = self
+            .network
+            .online_peers(|online| online.iter().map(|peer| peer.id().clone()).collect());
+        let view = self.state.view();
+        restricted::targets(
+            &view.world,
+            u64::try_from(view.height()).unwrap_or(u64::MAX),
+            route,
+            &online,
+            if urgent_gossip {
+                None
+            } else {
+                self.dataspace_cfg.restricted_target_cap
+            },
             seed,
         )
     }
-
+    fn validate_restricted_recipient(&self, route: GossipRoute) -> Result<(), &'static str> {
+        let view = self.state.view();
+        let members = restricted::committee(
+            &view.world,
+            u64::try_from(view.height()).unwrap_or(u64::MAX),
+            route,
+        )?;
+        if members.contains(&self.self_peer_id) {
+            Ok(())
+        } else {
+            Err("not_native_lane_member")
+        }
+    }
     fn is_transaction_known_locally(
         &self,
-        tx_hash: HashOf<SignedTransaction>,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
         committed_transactions: &impl TransactionsReadOnly,
     ) -> bool {
-        if self.queue.contains_transaction_hash(tx_hash) {
+        if self.queue.contains_entrypoint_hash(entrypoint_hash) {
             return true;
         }
-        committed_transactions.get(&tx_hash).is_some()
+        committed_transactions.get(&entrypoint_hash).is_some()
     }
-
     fn is_transaction_known_locally_cached(
         &self,
-        tx_hash: HashOf<SignedTransaction>,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
         committed_transactions: &impl TransactionsReadOnly,
     ) -> bool {
-        if GOSSIP_KNOWN_TX_HASH_CACHE.with(|cache| cache.borrow().contains(tx_hash)) {
+        if KNOWN_ENTRYPOINT_CACHE.with(|cache| cache.borrow().contains(entrypoint_hash)) {
             return true;
         }
-        if self.is_transaction_known_locally(tx_hash, committed_transactions) {
-            GOSSIP_KNOWN_TX_HASH_CACHE.with(|cache| cache.borrow_mut().remember(tx_hash));
+        if self.is_transaction_known_locally(entrypoint_hash, committed_transactions) {
+            KNOWN_ENTRYPOINT_CACHE.with(|cache| cache.borrow_mut().remember(entrypoint_hash));
             return true;
         }
         false
     }
-
+    /// Borrow the authenticated original while its worker retains transport credit for retry.
+    fn handle_retained_gossip(
+        &mut self,
+        message: &RetainedGossip<Arc<TransactionGossip>>,
+    ) -> Result<(), ExecutionDeferred> {
+        let mut large_frames = Vec::new();
+        let result = self.admit_transaction_gossip(message.payload(), &mut large_frames);
+        // The immediate sender supplied these bytes, even when it forwarded another
+        // peer's message. Only remember a full frame the local queue actually retains.
+        let peer = message.authenticated_via();
+        for (frame, bytes) in large_frames {
+            if let Some(hash) = self.queue.resident_hash_for_frame(&frame) {
+                let key = PeerRecentSendKey::new(hash);
+                // Ingress continues while backpressure pauses the outgoing tick. At the
+                // cache budget, let the ordinary relay send and repair policy take over.
+                if !self.peer_recently_seen_all_keys(peer, &[key])
+                    && self.peer_recent_ring.iter().map(Vec::len).sum::<usize>()
+                        < GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT
+                {
+                    self.remember_peer_recent_sends(std::slice::from_ref(peer), &[key], bytes);
+                }
+            }
+        }
+        result
+    }
+    /// One completed admission attempt using a synthetic payload.
+    #[cfg(test)]
     fn handle_transaction_gossip(&self, gossip: Arc<TransactionGossip>) {
-        match Arc::try_unwrap(gossip) {
-            Ok(owned) => self.handle_transaction_gossip_owned(owned),
-            Err(shared) => self.handle_transaction_gossip_shared(shared.as_ref()),
-        }
+        self.admit_transaction_gossip(&gossip, &mut Vec::new())
+            .expect("fixture gossip attempt must complete");
     }
-
-    #[allow(clippy::too_many_lines)]
-    fn handle_transaction_gossip_owned(
+    fn reject_oversized_incoming_batch(
         &self,
-        TransactionGossip { txs, routes, plane }: TransactionGossip,
-    ) {
-        iroha_logger::debug!(size = txs.len(), "received transaction gossip batch");
-        let batch_txs = txs.len();
-
-        if routes.is_empty() {
-            iroha_logger::warn!("dropping transaction gossip without routing metadata");
-            self.record_drop_metric(
-                plane,
-                DataSpaceId::UNIVERSAL,
-                &[],
-                "missing_routes",
-                false,
-                None,
-                &[],
-                self.target_cap_for_plane(plane),
-                batch_txs,
-                0,
-            );
-            return;
+        plane: GossipPlane,
+        transaction_count: usize,
+    ) -> bool {
+        let max_transactions = self
+            .gossip_size
+            .get()
+            .min(TRANSACTION_GOSSIP_MAX_SIZE.get()) as usize;
+        if transaction_count <= max_transactions {
+            return false;
         }
-
-        if routes.len() != txs.len() {
-            let dataspace = routes
-                .first()
-                .map_or(DataSpaceId::UNIVERSAL, |route| route.dataspace_id);
-            iroha_logger::warn!(
-                routes = routes.len(),
-                txs = txs.len(),
-                "dropping transaction gossip batch due to route/tx length mismatch"
-            );
-            self.record_drop_metric(
-                plane,
-                dataspace,
-                routes
-                    .first()
-                    .map(|route| vec![route.lane_id])
-                    .unwrap_or_default()
-                    .as_slice(),
-                "route_tx_len_mismatch",
-                false,
-                None,
-                &[],
-                self.target_cap_for_plane(plane),
-                batch_txs,
-                0,
-            );
-            return;
-        }
-
-        let nexus = self.state.nexus_snapshot();
-        let lane_catalog = nexus.lane_catalog.clone();
-        let lane_config = nexus.lane_config.clone();
-        let (max_clock_drift, tx_limits) = {
-            let world_view = self.state.world_view();
-            let params = &world_view.parameters;
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
-        let crypto_cfg = self.state.crypto();
-        let mut batch_seen_hashes = HashSet::with_capacity(batch_txs);
-        let state = self.state.as_ref();
-        let committed_transactions = state.transactions.view();
-
-        for (idx, tx) in txs.into_iter().enumerate() {
-            let Some(route) = routes.get(idx).copied() else {
-                iroha_logger::warn!("route metadata missing for transaction gossip entry");
-                self.record_drop_metric(
-                    plane,
-                    DataSpaceId::UNIVERSAL,
-                    &[],
-                    "missing_route_entry",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            };
-            let tx_hash = tx.hash();
-            if !batch_seen_hashes.insert(tx_hash.clone()) {
-                crate::sumeragi::status::inc_gossip_duplicate_known_skipped();
-                continue;
-            }
-            if self.is_transaction_known_locally_cached(tx_hash, &committed_transactions) {
-                crate::sumeragi::status::inc_gossip_duplicate_known_skipped();
-                continue;
-            }
-            if let Err(reason) = validate_route(&lane_catalog, route) {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    reason,
-                    "dropping transaction gossip entry due to invalid route"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    reason,
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            let expected_plane = dataspace_plane(&lane_config, route.dataspace_id).or({
-                if self.dataspace_cfg.drop_unknown_dataspace {
-                    None
-                } else {
-                    Some(GossipPlane::Restricted)
-                }
-            });
-            let Some(expected_plane) = expected_plane else {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    "dropping transaction gossip entry due to unknown dataspace"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "unknown_dataspace",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            };
-            if plane == GossipPlane::Restricted && route.dataspace_id == DataSpaceId::UNIVERSAL {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    "restricted plane reported universal dataspace; dropping entry"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "restricted_universal_dataspace",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if expected_plane != plane {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    plane = ?plane,
-                    expected_plane = ?expected_plane,
-                    "dropping transaction gossip entry due to plane mismatch"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "plane_mismatch",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-
-            let (signed, payload) = tx.into_signed_with_payload();
-            match AcceptedTransaction::accept(
-                signed,
-                &self.chain_id,
-                max_clock_drift,
-                tx_limits,
-                crypto_cfg.as_ref(),
-            ) {
-                Ok(tx) => {
-                    let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);
-                    let local_route = match self.queue.route_for_gossip_with_state(&tx, state) {
-                        Ok(route) => route,
-                        Err(err) => {
-                            iroha_logger::warn!(
-                                %tx_hash,
-                                reason = %err,
-                                reason_label = err.as_label(),
-                                "dropping transaction gossip entry due to unresolved local route"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                route.dataspace_id,
-                                &[route.lane_id],
-                                "route_unresolved",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                            continue;
-                        }
-                    };
-                    if local_route != advertised_route {
-                        iroha_logger::warn!(
-                                %tx_hash,
-                                advertised_lane_id = %route.lane_id,
-                                advertised_dataspace_id = %route.dataspace_id,
-                            expected_lane_id = %local_route.lane_id,
-                            expected_dataspace_id = %local_route.dataspace_id,
-                            "dropping transaction gossip entry due to routing mismatch"
-                        );
-                        self.record_drop_metric(
-                            plane,
-                            local_route.dataspace_id,
-                            &[local_route.lane_id],
-                            DROP_REASON_ROUTE_MISMATCH,
-                            false,
-                            None,
-                            &[],
-                            self.target_cap_for_plane(plane),
-                            1,
-                            0,
-                        );
-                        continue;
-                    }
-                    match self.queue.push_with_gossip_payload_with_state_and_routing(
-                        tx,
-                        state,
-                        local_route,
-                        payload,
-                    ) {
-                        Ok(()) => {
-                            iroha_logger::debug!(%tx_hash, "transaction enqueued from gossip");
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::InBlockchain,
-                        }) => {
-                            iroha_logger::debug!(
-                                tx = %tx.as_ref().as_ref().hash(),
-                                "Transaction already in blockchain, ignoring..."
-                            )
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::IsInQueue,
-                        }) => {
-                            iroha_logger::trace!(
-                                tx = %tx.as_ref().as_ref().hash(),
-                                "Transaction already in the queue, ignoring..."
-                            )
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::NexusFeeAdmissionRejected { reason },
-                        }) => {
-                            iroha_logger::debug!(
-                                tx = %tx.as_ref().as_ref().hash(),
-                                reason,
-                                "Dropping gossiped transaction rejected by Nexus fee admission"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                local_route.dataspace_id,
-                                &[local_route.lane_id],
-                                "nexus_fee_rejected",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::NexusFeeAdmissionConfigInvalid { reason },
-                        }) => {
-                            iroha_logger::warn!(
-                                tx = %tx.as_ref().as_ref().hash(),
-                                reason,
-                                "Dropping gossiped transaction due to invalid Nexus fee configuration"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                local_route.dataspace_id,
-                                &[local_route.lane_id],
-                                "nexus_fee_config_invalid",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                        }
-                        Err(crate::queue::Failure { tx, err }) => {
-                            iroha_logger::error!(
-                                ?err,
-                                tx = %tx.as_ref().as_ref().hash(),
-                                "Failed to enqueue transaction."
-                            )
-                        }
-                    }
-                }
-                Err(err) => iroha_logger::error!(%err, "Transaction rejected"),
-            }
-        }
+        iroha_logger::warn!(
+            transaction_count,
+            max_transactions,
+            "dropping transaction gossip batch above the configured transaction-count limit"
+        );
+        self.record_drop_metric(
+            plane,
+            DataSpaceId::UNIVERSAL,
+            &[],
+            "transaction_count_limit",
+            &[],
+            self.target_cap_for_plane(plane),
+            transaction_count,
+            0,
+        );
+        true
     }
-
+    /// Admit one inbound gossip batch, then republish the queue's TEU backlog gauges once.
+    ///
+    /// Each admission defers that republish to this batch boundary; nothing admission
+    /// decides reads the gauges. A deferred batch still republishes for the inputs it admitted.
+    fn admit_transaction_gossip(
+        &self,
+        gossip: &TransactionGossip,
+        large_frames: &mut Vec<(Hash, usize)>,
+    ) -> Result<(), ExecutionDeferred> {
+        let mut enqueued = 0_usize;
+        let admitted = self.admit_transaction_gossip_entries(gossip, &mut enqueued, large_frames);
+        if enqueued > 0 {
+            self.queue.publish_teu_backlog_with_state(&self.state);
+        }
+        admitted
+    }
+    /// Admit every valid entry of `gossip`, counting the inputs it enqueued in `enqueued`.
     #[allow(clippy::too_many_lines)]
-    fn handle_transaction_gossip_shared(&self, gossip: &TransactionGossip) {
-        let txs = &gossip.txs;
-        let routes = &gossip.routes;
-        let plane = gossip.plane;
+    fn admit_transaction_gossip_entries(
+        &self,
+        gossip: &TransactionGossip,
+        enqueued: &mut usize,
+        large_frames: &mut Vec<(Hash, usize)>,
+    ) -> Result<(), ExecutionDeferred> {
+        struct MaterializedGossipCandidate {
+            entrypoint: TransactionEntrypoint,
+            payload: Arc<Vec<u8>>,
+            entrypoint_hash: HashOf<TransactionEntrypoint>,
+            route: GossipRoute,
+            plan: RoutingPlan,
+            prepared: Option<PreparedTransactionMetadata>,
+        }
+        let TransactionGossip {
+            txs,
+            routes,
+            plans,
+            plane,
+        } = gossip;
+        let plane = *plane;
 
         iroha_logger::debug!(size = txs.len(), "received transaction gossip batch");
         let batch_txs = txs.len();
-
+        if self.reject_oversized_incoming_batch(plane, batch_txs) {
+            return Ok(());
+        }
         if routes.is_empty() {
             iroha_logger::warn!("dropping transaction gossip without routing metadata");
             self.record_drop_metric(
@@ -1585,57 +1529,78 @@ impl TransactionGossiper {
                 DataSpaceId::UNIVERSAL,
                 &[],
                 "missing_routes",
-                false,
-                None,
                 &[],
                 self.target_cap_for_plane(plane),
                 batch_txs,
                 0,
             );
-            return;
+            return Ok(());
         }
-
-        if routes.len() != txs.len() {
-            let dataspace = routes
-                .first()
-                .map_or(DataSpaceId::UNIVERSAL, |route| route.dataspace_id);
+        if routes.len() > txs.len() || plans.len() > txs.len() {
+            let reason = match (routes.len() > txs.len(), plans.len() > txs.len()) {
+                (true, true) => "extra_route_and_plan_metadata",
+                (true, false) => "extra_route_metadata",
+                (false, true) => "extra_plan_metadata",
+                (false, false) => {
+                    unreachable!("extra metadata guard only runs on overlong vectors")
+                }
+            };
             iroha_logger::warn!(
                 routes = routes.len(),
+                plans = plans.len(),
                 txs = txs.len(),
-                "dropping transaction gossip batch due to route/tx length mismatch"
+                reason,
+                "dropping transaction gossip with unpaired routing metadata"
             );
             self.record_drop_metric(
                 plane,
-                dataspace,
-                routes
-                    .first()
-                    .map(|route| vec![route.lane_id])
-                    .unwrap_or_default()
-                    .as_slice(),
-                "route_tx_len_mismatch",
-                false,
-                None,
+                DataSpaceId::UNIVERSAL,
+                &[],
+                reason,
                 &[],
                 self.target_cap_for_plane(plane),
                 batch_txs,
                 0,
             );
-            return;
+            return Ok(());
         }
-
+        if routes.len() != txs.len() {
+            iroha_logger::warn!(
+                routes = routes.len(),
+                txs = txs.len(),
+                "transaction gossip route/tx length mismatch; dropping entries with missing metadata"
+            );
+        }
+        if plans.len() != txs.len() {
+            iroha_logger::warn!(
+                plans = plans.len(),
+                txs = txs.len(),
+                "transaction gossip plan/tx length mismatch; dropping entries with missing metadata"
+            );
+        }
         let nexus = self.state.nexus_snapshot();
         let lane_catalog = nexus.lane_catalog.clone();
+        let dataspace_catalog = nexus.dataspace_catalog.clone();
         let lane_config = nexus.lane_config.clone();
-        let (max_clock_drift, tx_limits) = {
-            let world_view = self.state.world_view();
-            let params = &world_view.parameters;
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
-        let crypto_cfg = self.state.crypto();
-        let mut batch_seen_hashes = HashSet::with_capacity(batch_txs);
+        let parameters = self.state.transaction_admission_parameters();
+        let crypto_policy = parameters.require_crypto_policy().map_err(|_| {
+            ExecutionDeferred::from(ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable)
+        })?;
+        let max_clock_drift = parameters.sumeragi().max_clock_drift();
+        let tx_limits = parameters.transaction();
+        // The intents accepted from this batch. An intent is claimed only when one of its
+        // envelopes is accepted: the witness, the bundle and the signature lie outside the
+        // intent hash, so an invalid envelope of an intent must not displace a valid one
+        // (`specs/account_id_commitment.md` section 5.3). Byte-identical frames are skipped
+        // before decoding.
+        let mut batch_accepted_hashes = BTreeSet::<EntrypointHash>::new();
+        let mut batch_seen_frames = BTreeSet::<Hash>::new();
         let state = self.state.as_ref();
         let committed_transactions = state.transactions.view();
-
+        let ed25519_batch_cap = self.state.installed_pipeline().signature_batch_max_ed25519;
+        let stateless_cache_cap = self.state.installed_pipeline().stateless_cache_cap;
+        let active_lane_ids = active_gossip_lane_ids(state, &nexus);
+        let mut materialized = Vec::with_capacity(batch_txs);
         for (idx, tx) in txs.iter().enumerate() {
             let Some(route) = routes.get(idx).copied() else {
                 iroha_logger::warn!("route metadata missing for transaction gossip entry");
@@ -1644,8 +1609,6 @@ impl TransactionGossiper {
                     DataSpaceId::UNIVERSAL,
                     &[],
                     "missing_route_entry",
-                    false,
-                    None,
                     &[],
                     self.target_cap_for_plane(plane),
                     1,
@@ -1653,16 +1616,45 @@ impl TransactionGossiper {
                 );
                 continue;
             };
-            let tx_hash = tx.hash();
-            if !batch_seen_hashes.insert(tx_hash.clone()) {
-                crate::sumeragi::status::inc_gossip_duplicate_known_skipped();
+            let Some(plan) = plans.get(idx).cloned() else {
+                iroha_logger::warn!("routing plan metadata missing for transaction gossip entry");
+                self.record_drop_metric(
+                    plane,
+                    route.dataspace_id,
+                    &[route.lane_id],
+                    "missing_plan_entry",
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
+                continue;
+            };
+            if let Err(error) = crate::queue::validate_current_admission_route(&plan) {
+                iroha_logger::warn!(%error, "dropping unsupported_transaction_admission gossip");
                 continue;
             }
-            if self.is_transaction_known_locally_cached(tx_hash, &committed_transactions) {
-                crate::sumeragi::status::inc_gossip_duplicate_known_skipped();
+            if plan.coordinator_route() != RoutingDecision::new(route.lane_id, route.dataspace_id) {
+                iroha_logger::warn!(
+                    lane_id = %route.lane_id,
+                    dataspace_id = %route.dataspace_id,
+                    "dropping transaction gossip entry due to route/plan coordinator mismatch"
+                );
+                self.record_drop_metric(
+                    plane,
+                    route.dataspace_id,
+                    &[route.lane_id],
+                    "route_plan_mismatch",
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
                 continue;
             }
-            if let Err(reason) = validate_route(&lane_catalog, route) {
+            if let Err(reason) =
+                validate_route(&lane_catalog, &dataspace_catalog, &active_lane_ids, route)
+            {
                 iroha_logger::warn!(
                     lane_id = %route.lane_id,
                     dataspace_id = %route.dataspace_id,
@@ -1674,8 +1666,30 @@ impl TransactionGossiper {
                     route.dataspace_id,
                     &[route.lane_id],
                     reason,
-                    false,
-                    None,
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
+                continue;
+            }
+            if let Err(reason) = validate_advertised_routing_plan(
+                &lane_catalog,
+                &dataspace_catalog,
+                &active_lane_ids,
+                &plan,
+            ) {
+                iroha_logger::warn!(
+                    lane_id = %route.lane_id,
+                    dataspace_id = %route.dataspace_id,
+                    reason,
+                    "dropping transaction gossip entry due to invalid routing plan"
+                );
+                self.record_drop_metric(
+                    plane,
+                    route.dataspace_id,
+                    &[route.lane_id],
+                    reason,
                     &[],
                     self.target_cap_for_plane(plane),
                     1,
@@ -1701,8 +1715,6 @@ impl TransactionGossiper {
                     route.dataspace_id,
                     &[route.lane_id],
                     "unknown_dataspace",
-                    false,
-                    None,
                     &[],
                     self.target_cap_for_plane(plane),
                     1,
@@ -1720,8 +1732,6 @@ impl TransactionGossiper {
                     route.dataspace_id,
                     &[route.lane_id],
                     "restricted_universal_dataspace",
-                    false,
-                    None,
                     &[],
                     self.target_cap_for_plane(plane),
                     1,
@@ -1742,8 +1752,6 @@ impl TransactionGossiper {
                     route.dataspace_id,
                     &[route.lane_id],
                     "plane_mismatch",
-                    false,
-                    None,
                     &[],
                     self.target_cap_for_plane(plane),
                     1,
@@ -1751,23 +1759,310 @@ impl TransactionGossiper {
                 );
                 continue;
             }
+            if plane == GossipPlane::Restricted
+                && let Err(reason) = self.validate_restricted_recipient(route)
+            {
+                self.record_drop_metric(
+                    plane,
+                    route.dataspace_id,
+                    &[route.lane_id],
+                    reason,
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
+                continue;
+            }
+            // Skip filter only: a byte-identical canonical frame is exactly an input this node
+            // already holds. Every other frame is decoded canonically below and identified by
+            // its decoded entrypoint, never by these transport bytes.
+            let frame_digest = Hash::new(tx.encoded.as_slice());
+            let first_frame = batch_seen_frames.insert(frame_digest);
+            if first_frame && tx.encoded.len() > GOSSIP_RESEND_PACING_QUANTUM_BYTES {
+                large_frames.push((frame_digest, tx.encoded.len()));
+            }
+            if !first_frame
+                || self.queue.holds_entrypoint_frame(&frame_digest)
+                || tx.hash().is_some_and(|known| {
+                    self.is_transaction_known_locally_cached(known, &committed_transactions)
+                })
+            {
+                crate::status::inc_gossip_duplicate_known_skipped();
+                continue;
+            }
+            // Capture the actual lazy frame read while its observer is alive. The
+            // original frame and transport owner remain in the worker on refusal.
+            let (entrypoint, payload) = match ncore::classify_decode_attempt(|| {
+                tx.clone().into_entrypoint_with_payload()
+            }) {
+                Ok(decoded) => decoded,
+                Err(attempt) => {
+                    let err = match attempt.into_local_refusal() {
+                        Ok(original) => return Err(original.into()),
+                        Err(completed) => completed.into_error(),
+                    };
+                    if let Some(original) =
+                        crate::execution_attempt::crypto_public_key_decode_deferred(&err)
+                    {
+                        return Err(original);
+                    }
+                    iroha_logger::warn!(
+                        %frame_digest,
+                        ?err,
+                        "dropping transaction gossip entry due to entrypoint decode failure"
+                    );
+                    self.record_drop_metric(
+                        plane,
+                        route.dataspace_id,
+                        &[route.lane_id],
+                        "entrypoint_decode",
+                        &[],
+                        self.target_cap_for_plane(plane),
+                        1,
+                        0,
+                    );
+                    continue;
+                }
+            };
 
-            let signed = (*tx.signed).clone();
-            let payload = tx.encoded.as_ref().map(Arc::clone);
-            match AcceptedTransaction::accept(
-                signed,
-                &self.chain_id,
-                max_clock_drift,
-                tx_limits,
-                crypto_cfg.as_ref(),
-            ) {
+            let entrypoint_hash = entrypoint.hash();
+            if self.is_transaction_known_locally_cached(entrypoint_hash, &committed_transactions) {
+                crate::status::inc_gossip_duplicate_known_skipped();
+                continue;
+            }
+            let prepared = match &entrypoint {
+                TransactionEntrypoint::External(signed) => {
+                    Some(AcceptedTransaction::prepare_gossip_signed_metadata(
+                        signed,
+                        entrypoint_hash,
+                        Arc::clone(&payload),
+                    ))
+                }
+                _ => None,
+            };
+            materialized.push(MaterializedGossipCandidate {
+                entrypoint,
+                payload,
+                entrypoint_hash,
+                route,
+                plan,
+                prepared,
+            });
+        }
+        // Every check before step S runs once per candidate at the batch's one admission
+        // instant, before any cache reuse, key decoding or batch signature work
+        // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks"). Ordinary admission
+        // below repeats the checks at the same instant, so a candidate they refuse receives its
+        // own refusal, and a cache or batch verdict is honoured only at step S.
+        let at = crate::tx::AdmissionTime::capture();
+        let gate = crate::tx::BatchGate {
+            expected_network_id: self.state.network_id_ref(),
+            max_clock_drift,
+            limits: tx_limits,
+            admission_policy: Some(crypto_policy),
+            now: at.now(),
+        };
+        let mut signature_checks = vec![crate::tx::SignatureCheck::Verify; materialized.len()];
+        {
+            let checked: Vec<Option<crate::tx::PreSignatureChecked<'_>>> = materialized
+                .iter()
+                .map(
+                    |candidate| match (&candidate.entrypoint, candidate.prepared.as_ref()) {
+                        (TransactionEntrypoint::External(signed), Some(prepared)) => gate
+                            .check(signed, prepared)
+                            .filter(crate::tx::PreSignatureChecked::is_single_ed25519),
+                        _ => None,
+                    },
+                )
+                .collect();
+            if stateless_cache_cap > 0 && checked.iter().any(Option::is_some) {
+                let cache_context = StatelessValidationContext::new(
+                    *self.state.network_id_ref(),
+                    u64::try_from(max_clock_drift.as_millis()).unwrap_or(u64::MAX),
+                    tx_limits,
+                    crypto_policy,
+                );
+                let cache_now_ms = TimeSource::new_system().get_unix_time().as_millis();
+                let mut cache = state.stateless_validation_cache().lock();
+                cache.set_cap(stateless_cache_cap);
+                cache.ensure_context(cache_context);
+                for (idx, candidate) in materialized.iter().enumerate() {
+                    let Some(prepared) = candidate.prepared.as_ref() else {
+                        continue;
+                    };
+                    if checked[idx].is_some()
+                        && cache.get_ok(&prepared.stateless_cache_key, cache_now_ms)
+                    {
+                        signature_checks[idx] = crate::tx::SignatureCheck::PrecheckedSingleEd25519;
+                    }
+                }
+            }
+            if let Some(batch_cap) = NonZeroUsize::new(ed25519_batch_cap) {
+                let mut batch_items = Vec::new();
+                let mut messages = Vec::new();
+                let mut signatures = Vec::new();
+                let mut public_keys = Vec::new();
+                for (idx, candidate) in materialized.iter().enumerate() {
+                    if !matches!(signature_checks[idx], crate::tx::SignatureCheck::Verify) {
+                        continue;
+                    }
+                    let (Some(checked), TransactionEntrypoint::External(signed), Some(prepared)) = (
+                        checked[idx].as_ref(),
+                        &candidate.entrypoint,
+                        candidate.prepared.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    // The key is decoded here, after the checks, and only for a candidate that
+                    // joins the batch.
+                    let Some(public_key) = prepared.single_ed25519_key.get(checked) else {
+                        continue;
+                    };
+                    #[cfg(test)]
+                    crate::tx::admission_work::note(signed, |work| work.signature_checks += 1);
+                    let message: &[u8] = prepared.payload_hash.as_ref();
+                    batch_items.push(idx);
+                    messages.push(message);
+                    signatures.push(signed.signature().payload().payload());
+                    public_keys.push(public_key);
+                }
+                // For each eligible input the gossip evidence issuer (`issue` below) can
+                // serialize/hash the envelope and perform up to one strict individual equation
+                // before subsequent admission. Partial or invalid chunks can also pay for batch
+                // verification and first-bad search. Valid signatures on inputs never queued can
+                // occupy or evict records. Lookups and inserts can contend on shard locks and
+                // verification can contend on the pipeline pool. The 65,536-record limit applies to
+                // retained evidence. Temporary serialization and scheduling have separate costs.
+                let gossip_state = &self.state;
+                let issue = |position: usize| {
+                    let idx = batch_items[position];
+                    checked[idx].as_ref()?.record_verified_gossip_ed25519(
+                        materialized[idx].prepared.as_ref()?,
+                        gossip_state,
+                        crypto_policy,
+                    )
+                };
+                let results = verify_ingress_ed25519_batches(
+                    Some(&self.state),
+                    &messages,
+                    &signatures,
+                    &public_keys,
+                    batch_cap,
+                    Some(&issue),
+                );
+                for (indices, result) in batch_items.chunks(batch_cap.get()).zip(results) {
+                    match result {
+                        ChunkVerdict::Verified => {
+                            for &idx in indices {
+                                signature_checks[idx] =
+                                    crate::tx::SignatureCheck::PrecheckedSingleEd25519;
+                            }
+                        }
+                        // No failing equation was established: every member keeps
+                        // `SignatureCheck::Verify` (review round 3A, A1).
+                        ChunkVerdict::Unverified => {}
+                        // The failed equation is this candidate's step S verdict. Its other
+                        // checks still run first, so an earlier refusal keeps precedence.
+                        ChunkVerdict::Failed(relative_idx, detail) => {
+                            signature_checks[indices[relative_idx]] =
+                                crate::tx::SignatureCheck::Override(Err(
+                                    iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(
+                                        detail,
+                                    ),
+                                ));
+                        }
+                    }
+                }
+            }
+        }
+        // Acceptance is a stateless check of each input. Stop at the first local refusal:
+        // the inputs before it are still admitted, in order, before it is returned. A
+        // completed rejection is reported at its position among the admission outcomes.
+        let mut accepted_inputs = Vec::with_capacity(materialized.len());
+        let mut accept_deferred = None;
+        for (candidate, signature_check) in materialized.into_iter().zip(signature_checks) {
+            if batch_accepted_hashes.contains(&candidate.entrypoint_hash) {
+                crate::status::inc_gossip_duplicate_known_skipped();
+                continue;
+            }
+            let accepted =
+                AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata(
+                    candidate.entrypoint,
+                    Arc::clone(&candidate.payload),
+                    candidate.entrypoint_hash,
+                    self.state.network_id_ref(),
+                    max_clock_drift,
+                    tx_limits,
+                    crypto_policy,
+                    candidate.prepared.as_ref(),
+                    at,
+                    signature_check,
+                );
+            match accepted {
                 Ok(tx) => {
+                    batch_accepted_hashes.insert(candidate.entrypoint_hash);
+                    accepted_inputs.push(Ok((
+                        tx,
+                        AcceptedGossipInput {
+                            route: candidate.route,
+                            advertised_plan: candidate.plan,
+                            entrypoint_hash: candidate.entrypoint_hash,
+                        },
+                    )));
+                }
+                Err(err) => match err.into_execution_deferred() {
+                    Ok(original) => {
+                        accept_deferred = Some(original);
+                        break;
+                    }
+                    Err(completed) => accepted_inputs.push(Err(completed)),
+                },
+            }
+        }
+        let mut accepted_inputs = accepted_inputs.into_iter().peekable();
+        while accepted_inputs.peek().is_some() {
+            let mut chunk = Vec::with_capacity(GOSSIP_ADMISSION_CHUNK);
+            let mut rejected = None;
+            while chunk.len() < GOSSIP_ADMISSION_CHUNK {
+                match accepted_inputs.next_if(Result::is_ok) {
+                    Some(admit) => chunk.push(admit.expect("matched accepted input")),
+                    None => match accepted_inputs.next_if(Result::is_err) {
+                        // A rejection ends the chunk; it is reported after the chunk's outcomes.
+                        Some(completed) => {
+                            rejected = completed.err();
+                            break;
+                        }
+                        None => break,
+                    },
+                }
+            }
+            let outcomes = if chunk.is_empty() {
+                Vec::new()
+            } else {
+                self.admit_gossip_chunk(state, chunk)
+            };
+            for (input, admission) in outcomes {
+                let AcceptedGossipInput {
+                    route,
+                    advertised_plan,
+                    entrypoint_hash,
+                } = input;
+                {
                     let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);
-                    let local_route = match self.queue.route_for_gossip_with_state(&tx, state) {
-                        Ok(route) => route,
-                        Err(err) => {
+                    // Acceptance already retains the original canonical frame in `tx`. The
+                    // queue routed it and, only on an exact advertised-plan match, admitted
+                    // that same owner under its chunk's one lifecycle fence and committed view.
+                    let push_result = match admission {
+                        GossipAdmission::Pushed(push_result) => push_result,
+                        GossipAdmission::Unrouted(crate::queue::RoutingResolveError::Deferred(
+                            original,
+                        )) => {
+                            return Err(original);
+                        }
+                        GossipAdmission::Unrouted(err) => {
                             iroha_logger::warn!(
-                                %tx_hash,
+                                %entrypoint_hash,
                                 reason = %err,
                                 reason_label = err.as_label(),
                                 "dropping transaction gossip entry due to unresolved local route"
@@ -1777,8 +2072,37 @@ impl TransactionGossiper {
                                 route.dataspace_id,
                                 &[route.lane_id],
                                 "route_unresolved",
-                                false,
-                                None,
+                                &[],
+                                self.target_cap_for_plane(plane),
+                                1,
+                                0,
+                            );
+                            continue;
+                        }
+                        GossipAdmission::PlanMismatch(local_plan) => {
+                            let local_route = local_plan.coordinator_route();
+                            if local_route == advertised_route {
+                                iroha_logger::warn!(
+                                    %entrypoint_hash,
+                                    advertised_digest = %advertised_plan.digest(),
+                                    expected_digest = %local_plan.digest(),
+                                    "dropping transaction gossip entry due to routing plan mismatch"
+                                );
+                            } else {
+                                iroha_logger::warn!(
+                                    %entrypoint_hash,
+                                    advertised_lane_id = %route.lane_id,
+                                    advertised_dataspace_id = %route.dataspace_id,
+                                    expected_lane_id = %local_route.lane_id,
+                                    expected_dataspace_id = %local_route.dataspace_id,
+                                    "dropping transaction gossip entry due to routing mismatch"
+                                );
+                            }
+                            self.record_drop_metric(
+                                plane,
+                                local_route.dataspace_id,
+                                &[local_route.lane_id],
+                                DROP_REASON_ROUTE_MISMATCH,
                                 &[],
                                 self.target_cap_for_plane(plane),
                                 1,
@@ -1787,44 +2111,19 @@ impl TransactionGossiper {
                             continue;
                         }
                     };
-                    if local_route != advertised_route {
-                        iroha_logger::warn!(
-                                %tx_hash,
-                                advertised_lane_id = %route.lane_id,
-                                advertised_dataspace_id = %route.dataspace_id,
-                            expected_lane_id = %local_route.lane_id,
-                            expected_dataspace_id = %local_route.dataspace_id,
-                            "dropping transaction gossip entry due to routing mismatch"
-                        );
-                        self.record_drop_metric(
-                            plane,
-                            local_route.dataspace_id,
-                            &[local_route.lane_id],
-                            DROP_REASON_ROUTE_MISMATCH,
-                            false,
-                            None,
-                            &[],
-                            self.target_cap_for_plane(plane),
-                            1,
-                            0,
-                        );
-                        continue;
-                    }
-                    match self.queue.push_with_gossip_payload_with_state_and_routing(
-                        tx,
-                        state,
-                        local_route,
-                        payload,
-                    ) {
-                        Ok(()) => {
-                            iroha_logger::debug!(%tx_hash, "transaction enqueued from gossip");
+                    // Admission ran only on the advertised plan, so its coordinator is local.
+                    let local_route = advertised_route;
+                    match push_result {
+                        Ok(_) => {
+                            *enqueued = enqueued.saturating_add(1);
+                            iroha_logger::debug!(%entrypoint_hash, "transaction enqueued from gossip");
                         }
                         Err(crate::queue::Failure {
                             tx,
                             err: crate::queue::Error::InBlockchain,
                         }) => {
                             iroha_logger::debug!(
-                                tx = %tx.as_ref().as_ref().hash(),
+                                tx = %tx.hash_as_entrypoint(),
                                 "Transaction already in blockchain, ignoring..."
                             )
                         }
@@ -1833,16 +2132,17 @@ impl TransactionGossiper {
                             err: crate::queue::Error::IsInQueue,
                         }) => {
                             iroha_logger::trace!(
-                                tx = %tx.as_ref().as_ref().hash(),
+                                tx = %tx.hash_as_entrypoint(),
                                 "Transaction already in the queue, ignoring..."
                             )
                         }
                         Err(crate::queue::Failure {
                             tx,
-                            err: crate::queue::Error::NexusFeeAdmissionRejected { reason },
+                            err: crate::queue::Error::NexusFeeAdmissionRejected { code, reason },
                         }) => {
                             iroha_logger::debug!(
-                                tx = %tx.as_ref().as_ref().hash(),
+                                tx = %tx.hash_as_entrypoint(),
+                                code = %code,
                                 reason,
                                 "Dropping gossiped transaction rejected by Nexus fee admission"
                             );
@@ -1851,8 +2151,6 @@ impl TransactionGossiper {
                                 local_route.dataspace_id,
                                 &[local_route.lane_id],
                                 "nexus_fee_rejected",
-                                false,
-                                None,
                                 &[],
                                 self.target_cap_for_plane(plane),
                                 1,
@@ -1861,10 +2159,12 @@ impl TransactionGossiper {
                         }
                         Err(crate::queue::Failure {
                             tx,
-                            err: crate::queue::Error::NexusFeeAdmissionConfigInvalid { reason },
+                            err:
+                                crate::queue::Error::NexusFeeAdmissionConfigInvalid { code, reason },
                         }) => {
                             iroha_logger::warn!(
-                                tx = %tx.as_ref().as_ref().hash(),
+                                tx = %tx.hash_as_entrypoint(),
+                                code = %code,
                                 reason,
                                 "Dropping gossiped transaction due to invalid Nexus fee configuration"
                             );
@@ -1873,147 +2173,180 @@ impl TransactionGossiper {
                                 local_route.dataspace_id,
                                 &[local_route.lane_id],
                                 "nexus_fee_config_invalid",
-                                false,
-                                None,
                                 &[],
                                 self.target_cap_for_plane(plane),
                                 1,
                                 0,
                             );
                         }
+                        Err(crate::queue::Failure {
+                            err: crate::queue::Error::Deferred(original),
+                            ..
+                        }) => {
+                            // The failed Accepted copy is retired, but this exact
+                            // canonical frame, routing metadata and transport credit
+                            // remain the pending worker job until retry or shutdown.
+                            return Err(original);
+                        }
                         Err(crate::queue::Failure { tx, err }) => {
-                            iroha_logger::error!(
-                                ?err,
-                                tx = %tx.as_ref().as_ref().hash(),
-                                "Failed to enqueue transaction."
-                            )
+                            if matches!(err, crate::queue::Error::Full) {
+                                iroha_logger::debug!(
+                                    tx = %tx.hash_as_entrypoint(),
+                                    "queue rejected gossiped transaction due to backpressure"
+                                );
+                            } else {
+                                iroha_logger::error!(
+                                    ?err,
+                                    tx = %tx.hash_as_entrypoint(),
+                                    "Failed to enqueue transaction."
+                                );
+                            }
                         }
                     }
                 }
-                Err(err) => iroha_logger::error!(%err, "Transaction rejected"),
+            }
+            if let Some(completed) = rejected {
+                iroha_logger::error!(%completed, "Transaction rejected");
             }
         }
+        accept_deferred.map_or(Ok(()), Err)
     }
-}
-
-fn decide_restricted_target_plan(
-    fallback_targets: Vec<PeerId>,
-    fallback_policy: DataspaceGossipFallback,
-    payload_policy: RestrictedPublicPayload,
-    tx_count: usize,
-) -> RestrictedTargetPlan {
-    match fallback_policy {
-        DataspaceGossipFallback::Drop => RestrictedTargetPlan::Drop {
-            reason: DROP_REASON_NO_RESTRICTED_TARGETS,
-            fallback_used: false,
-            fallback_surface: None,
-            targets: fallback_targets,
-        },
-        DataspaceGossipFallback::UsePublicOverlay => {
-            if fallback_targets.is_empty() {
-                iroha_logger::warn!(tx_count, "restricted gossip fallback found no online peers");
-                return RestrictedTargetPlan::Drop {
-                    reason: DROP_REASON_NO_RESTRICTED_TARGETS,
-                    fallback_used: true,
-                    fallback_surface: Some(SURFACE_PUBLIC_OVERLAY),
-                    targets: fallback_targets,
-                };
-            }
-            match payload_policy {
-                RestrictedPublicPayload::Forward => {
-                    iroha_logger::warn!(
-                        tx_count,
-                        targets = fallback_targets.len(),
-                        "restricted gossip forwarded to public overlay per configuration"
-                    );
-                    RestrictedTargetPlan::Send {
-                        targets: fallback_targets,
-                        fallback_used: true,
-                        fallback_surface: Some(SURFACE_PUBLIC_OVERLAY),
-                        reason: Some(OUTCOME_PUBLIC_OVERLAY_FORWARD),
+    /// Admit one chunk of accepted gossip inputs in order under one lifecycle fence and
+    /// committed view, stopping after the first local refusal.
+    ///
+    /// Each input's outcome is exactly [`Queue::admit_gossip_with_state`]'s. If the shared
+    /// admission cannot start, every input takes that separate operation instead.
+    fn admit_gossip_chunk(
+        &self,
+        state: &State,
+        chunk: Vec<(AcceptedTransaction<'static>, AcceptedGossipInput)>,
+    ) -> Vec<(AcceptedGossipInput, GossipAdmission)> {
+        fn deferred(admission: &GossipAdmission) -> bool {
+            matches!(
+                admission,
+                GossipAdmission::Unrouted(crate::queue::RoutingResolveError::Deferred(_))
+                    | GossipAdmission::Pushed(Err(crate::queue::Failure {
+                        err: crate::queue::Error::Deferred(_),
+                        ..
+                    }))
+            )
+        }
+        let mut outcomes = Vec::with_capacity(chunk.len());
+        let operations = chunk.len().saturating_mul(2);
+        let mut pending = chunk.into_iter();
+        let mut stopped = false;
+        // The caller republishes the TEU backlog gauges once per gossip batch.
+        let shared =
+            self.queue
+                .with_unpublished_ingress_admission(state, operations, |admission| {
+                    for (tx, input) in pending.by_ref() {
+                        let outcome = admission.admit_gossip(tx, &input.advertised_plan);
+                        stopped = deferred(&outcome);
+                        outcomes.push((input, outcome));
+                        if stopped {
+                            return;
+                        }
                     }
-                }
-                RestrictedPublicPayload::Refuse => {
-                    iroha_logger::warn!(
-                        tx_count,
-                        targets = fallback_targets.len(),
-                        "restricted gossip fallback refused due to overlay policy"
-                    );
-                    RestrictedTargetPlan::Drop {
-                        reason: DROP_REASON_PUBLIC_OVERLAY_REFUSED,
-                        fallback_used: true,
-                        fallback_surface: Some(SURFACE_PUBLIC_OVERLAY),
-                        targets: fallback_targets,
-                    }
+                });
+        if shared.is_err() && !stopped {
+            for (tx, input) in pending {
+                let outcome = self
+                    .queue
+                    .admit_gossip_with_state(tx, state, &input.advertised_plan);
+                let stop = deferred(&outcome);
+                outcomes.push((input, outcome));
+                if stop {
+                    break;
                 }
             }
         }
+        outcomes
     }
 }
-
-fn validate_route(lane_catalog: &LaneCatalog, route: GossipRoute) -> Result<(), &'static str> {
-    let Some(lane) = lane_catalog
-        .lanes()
-        .iter()
-        .find(|lane| lane.id == route.lane_id)
-    else {
-        return Err("lane missing from catalog");
-    };
-    if lane.dataspace_id != route.dataspace_id {
-        return Err("route dataspace does not match lane catalog");
+impl worker::Handler for TransactionGossiper {
+    fn tick(&mut self) {
+        self.gossip_transactions();
+    }
+    fn incoming(
+        &mut self,
+        message: &RetainedGossip<Arc<TransactionGossip>>,
+    ) -> Result<(), ExecutionDeferred> {
+        self.handle_retained_gossip(message)
+    }
+}
+fn validate_route(
+    lane_catalog: &LaneCatalog,
+    dataspace_catalog: &DataSpaceCatalog,
+    active_lane_ids: &BTreeSet<LaneId>,
+    route: GossipRoute,
+) -> Result<(), &'static str> {
+    let resolved = resolve_routing_decision(
+        RoutingDecision::new(route.lane_id, route.dataspace_id),
+        lane_catalog,
+        dataspace_catalog,
+    )
+    .map_err(|err| err.as_label())?;
+    if !active_lane_ids.contains(&resolved.lane_id) {
+        return Err(DROP_REASON_INACTIVE_LANE);
     }
     Ok(())
 }
-
-fn dataspace_plane(lane_config: &LaneGeometry, dataspace_id: DataSpaceId) -> Option<GossipPlane> {
-    let mut plane: Option<GossipPlane> = None;
-    for entry in lane_config.entries() {
-        if entry.dataspace_id != dataspace_id {
-            continue;
-        }
-        let entry_plane = match entry.visibility {
-            LaneVisibility::Public => GossipPlane::Public,
-            LaneVisibility::Restricted => GossipPlane::Restricted,
-        };
-        plane = match plane {
-            Some(GossipPlane::Restricted) => Some(GossipPlane::Restricted),
-            Some(GossipPlane::Public) if entry_plane == GossipPlane::Restricted => {
-                Some(GossipPlane::Restricted)
-            }
-            Some(existing) => Some(existing),
-            None => Some(entry_plane),
-        };
-        if entry_plane == GossipPlane::Restricted {
-            break;
+fn validate_advertised_routing_plan(
+    lane_catalog: &LaneCatalog,
+    dataspace_catalog: &DataSpaceCatalog,
+    active_lane_ids: &BTreeSet<LaneId>,
+    plan: &RoutingPlan,
+) -> Result<(), &'static str> {
+    let resolved =
+        resolve_routing_plan_against_catalogs(plan.clone(), lane_catalog, dataspace_catalog)
+            .map_err(|err| err.as_label())?;
+    if resolved != *plan {
+        return Err(DROP_REASON_NONCANONICAL_ROUTING_PLAN);
+    }
+    for leg in resolved.legs() {
+        if !active_lane_ids.contains(&leg.route.lane_id) {
+            return Err(DROP_REASON_INACTIVE_LANE);
         }
     }
-    plane
+    Ok(())
 }
-
+fn dataspace_plane(lane_config: &LaneGeometry, dataspace_id: DataSpaceId) -> Option<GossipPlane> {
+    // The lane catalog keeps one visibility per dataspace (`LaneCatalog::new`), so any lane
+    // of the dataspace decides its plane.
+    lane_config
+        .entries()
+        .iter()
+        .find(|entry| entry.dataspace_id == dataspace_id)
+        .map(|entry| match entry.visibility {
+            LaneVisibility::Public => GossipPlane::Public,
+            LaneVisibility::Restricted => GossipPlane::Restricted,
+        })
+}
 pub(crate) fn gossip_plane_label(plane: GossipPlane) -> &'static str {
     match plane {
         GossipPlane::Public => "public",
         GossipPlane::Restricted => "restricted",
     }
 }
-
 #[cfg(test)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dataspace_label(dataspace: DataSpaceId) -> String {
     dataspace.as_u64().to_string()
 }
-
 /// Message for gossiping batches of transactions.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::TransactionGossip")]
 #[derive(Debug, Clone)]
 pub struct TransactionGossip {
     /// Batch of transactions.
     pub txs: Vec<GossipTransaction>,
     /// Routing metadata aligned with `txs`.
     pub routes: Vec<GossipRoute>,
+    /// Full routing plans aligned with `txs`.
+    pub plans: Vec<RoutingPlan>,
     /// Visibility plane this batch targets.
     pub plane: GossipPlane,
 }
-
 impl TransactionGossip {
     /// Constructor.
     pub fn new(txs: Vec<AcceptedTransaction<'static>>) -> Self {
@@ -2024,15 +2357,26 @@ impl TransactionGossip {
             // to guarantee that the sending peer checked transaction limits
             txs: gossip_txs,
             routes: Vec::new(),
+            plans: Vec::new(),
             plane: GossipPlane::Public,
         }
     }
 }
-
-fn decode_len_prefixed_field<T>(bytes: &[u8], offset: usize) -> Result<(T, usize), ncore::Error>
-where
-    T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-{
+fn transaction_gossip_sequence_limit() -> usize {
+    usize::try_from(TRANSACTION_GOSSIP_MAX_SIZE.get())
+        .expect("the u32 transaction gossip limit must fit usize")
+}
+fn ensure_transaction_gossip_sequence_len(length: usize) -> Result<(), ncore::Error> {
+    let limit = transaction_gossip_sequence_limit();
+    if length <= limit {
+        return Ok(());
+    }
+    Err(ncore::Error::SequenceLengthExceeded {
+        length: u64::try_from(length).map_err(|_| ncore::Error::LengthMismatch)?,
+        limit: u64::try_from(limit).map_err(|_| ncore::Error::LengthMismatch)?,
+    })
+}
+fn len_prefixed_field_payload(bytes: &[u8], offset: usize) -> Result<(&[u8], usize), ncore::Error> {
     let field = bytes.get(offset..).ok_or(ncore::Error::LengthMismatch)?;
     let (field_len, header_len) = ncore::read_len_from_slice(field)?;
     let payload_start = offset
@@ -2044,163 +2388,136 @@ where
     let payload = bytes
         .get(payload_start..payload_end)
         .ok_or(ncore::Error::LengthMismatch)?;
+    Ok((payload, payload_end))
+}
+fn decode_len_prefixed_field<T>(bytes: &[u8], offset: usize) -> Result<(T, usize), ncore::Error>
+where
+    T: SerializePayload + for<'de> DeserializePayload<'de>,
+{
+    let (payload, payload_end) = len_prefixed_field_payload(bytes, offset)?;
     let (value, used) = ncore::decode_field_canonical::<T>(payload)?;
-    if used != field_len {
+    if used != payload.len() {
         return Err(ncore::Error::LengthMismatch);
     }
     Ok((value, payload_end))
 }
-
+fn decode_bounded_len_prefixed_sequence<T>(
+    bytes: &[u8],
+    offset: usize,
+) -> Result<(Vec<T>, usize), ncore::Error>
+where
+    T: SerializePayload + for<'de> DeserializePayload<'de>,
+{
+    let (payload, payload_end) = len_prefixed_field_payload(bytes, offset)?;
+    let (sequence_len, _) = ncore::inspect_seq_len_slice(payload)?;
+    ensure_transaction_gossip_sequence_len(sequence_len)?;
+    let (value, used) = ncore::decode_field_canonical::<Vec<T>>(payload)?;
+    if used != payload.len() {
+        return Err(ncore::Error::LengthMismatch);
+    }
+    Ok((value, payload_end))
+}
 fn decode_transaction_gossip_payload(
     bytes: &[u8],
 ) -> Result<(TransactionGossip, usize), ncore::Error> {
-    let (txs, offset) = decode_len_prefixed_field::<Vec<GossipTransaction>>(bytes, 0)?;
-    let (routes, offset) = decode_len_prefixed_field::<Vec<GossipRoute>>(bytes, offset)?;
-    let (plane, offset) = decode_len_prefixed_field::<GossipPlane>(bytes, offset)?;
-    Ok((TransactionGossip { txs, routes, plane }, offset))
+    let (txs, offset) = decode_bounded_len_prefixed_sequence::<GossipTransaction>(bytes, 0)?;
+    let (routes, offset) = decode_bounded_len_prefixed_sequence::<GossipRoute>(bytes, offset)?;
+    let (plans, offset) = decode_bounded_len_prefixed_sequence::<RoutingPlan>(bytes, offset)?;
+    let (gossip_plane, offset) = decode_len_prefixed_field::<GossipPlane>(bytes, offset)?;
+    Ok((
+        TransactionGossip {
+            txs,
+            routes,
+            plans,
+            plane: gossip_plane,
+        },
+        offset,
+    ))
 }
-
-impl NoritoSerialize for TransactionGossip {
-    fn serialize<W: Write>(&self, mut writer: W) -> Result<(), ncore::Error> {
-        let mut tmp = ncore::DeriveSmallBuf::new();
-        ncore::write_len_prefixed(&mut writer, &self.txs, &mut tmp)?;
-        ncore::write_len_prefixed(&mut writer, &self.routes, &mut tmp)?;
-        ncore::write_len_prefixed(&mut writer, &self.plane, &mut tmp)?;
+impl SerializePayload for TransactionGossip {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), ncore::Error> {
+        ensure_transaction_gossip_sequence_len(self.txs.len())?;
+        ensure_transaction_gossip_sequence_len(self.routes.len())?;
+        ensure_transaction_gossip_sequence_len(self.plans.len())?;
+        ncore::write_len_prefixed(writer, &self.txs)?;
+        ncore::write_len_prefixed(writer, &self.routes)?;
+        ncore::write_len_prefixed(writer, &self.plans)?;
+        ncore::write_len_prefixed(writer, &self.plane)?;
         Ok(())
     }
-
     fn encoded_len_hint(&self) -> Option<usize> {
         self.encoded_len_exact()
     }
-
     fn encoded_len_exact(&self) -> Option<usize> {
-        let txs_payload_len = gossip_vec_payload_len_cached(self.txs.iter())
-            .or_else(|| gossip_vec_payload_len_exact(self.txs.iter()))?;
+        let limit = transaction_gossip_sequence_limit();
+        if self.txs.len() > limit || self.routes.len() > limit || self.plans.len() > limit {
+            return None;
+        }
+        let txs_payload_len = gossip_vec_payload_len_exact(self.txs.iter())?;
         let routes_payload_len = gossip_routes_payload_len(self.routes.len())?;
-        gossip_message_encoded_len(txs_payload_len, routes_payload_len)
+        let plans_payload_len = gossip_encoded_vec_payload_len_exact(self.plans.iter())?;
+        gossip_message_encoded_len(txs_payload_len, routes_payload_len, plans_payload_len)
     }
 }
-
-impl<'a> NoritoDeserialize<'a> for TransactionGossip {
+impl<'a> DeserializePayload<'a> for TransactionGossip {
     fn deserialize(archived: &'a ncore::Archived<Self>) -> Self {
         Self::try_deserialize(archived).expect("decode transaction gossip")
     }
-
     fn try_deserialize(archived: &'a ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let bytes = ncore::payload_slice_from_ptr(ptr)?;
+        let bytes = ncore::payload_slice(archived)?;
         let (message, consumed) = decode_transaction_gossip_payload(bytes)?;
         ncore::note_payload_access(bytes, consumed);
         Ok(message)
     }
 }
-
 impl<'a> ncore::DecodeFromSlice<'a> for TransactionGossip {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
         decode_transaction_gossip_payload(bytes)
     }
 }
-
-/// Gossip payload wrapper for signed transactions.
-#[derive(Debug, Clone)]
+/// Gossip payload wrapper for transaction entrypoints.
+///
+/// A locally built item knows its canonical identity. An item decoded from a peer frame keeps
+/// only the exact frame: its identity is derived when admission decodes it, once.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::GossipTransaction")]
+#[derive(Debug)]
 pub struct GossipTransaction {
-    signed: Arc<SignedTransaction>,
-    encoded: Option<Arc<Vec<u8>>>,
-    tx_hash: HashOf<SignedTransaction>,
-}
-
-const GOSSIP_TX_DECODE_CACHE_LIMIT: usize = 2048;
-const GOSSIP_KNOWN_TX_HASH_CACHE_LIMIT: usize = 8192;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct GossipTxDecodeCacheKey {
-    len: u32,
-    prefix: u128,
-    suffix: u128,
-}
-
-impl GossipTxDecodeCacheKey {
-    fn from_bytes(bytes: &[u8]) -> Self {
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let mut prefix_bytes = [0u8; 16];
-        let mut suffix_bytes = [0u8; 16];
-
-        let prefix_len = bytes.len().min(prefix_bytes.len());
-        prefix_bytes[..prefix_len].copy_from_slice(&bytes[..prefix_len]);
-
-        let suffix_len = bytes.len().min(suffix_bytes.len());
-        if suffix_len > 0 {
-            suffix_bytes[..suffix_len].copy_from_slice(&bytes[bytes.len() - suffix_len..]);
-        }
-
-        Self {
-            len,
-            prefix: u128::from_le_bytes(prefix_bytes),
-            suffix: u128::from_le_bytes(suffix_bytes),
-        }
-    }
-}
-
-struct GossipTxDecodeCacheEntry {
-    signed: Arc<SignedTransaction>,
+    entrypoint: Arc<OnceLock<Arc<TransactionEntrypoint>>>,
+    // Exactly one canonical Norito transaction entrypoint frame.
     encoded: Arc<Vec<u8>>,
-    tx_hash: HashOf<SignedTransaction>,
-    consumed: usize,
+    entrypoint_hash: Option<EntrypointHash>,
 }
-
-struct GossipTxDecodeCache {
-    map: HashMap<GossipTxDecodeCacheKey, GossipTxDecodeCacheEntry>,
-}
-
-impl GossipTxDecodeCache {
-    fn new() -> Self {
+impl Clone for GossipTransaction {
+    fn clone(&self) -> Self {
         Self {
-            map: HashMap::new(),
+            entrypoint: Arc::clone(&self.entrypoint),
+            encoded: Arc::clone(&self.encoded),
+            entrypoint_hash: self.entrypoint_hash,
         }
     }
-
-    fn get(&self, key: &GossipTxDecodeCacheKey) -> Option<&GossipTxDecodeCacheEntry> {
-        self.map.get(key)
-    }
-
-    fn insert(&mut self, key: GossipTxDecodeCacheKey, entry: GossipTxDecodeCacheEntry) {
-        if self.map.len() >= GOSSIP_TX_DECODE_CACHE_LIMIT {
-            // Simple bounded cache: clear rather than paying LRU bookkeeping cost.
-            self.map.clear();
-        }
-        self.map.insert(key, entry);
-    }
 }
-
-thread_local! {
-    static GOSSIP_TX_DECODE_CACHE: RefCell<GossipTxDecodeCache> =
-        RefCell::new(GossipTxDecodeCache::new());
-}
-
+const GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT: usize = 8192;
 #[derive(Default)]
-struct GossipKnownTxHashCache {
-    known: HashMap<HashOf<SignedTransaction>, ()>,
+struct GossipKnownEntrypointHashCache {
+    known: BTreeSet<HashOf<TransactionEntrypoint>>,
 }
-
-impl GossipKnownTxHashCache {
-    fn contains(&self, tx_hash: HashOf<SignedTransaction>) -> bool {
-        self.known.contains_key(&tx_hash)
+impl GossipKnownEntrypointHashCache {
+    fn contains(&self, entrypoint_hash: HashOf<TransactionEntrypoint>) -> bool {
+        self.known.contains(&entrypoint_hash)
     }
-
-    fn remember(&mut self, tx_hash: HashOf<SignedTransaction>) {
-        if self.known.len() >= GOSSIP_KNOWN_TX_HASH_CACHE_LIMIT {
+    fn remember(&mut self, entrypoint_hash: HashOf<TransactionEntrypoint>) {
+        if self.known.len() >= GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT {
             // Simple bounded cache: clear when full to keep overhead predictable.
             self.known.clear();
         }
-        self.known.insert(tx_hash, ());
+        self.known.insert(entrypoint_hash);
     }
 }
-
 thread_local! {
-    static GOSSIP_KNOWN_TX_HASH_CACHE: RefCell<GossipKnownTxHashCache> =
-        RefCell::new(GossipKnownTxHashCache::default());
+    static KNOWN_ENTRYPOINT_CACHE: RefCell<GossipKnownEntrypointHashCache> =
+        RefCell::new(GossipKnownEntrypointHashCache::default());
 }
-
 fn framed_payload_len(payload_len: usize, align: usize) -> Option<usize> {
     let padding = if align <= 1 {
         0
@@ -2212,14 +2529,11 @@ fn framed_payload_len(payload_len: usize, align: usize) -> Option<usize> {
         .checked_add(padding)?
         .checked_add(payload_len)
 }
-
 struct FramedPrefixInfo {
     consumed: usize,
 }
-
 fn framed_prefix_info<T: NoritoSerialize>(bytes: &[u8]) -> Result<FramedPrefixInfo, ncore::Error> {
     const LEN_OFF: usize = 4 + 1 + 1 + 16 + 1;
-
     if bytes.len() < ncore::Header::SIZE {
         return Err(ncore::Error::LengthMismatch);
     }
@@ -2239,7 +2553,7 @@ fn framed_prefix_info<T: NoritoSerialize>(bytes: &[u8]) -> Result<FramedPrefixIn
         });
     }
     let schema = bytes.get(6..22).ok_or(ncore::Error::LengthMismatch)?;
-    if schema != <T as NoritoSerialize>::schema_hash().as_slice() {
+    if schema != norito::schema::identity::frame_hash::<T>().as_slice() {
         return Err(ncore::Error::SchemaMismatch);
     }
     let compression = *bytes.get(22).ok_or(ncore::Error::LengthMismatch)?;
@@ -2256,17 +2570,17 @@ fn framed_prefix_info<T: NoritoSerialize>(bytes: &[u8]) -> Result<FramedPrefixIn
     length.copy_from_slice(len_bytes);
     let payload_len =
         usize::try_from(u64::from_le_bytes(length)).map_err(|_| ncore::Error::LengthMismatch)?;
-    let _padding = if core::mem::align_of::<ncore::Archived<T>>() <= 1 {
+    let _padding = if ncore::archived_payload_align::<T>() <= 1 {
         0
     } else {
-        let rem = ncore::Header::SIZE % core::mem::align_of::<ncore::Archived<T>>();
+        let rem = ncore::Header::SIZE % ncore::archived_payload_align::<T>();
         if rem == 0 {
             0
         } else {
-            core::mem::align_of::<ncore::Archived<T>>() - rem
+            ncore::archived_payload_align::<T>() - rem
         }
     };
-    let consumed = framed_payload_len(payload_len, core::mem::align_of::<ncore::Archived<T>>())
+    let consumed = framed_payload_len(payload_len, ncore::archived_payload_align::<T>())
         .filter(|size| *size <= bytes.len())
         .ok_or(ncore::Error::LengthMismatch)?;
     let _flags = *bytes
@@ -2274,206 +2588,171 @@ fn framed_prefix_info<T: NoritoSerialize>(bytes: &[u8]) -> Result<FramedPrefixIn
         .ok_or(ncore::Error::LengthMismatch)?;
     Ok(FramedPrefixInfo { consumed })
 }
-
-fn encode_signed_transaction(signed: &SignedTransaction) -> Vec<u8> {
-    ncore::to_bytes(signed).expect("encode signed transaction")
+fn encode_transaction_entrypoint(entrypoint: &TransactionEntrypoint) -> Vec<u8> {
+    norito::encode_canonical(entrypoint).expect("encode canonical transaction entrypoint")
 }
-
-fn decode_framed_signed_transaction(framed: &[u8]) -> Result<SignedTransaction, ncore::Error> {
-    norito::decode_from_bytes::<SignedTransaction>(framed)
+fn decode_framed_transaction_entrypoint(
+    framed: &[u8],
+) -> Result<TransactionEntrypoint, ncore::Error> {
+    norito::decode_canonical::<TransactionEntrypoint>(framed)
 }
-
-fn decode_gossip_transaction_payload(
-    bytes: &[u8],
-) -> Result<
-    (
-        Arc<SignedTransaction>,
-        Arc<Vec<u8>>,
-        HashOf<SignedTransaction>,
-        usize,
-    ),
-    ncore::Error,
-> {
-    if let Some(hit) = GOSSIP_TX_DECODE_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let key = GossipTxDecodeCacheKey::from_bytes(bytes);
-        cache.get(&key).and_then(|entry| {
-            // Key collisions must not produce incorrect transactions. Confirm the actual bytes
-            // match the cached encoded payload before reusing it.
-            if entry.consumed <= bytes.len() && entry.encoded.as_slice() == &bytes[..entry.consumed]
-            {
-                Some((
-                    Arc::clone(&entry.signed),
-                    Arc::clone(&entry.encoded),
-                    entry.tx_hash.clone(),
-                    entry.consumed,
-                ))
-            } else {
-                None
-            }
-        })
-    }) {
-        return Ok(hit);
-    }
-
-    let prefix = framed_prefix_info::<SignedTransaction>(bytes)?;
-    let framed = bytes
-        .get(..prefix.consumed)
+/// Bound one peer transaction frame and retain its exact bytes without decoding the body.
+///
+/// The header must carry the canonical entrypoint schema, version, compression and layout
+/// flags, so a frame in any other layout is refused at the transport boundary. The body is
+/// decoded canonically, once, only if admission needs it.
+fn decode_gossip_transaction_payload(bytes: &[u8]) -> Result<(Arc<Vec<u8>>, usize), ncore::Error> {
+    let consumed = framed_prefix_info::<TransactionEntrypoint>(bytes)?.consumed;
+    let framed = bytes.get(..consumed).ok_or(ncore::Error::LengthMismatch)?;
+    let flags = *framed
+        .get(ncore::Header::SIZE - 1)
         .ok_or(ncore::Error::LengthMismatch)?;
-    let signed = decode_framed_signed_transaction(framed)?;
-    let signed = Arc::new(signed);
-    let tx_hash = signed.hash();
-    let encoded = Arc::new(framed.to_vec());
-    let entry = GossipTxDecodeCacheEntry {
-        signed: signed.clone(),
-        encoded: encoded.clone(),
-        tx_hash,
-        consumed: prefix.consumed,
-    };
-    let key = GossipTxDecodeCacheKey::from_bytes(bytes);
-    GOSSIP_TX_DECODE_CACHE.with(|cache| cache.borrow_mut().insert(key, entry));
-    Ok((signed, encoded, tx_hash.clone(), prefix.consumed))
+    if flags != ncore::default_encode_flags() {
+        return Err(ncore::Error::NonCanonicalEncoding);
+    }
+    Ok((Arc::new(framed.to_vec()), consumed))
 }
-
 impl GossipTransaction {
     /// Wrap an accepted transaction, dropping acceptance metadata for gossip.
     pub fn new(tx: AcceptedTransaction<'static>) -> Self {
-        let signed: SignedTransaction = tx.into();
-        let tx_hash = signed.hash();
+        let encoded = tx.entrypoint_bytes();
+        let entrypoint_hash = tx.hash_as_entrypoint();
+        let entrypoint = tx.into_entrypoint();
+        let entrypoint_cache = OnceLock::new();
+        let _ = entrypoint_cache.set(Arc::new(entrypoint));
         Self {
-            signed: Arc::new(signed),
-            encoded: None,
-            tx_hash,
+            entrypoint: Arc::new(entrypoint_cache),
+            encoded,
+            entrypoint_hash: Some(entrypoint_hash),
         }
     }
-
-    /// Wrap an already-signed transaction with cached default full-frame bytes.
-    pub fn with_encoded(signed: SignedTransaction, encoded: Arc<Vec<u8>>) -> Self {
-        let tx_hash = signed.hash();
-        let canonical = Arc::new(encode_signed_transaction(&signed));
+    /// Wrap an entrypoint with cached default full-frame bytes.
+    pub fn with_encoded(
+        entrypoint: impl Into<TransactionEntrypoint>,
+        encoded: Arc<Vec<u8>>,
+    ) -> Self {
+        let entrypoint = entrypoint.into();
+        let canonical = Arc::new(encode_transaction_entrypoint(&entrypoint));
+        let encoded = if encoded.as_slice() == canonical.as_slice() {
+            encoded
+        } else {
+            canonical
+        };
+        let entrypoint_hash = entrypoint.hash();
+        let entrypoint_cache = OnceLock::new();
+        let _ = entrypoint_cache.set(Arc::new(entrypoint));
         Self {
-            signed: Arc::new(signed),
-            encoded: Some(if encoded.as_slice() == canonical.as_slice() {
-                encoded
-            } else {
-                canonical
-            }),
-            tx_hash,
+            entrypoint: Arc::new(entrypoint_cache),
+            encoded,
+            entrypoint_hash: Some(entrypoint_hash),
         }
     }
-
-    /// Borrow the signed transaction payload.
-    pub fn as_signed(&self) -> &SignedTransaction {
-        self.signed.as_ref()
+    /// Wrap the exact canonical frame of an input whose canonical identity is already known,
+    /// such as one retained by the local queue. Nothing is decoded or re-encoded.
+    fn lazy_from_encoded(encoded: Arc<Vec<u8>>, entrypoint_hash: EntrypointHash) -> Self {
+        Self {
+            entrypoint: Arc::new(OnceLock::new()),
+            encoded,
+            entrypoint_hash: Some(entrypoint_hash),
+        }
     }
-
-    /// Return the transaction hash without rehashing.
-    pub fn hash(&self) -> HashOf<SignedTransaction> {
-        self.tx_hash.clone()
+    /// Retain one peer frame whose identity is derived only by its canonical decode.
+    fn undecoded_frame(encoded: Arc<Vec<u8>>) -> Self {
+        Self {
+            entrypoint: Arc::new(OnceLock::new()),
+            encoded,
+            entrypoint_hash: None,
+        }
     }
-
-    /// Consume the wrapper and return the signed transaction.
-    pub fn into_signed(self) -> SignedTransaction {
-        self.into_signed_with_payload().0
+    /// Whether this gossip item has already materialized its transaction entrypoint.
+    #[cfg(test)]
+    fn is_entrypoint_materialized(&self) -> bool {
+        self.entrypoint.get().is_some()
     }
-
-    /// Consume the wrapper and return the signed transaction and cached full-frame payload.
-    pub fn into_signed_with_payload(self) -> (SignedTransaction, Option<Arc<Vec<u8>>>) {
-        let signed = Arc::try_unwrap(self.signed).unwrap_or_else(|arc| (*arc).clone());
-        (signed, self.encoded)
+    /// Share the exact canonical transaction entrypoint frame with a test.
+    #[cfg(test)]
+    fn payload(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.encoded)
+    }
+    /// Canonical entrypoint identity when it is known without decoding: always for locally
+    /// built items, never for a peer frame that admission has not decoded yet.
+    pub fn hash(&self) -> Option<HashOf<TransactionEntrypoint>> {
+        self.entrypoint_hash
+    }
+    /// Consume the wrapper and return its entrypoint and exact cached canonical frame.
+    ///
+    /// An entrypoint this wrapper owns is moved out without copying. A peer frame is decoded
+    /// canonically into an owned entrypoint without populating a cache shared with other
+    /// holders of the same frame.
+    ///
+    /// # Errors
+    /// Returns the original Norito error if the cached canonical frame cannot be
+    /// decoded into an entrypoint, including local decoder resource refusals.
+    pub fn into_entrypoint_with_payload(
+        self,
+    ) -> Result<(TransactionEntrypoint, Arc<Vec<u8>>), ncore::Error> {
+        let Self {
+            entrypoint,
+            encoded,
+            entrypoint_hash: _,
+        } = self;
+        let materialized = match Arc::try_unwrap(entrypoint) {
+            Ok(owned) => owned.into_inner(),
+            Err(shared) => shared.get().cloned(),
+        };
+        let entrypoint = match materialized {
+            Some(entrypoint) => Arc::try_unwrap(entrypoint).unwrap_or_else(|arc| (*arc).clone()),
+            None => decode_framed_transaction_entrypoint(&encoded)?,
+        };
+        Ok((entrypoint, encoded))
     }
 }
-
 impl From<SignedTransaction> for GossipTransaction {
     fn from(signed: SignedTransaction) -> Self {
-        let tx_hash = signed.hash();
+        let entrypoint = TransactionEntrypoint::External(signed);
+        let entrypoint_hash = entrypoint.hash();
+        let encoded = Arc::new(encode_transaction_entrypoint(&entrypoint));
+        let entrypoint_cache = OnceLock::new();
+        let _ = entrypoint_cache.set(Arc::new(entrypoint));
         Self {
-            signed: Arc::new(signed),
-            encoded: None,
-            tx_hash,
+            entrypoint: Arc::new(entrypoint_cache),
+            encoded,
+            entrypoint_hash: Some(entrypoint_hash),
         }
     }
 }
-
-impl NoritoSerialize for GossipTransaction {
-    fn serialize<W: Write>(&self, mut writer: W) -> Result<(), ncore::Error> {
-        if let Some(encoded) = self.encoded.as_ref() {
-            writer.write_all(encoded)?;
-            return Ok(());
-        }
-        let encoded = encode_signed_transaction(self.signed.as_ref());
-        writer.write_all(&encoded)?;
+impl SerializePayload for GossipTransaction {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), ncore::Error> {
+        writer.write_all(self.encoded.as_slice())?;
         Ok(())
     }
-
     fn encoded_len_hint(&self) -> Option<usize> {
-        self.encoded.as_ref().map(|bytes| bytes.len()).or_else(|| {
-            self.signed
-                .as_ref()
-                .encoded_len_hint()
-                .and_then(|payload_len| {
-                    framed_payload_len(
-                        payload_len,
-                        core::mem::align_of::<ncore::Archived<SignedTransaction>>(),
-                    )
-                })
-        })
+        self.encoded_len_exact()
     }
-
     fn encoded_len_exact(&self) -> Option<usize> {
-        self.encoded.as_ref().map(|bytes| bytes.len()).or_else(|| {
-            self.signed
-                .as_ref()
-                .encoded_len_exact()
-                .and_then(|payload_len| {
-                    framed_payload_len(
-                        payload_len,
-                        core::mem::align_of::<ncore::Archived<SignedTransaction>>(),
-                    )
-                })
-        })
+        Some(self.encoded.len())
     }
 }
-
-impl<'a> NoritoDeserialize<'a> for GossipTransaction {
+impl<'a> DeserializePayload<'a> for GossipTransaction {
     fn deserialize(archived: &'a ncore::Archived<Self>) -> Self {
         Self::try_deserialize(archived).expect("decode gossip transaction")
     }
-
     fn try_deserialize(archived: &'a ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let bytes = ncore::payload_slice_from_ptr(ptr)?;
-        let prefix = framed_prefix_info::<SignedTransaction>(bytes)?;
-        let framed = bytes
-            .get(..prefix.consumed)
-            .ok_or(ncore::Error::LengthMismatch)?;
-        let signed = Arc::new(decode_framed_signed_transaction(framed)?);
-        let encoded = Arc::new(framed.to_vec());
-        let tx_hash = signed.hash();
-        ncore::note_payload_access(bytes, prefix.consumed);
-        Ok(Self {
-            signed,
-            encoded: Some(encoded),
-            tx_hash,
-        })
+        let bytes = ncore::payload_slice(archived)?;
+        let (encoded, consumed) = decode_gossip_transaction_payload(bytes)?;
+        ncore::note_payload_access(bytes, consumed);
+        Ok(Self::undecoded_frame(encoded))
     }
 }
-
 impl<'a> ncore::DecodeFromSlice<'a> for GossipTransaction {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
-        let (signed, encoded, tx_hash, consumed) = decode_gossip_transaction_payload(bytes)?;
-        Ok((
-            Self {
-                signed,
-                encoded: Some(encoded),
-                tx_hash,
-            },
-            consumed,
-        ))
+        let (encoded, consumed) = decode_gossip_transaction_payload(bytes)?;
+        Ok((Self::undecoded_frame(encoded), consumed))
     }
 }
-
 /// Visibility plane for transaction gossip frames.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::GossipPlane")]
 #[derive(Decode, Encode, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GossipPlane {
     /// Public lanes/dataspaces; broadcast is permitted.
@@ -2481,7 +2760,6 @@ pub enum GossipPlane {
     /// Restricted lanes/dataspaces; targets must be explicitly selected.
     Restricted,
 }
-
 fn gossip_route_encoded_len() -> Option<usize> {
     let route = GossipRoute {
         lane_id: LaneId::SINGLE,
@@ -2491,31 +2769,35 @@ fn gossip_route_encoded_len() -> Option<usize> {
         .encoded_len_exact()
         .or_else(|| route.encoded_len_hint())
 }
-
 fn gossip_plane_encoded_len() -> Option<usize> {
     GossipPlane::Public
         .encoded_len_exact()
         .or_else(|| GossipPlane::Public.encoded_len_hint())
 }
-
 fn gossip_message_empty_len() -> Option<usize> {
     let txs_payload_len = ncore::seq_len_prefix_len(0);
     let routes_payload_len = ncore::seq_len_prefix_len(0);
-    gossip_message_encoded_len(txs_payload_len, routes_payload_len)
+    let plans_payload_len = ncore::seq_len_prefix_len(0);
+    gossip_message_encoded_len(txs_payload_len, routes_payload_len, plans_payload_len)
 }
-
-fn gossip_message_encoded_len(txs_payload_len: usize, routes_payload_len: usize) -> Option<usize> {
-    let plane_payload_len = gossip_plane_encoded_len()?;
+fn gossip_message_encoded_len(
+    txs_payload_len: usize,
+    routes_payload_len: usize,
+    plans_payload_len: usize,
+) -> Option<usize> {
+    let encoded_plane_len = gossip_plane_encoded_len()?;
     let mut total = ncore::len_prefix_len(txs_payload_len).checked_add(txs_payload_len)?;
     total = total
         .checked_add(ncore::len_prefix_len(routes_payload_len))?
         .checked_add(routes_payload_len)?;
     total = total
-        .checked_add(ncore::len_prefix_len(plane_payload_len))?
-        .checked_add(plane_payload_len)?;
+        .checked_add(ncore::len_prefix_len(plans_payload_len))?
+        .checked_add(plans_payload_len)?;
+    total = total
+        .checked_add(ncore::len_prefix_len(encoded_plane_len))?
+        .checked_add(encoded_plane_len)?;
     Some(total)
 }
-
 #[allow(single_use_lifetimes)]
 fn gossip_vec_payload_len_exact<'a>(
     items: impl Iterator<Item = &'a GossipTransaction>,
@@ -2530,30 +2812,31 @@ fn gossip_vec_payload_len_exact<'a>(
     }
     ncore::seq_len_prefix_len(count).checked_add(total)
 }
-
-#[allow(single_use_lifetimes)]
-fn gossip_vec_payload_len_cached<'a>(
-    items: impl Iterator<Item = &'a GossipTransaction>,
-) -> Option<usize> {
+fn gossip_encoded_vec_payload_len_exact<'a, T>(items: impl Iterator<Item = &'a T>) -> Option<usize>
+where
+    T: SerializePayload + 'a,
+{
     let mut count = 0usize;
     let mut total = 0usize;
     for item in items {
         count = count.checked_add(1)?;
-        let item_len = item.encoded.as_ref().map(|bytes| bytes.len())?;
+        let item_len = item
+            .encoded_len_exact()
+            .or_else(|| item.encoded_len_hint())?;
         total = total.checked_add(ncore::len_prefix_len(item_len))?;
         total = total.checked_add(item_len)?;
     }
     ncore::seq_len_prefix_len(count).checked_add(total)
 }
-
 fn gossip_routes_payload_len(len: usize) -> Option<usize> {
     let route_len = gossip_route_encoded_len()?;
     let per_elem = ncore::len_prefix_len(route_len).checked_add(route_len)?;
     let elems = per_elem.checked_mul(len)?;
     ncore::seq_len_prefix_len(len).checked_add(elems)
 }
-
 /// Lane/dataspace tags carried alongside gossiped transactions for visibility gating.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::GossipRoute")]
 #[derive(Debug, Clone, Copy, Decode, Encode)]
 pub struct GossipRoute {
     /// Lane assigned to the transaction at the sender.
@@ -2561,13 +2844,17 @@ pub struct GossipRoute {
     /// Dataspace assigned to the transaction at the sender.
     pub dataspace_id: DataSpaceId,
 }
-
 struct PartitionedGossipBatch {
     message: TransactionGossip,
-    requeue: Vec<HashOf<SignedTransaction>>,
+    /// Canonical identity of each message transaction, aligned with `message.txs`.
+    hashes: Vec<HashOf<TransactionEntrypoint>>,
+    requeue: Vec<HashOf<TransactionEntrypoint>>,
     encoded_len: usize,
 }
-
+/// Pack queue entries into one frame-capped message, requeueing the rest.
+///
+/// Each item wraps the queue's exact canonical frame and identity: no transaction graph is
+/// copied, re-encoded or re-hashed.
 fn partition_gossip_batch(
     max_count: usize,
     frame_cap_bytes: usize,
@@ -2577,57 +2864,60 @@ fn partition_gossip_batch(
     let mut message = TransactionGossip {
         txs: Vec::new(),
         routes: Vec::new(),
+        plans: Vec::new(),
         plane,
     };
     let reserved = max_count.min(txs.len());
     message.txs.reserve(reserved);
     message.routes.reserve(reserved);
+    message.plans.reserve(reserved);
+    let mut hashes = Vec::with_capacity(reserved);
     let mut requeue = Vec::with_capacity(txs.len());
     let mut encoded_len = gossip_message_empty_len().unwrap_or(0);
-    let Some(route_len) = gossip_route_encoded_len() else {
-        requeue.extend(txs.into_iter().map(|entry| entry.tx.as_ref().hash()));
+    let route_entry_len = gossip_route_encoded_len()
+        .and_then(|route_len| ncore::len_prefix_len(route_len).checked_add(route_len));
+    let Some(route_entry_len) = route_entry_len.filter(|_| frame_cap_bytes != 0) else {
+        requeue.extend(txs.into_iter().map(|entry| entry.hash));
         return PartitionedGossipBatch {
             message,
+            hashes,
             requeue,
             encoded_len,
         };
     };
-    let Some(route_entry_len) = ncore::len_prefix_len(route_len).checked_add(route_len) else {
-        requeue.extend(txs.into_iter().map(|entry| entry.tx.as_ref().hash()));
-        return PartitionedGossipBatch {
-            message,
-            requeue,
-            encoded_len,
-        };
-    };
-
-    if frame_cap_bytes == 0 {
-        requeue.extend(txs.into_iter().map(|entry| entry.tx.as_ref().hash()));
-        return PartitionedGossipBatch {
-            message,
-            requeue,
-            encoded_len,
-        };
-    }
-
     for entry in txs {
-        let hash = entry.tx.as_ref().hash();
-
+        let GossipBatchEntry {
+            hash,
+            routing,
+            routing_plan,
+            payload,
+        } = entry;
         if message.txs.len() >= max_count {
             requeue.push(hash);
             continue;
         }
-
-        let routing = entry.routing;
-        let tx_payload_len = entry.payload.len();
+        let gossip_transaction = GossipTransaction::lazy_from_encoded(payload, hash);
+        let Some(tx_payload_len) = gossip_transaction.encoded_len_exact() else {
+            requeue.push(hash);
+            continue;
+        };
         let Some(tx_entry_len) = ncore::len_prefix_len(tx_payload_len).checked_add(tx_payload_len)
         else {
+            requeue.push(hash);
+            continue;
+        };
+        let plan_len = routing_plan
+            .encoded_len_exact()
+            .or_else(|| routing_plan.encoded_len_hint())
+            .unwrap_or_else(|| routing_plan.encode().len());
+        let Some(plan_entry_len) = ncore::len_prefix_len(plan_len).checked_add(plan_len) else {
             requeue.push(hash);
             continue;
         };
         let Some(next_encoded_len) = encoded_len
             .checked_add(tx_entry_len)
             .and_then(|total| total.checked_add(route_entry_len))
+            .and_then(|total| total.checked_add(plan_entry_len))
         else {
             requeue.push(hash);
             continue;
@@ -2636,38 +2926,75 @@ fn partition_gossip_batch(
             requeue.push(hash);
             continue;
         }
-
-        let Some(signed) = entry.tx.external().cloned() else {
-            continue;
-        };
-        message
-            .txs
-            .push(GossipTransaction::with_encoded(signed, entry.payload));
+        message.txs.push(gossip_transaction);
         message.routes.push(GossipRoute {
             lane_id: routing.lane_id,
             dataspace_id: routing.dataspace_id,
         });
+        message.plans.push(routing_plan);
+        hashes.push(hash);
         encoded_len = next_encoded_len;
     }
-
     let mut exact_len = message.encoded_len_exact().unwrap_or(encoded_len);
     while exact_len > frame_cap_bytes && !message.txs.is_empty() {
-        if let Some(removed) = message.txs.pop() {
-            requeue.push(removed.as_signed().hash());
-        }
+        message.txs.pop();
         message.routes.pop();
+        message.plans.pop();
+        if let Some(removed) = hashes.pop() {
+            requeue.push(removed);
+        }
         exact_len = message.encoded_len_exact().unwrap_or(exact_len);
     }
-
     PartitionedGossipBatch {
         message,
+        hashes,
         requeue,
         encoded_len: exact_len,
     }
 }
-
+#[cfg(test)]
+mod payload_codec_tests;
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::NetworkMessage;
+    use crate::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        queue::{LaneRouter, RoutingDecision},
+        state::{State, World},
+    };
+    use iroha_config::{
+        kura::FsyncMode,
+        parameters::{
+            actual::{
+                Kura as KuraConfig, LaneConfig as LaneGeometry, LaneProfile, Queue as QueueConfig,
+                RelayMode, SoranetHandshake, SoranetPrivacy, SoranetVpn,
+            },
+            defaults,
+        },
+    };
+    use iroha_config_base::WithOrigin;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::{
+        Level,
+        account::{AccountDetails, AccountValue},
+        isi::{InstructionBox, Log},
+        nexus::{DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig, LaneVisibility},
+        transaction::{
+            TransactionBuilder,
+            signed::{
+                SealedTransactionCommitmentPayload, SignedSealedTransactionCommitment,
+                TransactionSignature, compute_sealed_transaction_commitment,
+            },
+        },
+    };
+    use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+    use iroha_primitives::{addr::socket_addr, numeric::Quantity, time::TimeSource};
+    use iroha_test_samples::{
+        ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR, CARPENTER_KEYPAIR, PEER_KEYPAIR,
+    };
+    use norito::{codec::Decode, core as ncore};
     use std::{
         borrow::Cow,
         collections::BTreeSet,
@@ -2675,156 +3002,303 @@ mod tests {
         sync::Arc,
         time::Duration,
     };
-
-    use iroha_config::{
-        kura::{FsyncMode, InitMode},
-        parameters::{
-            actual::{
-                DataspaceGossipFallback, Kura as KuraConfig, LaneConfig as LaneGeometry,
-                LaneProfile, Queue as QueueConfig, RelayMode, RestrictedPublicPayload,
-                SoranetHandshake, SoranetPrivacy, SoranetVpn,
-            },
-            defaults,
-        },
-    };
-    use iroha_config_base::WithOrigin;
-    use iroha_crypto::{
-        Algorithm, BfvParameters, KeyPair, RamLfeBackend, RamLfeVerificationMode,
-        bfv_programmed_policy_commitment_with_program,
-        bfv_programmed_public_parameters_with_program, default_bfv_programmed_hidden_program,
-        derive_identifier_key_material_from_seed,
-    };
-    use iroha_data_model::{
-        ChainId, DataSpaceId, Level,
-        identifier::IdentifierPolicyId,
-        isi::{Instruction, InstructionBox, Log, ram_lfe::RegisterRamLfeProgramPolicy},
-        nexus::{DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneId, LaneVisibility},
-        ram_lfe::{RamLfeProgramId, RamLfeProgramPolicy},
-        transaction::TransactionBuilder,
-    };
-    use iroha_primitives::{addr::socket_addr, time::TimeSource};
-    use iroha_test_samples::{
-        ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR, CARPENTER_KEYPAIR, PEER_KEYPAIR,
-    };
-    use norito::{codec::Decode, core as ncore};
     use tempfile::tempdir;
-
-    use crate::NetworkMessage;
-
-    use super::*;
-    use crate::{
-        kura::Kura,
-        query::store::LiveQueryStore,
-        queue::{LaneRouter, RoutingDecision},
-        state::{State, World},
-    };
-
-    fn build_transaction(message: &str) -> (SignedTransaction, AcceptedTransaction<'static>) {
-        let chain_id: ChainId = "test-chain".parse().expect("valid chain id");
+    fn test_network_id() -> NetworkId {
+        "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+            .parse()
+            .expect("valid default test network id")
+    }
+    pub(super) fn build_transaction(
+        message: &str,
+    ) -> (SignedTransaction, AcceptedTransaction<'static>) {
         let authority = (*ALICE_ID).clone();
-        let signed = TransactionBuilder::new(chain_id, authority)
-            .with_instructions([Log::new(Level::INFO, message.to_string())])
-            .sign(ALICE_KEYPAIR.private_key());
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, message.to_string())])
+        .sign(ALICE_KEYPAIR.private_key());
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed.clone()));
         (signed, accepted)
     }
-
-    fn payload_for(tx: &SignedTransaction) -> Arc<Vec<u8>> {
-        Arc::new(encode_signed_transaction(tx))
+    fn world_with_alice() -> World {
+        world_with_account(&ALICE_ID)
     }
-
-    fn identifier_bfv_parameters() -> BfvParameters {
-        BfvParameters {
-            polynomial_degree: 64,
-            ciphertext_modulus: 1_u64 << 52,
-            plaintext_modulus: 256,
-            decomposition_base_log: 12,
-        }
-    }
-
-    fn register_ram_lfe_program_policy_tx() -> SignedTransaction {
-        let chain_id: ChainId = "test-chain".parse().expect("valid chain id");
-        let owner = (*ALICE_ID).clone();
-        let signer = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let policy_id = "email#retail"
-            .parse::<IdentifierPolicyId>()
-            .expect("valid policy id");
-        let program_id = policy_id
-            .to_string()
-            .replace('#', "_")
-            .parse::<RamLfeProgramId>()
-            .expect("valid program id");
-        let hidden_program = default_bfv_programmed_hidden_program();
-        let (public_parameters, _, _) = derive_identifier_key_material_from_seed(
-            &identifier_bfv_parameters(),
-            63,
-            b"email-secret",
-            &norito::to_bytes(&program_id).expect("encode program id"),
+    /// A world holding `account`, with the fixture routing metadata and algorithm policy.
+    fn world_with_account(account: &iroha_data_model::account::AccountId) -> World {
+        let mut world = World::new();
+        world.accounts.insert(
+            account.clone(),
+            AccountValue::new(AccountDetails::default()),
+        );
+        // This component fixture needs explicit routing metadata; it has no signed
+        // genesis, certified history or native publication authority.
+        let budget = world.sccp_committee_generations.allocation_budget();
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&world)
+            .expect("admitted parameter-only fixture block");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            crate::sumeragi::lanes::routing::test_support::metadata(
+                iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            ),
+            budget,
         )
-        .expect("derive key material");
-        let programmed_public_parameters = bfv_programmed_public_parameters_with_program(
-            public_parameters,
-            &hidden_program,
-            RamLfeVerificationMode::Signed,
+        .expect("valid fixture parameters");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Ed25519,
+                Algorithm::Secp256k1,
+            ])
+            .expect("explicit two-algorithm gossip fixture policy")
+            .into_parameter()
+            .unwrap(),
+            budget,
+        )
+        .unwrap();
+        parameters.commit();
+        world
+    }
+    fn install_active_single_lane_nexus(state: &State) {
+        let lane_catalog = LaneCatalog::new(
+            NonZeroU32::new(1).expect("non-zero lane count"),
+            vec![LaneConfig::default()],
+        )
+        .expect("authoritative default lane catalog");
+        let mut nexus = state.nexus.write();
+        nexus.autoscale.enabled = false;
+        nexus.lane_catalog = lane_catalog;
+        nexus.lane_config = LaneGeometry::from_catalog(&nexus.lane_catalog);
+        nexus.dataspace_catalog = DataSpaceCatalog::default();
+        nexus.routing_policy = iroha_config::parameters::actual::LaneRoutingPolicy::default();
+        nexus.fees.base_fee = Quantity::zero();
+        nexus.fees.per_byte_fee = Quantity::zero();
+        nexus.fees.per_instruction_fee = Quantity::zero();
+        nexus.fees.per_gas_unit_fee = Quantity::zero();
+    }
+    pub(super) fn payload_for(tx: &SignedTransaction) -> Arc<Vec<u8>> {
+        Arc::new(encode_transaction_entrypoint(
+            &TransactionEntrypoint::External(tx.clone()),
+        ))
+    }
+    fn plan_for_route(route: GossipRoute) -> RoutingPlan {
+        RoutingPlan::single(RoutingDecision::new(route.lane_id, route.dataspace_id))
+    }
+    fn default_plan() -> RoutingPlan {
+        RoutingPlan::single(RoutingDecision::default())
+    }
+    fn decode_gossip_message(message: &TransactionGossip) -> TransactionGossip {
+        let encoded = message.encode();
+        Decode::decode(&mut encoded.as_slice()).expect("decode transaction gossip")
+    }
+    fn corrupt_signature(tx: &mut SignedTransaction) {
+        let mut signature_payload = tx.signature().payload().payload().to_vec();
+        let flip_index = signature_payload
+            .len()
+            .checked_sub(1)
+            .expect("transaction signature payload should never be empty");
+        signature_payload[flip_index] ^= 0xFF;
+        let forged_signature = iroha_crypto::Signature::try_from_bytes(&signature_payload)
+            .expect("tampered gossip signature remains structurally admissible");
+        tx.set_signature(TransactionSignature(
+            iroha_crypto::SignatureOf::from_signature(forged_signature),
+        ));
+    }
+    #[test]
+    fn gossip_transaction_hash_from_framed_entrypoint_matches_canonical_hash() {
+        let (signed, _accepted) = build_transaction("framed-entrypoint-hash");
+        let entrypoint = TransactionEntrypoint::External(signed);
+        let payload = Arc::new(encode_transaction_entrypoint(&entrypoint));
+        let hash = crate::tx::entrypoint_hash_from_framed_bytes(payload.as_slice())
+            .expect("hash framed entrypoint payload");
+        assert_eq!(hash, entrypoint.hash());
+        let gossip_tx = GossipTransaction::with_encoded(entrypoint, payload);
+        assert_eq!(gossip_tx.hash(), Some(hash));
+    }
+    #[test]
+    fn gossip_transaction_hash_rejects_zero_filled_logical_frame_tail() {
+        let (signed, _accepted) = build_transaction("framed-entrypoint-zero-tail");
+        let canonical = encode_transaction_entrypoint(&TransactionEntrypoint::External(signed));
+        let view = ncore::from_bytes_view(&canonical).expect("canonical entrypoint frame");
+        let flags = view.flags();
+        let mut tailed_payload = view.as_bytes().to_vec();
+        tailed_payload.push(0);
+        let reframed =
+            ncore::frame_bare_with_header_flags::<TransactionEntrypoint>(&tailed_payload, flags)
+                .expect("reframe checksummed tailed payload");
+        assert!(matches!(
+            crate::tx::entrypoint_hash_from_framed_bytes(&reframed),
+            Err(ncore::Error::LengthMismatch)
+        ));
+    }
+    #[test]
+    fn gossip_transaction_rejects_alternate_layout_frame() {
+        let (signed, _accepted) = build_transaction("framed-entrypoint-alternate-layout");
+        let entrypoint = TransactionEntrypoint::External(signed);
+        let canonical = encode_transaction_entrypoint(&entrypoint);
+        let alternate_flags = ncore::default_encode_flags() ^ ncore::header_flags::COMPACT_LEN;
+        let alternate = {
+            let _alternate = ncore::DecodeFlagsGuard::enter(alternate_flags);
+            ncore::to_bytes(&entrypoint).expect("encode alternate-layout entrypoint")
+        };
+        assert_ne!(alternate, canonical);
+        norito::decode_from_bytes::<TransactionEntrypoint>(&alternate)
+            .expect("ordinary Norito accepts the advertised alternate layout");
+        assert!(matches!(
+            crate::tx::entrypoint_hash_from_framed_bytes(&alternate),
+            Err(ncore::Error::NonCanonicalEncoding)
+        ));
+        assert!(matches!(
+            decode_framed_transaction_entrypoint(&alternate),
+            Err(ncore::Error::NonCanonicalEncoding)
+        ));
+    }
+    fn build_sealed_commitment_entrypoint() -> TransactionEntrypoint {
+        let network_id = test_network_id();
+        let authority = (*ALICE_ID).clone();
+        let inner = TransactionBuilder::new(
+            network_id,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "sealed-inner".to_string())])
+        .sign(ALICE_KEYPAIR.private_key());
+        let reveal_deadline_height = 10;
+        let commitment = compute_sealed_transaction_commitment(
+            &network_id,
+            &inner,
+            [0x5A; 32],
+            reveal_deadline_height,
+        );
+        let payload = SealedTransactionCommitmentPayload::new(
+            network_id,
+            authority,
+            commitment,
+            5,
+            reveal_deadline_height,
             None,
         );
-        let encoded_public_parameters =
-            norito::to_bytes(&programmed_public_parameters).expect("encode public parameters");
-        let commitment = bfv_programmed_policy_commitment_with_program(
-            b"email-secret",
-            &encoded_public_parameters,
-            &hidden_program,
-        )
-        .expect("policy commitment");
+        TransactionEntrypoint::SealedCommitment(SignedSealedTransactionCommitment::sign(
+            payload,
+            ALICE_KEYPAIR.private_key(),
+        ))
+    }
+
+    fn checked_ram_lfe_policy_signer() -> KeyPair {
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("generate checked RAM-LFE policy signer")
+    }
+
+    fn register_large_hkdf_program_policy_tx() -> SignedTransaction {
+        use iroha_crypto::ram_lfe::{RamLfeBackend, RamLfeVerificationMode, policy_commitment};
+        use iroha_data_model::{
+            isi::{Instruction as _, ram_lfe::RegisterRamLfeProgramPolicy},
+            ram_lfe::{RamLfeProgramId, RamLfeProgramPolicy},
+        };
+
+        let owner = (*ALICE_ID).clone();
+        let signer = checked_ram_lfe_policy_signer();
+        let commitment = policy_commitment(b"gossip-policy-fixture", vec![0x5a; 64 * 1024])
+            .expect("large supported HKDF policy commitment");
         let policy = RamLfeProgramPolicy::new(
-            program_id,
+            "gossip_large_hkdf"
+                .parse::<RamLfeProgramId>()
+                .expect("program id"),
             owner.clone(),
-            RamLfeBackend::BfvProgrammedSha3_256V1,
+            RamLfeBackend::HkdfSha3_512PrfV1,
             RamLfeVerificationMode::Signed,
             commitment,
             signer.public_key().clone(),
         );
+        crate::smartcontracts::isi::ram_lfe::validate_program_policy(&policy)
+            .expect("gossip fixture uses a supported policy");
         let instructions: [InstructionBox; 1] =
             [Box::new(RegisterRamLfeProgramPolicy { policy }).into_instruction_box()];
-
-        TransactionBuilder::new(chain_id, owner)
-            .with_instructions(instructions)
-            .sign(ALICE_KEYPAIR.private_key())
+        TransactionBuilder::new(
+            test_network_id(),
+            owner,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(instructions)
+        .sign(ALICE_KEYPAIR.private_key())
     }
-
     #[test]
-    fn gossip_transaction_decode_cache_reuses_arcs() {
-        let (signed, _accepted) = build_transaction("gossip-decode-cache-test");
+    fn gossip_transaction_decode_retains_the_exact_frame_without_decoding_its_body() {
+        let (signed, _accepted) = build_transaction("gossip-undecoded-frame");
         let payload = payload_for(&signed);
-        let bytes = payload.as_ref().as_slice();
-
-        let (first, used1) =
-            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(bytes)
-                .expect("decode first gossip transaction");
-        let (second, used2) =
-            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(bytes)
-                .expect("decode second gossip transaction");
-
-        assert_eq!(used1, bytes.len());
-        assert_eq!(used2, bytes.len());
+        let wire = GossipTransaction::with_encoded(signed.clone(), Arc::clone(&payload)).encode();
+        let (decoded, used) =
+            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(wire.as_slice())
+                .expect("bound one canonical gossip frame");
+        assert_eq!(used, wire.len());
         assert!(
-            Arc::ptr_eq(&first.signed, &second.signed),
-            "signed transaction must be reused from cache"
+            !decoded.is_entrypoint_materialized(),
+            "transport decode must not materialize the entrypoint"
         );
-        let first_encoded = first
-            .encoded
-            .as_ref()
-            .expect("encoded bytes must be cached");
-        let second_encoded = second
-            .encoded
-            .as_ref()
-            .expect("encoded bytes must be cached");
-        assert!(
-            Arc::ptr_eq(first_encoded, second_encoded),
-            "encoded bytes must be reused from cache"
+        assert_eq!(
+            decoded.hash(),
+            None,
+            "a peer frame has no identity until admission decodes it"
         );
+        assert_eq!(decoded.payload().as_slice(), payload.as_slice());
+        let (entrypoint, frame) = decoded.into_entrypoint_with_payload().unwrap();
+        assert_eq!(entrypoint, TransactionEntrypoint::External(signed.clone()));
+        assert_eq!(entrypoint.hash(), signed.hash_as_entrypoint());
+        assert_eq!(frame.as_slice(), payload.as_slice());
+        let via_try_deserialize: GossipTransaction =
+            Decode::decode(&mut wire.as_slice()).expect("archived gossip transaction");
+        assert!(!via_try_deserialize.is_entrypoint_materialized());
+        assert_eq!(via_try_deserialize.hash(), None);
     }
-
+    #[test]
+    fn gossip_transaction_decode_refuses_noncanonical_layout_flags_before_admission() {
+        let (signed, _accepted) = build_transaction("gossip-alternate-layout-transport");
+        let entrypoint = TransactionEntrypoint::External(signed);
+        let alternate = {
+            let _alternate = ncore::DecodeFlagsGuard::enter(
+                ncore::default_encode_flags() ^ ncore::header_flags::COMPACT_LEN,
+            );
+            ncore::to_bytes(&entrypoint).expect("encode alternate-layout entrypoint")
+        };
+        assert!(matches!(
+            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(&alternate),
+            Err(ncore::Error::NonCanonicalEncoding)
+        ));
+    }
+    #[test]
+    fn gossip_transaction_body_corruption_is_refused_by_the_single_admission_decode() {
+        let (signed, _accepted) = build_transaction("gossip-corrupted-body");
+        let mut frame = payload_for(&signed).to_vec();
+        let last = frame.len() - 1;
+        frame[last] ^= 0xFF;
+        let (decoded, used) =
+            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(&frame)
+                .expect("header bounds the frame without decoding its body");
+        assert_eq!(used, frame.len());
+        assert!(decoded.clone().into_entrypoint_with_payload().is_err());
+        assert!(!decoded.is_entrypoint_materialized());
+    }
+    #[test]
+    fn gossip_item_materialization_moves_unique_entrypoints_and_copies_shared_ones() {
+        let (signed, _accepted) = build_transaction("owned-gossip-entrypoint");
+        let expected = TransactionEntrypoint::External(signed.clone());
+        let item = GossipTransaction::from(signed);
+        let shared = item.clone();
+        let (copied, _) = shared.into_entrypoint_with_payload().unwrap();
+        assert_eq!(copied, expected);
+        assert!(
+            item.is_entrypoint_materialized(),
+            "a remaining holder keeps its own materialized entrypoint"
+        );
+        assert_eq!(
+            Arc::strong_count(&item.entrypoint),
+            1,
+            "the consumed holder released the shared cell"
+        );
+        let (moved, _) = item.into_entrypoint_with_payload().unwrap();
+        assert_eq!(moved, expected);
+    }
     fn test_network_config(addr: iroha_primitives::addr::SocketAddr) -> NetworkConfig {
         let public_addr = addr.clone();
         NetworkConfig {
@@ -2840,6 +3314,10 @@ mod tests {
             require_sm_handshake_match: defaults::network::REQUIRE_SM_HANDSHAKE_MATCH,
             require_sm_openssl_preview_match: defaults::network::REQUIRE_SM_OPENSSL_PREVIEW_MATCH,
             idle_timeout: defaults::network::IDLE_TIMEOUT,
+            preauth_timeout: defaults::network::PREAUTH_TIMEOUT,
+            preauth_max_connections_per_ip:
+                defaults::network::PREAUTH_MAX_CONNECTIONS_PER_IP,
+            reply_writer_flush_timeout: defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
             connect_startup_delay: defaults::network::CONNECT_STARTUP_DELAY,
             dial_timeout: defaults::network::DIAL_TIMEOUT,
             peer_gossip_period: defaults::network::PEER_GOSSIP_PERIOD,
@@ -2849,31 +3327,37 @@ mod tests {
             trust_penalty_bad_gossip: defaults::network::TRUST_PENALTY_BAD_GOSSIP,
             trust_penalty_unknown_peer: defaults::network::TRUST_PENALTY_UNKNOWN_PEER,
             trust_min_score: defaults::network::TRUST_MIN_SCORE,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_outbound_percent: 0,
 deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS),
             deferred_send_max_per_peer: defaults::network::DEFERRED_SEND_MAX_PER_PEER,
+            deferred_send_max_bytes_per_peer: defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
+            deferred_send_max_bytes_total: iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_TOTAL,
             dns_refresh_interval: None,
             dns_refresh_ttl: None,
             p2p_proxy: None,
             p2p_proxy_required: false,
             p2p_no_proxy: Vec::new(),
+            outbound_dial_allow_cidrs: Vec::new(),
+            outbound_dial_deny_cidrs: Vec::new(),
+            outbound_dial_allow_dns_suffixes: Vec::new(),
+            outbound_dial_deny_dns_suffixes: Vec::new(),
             p2p_proxy_tls_verify: true,
             p2p_proxy_tls_pinned_cert_der_base64: None,
-            scion: iroha_config::parameters::actual::ScionConfig::default(),
             quic_enabled: false,
             quic_datagrams_enabled: defaults::network::QUIC_DATAGRAMS_ENABLED,
             quic_datagram_max_payload_bytes: defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES.get(),
             quic_datagram_receive_buffer_bytes: defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get(),
             quic_datagram_send_buffer_bytes: defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get(),
-            tls_enabled: false,
-            tls_fallback_to_plain: true,
-            tls_listen_address: None,
-            tls_inbound_only: false,
-            prefer_ws_fallback: false,
             p2p_queue_cap_high: defaults::network::P2P_QUEUE_CAP_HIGH,
             p2p_queue_cap_low: defaults::network::P2P_QUEUE_CAP_LOW,
             p2p_post_queue_cap: defaults::network::P2P_POST_QUEUE_CAP,
+            p2p_outbound_frame_queue_max_high_bytes:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES,
+            p2p_outbound_frame_queue_max_low_bytes:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES,
+            p2p_outbound_frame_queue_max_high_frames:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_FRAMES,
+            p2p_outbound_frame_queue_max_low_frames:
+                defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_FRAMES,
             p2p_subscriber_queue_cap: defaults::network::P2P_SUBSCRIBER_QUEUE_CAP,
             consensus_ingress_rate_per_sec: defaults::network::CONSENSUS_INGRESS_RATE_PER_SEC,
             consensus_ingress_burst: defaults::network::CONSENSUS_INGRESS_BURST,
@@ -2887,8 +3371,6 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_PER_SEC,
             consensus_ingress_critical_bytes_burst:
                 iroha_config::parameters::defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_BURST,
-            consensus_ingress_rbc_session_limit:
-                defaults::network::CONSENSUS_INGRESS_RBC_SESSION_LIMIT,
             consensus_ingress_penalty_threshold:
                 defaults::network::CONSENSUS_INGRESS_PENALTY_THRESHOLD,
             consensus_ingress_penalty_window: Duration::from_millis(
@@ -2928,48 +3410,62 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             max_frame_bytes_tx_gossip: defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get(),
             max_frame_bytes_peer_gossip: defaults::network::MAX_FRAME_BYTES_PEER_GOSSIP.get(),
             max_frame_bytes_health: defaults::network::MAX_FRAME_BYTES_HEALTH.get(),
+            max_frame_bytes_connect: iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONNECT.get(),
             max_frame_bytes_other: defaults::network::MAX_FRAME_BYTES_OTHER.get(),
-            tls_only_v1_3: true,
             quic_max_idle_timeout: None,
         }
     }
-
-    fn closed_test_gossiper(resend_ticks: NonZeroU32) -> TransactionGossiper {
+    pub(super) fn closed_test_gossiper(resend_ticks: NonZeroU32) -> TransactionGossiper {
+        closed_test_gossiper_with_world(resend_ticks, world_with_alice())
+    }
+    /// [`closed_test_gossiper`] over `world`.
+    fn closed_test_gossiper_with_world(
+        resend_ticks: NonZeroU32,
+        world: World,
+    ) -> TransactionGossiper {
         let temp_dir = tempdir().expect("temp dir");
         let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
+            init_mode: iroha_config::kura::InitMode::Strict,
             store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+            native_context_archive_max_bytes:
+                iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity:
+                iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes:
+                iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes:
+                iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: FsyncMode::Batched,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
         };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
+        let (kura, _) =
+            Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &LaneGeometry::default())
+                .expect("init kura");
         let live_query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
+        let state = Arc::new(State::new_for_testing(world, kura, live_query));
+        install_active_single_lane_nexus(state.as_ref());
         let queue = Arc::new(Queue::test(
             QueueConfig::default(),
             &TimeSource::new_system(),
         ));
         let now = Instant::now();
         TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
             gossip_period: Duration::from_millis(50),
-            gossip_size: NonZeroU32::new(1).expect("nonzero size"),
+            gossip_size: defaults::network::TRANSACTION_GOSSIP_SIZE,
             gossip_resend_ticks: resend_ticks,
             gossip_tick: 0,
             gossip_deferred: vec![Vec::new(); resend_ticks.get() as usize],
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
-            last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),
+            last_drop_count: tx_gossip_relay_drop_count(),
             last_drop_at: None,
             network: IrohaNetwork::closed_for_tests(),
+            self_peer_id: PeerId::new(PEER_KEYPAIR.public_key().clone()),
             queue,
             state,
             tx_frame_cap: 1024,
@@ -2978,45 +3474,420 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         }
     }
-
+    #[test]
+    fn current_gossip_rejects_multiroute_work_without_suppressing_ordinary() {
+        for shared in [false, true] {
+            let gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+            let (multiroute, _) = build_transaction("unsupported multi-route");
+            let (ordinary, _) = build_transaction("supported ordinary after rejected work");
+            let ordinary_hash = TransactionEntrypoint::External(ordinary.clone()).hash();
+            let multiroute_plan = RoutingPlan::native_amx(
+                RoutingDecision::default(),
+                vec![crate::queue::RouteLeg::new(
+                    RoutingDecision::default(),
+                    crate::queue::RouteLegRole::Participant,
+                )],
+            );
+            let message = Arc::new(decode_gossip_message(&TransactionGossip {
+                txs: vec![multiroute.into(), ordinary.into()],
+                routes: vec![
+                    GossipRoute {
+                        lane_id: LaneId::SINGLE,
+                        dataspace_id: DataSpaceId::UNIVERSAL
+                    };
+                    2
+                ],
+                plans: vec![multiroute_plan, default_plan()],
+                plane: GossipPlane::Public,
+            }));
+            let retained = shared.then(|| Arc::clone(&message));
+            gossiper.handle_transaction_gossip(message);
+            assert_eq!(gossiper.queue.queued_len(), 1);
+            assert!(gossiper.queue.contains_entrypoint_hash(ordinary_hash));
+            drop(retained);
+        }
+    }
+    #[test]
+    fn gossip_admission_refuses_a_forged_witness_before_batching() {
+        // The forgery input of `specs/account_id_commitment.md` section 4: Alice's payload with
+        // the witness of another Ed25519 key and that key's valid signature. Gossip ingress
+        // derives no fast-path key from it, refuses it (step W4) and, because neither a refusal
+        // nor an unaccepted envelope claims the shared intent hash, still admits Alice's own
+        // transaction, before or after it and in the same batch.
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+        let (honest, _) = build_transaction("gossip forged witness victim");
+        let attacker =
+            iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let forged = crate::unit_test_support::forged_witness_transaction(&honest, &attacker);
+        let honest_hash = TransactionEntrypoint::External(honest.clone()).hash();
+        assert_eq!(
+            TransactionEntrypoint::External(forged.clone()).hash(),
+            honest_hash
+        );
+        // Preparation decodes no key; the batch decodes one only after the checks, which
+        // refuse this witness at step W4.
+        assert!(
+            AcceptedTransaction::prepare_signed_metadata(&forged)
+                .single_ed25519_key
+                .decoded_key()
+                .is_none()
+        );
+        let message = |txs: Vec<SignedTransaction>| {
+            let routes = txs
+                .iter()
+                .map(|_| GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                })
+                .collect();
+            let plans = txs.iter().map(|_| default_plan()).collect();
+            Arc::new(decode_gossip_message(&TransactionGossip {
+                txs: txs.into_iter().map(Into::into).collect(),
+                routes,
+                plans,
+                plane: GossipPlane::Public,
+            }))
+        };
+        gossiper.handle_transaction_gossip(message(vec![forged.clone()]));
+        assert_eq!(gossiper.queue.queued_len(), 0);
+        gossiper.handle_transaction_gossip(message(vec![honest.clone()]));
+        assert_eq!(gossiper.queue.queued_len(), 1);
+        assert!(gossiper.queue.contains_entrypoint_hash(honest_hash));
+        // Within one batch the forged envelope shares the honest intent; in either order the
+        // honest envelope is the one admitted.
+        for batch in [
+            vec![forged.clone(), honest.clone()],
+            vec![honest.clone(), forged.clone()],
+        ] {
+            let gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+            gossiper.handle_transaction_gossip(message(batch));
+            assert_eq!(gossiper.queue.queued_len(), 1);
+            assert!(gossiper.queue.contains_entrypoint_hash(honest_hash));
+        }
+    }
+    #[test]
+    fn gossip_spends_no_key_or_signature_work_on_a_policy_denied_input() {
+        // Steps W and A precede every key decoding and equation on gossip ingress too
+        // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks"). A fresh authority
+        // keeps the probe's counts to this test.
+        use crate::tx::admission_work::Watch;
+        let keys = iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let authority = iroha_data_model::account::AccountId::new(keys.public_key().clone());
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "gossip work probe".to_string())])
+        .sign(keys.private_key());
+        let gossip = || {
+            Arc::new(decode_gossip_message(&TransactionGossip {
+                txs: vec![signed.clone().into()],
+                routes: vec![GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                }],
+                plans: vec![default_plan()],
+                plane: GossipPlane::Public,
+            }))
+        };
+        // The fixture policy admits Ed25519: the input joins the batch and is admitted.
+        let admitting = closed_test_gossiper_with_world(
+            NonZeroU32::new(1).unwrap(),
+            world_with_account(&authority),
+        );
+        {
+            let watch = Watch::new(&authority);
+            admitting.handle_transaction_gossip(gossip());
+            assert_eq!(admitting.queue.queued_len(), 1);
+            let work = watch.work();
+            assert!(
+                work.key_parses >= 1 && work.signature_checks >= 1,
+                "{work:?}"
+            );
+        }
+        // The forgery input of `specs/account_id_commitment.md` section 4: this payload with
+        // another key's witness and that key's valid signature. The batch precheck refuses it at
+        // step W4, before any key decoding or equation, and it joins no batch.
+        {
+            let attacker =
+                iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+            let forged = crate::unit_test_support::forged_witness_transaction(&signed, &attacker);
+            let fresh = closed_test_gossiper_with_world(
+                NonZeroU32::new(1).unwrap(),
+                world_with_account(&authority),
+            );
+            let watch = Watch::new(&authority);
+            fresh.handle_transaction_gossip(Arc::new(decode_gossip_message(&TransactionGossip {
+                txs: vec![forged.into()],
+                routes: vec![GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                }],
+                plans: vec![default_plan()],
+                plane: GossipPlane::Public,
+            })));
+            assert_eq!(fresh.queue.queued_len(), 0);
+            let work = watch.work();
+            assert!(work.witness_walks > 0, "step W4 refuses the forged witness");
+            assert_eq!(
+                (work.key_parses, work.pop_checks, work.signature_checks),
+                (0, 0, 0),
+                "{work:?}"
+            );
+        }
+        // Without Ed25519 in the committed policy the same input is refused at step A, before
+        // any key decoding or equation, and joins no batch.
+        let denying = closed_test_gossiper_with_world(
+            NonZeroU32::new(1).unwrap(),
+            world_with_account(&authority),
+        );
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&denying.state.world)
+            .expect("parameter-only fixture block");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Secp256k1,
+            ])
+            .unwrap()
+            .into_parameter()
+            .unwrap(),
+            denying
+                .state
+                .world
+                .sccp_committee_generations
+                .allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+        let watch = Watch::new(&authority);
+        denying.handle_transaction_gossip(gossip());
+        assert_eq!(denying.queue.queued_len(), 0);
+        let work = watch.work();
+        assert!(work.witness_walks > 0, "step W precedes step A");
+        assert_eq!(
+            (work.key_parses, work.pop_checks, work.signature_checks),
+            (0, 0, 0)
+        );
+    }
+    /// Every check before step S keeps precedence over the signature on gossip ingress
+    /// (`specs/account_id_commitment.md` section 5.3; review round 1, item 4). An expired
+    /// transaction and one carrying retired fee metadata, each with a signature by another key,
+    /// are refused before any key decoding or equation, for the expiry and the fee intent, and
+    /// an honest control joins the batch and is admitted.
+    #[test]
+    fn gossip_refuses_combined_faults_before_any_signature_work() {
+        use crate::tx::admission_work::Watch;
+        let keys = iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let stranger =
+            iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let authority = iroha_data_model::account::AccountId::new(keys.public_key().clone());
+        let build = |metadata: iroha_model_base::metadata::Metadata, expired: bool| {
+            let mut builder = TransactionBuilder::new(
+                test_network_id(),
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "gossip combined faults".to_string())])
+            .with_metadata(metadata);
+            if expired {
+                builder.set_creation_time(
+                    TimeSource::new_system()
+                        .get_unix_time()
+                        .saturating_sub(Duration::from_secs(60)),
+                );
+                builder.set_ttl(Duration::from_millis(1));
+            }
+            builder.sign(keys.private_key())
+        };
+        let badly_signed = |mut tx: SignedTransaction| {
+            tx.set_signature(TransactionSignature(
+                iroha_crypto::SignatureOf::try_new(stranger.private_key(), tx.payload())
+                    .expect("a signature by another key"),
+            ));
+            tx
+        };
+        let mut retired = iroha_model_base::metadata::Metadata::default();
+        retired.insert(
+            "fee_sponsor".parse().expect("valid metadata key"),
+            iroha_primitives::json::Json::new("retired".to_owned()),
+        );
+        // The signing builders refuse retired fee metadata, so the stranger's signature is
+        // attached to the built payload directly.
+        let retired_fee_badly_signed = {
+            let builder = TransactionBuilder::new(
+                test_network_id(),
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "gossip combined faults".to_string())])
+            .with_metadata(retired);
+            let signature = iroha_crypto::Signature::try_new(
+                stranger.private_key(),
+                &builder.payload_hash_bytes(),
+            )
+            .expect("a signature by another key");
+            builder
+                .try_build_with_signature(signature, keys.public_key())
+                .expect("the fixture key controls its account")
+        };
+        let gossip = |tx: SignedTransaction| {
+            Arc::new(decode_gossip_message(&TransactionGossip {
+                txs: vec![tx.into()],
+                routes: vec![GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                }],
+                plans: vec![default_plan()],
+                plane: GossipPlane::Public,
+            }))
+        };
+        let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+            Algorithm::Ed25519,
+        ])
+        .unwrap();
+        for (case, tx) in [
+            (
+                "expired",
+                badly_signed(build(iroha_model_base::metadata::Metadata::default(), true)),
+            ),
+            ("retired fee metadata", retired_fee_badly_signed),
+        ] {
+            // The refusal admission gives it is the earlier check's.
+            let refusal = AcceptedTransaction::validate_with_now(
+                &tx,
+                &test_network_id(),
+                Duration::ZERO,
+                iroha_data_model::parameter::TransactionParameters::default(),
+                &policy,
+                TimeSource::new_system().get_unix_time(),
+            )
+            .expect_err(case);
+            assert!(
+                match &refusal {
+                    crate::tx::AcceptTransactionFail::TransactionExpired { .. } =>
+                        case == "expired",
+                    crate::tx::AcceptTransactionFail::SignatureVerification(failure) => {
+                        case == "retired fee metadata" && failure.detail.contains("fee_sponsor")
+                    }
+                    _ => false,
+                },
+                "{case}: {refusal:?}"
+            );
+            let gossiper = closed_test_gossiper_with_world(
+                NonZeroU32::new(1).unwrap(),
+                world_with_account(&authority),
+            );
+            let watch = Watch::new(&authority);
+            gossiper.handle_transaction_gossip(gossip(tx));
+            assert_eq!(gossiper.queue.queued_len(), 0, "{case}");
+            let work = watch.work();
+            assert_eq!(
+                (work.key_parses, work.signature_checks),
+                (0, 0),
+                "{case}: refused before step S"
+            );
+        }
+        let gossiper = closed_test_gossiper_with_world(
+            NonZeroU32::new(1).unwrap(),
+            world_with_account(&authority),
+        );
+        gossiper.handle_transaction_gossip(gossip(build(
+            iroha_model_base::metadata::Metadata::default(),
+            false,
+        )));
+        assert_eq!(gossiper.queue.queued_len(), 1, "the honest control");
+    }
+    #[test]
+    fn transaction_gossip_priority_elevates_under_queue_age_pressure() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(2).expect("nonzero resend ticks"));
+        let (_signed, accepted) = build_transaction("priority-pressure");
+        gossiper
+            .queue
+            .push(accepted, gossiper.state.view())
+            .expect("queue accepts tx");
+        gossiper
+            .queue
+            .set_pressure_age_budget_for_tests(Duration::from_secs(60));
+        assert_eq!(gossiper.gossip_priority(), Priority::Low);
+        gossiper
+            .queue
+            .set_pressure_age_budget_for_tests(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(gossiper.gossip_priority(), Priority::High);
+    }
+    #[test]
+    fn tx_gossip_frame_cap_rejects_invalid_identities_overflow_and_empty_capacity() {
+        let key = KeyPair::try_from_seed(vec![0xE3; 32], Algorithm::BlsNormal).unwrap();
+        let peer = PeerId::new(key.public_key().clone());
+        let foreign_key = KeyPair::try_from_seed(vec![0xE4; 32], Algorithm::Ed25519).unwrap();
+        let foreign = PeerId::new(foreign_key.public_key().clone());
+        let mut config = test_network_config(socket_addr!(127.0.0.1:0));
+        assert!(tx_gossip_frame_payload_cap(&config, &peer, &peer) > 0);
+        assert_eq!(tx_gossip_frame_payload_cap(&config, &foreign, &peer), 0);
+        assert_eq!(tx_gossip_frame_payload_cap(&config, &peer, &foreign), 0);
+        assert_eq!(
+            tx_gossip_data_frame_len(&peer, Some(&peer), usize::MAX),
+            None
+        );
+        config.max_frame_bytes_tx_gossip = 0;
+        assert_eq!(tx_gossip_frame_payload_cap(&config, &peer, &peer), 0);
+        config.max_frame_bytes_tx_gossip = 1;
+        assert_eq!(tx_gossip_frame_payload_cap(&config, &peer, &peer), 0);
+        config.max_frame_bytes_tx_gossip = 256 * 1024;
+        config.max_frame_bytes = 0;
+        assert_eq!(tx_gossip_frame_payload_cap(&config, &peer, &peer), 0);
+    }
+    #[test]
+    fn ram_lfe_policy_signer_uses_checked_ed25519_generation() {
+        let keypair = checked_ram_lfe_policy_signer();
+        assert_eq!(
+            keypair
+                .public_key()
+                .try_algorithm()
+                .expect("checked RAM-LFE policy signer algorithm"),
+            Algorithm::Ed25519
+        );
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn gossiper_tx_frame_cap_respects_encrypted_frame_limit() {
         let temp_dir = tempdir().expect("temp dir");
         let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
+            init_mode: iroha_config::kura::InitMode::Strict,
             store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+            native_context_archive_max_bytes:
+                iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity:
+                iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes:
+                iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes:
+                iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: FsyncMode::Batched,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
         };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
+        let (kura, _) =
+            Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &LaneGeometry::default())
+                .expect("init kura");
         let live_query = LiveQueryStore::start_test();
         let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
         let queue = Arc::new(Queue::test(
             QueueConfig::default(),
             &TimeSource::new_system(),
         ));
-
         let mut network_cfg = test_network_config(socket_addr!(127.0.0.1:0));
         network_cfg.max_frame_bytes = 512;
         network_cfg.max_frame_bytes_tx_gossip = 1024;
         let self_peer_id = PeerId::new(PEER_KEYPAIR.public_key().clone());
         let max_peer_id = self_peer_id.clone();
-        let chain_id: ChainId = "test-chain".parse().expect("chain id");
-        let expected =
-            tx_gossip_frame_payload_cap(&network_cfg, &chain_id, &self_peer_id, &max_peer_id);
-
+        let expected = tx_gossip_frame_payload_cap(&network_cfg, &self_peer_id, &max_peer_id);
         let network = IrohaNetwork::closed_for_tests();
-
         let gossiper = TransactionGossiper::from_config(
-            chain_id,
             Config {
                 gossip_period: Duration::from_millis(1000),
                 gossip_size: NonZeroU32::new(1).expect("nonzero size"),
@@ -3030,47 +3901,75 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             queue,
             Arc::clone(&state),
         );
-
         assert_eq!(gossiper.tx_frame_cap, expected);
+    }
+    #[test]
+    fn idle_gossip_advances_without_losing_a_later_candidate_or_resend() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        assert!(!gossiper.queue.has_gossip_candidates());
+        let tick = gossiper.gossip_tick;
+        gossiper.gossip_transactions();
+        assert_eq!(gossiper.gossip_tick, tick + 1);
+        let (_signed, accepted) = build_transaction("arrived after an empty gossip poll");
+        let hash = accepted.hash_as_entrypoint();
+        gossiper
+            .queue
+            .push(accepted, gossiper.state.view())
+            .unwrap();
+        assert!(gossiper.queue.has_gossip_candidates());
+        let batch = gossiper.queue.gossip_batch(1, &gossiper.state.view());
+        assert_eq!(batch[0].hash, hash);
+        assert!(!gossiper.queue.has_gossip_candidates());
+        gossiper.queue.requeue_gossip_hashes([hash]);
+        assert!(gossiper.queue.has_gossip_candidates());
+        assert_eq!(
+            gossiper.queue.gossip_batch(1, &gossiper.state.view())[0].hash,
+            hash
+        );
     }
 
     #[test]
     fn gossip_defers_requeue_until_resend_tick() {
         let temp_dir = tempdir().expect("temp dir");
         let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
+            init_mode: iroha_config::kura::InitMode::Strict,
             store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+            native_context_archive_max_bytes:
+                iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity:
+                iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes:
+                iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes:
+                iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: FsyncMode::Batched,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
         };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
+        let (kura, _) =
+            Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &LaneGeometry::default())
+                .expect("init kura");
         let live_query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
+        let state = Arc::new(State::new_for_testing(world_with_alice(), kura, live_query));
+        install_active_single_lane_nexus(state.as_ref());
         let queue = Arc::new(Queue::test(
             QueueConfig::default(),
             &TimeSource::new_system(),
         ));
-
         let (_signed, accepted) = build_transaction("defer");
         queue
             .push(accepted, state.view())
             .expect("queue accepts tx");
         let batch = queue.gossip_batch(1, &state.view());
         assert_eq!(batch.len(), 1);
-        let hash = batch[0].tx.as_ref().hash();
-
+        let hash = batch[0].hash;
         let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
         let now = Instant::now();
         let mut gossiper = TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
             gossip_period: Duration::from_millis(50),
             gossip_size: NonZeroU32::new(1).expect("nonzero size"),
             gossip_resend_ticks: resend_ticks,
@@ -3078,9 +3977,10 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             gossip_deferred: vec![Vec::new(); resend_ticks.get() as usize],
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
-            last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),
+            last_drop_count: tx_gossip_relay_drop_count(),
             last_drop_at: None,
             network: IrohaNetwork::closed_for_tests(),
+            self_peer_id: PeerId::new(PEER_KEYPAIR.public_key().clone()),
             queue: Arc::clone(&queue),
             state: Arc::clone(&state),
             tx_frame_cap: 1024,
@@ -3088,26 +3988,39 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         };
-
         gossiper.release_deferred_gossip();
         gossiper.defer_gossip_hashes(vec![hash]);
         gossiper.advance_gossip_tick();
         assert!(queue.gossip_batch(1, &state.view()).is_empty());
-
         gossiper.release_deferred_gossip();
         gossiper.advance_gossip_tick();
         assert!(queue.gossip_batch(1, &state.view()).is_empty());
-
         gossiper.release_deferred_gossip();
         let batch = queue.gossip_batch(1, &state.view());
         assert_eq!(batch.len(), 1);
     }
-
+    #[test]
+    fn gossip_deferred_slot_deduplicates_repeated_hashes() {
+        let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
+        let mut gossiper = closed_test_gossiper(resend_ticks);
+        let (_signed, accepted) = build_transaction("deferred-dedup");
+        let hash = accepted.hash_as_entrypoint();
+        gossiper
+            .queue
+            .push(accepted, gossiper.state.view())
+            .expect("queue accepts tx");
+        gossiper.defer_gossip_hashes([hash, hash]);
+        gossiper.defer_gossip_hashes([hash]);
+        assert_eq!(
+            gossiper.gossip_deferred[gossiper.deferred_index()].len(),
+            1,
+            "same entrypoint hash should be retained once per resend slot"
+        );
+    }
     #[test]
     fn public_broadcast_retry_hashes_return_to_gossip_backlog() {
         let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
         let mut gossiper = closed_test_gossiper(resend_ticks);
-
         let (_signed, accepted) = build_transaction("public-broadcast-retry");
         gossiper
             .queue
@@ -3115,14 +4028,13 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             .expect("queue accepts tx");
         let first_batch = gossiper.queue.gossip_batch(1, &gossiper.state.view());
         assert_eq!(first_batch.len(), 1);
-        let hash = first_batch[0].tx.as_ref().hash();
+        let hash = first_batch[0].hash;
         assert!(
             gossiper
                 .queue
                 .gossip_batch(1, &gossiper.state.view())
                 .is_empty()
         );
-
         gossiper.retry_public_broadcast_hashes(vec![hash]);
         gossiper.advance_gossip_tick();
         gossiper.release_deferred_gossip();
@@ -3133,42 +4045,45 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 .is_empty(),
             "retry should wait until the configured resend tick"
         );
-
         gossiper.advance_gossip_tick();
         gossiper.release_deferred_gossip();
         let retried_batch = gossiper.queue.gossip_batch(1, &gossiper.state.view());
         assert_eq!(retried_batch.len(), 1);
     }
-
     #[test]
     fn gossip_backpressure_cooldown_respects_last_drop() {
         let temp_dir = tempdir().expect("temp dir");
         let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
+            init_mode: iroha_config::kura::InitMode::Strict,
             store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+            native_context_archive_max_bytes:
+                iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity:
+                iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes:
+                iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes:
+                iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: FsyncMode::Batched,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
         };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
+        let (kura, _) =
+            Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &LaneGeometry::default())
+                .expect("init kura");
         let live_query = LiveQueryStore::start_test();
         let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
         let queue = Arc::new(Queue::test(
             QueueConfig::default(),
             &TimeSource::new_system(),
         ));
-
         let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
         let now = Instant::now();
         let mut gossiper = TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
             gossip_period: Duration::from_millis(50),
             gossip_size: NonZeroU32::new(1).expect("nonzero size"),
             gossip_resend_ticks: resend_ticks,
@@ -3179,6 +4094,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             last_drop_count: u64::MAX,
             last_drop_at: Some(now),
             network: IrohaNetwork::closed_for_tests(),
+            self_peer_id: PeerId::new(PEER_KEYPAIR.public_key().clone()),
             queue,
             state,
             tx_frame_cap: 1024,
@@ -3186,9 +4102,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         };
-
         assert!(gossiper.gossip_backpressure_active(now));
-
         let cooldown = gossiper.backpressure_cooldown();
         let past = now
             .checked_sub(cooldown.saturating_add(Duration::from_millis(1)))
@@ -3196,40 +4110,115 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         gossiper.last_drop_at = Some(past);
         assert!(!gossiper.gossip_backpressure_active(now));
     }
-
+    fn ordinary_send_key(entrypoint_hash: EntrypointHash) -> PeerRecentSendKey {
+        PeerRecentSendKey { entrypoint_hash }
+    }
     #[test]
     fn peer_recent_suppression_expires_after_ttl_ticks() {
         let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
         let mut gossiper = closed_test_gossiper(resend_ticks);
         let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
         let (signed, _) = build_transaction("suppression-expiry");
-        let tx_hash = signed.hash();
-
+        let key = ordinary_send_key(signed.hash_as_entrypoint());
         gossiper.remember_peer_recent_sends(
             std::slice::from_ref(&peer),
-            std::slice::from_ref(&tx_hash),
+            std::slice::from_ref(&key),
+            1,
         );
         let (targets, suppressed) = gossiper.filter_targets_by_peer_recent_suppression(
             vec![peer.clone()],
-            std::slice::from_ref(&tx_hash),
+            std::slice::from_ref(&key),
         );
-        assert!(targets.is_empty());
+        assert!(
+            targets.is_empty(),
+            "all-suppressed target sets should wait for resend TTL instead of replaying immediately"
+        );
         assert_eq!(suppressed, 1);
-
         for _ in 0..GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS {
             gossiper.expire_peer_recent_suppression();
             gossiper.advance_gossip_tick();
         }
         gossiper.expire_peer_recent_suppression();
-
         let (targets, suppressed) = gossiper.filter_targets_by_peer_recent_suppression(
             vec![peer.clone()],
-            std::slice::from_ref(&tx_hash),
+            std::slice::from_ref(&key),
         );
         assert_eq!(targets, vec![peer]);
         assert_eq!(suppressed, 0);
     }
-
+    #[test]
+    fn peer_recent_suppression_deduplicates_same_tick_entries() {
+        let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
+        let mut gossiper = closed_test_gossiper(resend_ticks);
+        let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
+        let (signed, _) = build_transaction("suppression-same-tick-dedup");
+        let key = ordinary_send_key(signed.hash_as_entrypoint());
+        let slot = gossiper.peer_recent_slot_for_tick(
+            gossiper
+                .gossip_tick
+                .saturating_add(GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS as u64),
+        );
+        gossiper.remember_peer_recent_sends(
+            std::slice::from_ref(&peer),
+            std::slice::from_ref(&key),
+            1,
+        );
+        gossiper.remember_peer_recent_sends(
+            std::slice::from_ref(&peer),
+            std::slice::from_ref(&key),
+            1,
+        );
+        assert_eq!(
+            gossiper.peer_recent_ring[slot].len(),
+            1,
+            "same peer/hash expiry should have one ring entry"
+        );
+    }
+    #[test]
+    fn peer_recent_suppression_drops_stale_replaced_ring_entries() {
+        let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
+        let mut gossiper = closed_test_gossiper(resend_ticks);
+        let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
+        let (signed, _) = build_transaction("suppression-stale-ring-entry");
+        let key = ordinary_send_key(signed.hash_as_entrypoint());
+        let ttl = GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS as u64;
+        let first_expiry = gossiper.gossip_tick.saturating_add(ttl);
+        let first_slot = gossiper.peer_recent_slot_for_tick(first_expiry);
+        gossiper.remember_peer_recent_sends(
+            std::slice::from_ref(&peer),
+            std::slice::from_ref(&key),
+            1,
+        );
+        gossiper.advance_gossip_tick();
+        let second_expiry = gossiper.gossip_tick.saturating_add(ttl);
+        let second_slot = gossiper.peer_recent_slot_for_tick(second_expiry);
+        gossiper.remember_peer_recent_sends(
+            std::slice::from_ref(&peer),
+            std::slice::from_ref(&key),
+            1,
+        );
+        assert_eq!(gossiper.peer_recent_ring[first_slot].len(), 1);
+        assert_eq!(gossiper.peer_recent_ring[second_slot].len(), 1);
+        gossiper.gossip_tick = first_expiry;
+        gossiper.expire_peer_recent_suppression();
+        assert!(
+            gossiper.peer_recent_ring[first_slot].is_empty(),
+            "overwritten expiry entry should be dropped instead of retained forever"
+        );
+        assert!(
+            gossiper
+                .peer_recently_sent
+                .get(&peer)
+                .is_some_and(|seen| seen.get(&key) == Some(&second_expiry)),
+            "newer suppression expiry should remain active"
+        );
+        gossiper.gossip_tick = second_expiry;
+        gossiper.expire_peer_recent_suppression();
+        assert!(
+            !gossiper.peer_recently_sent.contains_key(&peer),
+            "current suppression entry should still expire normally"
+        );
+    }
     #[test]
     fn peer_recent_suppression_keeps_peers_missing_any_hash() {
         let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
@@ -3238,425 +4227,134 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         let peer_b: PeerId = (*BOB_KEYPAIR).public_key().clone().into();
         let (signed_a, _) = build_transaction("peer-a");
         let (signed_b, _) = build_transaction("peer-b");
-        let tx_hash_a = signed_a.hash();
-        let tx_hash_b = signed_b.hash();
-        let all_hashes = vec![tx_hash_a.clone(), tx_hash_b.clone()];
-
-        gossiper.remember_peer_recent_sends(std::slice::from_ref(&peer_a), &[tx_hash_a]);
-        gossiper.remember_peer_recent_sends(std::slice::from_ref(&peer_b), &all_hashes);
-
+        let key_a = ordinary_send_key(signed_a.hash_as_entrypoint());
+        let key_b = ordinary_send_key(signed_b.hash_as_entrypoint());
+        let all_keys = vec![key_a, key_b];
+        gossiper.remember_peer_recent_sends(std::slice::from_ref(&peer_a), &[key_a], 1);
+        gossiper.remember_peer_recent_sends(std::slice::from_ref(&peer_b), &all_keys, 1);
         let (targets, suppressed) = gossiper.filter_targets_by_peer_recent_suppression(
             vec![peer_a.clone(), peer_b.clone()],
-            &all_hashes,
+            &all_keys,
         );
         assert_eq!(targets, vec![peer_a]);
         assert_eq!(suppressed, 1);
     }
-
     #[test]
-    fn partition_respects_frame_cap() {
-        let (small_signed, small_accepted) = build_transaction("small");
-        let (large_signed, large_accepted) = build_transaction(&"x".repeat(512));
-
-        let small_route = GossipRoute {
+    fn peer_recent_suppression_defers_when_every_target_was_recently_sent() {
+        let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
+        let mut gossiper = closed_test_gossiper(resend_ticks);
+        let peer_a: PeerId = (*ALICE_KEYPAIR).public_key().clone().into();
+        let peer_b: PeerId = (*BOB_KEYPAIR).public_key().clone().into();
+        let (signed, _) = build_transaction("peer-recent-defer");
+        let key = ordinary_send_key(signed.hash_as_entrypoint());
+        let targets = vec![peer_a.clone(), peer_b.clone()];
+        gossiper.remember_peer_recent_sends(&targets, std::slice::from_ref(&key), 1);
+        let (targets, suppressed, replayed) = gossiper
+            .filter_targets_or_replay_recent_suppressed(targets, std::slice::from_ref(&key));
+        assert!(targets.is_empty());
+        assert_eq!(suppressed, 2);
+        assert!(!replayed);
+    }
+    #[test]
+    fn large_gossip_frame_extends_suppression_until_relay_can_drain() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
+        let (signed, _) = build_transaction("large-frame-pacing");
+        let key = ordinary_send_key(signed.hash_as_entrypoint());
+        let quantum = GOSSIP_RESEND_PACING_QUANTUM_BYTES;
+        for (bytes, expected_ticks) in [
+            (1, 8),
+            (quantum, 8),
+            (quantum + 1, 16),
+            (960 * 1024, 32),
+            (8 * 1024 * 1024, 32),
+        ] {
+            assert_eq!(gossiper.peer_recent_ttl_ticks(bytes), expected_ticks);
+        }
+        let frame_bytes = 10 * 1024 * 1024;
+        let ttl = gossiper.peer_recent_ttl_ticks(frame_bytes);
+        assert_eq!(ttl, 40);
+        gossiper.remember_peer_recent_sends(std::slice::from_ref(&peer), &[key], frame_bytes);
+        gossiper.gossip_tick = GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS as u64;
+        gossiper.expire_peer_recent_suppression();
+        let (targets, suppressed) =
+            gossiper.filter_targets_by_peer_recent_suppression(vec![peer.clone()], &[key]);
+        assert!(targets.is_empty());
+        assert_eq!(suppressed, 1);
+        gossiper.gossip_tick = ttl;
+        gossiper.expire_peer_recent_suppression();
+        let (targets, suppressed) =
+            gossiper.filter_targets_by_peer_recent_suppression(vec![peer.clone()], &[key]);
+        assert_eq!(targets, vec![peer]);
+        assert_eq!(suppressed, 0);
+    }
+    #[test]
+    fn new_small_input_does_not_resend_recent_large_input_to_same_peer() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        let peer_a: PeerId = (*ALICE_KEYPAIR).public_key().clone().into();
+        let peer_b: PeerId = (*BOB_KEYPAIR).public_key().clone().into();
+        let (large, _) = build_transaction(&"L".repeat(128 * 1024));
+        let (small, _) = build_transaction("new-small-input");
+        let route = GossipRoute {
             lane_id: LaneId::SINGLE,
             dataspace_id: DataSpaceId::UNIVERSAL,
         };
-        let large_route = GossipRoute {
-            lane_id: LaneId::new(2),
-            dataspace_id: DataSpaceId::new(7),
-        };
-        let small_len = norito::codec::Encode::encode(&TransactionGossip {
-            txs: vec![small_signed.clone().into()],
-            routes: vec![small_route],
+        let message = Arc::new(TransactionGossip {
+            txs: vec![large.clone().into(), small.clone().into()],
+            routes: vec![route, route],
+            plans: vec![default_plan(), default_plan()],
             plane: GossipPlane::Public,
-        })
-        .len();
-        let both_len = norito::codec::Encode::encode(&TransactionGossip {
-            txs: vec![small_signed.clone().into(), large_signed.clone().into()],
-            routes: vec![small_route, large_route],
-            plane: GossipPlane::Public,
-        })
-        .len();
-        let frame_cap = small_len + 8;
-        assert!(frame_cap < both_len, "cap should exclude both transactions");
-
-        let partitioned = partition_gossip_batch(
-            usize::MAX,
-            frame_cap,
-            GossipPlane::Public,
-            vec![
-                GossipBatchEntry {
-                    tx: small_accepted,
-                    routing: RoutingDecision::default(),
-                    payload: payload_for(&small_signed),
-                },
-                GossipBatchEntry {
-                    tx: large_accepted,
-                    routing: RoutingDecision::default(),
-                    payload: payload_for(&large_signed),
-                },
-            ],
-        );
-
-        let partitioned_hashes: Vec<_> = partitioned
-            .message
+        });
+        let keys = message
             .txs
             .iter()
-            .map(|tx| tx.as_signed().hash())
-            .collect();
-        assert_eq!(partitioned_hashes, vec![small_signed.hash()]);
-        assert_eq!(
-            partitioned.encoded_len,
-            norito::codec::Encode::encode(&partitioned.message).len()
-        );
-        assert_eq!(partitioned.requeue, vec![large_signed.hash()]);
-    }
+            .map(|tx| PeerRecentSendKey::new(tx.hash().expect("locally built gossip identity")))
+            .collect::<Vec<_>>();
+        let full_len = message
+            .as_ref()
+            .encoded_len_exact()
+            .expect("complete batch length");
+        gossiper.remember_peer_recent_sends(std::slice::from_ref(&peer_a), &keys[..1], full_len);
 
-    #[test]
-    fn gossip_roundtrip_preserves_cached_payload() {
-        let (signed, _accepted) = build_transaction("cached");
-        let payload = payload_for(&signed);
-        let message = TransactionGossip {
-            txs: vec![GossipTransaction::with_encoded(
-                signed.clone(),
-                Arc::clone(&payload),
-            )],
-            routes: vec![GossipRoute {
-                lane_id: LaneId::SINGLE,
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            }],
-            plane: GossipPlane::Public,
-        };
-
-        let encoded = message.encode();
-        let decoded: TransactionGossip =
-            Decode::decode(&mut encoded.as_slice()).expect("decode gossip");
-
-        assert_eq!(decoded.txs.len(), 1);
-        assert_eq!(decoded.routes.len(), 1);
-        assert_eq!(decoded.txs[0].as_signed().hash(), signed.hash());
-        let decoded_payload = decoded.txs[0].encoded.as_ref().expect("cached payload");
-        assert_eq!(decoded_payload.as_slice(), payload.as_slice());
-        assert_eq!(decoded.routes[0].lane_id, LaneId::SINGLE);
-        assert_eq!(decoded.routes[0].dataspace_id, DataSpaceId::UNIVERSAL);
-        assert_eq!(decoded.plane, GossipPlane::Public);
-        assert_eq!(decoded.txs[0].encode().as_slice(), payload.as_slice());
-    }
-
-    #[test]
-    fn gossip_transaction_len_hints_use_cached_payload() {
-        let (signed, _accepted) = build_transaction("hint");
-        let payload = payload_for(&signed);
-        let tx = GossipTransaction::with_encoded(signed, Arc::clone(&payload));
-
-        assert_eq!(
-            ncore::NoritoSerialize::encoded_len_hint(&tx),
-            Some(payload.len())
-        );
-        assert_eq!(
-            ncore::NoritoSerialize::encoded_len_exact(&tx),
-            Some(payload.len())
-        );
-    }
-
-    #[test]
-    fn gossip_route_encoded_len_matches_wire() {
-        let route = GossipRoute {
-            lane_id: LaneId::new(3),
-            dataspace_id: DataSpaceId::new(7),
-        };
-
-        let encoded = route.encode();
-        let expected = gossip_route_encoded_len().expect("gossip route len");
-        assert_eq!(encoded.len(), expected);
-
-        let decoded: GossipRoute =
-            Decode::decode(&mut encoded.as_slice()).expect("decode gossip route");
-        assert_eq!(decoded.lane_id, route.lane_id);
-        assert_eq!(decoded.dataspace_id, route.dataspace_id);
-    }
-
-    #[test]
-    fn transaction_gossip_encoded_len_exact_matches_encode() {
-        let (signed, _accepted) = build_transaction("len");
-        let payload = payload_for(&signed);
-        let message = TransactionGossip {
-            txs: vec![GossipTransaction::with_encoded(
-                signed,
-                Arc::clone(&payload),
-            )],
-            routes: vec![GossipRoute {
-                lane_id: LaneId::SINGLE,
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            }],
-            plane: GossipPlane::Public,
-        };
-
-        let encoded = message.encode();
-        assert_eq!(
-            ncore::NoritoSerialize::encoded_len_exact(&message),
-            Some(encoded.len())
-        );
-    }
-
-    #[test]
-    fn gossip_transaction_decode_rejects_trailing_bytes() {
-        let (signed, _accepted) = build_transaction("trailing");
-        let mut encoded = ncore::to_bytes(&signed).expect("encode signed transaction");
-        encoded.extend_from_slice(&[0xAA, 0xBB]);
-
-        let err =
-            ncore::decode_field_canonical::<GossipTransaction>(&encoded).expect_err("bad bytes");
-        assert!(matches!(err, ncore::Error::LengthMismatch));
-    }
-
-    #[test]
-    fn gossip_network_message_roundtrip_cached_payload_is_context_free() {
-        let (signed, _accepted) = build_transaction("cached-network-flags");
-        let canonical_payload = payload_for(&signed);
-        let payload = {
-            let _guard = ncore::DecodeFlagsGuard::enter(ncore::header_flags::COMPACT_LEN);
-            Arc::new(ncore::to_bytes(&signed).expect("encode signed transaction"))
-        };
-        std::thread::spawn(move || {
-            let message = TransactionGossip {
-                txs: vec![GossipTransaction::with_encoded(
-                    signed.clone(),
-                    Arc::clone(&payload),
-                )],
-                routes: vec![GossipRoute {
-                    lane_id: LaneId::SINGLE,
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                }],
-                plane: GossipPlane::Public,
-            };
-            let encoded = NetworkMessage::TransactionGossiper(Arc::new(message)).encode();
-            let decoded: NetworkMessage =
-                Decode::decode(&mut encoded.as_slice()).expect("decode network message");
-
-            match decoded {
-                NetworkMessage::TransactionGossiper(message) => {
-                    assert_eq!(message.txs.len(), 1);
-                    let decoded_payload = message.txs[0].encoded.as_ref().expect("cached payload");
-                    assert_eq!(decoded_payload.as_slice(), canonical_payload.as_slice());
-                    assert!(decoded_payload.starts_with(&ncore::MAGIC));
-                }
-                other => panic!("unexpected network message: {other:?}"),
-            }
-        })
-        .join()
-        .expect("context-free network gossip thread");
-    }
-
-    #[test]
-    fn transaction_gossip_roundtrip_cached_payload_is_context_free() {
-        let (signed, _accepted) = build_transaction("cached-txgossip-flags");
-        let canonical_payload = payload_for(&signed);
-        let payload = {
-            let _guard = ncore::DecodeFlagsGuard::enter(ncore::header_flags::COMPACT_LEN);
-            Arc::new(ncore::to_bytes(&signed).expect("encode signed transaction"))
-        };
-        std::thread::spawn(move || {
-            let message = TransactionGossip {
-                txs: vec![GossipTransaction::with_encoded(
-                    signed.clone(),
-                    Arc::clone(&payload),
-                )],
-                routes: vec![GossipRoute {
-                    lane_id: LaneId::SINGLE,
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                }],
-                plane: GossipPlane::Public,
-            };
-            let encoded = message.encode();
-            let decoded: TransactionGossip =
-                Decode::decode(&mut encoded.as_slice()).expect("decode transaction gossip");
-
-            assert_eq!(decoded.txs.len(), 1);
-            let decoded_payload = decoded.txs[0].encoded.as_ref().expect("cached payload");
-            assert_eq!(decoded_payload.as_slice(), canonical_payload.as_slice());
-            assert!(decoded_payload.starts_with(&ncore::MAGIC));
-            assert_eq!(decoded.routes.len(), 1);
-            assert_eq!(decoded.routes[0].lane_id, LaneId::SINGLE);
-            assert_eq!(decoded.routes[0].dataspace_id, DataSpaceId::UNIVERSAL);
-            assert_eq!(decoded.plane, GossipPlane::Public);
-        })
-        .join()
-        .expect("context-free transaction gossip thread");
-    }
-
-    #[test]
-    fn gossip_roundtrip_preserves_large_ram_lfe_policy_transaction() {
-        let signed = register_ram_lfe_program_policy_tx();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed.clone()));
-        let signed_encoded = signed.encode();
-        let signed_decoded: SignedTransaction =
-            Decode::decode(&mut signed_encoded.as_slice()).expect("decode signed transaction");
-        assert_eq!(signed_decoded.hash(), signed.hash());
-        let gossip_tx = GossipTransaction::new(accepted.clone());
-        let gossip_tx_encoded = gossip_tx.encode();
-        let gossip_tx_decoded: GossipTransaction =
-            Decode::decode(&mut gossip_tx_encoded.as_slice()).expect("decode gossip transaction");
-        assert_eq!(gossip_tx_decoded.as_signed().hash(), signed.hash());
-        let message = TransactionGossip {
-            txs: vec![gossip_tx],
-            routes: vec![GossipRoute {
-                lane_id: LaneId::SINGLE,
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            }],
-            plane: GossipPlane::Public,
-        };
-
-        let encoded = message.encode();
-        let decoded: TransactionGossip =
-            Decode::decode(&mut encoded.as_slice()).expect("decode gossip");
-
-        assert_eq!(decoded.txs.len(), 1);
-        assert_eq!(decoded.txs[0].as_signed().hash(), signed.hash());
-    }
-
-    #[test]
-    fn gossip_network_message_roundtrip_preserves_cached_payload() {
-        let (signed, _accepted) = build_transaction("cached-network");
-        let payload = payload_for(&signed);
-        let message = TransactionGossip {
-            txs: vec![GossipTransaction::with_encoded(
-                signed.clone(),
-                Arc::clone(&payload),
-            )],
-            routes: vec![GossipRoute {
-                lane_id: LaneId::SINGLE,
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            }],
-            plane: GossipPlane::Public,
-        };
-
-        let network = NetworkMessage::TransactionGossiper(Arc::new(message));
-        let encoded = network.encode();
-        let decoded: NetworkMessage =
-            Decode::decode(&mut encoded.as_slice()).expect("decode network gossip");
-
+        let (filtered, filtered_keys, filtered_len) = gossiper
+            .unsent_gossip_for_peer(&peer_a, &message, &keys, full_len)
+            .expect("new input needs delivery");
+        assert_eq!(filtered.txs.len(), 1);
+        assert_eq!(filtered.txs[0].hash(), Some(small.hash_as_entrypoint()));
+        assert_eq!(filtered_keys, keys[1..]);
+        assert_eq!(filtered.routes.len(), 1);
+        assert_eq!(filtered.plans.len(), 1);
+        assert_eq!(filtered_len, filtered.as_ref().encode().len());
+        assert!(filtered_len < full_len / 2);
+        let network_bytes = NetworkMessage::TransactionGossiper(Arc::clone(&filtered)).encode();
+        let decoded: NetworkMessage = Decode::decode(&mut network_bytes.as_slice())
+            .expect("filtered batch is a valid network message");
         match decoded {
-            NetworkMessage::TransactionGossiper(message) => {
-                assert_eq!(message.txs.len(), 1);
-                assert_eq!(message.routes.len(), 1);
-                assert_eq!(message.txs[0].as_signed().hash(), signed.hash());
-                let decoded_payload = message.txs[0].encoded.as_ref().expect("cached payload");
-                assert_eq!(decoded_payload.as_slice(), payload.as_slice());
-                assert_eq!(message.routes[0].lane_id, LaneId::SINGLE);
-                assert_eq!(message.routes[0].dataspace_id, DataSpaceId::UNIVERSAL);
-                assert_eq!(message.plane, GossipPlane::Public);
+            NetworkMessage::TransactionGossiper(decoded) => {
+                assert_eq!(decoded.txs.len(), 1);
+                let (entrypoint, _) = decoded.txs[0]
+                    .clone()
+                    .into_entrypoint_with_payload()
+                    .unwrap();
+                assert_eq!(entrypoint.hash(), small.hash_as_entrypoint());
             }
-            other => panic!("unexpected network message: {other:?}"),
+            _ => panic!("filtered network message changed its variant"),
         }
+
+        let (complete, complete_keys, complete_len) = gossiper
+            .unsent_gossip_for_peer(&peer_b, &message, &keys, full_len)
+            .expect("other peer needs complete batch");
+        assert!(Arc::ptr_eq(&complete, &message));
+        assert_eq!(complete_keys, keys);
+        assert_eq!(complete_len, full_len);
     }
-
+    include!("gossiper/gossip_partition_and_nexus_activity_tests.rs");
     #[test]
-    fn partition_yields_empty_when_cap_too_small() {
-        let (signed, accepted) = build_transaction("tiny");
-        let cap = 1;
-        let partitioned = partition_gossip_batch(
-            usize::MAX,
-            cap,
-            GossipPlane::Public,
-            vec![GossipBatchEntry {
-                tx: accepted,
-                routing: RoutingDecision::default(),
-                payload: payload_for(&signed),
-            }],
-        );
-        assert!(partitioned.message.txs.is_empty());
-        assert!(partitioned.message.routes.is_empty());
-        assert_eq!(partitioned.requeue, vec![signed.hash()]);
-    }
-
-    #[test]
-    fn partition_respects_max_count() {
-        let (tx_a_signed, tx_a_accepted) = build_transaction("a");
-        let (tx_b_signed, tx_b_accepted) = build_transaction("b");
-
-        let cap = norito::codec::Encode::encode(&TransactionGossip {
-            txs: vec![tx_a_signed.clone().into(), tx_b_signed.clone().into()],
-            routes: vec![
-                GossipRoute {
-                    lane_id: LaneId::SINGLE,
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                },
-                GossipRoute {
-                    lane_id: LaneId::new(2),
-                    dataspace_id: DataSpaceId::new(5),
-                },
-            ],
-            plane: GossipPlane::Public,
-        })
-        .len()
-            + 16;
-
-        let partitioned = partition_gossip_batch(
-            1,
-            cap,
-            GossipPlane::Public,
-            vec![
-                GossipBatchEntry {
-                    tx: tx_a_accepted,
-                    routing: RoutingDecision::default(),
-                    payload: payload_for(&tx_a_signed),
-                },
-                GossipBatchEntry {
-                    tx: tx_b_accepted,
-                    routing: RoutingDecision::default(),
-                    payload: payload_for(&tx_b_signed),
-                },
-            ],
-        );
-        let hashes: Vec<_> = partitioned
-            .message
-            .txs
-            .iter()
-            .map(|tx| tx.as_signed().hash())
-            .collect();
-        assert_eq!(hashes, vec![tx_a_signed.hash()]);
-        assert_eq!(partitioned.requeue, vec![tx_b_signed.hash()]);
-    }
-
-    #[test]
-    fn validate_route_rejects_missing_lane() {
-        let catalog = LaneCatalog::default();
-        let route = GossipRoute {
-            lane_id: LaneId::new(5),
-            dataspace_id: DataSpaceId::new(7),
-        };
-        assert!(validate_route(&catalog, route).is_err());
-    }
-
-    #[test]
-    fn validate_route_rejects_dataspace_mismatch() {
-        let lane = iroha_data_model::nexus::LaneConfig {
-            id: LaneId::new(1),
-            dataspace_id: DataSpaceId::new(2),
-            alias: "alpha".to_string(),
-            visibility: LaneVisibility::Public,
-            ..iroha_data_model::nexus::LaneConfig::default()
-        };
-        let catalog = LaneCatalog::new(
-            core::num::NonZeroU32::new(4).expect("nonzero lanes"),
-            vec![lane],
-        )
-        .expect("lane catalog");
-        let route = GossipRoute {
-            lane_id: LaneId::new(1),
-            dataspace_id: DataSpaceId::new(3),
-        };
-        assert!(validate_route(&catalog, route).is_err());
-    }
-
-    #[test]
-    fn validate_route_accepts_matching_lane() {
+    fn validate_route_rejects_inactive_lane() {
         let lane = iroha_data_model::nexus::LaneConfig {
             id: LaneId::new(2),
             dataspace_id: DataSpaceId::new(9),
-            alias: "beta".to_string(),
+            alias: "inactive".to_string(),
             visibility: LaneVisibility::Restricted,
             ..iroha_data_model::nexus::LaneConfig::default()
         };
@@ -3665,139 +4363,74 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             vec![lane],
         )
         .expect("lane catalog");
+        let dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
+            id: DataSpaceId::new(9),
+            alias: "inactive-dataspace".to_string(),
+            description: None,
+            fault_tolerance: 1,
+        }])
+        .expect("dataspace catalog");
+        let active_lane_ids = BTreeSet::from([LaneId::SINGLE]);
         let route = GossipRoute {
             lane_id: LaneId::new(2),
             dataspace_id: DataSpaceId::new(9),
         };
-        assert!(validate_route(&catalog, route).is_ok());
+        assert_eq!(
+            validate_route(&catalog, &dataspace_catalog, &active_lane_ids, route),
+            Err(DROP_REASON_INACTIVE_LANE)
+        );
     }
-
     #[test]
-    fn dataspace_plane_favors_restricted_when_mixed() {
-        let lanes = vec![
-            iroha_data_model::nexus::LaneConfig {
-                id: LaneId::new(0),
-                dataspace_id: DataSpaceId::new(42),
-                alias: "public-lane".to_string(),
-                visibility: LaneVisibility::Public,
-                ..iroha_data_model::nexus::LaneConfig::default()
-            },
-            iroha_data_model::nexus::LaneConfig {
-                id: LaneId::new(1),
-                dataspace_id: DataSpaceId::new(42),
-                alias: "restricted-lane".to_string(),
-                visibility: LaneVisibility::Restricted,
-                ..iroha_data_model::nexus::LaneConfig::default()
-            },
-        ];
-        let catalog =
-            LaneCatalog::new(core::num::NonZeroU32::new(2).expect("nonzero lanes"), lanes)
-                .expect("lane catalog");
+    fn dataspace_plane_follows_the_single_dataspace_visibility() {
+        let lane = |id: u32, alias: &str, visibility| iroha_data_model::nexus::LaneConfig {
+            id: LaneId::new(id),
+            dataspace_id: DataSpaceId::new(42),
+            alias: alias.to_string(),
+            visibility,
+            ..iroha_data_model::nexus::LaneConfig::default()
+        };
+        let nonzero = core::num::NonZeroU32::new(2).expect("nonzero lanes");
+        // A dataspace cannot mix public and restricted lanes.
+        assert!(
+            LaneCatalog::new(
+                nonzero,
+                vec![
+                    lane(0, "public-lane", LaneVisibility::Public),
+                    lane(1, "restricted-lane", LaneVisibility::Restricted),
+                ],
+            )
+            .is_err()
+        );
+        let catalog = LaneCatalog::new(
+            nonzero,
+            vec![
+                lane(0, "restricted-a", LaneVisibility::Restricted),
+                lane(1, "restricted-b", LaneVisibility::Restricted),
+            ],
+        )
+        .expect("lane catalog");
         let lane_config = LaneGeometry::from_catalog(&catalog);
         assert_eq!(
             dataspace_plane(&lane_config, DataSpaceId::new(42)),
             Some(GossipPlane::Restricted)
         );
     }
-
     #[test]
     fn dataspace_plane_handles_unknown_dataspace() {
         let catalog = LaneCatalog::default();
         let lane_config = LaneGeometry::from_catalog(&catalog);
         assert_eq!(dataspace_plane(&lane_config, DataSpaceId::new(999)), None);
     }
-
     #[test]
     fn gossip_plane_labels_are_stable() {
         assert_eq!(gossip_plane_label(GossipPlane::Public), "public");
         assert_eq!(gossip_plane_label(GossipPlane::Restricted), "restricted");
     }
-
     #[test]
     fn dataspace_label_renders_numeric_id() {
         let dataspace = DataSpaceId::new(42);
         assert_eq!(dataspace_label(dataspace), "42");
     }
-
-    #[test]
-    fn restricted_plan_refuses_public_overlay_policy() {
-        let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
-        let plan = decide_restricted_target_plan(
-            vec![peer.clone()],
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Refuse,
-            2,
-        );
-        assert_eq!(
-            plan,
-            RestrictedTargetPlan::Drop {
-                reason: DROP_REASON_PUBLIC_OVERLAY_REFUSED,
-                fallback_used: true,
-                fallback_surface: Some(SURFACE_PUBLIC_OVERLAY),
-                targets: vec![peer.clone()],
-            }
-        );
-    }
-
-    #[test]
-    fn restricted_plan_drops_when_fallback_policy_is_drop() {
-        let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
-        let plan = decide_restricted_target_plan(
-            vec![peer.clone()],
-            DataspaceGossipFallback::Drop,
-            RestrictedPublicPayload::Forward,
-            3,
-        );
-        assert_eq!(
-            plan,
-            RestrictedTargetPlan::Drop {
-                reason: DROP_REASON_NO_RESTRICTED_TARGETS,
-                fallback_used: false,
-                fallback_surface: None,
-                targets: vec![peer],
-            }
-        );
-    }
-
-    #[test]
-    fn restricted_plan_drops_when_no_fallback_targets() {
-        let plan = decide_restricted_target_plan(
-            Vec::new(),
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Forward,
-            1,
-        );
-        assert_eq!(
-            plan,
-            RestrictedTargetPlan::Drop {
-                reason: DROP_REASON_NO_RESTRICTED_TARGETS,
-                fallback_used: true,
-                fallback_surface: Some(SURFACE_PUBLIC_OVERLAY),
-                targets: Vec::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn restricted_plan_forwards_public_overlay_when_allowed() {
-        let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
-        let plan = decide_restricted_target_plan(
-            vec![peer.clone()],
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Forward,
-            1,
-        );
-        assert_eq!(
-            plan,
-            RestrictedTargetPlan::Send {
-                targets: vec![peer],
-                fallback_used: true,
-                reason: Some(OUTCOME_PUBLIC_OVERLAY_FORWARD),
-                fallback_surface: Some(SURFACE_PUBLIC_OVERLAY),
-            }
-        );
-    }
-
     #[test]
     fn select_targets_dedups_and_caps_with_seed() {
         let targets = vec![
@@ -3808,10 +4441,8 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         ];
         let cap = NonZeroUsize::new(2).expect("non-zero cap");
         let seed = 0xA5A5_1234;
-
         let (selected, total) =
             TransactionGossiper::select_targets_with_seed(targets.clone(), Some(cap), seed);
-
         let unique: BTreeSet<_> = targets.into_iter().collect();
         assert_eq!(total, unique.len(), "total should count unique targets");
         assert_eq!(selected.len(), cap.get(), "selection should respect cap");
@@ -3820,7 +4451,6 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             "selection must be a subset of inputs"
         );
     }
-
     #[test]
     fn select_targets_is_deterministic_for_seed() {
         let targets = vec![
@@ -3831,67 +4461,41 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         ];
         let cap = NonZeroUsize::new(3).expect("non-zero cap");
         let seed = 0xDEAD_BEEF;
-
         let (first, _) =
             TransactionGossiper::select_targets_with_seed(targets.clone(), Some(cap), seed);
         let (second, _) = TransactionGossiper::select_targets_with_seed(targets, Some(cap), seed);
-
         assert_eq!(
             first, second,
             "selection should be stable for the same seed"
         );
     }
-
     #[test]
     fn public_gossip_fanout_keeps_cap_without_backlog() {
         let cap = NonZeroUsize::new(4).expect("non-zero cap");
         let gossip_size = NonZeroU32::new(8).expect("non-zero gossip size");
-
         let effective =
             TransactionGossiper::effective_public_target_cap(Some(cap), gossip_size, 7, false);
-
         assert_eq!(effective, Some(cap));
     }
-
     #[test]
     fn public_gossip_fanout_widens_under_targeted_backlog() {
         let cap = NonZeroUsize::new(4).expect("non-zero cap");
         let gossip_size = NonZeroU32::new(8).expect("non-zero gossip size");
-
         let effective =
             TransactionGossiper::effective_public_target_cap(Some(cap), gossip_size, 16, false);
-
         assert_eq!(
             effective, None,
             "backlogged public ingress should feed the whole online validator set"
         );
     }
-
     #[test]
     fn public_gossip_fanout_widens_when_queue_is_saturated() {
         let cap = NonZeroUsize::new(4).expect("non-zero cap");
         let gossip_size = NonZeroU32::new(8).expect("non-zero gossip size");
-
         let effective =
             TransactionGossiper::effective_public_target_cap(Some(cap), gossip_size, 1, true);
-
         assert_eq!(effective, None);
     }
-
-    #[test]
-    fn targeted_backlog_keeps_gossip_active_at_threshold() {
-        let gossip_size = NonZeroU32::new(8).expect("non-zero gossip size");
-
-        assert!(!TransactionGossiper::targeted_backlog_requires_gossip(
-            gossip_size,
-            15
-        ));
-        assert!(TransactionGossiper::targeted_backlog_requires_gossip(
-            gossip_size,
-            16
-        ));
-    }
-
     #[test]
     fn seed_for_plane_changes_with_dataspace() {
         let base = 0xCAFE_BABE;
@@ -3907,7 +4511,6 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         );
         assert_ne!(first, second, "dataspace should perturb the gossip seed");
     }
-
     #[test]
     fn gossip_target_seed_holds_until_reshuffle_period() {
         let now = Instant::now();
@@ -3916,7 +4519,6 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         let still = seed.current(now + Duration::from_secs(4));
         assert_eq!(first, still, "seed should remain stable before reshuffle");
     }
-
     #[test]
     fn gossip_target_seed_advances_after_reshuffle_period() {
         let now = Instant::now();
@@ -3929,173 +4531,42 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             "seed should advance on reshuffle"
         );
     }
-
-    #[test]
-    fn restricted_plan_caps_commit_topology() {
-        let commit = vec![
-            (*ALICE_KEYPAIR).public_key().clone().into(),
-            (*BOB_KEYPAIR).public_key().clone().into(),
-            (*PEER_KEYPAIR).public_key().clone().into(),
-        ];
-        let cap = NonZeroUsize::new(2);
-        let seed = 0x5A5A_0F0F;
-
-        let plan = TransactionGossiper::restricted_target_plan_with_targets(
-            commit.clone(),
-            commit.clone(),
-            cap,
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Forward,
-            3,
-            seed,
-        );
-
-        match plan {
-            RestrictedTargetPlan::Send {
-                targets,
-                fallback_used,
-                fallback_surface,
-                reason,
-            } => {
-                let unique: BTreeSet<_> = commit.into_iter().collect();
-                assert_eq!(targets.len(), cap.unwrap().get());
-                assert!(
-                    targets.iter().all(|peer| unique.contains(peer)),
-                    "targets must be drawn from the commit topology"
-                );
-                assert!(!fallback_used);
-                assert!(fallback_surface.is_none());
-                assert!(reason.is_none());
-            }
-            other => panic!("expected capped commit plan, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn restricted_plan_dedups_commit_topology() {
-        let duplicated = vec![
-            (*ALICE_KEYPAIR).public_key().clone().into(),
-            (*BOB_KEYPAIR).public_key().clone().into(),
-            (*ALICE_KEYPAIR).public_key().clone().into(),
-        ];
-        let seed = 0x0102_0304;
-
-        let plan = TransactionGossiper::restricted_target_plan_with_targets(
-            duplicated.clone(),
-            duplicated.clone(),
-            None,
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Forward,
-            1,
-            seed,
-        );
-
-        match plan {
-            RestrictedTargetPlan::Send { targets, .. } => {
-                let mut expected = duplicated;
-                expected.sort();
-                expected.dedup();
-                assert_eq!(targets, expected, "duplicates should be removed");
-            }
-            other => panic!("expected deduped commit plan, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn restricted_plan_filters_commit_topology_to_online_peers() {
-        let online_peer: PeerId = (*ALICE_KEYPAIR).public_key().clone().into();
-        let offline_peer: PeerId = (*BOB_KEYPAIR).public_key().clone().into();
-        let seed = 0xDEC0_1DED;
-
-        let plan = TransactionGossiper::restricted_target_plan_with_targets(
-            vec![online_peer.clone(), offline_peer],
-            vec![online_peer.clone()],
-            None,
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Forward,
-            1,
-            seed,
-        );
-
-        match plan {
-            RestrictedTargetPlan::Send { targets, .. } => {
-                assert_eq!(targets, vec![online_peer]);
-            }
-            other => panic!("expected filtered commit plan, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn restricted_plan_caps_fallback_targets() {
-        let fallback = vec![
-            (*PEER_KEYPAIR).public_key().clone().into(),
-            (*BOB_KEYPAIR).public_key().clone().into(),
-            (*ALICE_KEYPAIR).public_key().clone().into(),
-        ];
-        let cap = NonZeroUsize::new(2);
-        let seed = 0x0BAD_F00D;
-
-        let plan = TransactionGossiper::restricted_target_plan_with_targets(
-            Vec::new(),
-            fallback.clone(),
-            cap,
-            DataspaceGossipFallback::UsePublicOverlay,
-            RestrictedPublicPayload::Forward,
-            2,
-            seed,
-        );
-
-        match plan {
-            RestrictedTargetPlan::Send {
-                targets,
-                fallback_used,
-                fallback_surface,
-                reason,
-            } => {
-                let unique: BTreeSet<_> = fallback.into_iter().collect();
-                assert_eq!(targets.len(), cap.unwrap().get());
-                assert!(
-                    targets.iter().all(|peer| unique.contains(peer)),
-                    "fallback targets must be drawn from available peers"
-                );
-                assert!(fallback_used);
-                assert_eq!(fallback_surface, Some(SURFACE_PUBLIC_OVERLAY));
-                assert_eq!(reason, Some(OUTCOME_PUBLIC_OVERLAY_FORWARD));
-            }
-            other => panic!("expected capped fallback plan, got {other:?}"),
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn gossip_accepts_valid_entries_with_invalid_routes_present() {
         let temp_dir = tempdir().expect("temp dir");
         let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
+            init_mode: iroha_config::kura::InitMode::Strict,
             store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+            native_context_archive_max_bytes:
+                iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity:
+                iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes:
+                iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes:
+                iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: FsyncMode::Batched,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
         };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
+        let (kura, _) =
+            Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &LaneGeometry::default())
+                .expect("init kura");
         let live_query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
+        let state = Arc::new(State::new_for_testing(world_with_alice(), kura, live_query));
+        install_active_single_lane_nexus(state.as_ref());
         let queue = Arc::new(Queue::test(
             QueueConfig::default(),
             &TimeSource::new_system(),
         ));
-
         let now = Instant::now();
         let gossiper = TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
             gossip_period: Duration::from_millis(50),
-            gossip_size: NonZeroU32::new(1).expect("nonzero size"),
+            gossip_size: NonZeroU32::new(2).expect("nonzero size"),
             gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
             gossip_tick: 0,
             gossip_deferred: vec![
@@ -4104,17 +4575,17 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             ],
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
-            last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),
+            last_drop_count: tx_gossip_relay_drop_count(),
             last_drop_at: None,
             network: IrohaNetwork::closed_for_tests(),
+            self_peer_id: PeerId::new(PEER_KEYPAIR.public_key().clone()),
             queue: Arc::clone(&queue),
-            state,
+            state: Arc::clone(&state),
             tx_frame_cap: 1024,
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         };
-
         let (invalid_signed, _) = build_transaction("invalid");
         let (valid_signed, _) = build_transaction("valid");
         let invalid_route = GossipRoute {
@@ -4128,39 +4599,1034 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
             txs: vec![invalid_signed.into(), valid_signed.into()],
             routes: vec![invalid_route, valid_route],
+            plans: vec![plan_for_route(invalid_route), plan_for_route(valid_route)],
             plane: GossipPlane::Public,
         }));
-
         assert_eq!(queue.queued_len(), 1);
     }
+    #[test]
+    fn gossip_accepts_valid_prefix_when_route_metadata_is_short() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("valid-before-missing-route");
+        let (missing_route, _) = build_transaction("missing-route");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![valid.into(), missing_route.into()],
+            routes: vec![route],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            1,
+            "missing suffix route metadata must not suppress aligned valid entries"
+        );
+    }
+    #[test]
+    fn gossip_admission_chunks_keep_every_input_outcome() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let foreign = GossipRoute {
+            lane_id: LaneId::new(9),
+            dataspace_id: DataSpaceId::new(9),
+        };
+        let count = GOSSIP_ADMISSION_CHUNK * 2 + 3;
+        let (mut txs, mut routes, mut plans) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+        for index in 0..count {
+            let (mut signed, _) = build_transaction(&format!("chunked gossip {index}"));
+            let entry_route = match index % 7 {
+                // A completed signature rejection splits the accepted inputs around it.
+                3 => {
+                    corrupt_signature(&mut signed);
+                    route
+                }
+                // A route that the local plan does not select is not admitted.
+                5 => foreign,
+                _ => route,
+            };
+            let hash = TransactionEntrypoint::External(signed.clone()).hash();
+            if matches!(index % 7, 3 | 5) {
+                refused.push(hash);
+            } else {
+                admitted.push(hash);
+            }
+            routes.push(entry_route);
+            plans.push(plan_for_route(entry_route));
+            txs.push(signed.into());
+        }
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs,
+            routes,
+            plans,
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), admitted.len());
+        assert!(
+            admitted
+                .iter()
+                .all(|hash| gossiper.queue.contains_entrypoint_hash(*hash))
+        );
+        assert!(
+            refused
+                .iter()
+                .all(|hash| !gossiper.queue.contains_entrypoint_hash(*hash))
+        );
+    }
+    #[test]
+    fn gossip_accepts_valid_prefix_when_plan_metadata_is_short() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("valid-before-missing-plan");
+        let (missing_plan, _) = build_transaction("missing-plan");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![valid.into(), missing_plan.into()],
+            routes: vec![route, route],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            1,
+            "missing suffix plan metadata must not suppress aligned valid entries"
+        );
+    }
+    #[test]
+    fn gossip_drops_batch_with_extra_routing_metadata() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (extra_route_tx, _) = build_transaction("extra-route-metadata");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![extra_route_tx.into()],
+            routes: vec![route, route],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            0,
+            "unpaired extra route metadata must reject the whole gossip frame"
+        );
+        let (extra_plan_tx, _) = build_transaction("extra-plan-metadata");
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![extra_plan_tx.into()],
+            routes: vec![route],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            0,
+            "unpaired extra plan metadata must reject the whole gossip frame"
+        );
+    }
+    #[test]
+    fn gossip_drops_owned_batch_above_transaction_count_limit() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        gossiper.gossip_size = NonZeroU32::new(1).expect("nonzero batch limit");
+        let (first, _) = build_transaction("owned-count-limit-first");
+        let (second, _) = build_transaction("owned-count-limit-second");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![first.into(), second.into()],
+            routes: vec![route, route],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 0);
+    }
+    #[test]
+    fn gossip_drops_shared_batch_above_transaction_count_limit_before_materialization() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        gossiper.gossip_size = NonZeroU32::new(1).expect("nonzero batch limit");
+        let (first, _) = build_transaction("shared-count-limit-first");
+        let (second, _) = build_transaction("shared-count-limit-second");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![first.into(), second.into()],
+            routes: vec![route, route],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert!(
+            decoded
+                .txs
+                .iter()
+                .all(|transaction| !transaction.is_entrypoint_materialized())
+        );
+        let message = Arc::new(decoded);
+        let retained = Arc::clone(&message);
+        gossiper.handle_transaction_gossip(message);
+        assert_eq!(gossiper.queue.queued_len(), 0);
+        assert!(
+            retained
+                .txs
+                .iter()
+                .all(|transaction| !transaction.is_entrypoint_materialized()),
+            "count rejection must happen before entrypoint decoding"
+        );
+    }
+    #[test]
+    fn shared_gossip_accepts_valid_prefix_when_route_metadata_is_short() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("shared-valid-before-missing-route");
+        let (missing_route, _) = build_transaction("shared-missing-route");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![
+                GossipTransaction::with_encoded(valid.clone(), payload_for(&valid)),
+                GossipTransaction::with_encoded(missing_route.clone(), payload_for(&missing_route)),
+            ],
+            routes: vec![route],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert!(!decoded.txs[1].is_entrypoint_materialized());
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            1,
+            "shared route-short gossip must keep aligned valid entries"
+        );
+        assert!(
+            !retained.txs[1].is_entrypoint_materialized(),
+            "missing route metadata must drop before entrypoint materialization"
+        );
+    }
+    #[test]
+    fn shared_gossip_accepts_valid_prefix_when_plan_metadata_is_short() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("shared-valid-before-missing-plan");
+        let (missing_plan, _) = build_transaction("shared-missing-plan");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![
+                GossipTransaction::with_encoded(valid.clone(), payload_for(&valid)),
+                GossipTransaction::with_encoded(missing_plan.clone(), payload_for(&missing_plan)),
+            ],
+            routes: vec![route, route],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert!(!decoded.txs[1].is_entrypoint_materialized());
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            1,
+            "shared plan-short gossip must keep aligned valid entries"
+        );
+        assert!(
+            !retained.txs[1].is_entrypoint_materialized(),
+            "missing plan metadata must drop before entrypoint materialization"
+        );
+    }
+    #[test]
+    fn shared_gossip_drops_batch_with_extra_routing_metadata_without_materialization() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("shared-extra-routing-metadata");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![GossipTransaction::with_encoded(
+                valid.clone(),
+                payload_for(&valid),
+            )],
+            routes: vec![route],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert!(!decoded.txs[0].is_entrypoint_materialized());
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            0,
+            "shared gossip with unpaired extra metadata must reject the whole frame"
+        );
+        assert!(
+            !retained.txs[0].is_entrypoint_materialized(),
+            "extra routing metadata must drop before entrypoint materialization"
+        );
+    }
+    #[test]
+    fn shared_gossip_drops_noncanonical_single_plan_without_materialization() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (invalid, _) = build_transaction("shared-noncanonical-single-plan");
+        let (valid, _) = build_transaction("shared-valid-after-noncanonical-single-plan");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let noncanonical_plan = RoutingPlan::Single(crate::queue::RouteLeg::new(
+            RoutingDecision::default(),
+            crate::queue::RouteLegRole::Participant,
+        ));
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![
+                GossipTransaction::with_encoded(invalid.clone(), payload_for(&invalid)),
+                GossipTransaction::with_encoded(valid.clone(), payload_for(&valid)),
+            ],
+            routes: vec![route, route],
+            plans: vec![noncanonical_plan, default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert!(!decoded.txs[0].is_entrypoint_materialized());
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            1,
+            "shared noncanonical routing plan must keep valid entries"
+        );
+        assert!(
+            !retained.txs[0].is_entrypoint_materialized(),
+            "noncanonical routing plan must drop before materialization"
+        );
+    }
+    #[test]
+    fn route_invalid_gossip_drop_does_not_materialize_entrypoint() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (signed, _) = build_transaction("lazy-invalid-route");
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![GossipTransaction::with_encoded(
+                signed.clone(),
+                payload_for(&signed),
+            )],
+            routes: vec![GossipRoute {
+                lane_id: LaneId::new(9),
+                dataspace_id: DataSpaceId::new(9),
+            }],
+            plans: vec![RoutingPlan::single(RoutingDecision::new(
+                LaneId::new(9),
+                DataSpaceId::new(9),
+            ))],
+            plane: GossipPlane::Public,
+        });
+        assert!(
+            !decoded.txs[0].is_entrypoint_materialized(),
+            "decoded gossip should start without semantic entrypoint materialization"
+        );
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert!(
+            !retained.txs[0].is_entrypoint_materialized(),
+            "route rejection should not force entrypoint decode"
+        );
+        assert_eq!(gossiper.queue.queued_len(), 0);
+    }
+    #[test]
+    fn inactive_autoscale_route_gossip_drop_does_not_materialize_entrypoint() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let inactive_lane = LaneId::new(1);
+        let mut autoscale_lane = iroha_data_model::nexus::LaneConfig {
+            id: inactive_lane,
+            alias: "elastic-lane-1".to_string(),
+            dataspace_id: DataSpaceId::UNIVERSAL,
+            visibility: iroha_data_model::nexus::LaneVisibility::Public,
+            ..iroha_data_model::nexus::LaneConfig::default()
+        };
+        autoscale_lane.metadata.insert(
+            iroha_data_model::nexus::AUTOSCALE_META_MANAGED.to_string(),
+            "true".to_string(),
+        );
+        autoscale_lane.metadata.insert(
+            iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT.to_string(),
+            "7".to_string(),
+        );
+        crate::state::attach_synthetic_autoscale_committee_for_test(&mut autoscale_lane);
+        let lane_catalog = LaneCatalog::new(
+            core::num::NonZeroU32::new(2).expect("nonzero lanes"),
+            vec![
+                iroha_data_model::nexus::LaneConfig::default(),
+                autoscale_lane,
+            ],
+        )
+        .expect("future-created autoscale lane catalog");
+        let mut nexus = iroha_config::parameters::actual::Nexus {
+            lane_config: LaneGeometry::from_catalog(&lane_catalog),
+            lane_catalog,
+            ..iroha_config::parameters::actual::Nexus::default()
+        };
+        nexus.autoscale.enabled = true;
+        nexus.autoscale.min_lane_id = NonZeroU32::new(1).expect("nonzero min lanes");
+        nexus.autoscale.max_lane_id_exclusive = NonZeroU32::new(2).expect("nonzero max lanes");
+        gossiper
+            .state
+            .install_synthetic_routing_snapshot_for_testing(nexus);
+        assert_eq!(
+            crate::state::nexus_active_lane_dataspace_at_height(
+                inactive_lane,
+                &gossiper.state.nexus_snapshot(),
+                7,
+            ),
+            Some(DataSpaceId::UNIVERSAL),
+            "future-created autoscale gossip fixture must be a valid elastic lane at its creation height"
+        );
+        assert!(
+            !gossiper.state.is_lane_active_for_authority(inactive_lane),
+            "future-created autoscale gossip fixture must be inactive at the committed lane-authority height"
+        );
+        let route = GossipRoute {
+            lane_id: inactive_lane,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let (signed, _) = build_transaction("lazy-inactive-autoscale-route");
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![GossipTransaction::with_encoded(
+                signed.clone(),
+                payload_for(&signed),
+            )],
+            routes: vec![route],
+            plans: vec![plan_for_route(route)],
+            plane: GossipPlane::Public,
+        });
+        assert!(
+            !decoded.txs[0].is_entrypoint_materialized(),
+            "decoded gossip should start without semantic entrypoint materialization"
+        );
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert!(
+            !retained.txs[0].is_entrypoint_materialized(),
+            "inactive route rejection should not force entrypoint decode"
+        );
+        assert_eq!(gossiper.queue.queued_len(), 0);
+    }
+    #[test]
+    fn known_duplicate_gossip_drop_does_not_materialize_entrypoint() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (signed, accepted) = build_transaction("lazy-known-duplicate");
+        gossiper
+            .queue
+            .push(accepted, gossiper.state.view())
+            .expect("seed queue with known transaction");
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![GossipTransaction::with_encoded(
+                signed.clone(),
+                payload_for(&signed),
+            )],
+            routes: vec![GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            }],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert!(!decoded.txs[0].is_entrypoint_materialized());
+        let shared = Arc::new(decoded);
+        let retained = Arc::clone(&shared);
+        gossiper.handle_transaction_gossip(shared);
+        assert!(
+            !retained.txs[0].is_entrypoint_materialized(),
+            "known duplicate rejection should not force entrypoint decode"
+        );
+        assert_eq!(gossiper.queue.queued_len(), 1);
+    }
+    #[test]
+    fn gossip_before_initial_policy_retains_original_source_then_retries_without_rejection() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+        // Explicit pre-initialization component fixture, not a permitted production removal.
+        let budget = gossiper
+            .state
+            .world
+            .sccp_committee_generations
+            .allocation_budget();
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&gossiper.state.world)
+            .expect("admitted parameter-only fixture block");
+        let original_parameters = parameters.get().clone();
+        assert!(original_parameters.root_fees().is_some());
+        let uninitialized =
+            crate::pipeline_gas_policy::RetainedStateParameters::try_copy_for_testing(
+                &crate::state::StateParameters::default(),
+                budget,
+            )
+            .expect("fund the explicit uninitialized fixture graph");
+        *parameters.get_mut() = uninitialized;
+        parameters.commit();
+        let (signed, _) = build_transaction("policy readiness original source");
+        let hash = signed.hash_as_entrypoint();
+        let message = RetainedGossip::synthetic_for_test(Arc::new(TransactionGossip {
+            txs: vec![signed.into()],
+            routes: vec![GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            }],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        let payload = message.payload().txs[0].payload();
+        let original = gossiper.handle_retained_gossip(&message).unwrap_err();
+        assert_eq!(
+            original.reason(),
+            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable
+        );
+        assert!(original.allocation_refusal().is_none());
+        assert!(original.decode_refusal().is_none());
+        assert!(original.verification_refusal().is_none());
+        assert!(original.phase().is_none());
+        assert_eq!(gossiper.queue.queued_len(), 0);
+        assert_eq!(message.payload().txs[0].hash(), Some(hash));
+        assert!(Arc::ptr_eq(&payload, &message.payload().txs[0].payload()));
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&gossiper.state.world)
+            .expect("admitted parameter-only fixture block");
+        // Restore the same complete owner, including its committed fee policy.
+        // Restoring only crypto/metadata would leave ordinary admission uninitialized.
+        *parameters.get_mut() = original_parameters.clone();
+        parameters.commit();
+        assert_eq!(
+            gossiper.state.world.parameters.view().get(),
+            &original_parameters
+        );
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert_eq!(gossiper.queue.queued_len(), 1);
+        assert!(gossiper.queue.contains_entrypoint_hash(hash));
+        assert!(Arc::ptr_eq(&payload, &message.payload().txs[0].payload()));
+        let batch = gossiper.queue.gossip_batch_with_state(1, &gossiper.state);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].hash, hash);
+        assert!(Arc::ptr_eq(&batch[0].payload, &payload));
+    }
 
+    #[test]
+    fn large_gossip_echo_suppression_requires_the_actual_sender_and_resident_frame() {
+        use iroha_model_base::peer::Peer;
+        use iroha_p2p::peer::message::PeerMessage;
+
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+        let via = Peer::new(
+            "127.0.0.1:9911".parse().unwrap(),
+            BOB_KEYPAIR.public_key().clone(),
+        );
+        let origin = Peer::new(
+            "127.0.0.1:9912".parse().unwrap(),
+            ALICE_KEYPAIR.public_key().clone(),
+        );
+        let retained = |txs: Vec<GossipTransaction>| {
+            let route = GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            };
+            let message = Arc::new(TransactionGossip {
+                routes: vec![route; txs.len()],
+                plans: vec![default_plan(); txs.len()],
+                txs,
+                plane: GossipPlane::Public,
+            });
+            let mut envelope = PeerMessage::new(via.clone(), NetworkMessage::Health, 1);
+            // Model a relay that preserved the payload's semantic origin.
+            envelope.peer = origin.clone();
+            let (_, _, _, _, guard) = envelope.into_parts();
+            RetainedGossip::new(message, guard)
+        };
+
+        let (large, _) = build_transaction(&"l".repeat(300 * 1024));
+        let large_hash = large.hash_as_entrypoint();
+        let large_key = ordinary_send_key(large_hash);
+        let (small, _) = build_transaction("small gossip keeps its normal relay policy");
+        let small_key = ordinary_send_key(small.hash_as_entrypoint());
+        let message = retained(vec![large.into(), small.into()]);
+        let frame_len = message.payload().txs[0].encoded.len();
+        assert!(frame_len > GOSSIP_RESEND_PACING_QUANTUM_BYTES);
+        assert_eq!(message.authenticated_via(), via.id());
+
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert_eq!(gossiper.queue.queued_len(), 2);
+        assert!(gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[small_key]));
+        assert!(!gossiper.peer_recently_seen_all_keys(origin.id(), &[large_key]));
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert_eq!(
+            gossiper
+                .peer_recent_ring
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>(),
+            1
+        );
+
+        gossiper.gossip_tick = gossiper.peer_recent_ttl_ticks(frame_len);
+        gossiper.expire_peer_recent_suppression();
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        // Even a locally cached identity cannot establish possession of different bytes.
+        let other_frame =
+            GossipTransaction::lazy_from_encoded(Arc::new(vec![0; frame_len]), large_hash);
+        gossiper
+            .handle_retained_gossip(&retained(vec![other_frame]))
+            .unwrap();
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        // Backpressure can pause expiry ticks while authenticated ingress keeps arriving.
+        // Stale markers occupying the ring must still count against its receive budget.
+        let stale = PeerRecentSuppressionEntry {
+            peer_id: origin.id().clone(),
+            key: small_key,
+            expires_tick: gossiper.gossip_tick,
+        };
+        gossiper.peer_recent_ring[0].resize(GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT, stale);
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        gossiper.peer_recent_ring[0].clear();
+        // A lazy, byte-identical repeat proves possession again without a second admission.
+        let lazy = decode_gossip_message(message.payload());
+        assert!(lazy.txs[0].hash().is_none());
+        gossiper
+            .handle_retained_gossip(&retained(lazy.txs))
+            .unwrap();
+        assert!(gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+    }
+
+    #[test]
+    fn admitted_peer_gossip_reuses_original_frame_for_regossip() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (signed, _) = build_transaction("original peer frame through queue");
+        let hash = signed.hash_as_entrypoint();
+        let decoded = decode_gossip_message(&TransactionGossip {
+            txs: vec![signed.into()],
+            routes: vec![GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            }],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        });
+        assert_eq!(decoded.txs[0].hash(), None);
+        assert!(!decoded.txs[0].is_entrypoint_materialized());
+        let payload = decoded.txs[0].payload();
+        let message = RetainedGossip::synthetic_for_test(Arc::new(decoded));
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert_eq!(gossiper.queue.queued_len(), 1);
+        assert!(gossiper.queue.contains_entrypoint_hash(hash));
+        assert!(!message.payload().txs[0].is_entrypoint_materialized());
+        assert!(Arc::ptr_eq(&payload, &message.payload().txs[0].payload()));
+        let batch = gossiper.queue.gossip_batch_with_state(1, &gossiper.state);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].hash, hash);
+        assert_eq!(batch[0].routing_plan, default_plan());
+        assert!(
+            Arc::ptr_eq(&batch[0].payload, &payload),
+            "admission and regossip must share the exact original peer frame"
+        );
+    }
+
+    #[test]
+    fn gossip_ed25519_batch_precheck_accepts_all_valid_single_key_transactions() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (first, _) = build_transaction("batch-valid-a");
+        let (second, _) = build_transaction("batch-valid-b");
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![first.into(), second.into()],
+            routes: vec![
+                GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                },
+                GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                },
+            ],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+    }
+    #[test]
+    fn gossip_ed25519_batch_precheck_drops_invalid_single_key_signature() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("batch-valid-before-invalid");
+        let (mut invalid, _) = build_transaction("batch-invalid-signature");
+        corrupt_signature(&mut invalid);
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![valid.into(), invalid.into()],
+            routes: vec![
+                GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                },
+                GossipRoute {
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                },
+            ],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 1);
+    }
+    fn single_lane_gossip(txs: &[&SignedTransaction]) -> Arc<TransactionGossip> {
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        Arc::new(TransactionGossip {
+            txs: txs.iter().map(|tx| (*tx).clone().into()).collect(),
+            routes: vec![route; txs.len()],
+            plans: vec![default_plan(); txs.len()],
+            plane: GossipPlane::Public,
+        })
+    }
+    /// Node-local evidence `ctx` holds for `tx`, required to equal its cold preparation and
+    /// an independently established strict equation.
+    fn assert_gossip_evidence(ctx: &crate::tx::Ed25519EvidenceContext<'_>, tx: &SignedTransaction) {
+        let (metadata, equation) = ctx
+            .get_single(tx)
+            .expect("gossip ingress recorded evidence");
+        let cold = AcceptedTransaction::prepare_signed_metadata(tx).with_decoded_key_for_test(tx);
+        metadata.assert_same_derivation(&cold);
+        assert!(metadata.signed_bytes.is_none() && metadata.entrypoint_bytes.is_none());
+        let strict = cold
+            .single_ed25519_key
+            .decoded_key()
+            .expect("single Ed25519 signatory")
+            .verify_equation_for_evidence(
+                cold.payload_hash.as_ref(),
+                tx.signature().payload().payload(),
+            );
+        assert_eq!(Some(equation), strict);
+    }
+    #[test]
+    fn gossip_ed25519_precheck_records_evidence_equal_to_cold_preparation() {
+        let _cache = crate::tx::isolate_ed25519_evidence();
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (first, _) = build_transaction("gossip-evidence-a");
+        let (second, _) = build_transaction("gossip-evidence-b");
+        let (beside, _) = build_transaction("gossip-evidence-valid-beside-invalid");
+        let (mut invalid, _) = build_transaction("gossip-evidence-invalid-beside-valid");
+        corrupt_signature(&mut invalid);
+        let parameters = gossiper.state.transaction_admission_parameters();
+        let policy = parameters.require_crypto_policy().expect("fixture policy");
+        let ctx = crate::tx::Ed25519EvidenceContext::new(&gossiper.state, policy);
+        for tx in [&first, &second, &beside] {
+            assert!(ctx.get_single(tx).is_none());
+        }
+        gossiper.handle_transaction_gossip(single_lane_gossip(&[&first, &second]));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+        assert_gossip_evidence(&ctx, &first);
+        assert_gossip_evidence(&ctx, &second);
+        // A valid input whose chunk also holds an invalid one: its own strict equation holds,
+        // so it is recorded, exactly as Torii records such an input.
+        gossiper.handle_transaction_gossip(single_lane_gossip(&[&beside, &invalid]));
+        assert_eq!(gossiper.queue.queued_len(), 3);
+        assert_gossip_evidence(&ctx, &beside);
+    }
+    #[test]
+    fn gossip_ed25519_precheck_records_nothing_for_an_invalid_signature() {
+        let _cache = crate::tx::isolate_ed25519_evidence();
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("gossip-evidence-valid-before-invalid");
+        let (mut invalid, _) = build_transaction("gossip-evidence-invalid-signature");
+        corrupt_signature(&mut invalid);
+        let parameters = gossiper.state.transaction_admission_parameters();
+        let policy = parameters.require_crypto_policy().expect("fixture policy");
+
+        // The refusal is the chunk verifier's: with the gossip issuer offered for each input,
+        // the chunk reports the same first bad index and detail as without it, and the issuer
+        // records only the input whose own equation holds.
+        let cap = NonZeroUsize::new(
+            gossiper
+                .state
+                .installed_pipeline()
+                .signature_batch_max_ed25519,
+        )
+        .expect("fixture batches Ed25519 checks");
+        let txs = [&valid, &invalid];
+        let prepared = txs.map(|tx| {
+            let entrypoint = TransactionEntrypoint::External(tx.clone());
+            AcceptedTransaction::prepare_gossip_signed_metadata(
+                tx,
+                entrypoint.hash(),
+                payload_for(tx),
+            )
+        });
+        let messages: Vec<&[u8]> = prepared
+            .iter()
+            .map(|p| p.payload_hash.as_ref().as_slice())
+            .collect();
+        let signatures: Vec<&[u8]> = txs
+            .iter()
+            .map(|tx| tx.signature().payload().payload())
+            .collect();
+        let gate = crate::tx::BatchGate {
+            expected_network_id: gossiper.state.network_id_ref(),
+            max_clock_drift: parameters.sumeragi().max_clock_drift(),
+            limits: parameters.transaction(),
+            admission_policy: Some(policy),
+            now: invalid.creation_time().max(valid.creation_time()),
+        };
+        let checked: Vec<_> = txs
+            .iter()
+            .zip(&prepared)
+            .map(|(tx, p)| gate.check(tx, p).expect("checks before the signature pass"))
+            .collect();
+        let keys: Vec<_> = prepared
+            .iter()
+            .zip(&checked)
+            .map(|(p, checked)| {
+                p.single_ed25519_key
+                    .get(checked)
+                    .expect("single Ed25519 signatory")
+            })
+            .collect();
+        let plain = verify_ingress_ed25519_batches(None, &messages, &signatures, &keys, cap, None);
+        assert!(
+            matches!(plain.as_slice(), [ChunkVerdict::Failed(1, _)]),
+            "{plain:?}"
+        );
+        // A detached State keeps this comparison's records away from the gossiper's.
+        let detached = Arc::new(State::new_for_testing(
+            world_with_alice(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        // A passed admission gate authorizes only its own envelope's metadata.
+        assert!(
+            checked[0]
+                .record_verified_gossip_ed25519(&prepared[1], &detached, policy)
+                .is_none()
+        );
+        let issue = |position: usize| {
+            checked[position].record_verified_gossip_ed25519(&prepared[position], &detached, policy)
+        };
+        let issued = verify_ingress_ed25519_batches(
+            Some(&detached),
+            &messages,
+            &signatures,
+            &keys,
+            cap,
+            Some(&issue),
+        );
+        assert_eq!(issued, plain);
+        let detached_ctx = crate::tx::Ed25519EvidenceContext::new(&detached, policy);
+        assert!(detached_ctx.get_single(&invalid).is_none());
+        assert_gossip_evidence(&detached_ctx, &valid);
+
+        // Gossip admission refuses as without evidence: the invalid input is dropped, the
+        // valid one admitted, and no record names the invalid input.
+        gossiper.handle_transaction_gossip(single_lane_gossip(&[&valid, &invalid]));
+        assert_eq!(gossiper.queue.queued_len(), 1);
+        let ctx = crate::tx::Ed25519EvidenceContext::new(&gossiper.state, policy);
+        assert!(ctx.get_single(&invalid).is_none());
+    }
+    #[test]
+    fn gossip_admission_derives_each_view_route_once() {
+        struct ViewCountingRouter {
+            view_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LaneRouter for ViewCountingRouter {
+            fn try_route(
+                &self,
+                _tx: &dyn crate::queue::TransactionRoutingView,
+            ) -> Result<RoutingDecision, crate::queue::RoutingResolveError> {
+                Ok(RoutingDecision::default())
+            }
+            fn try_route_without_state(
+                &self,
+                _tx: &dyn crate::queue::TransactionRoutingView,
+            ) -> Result<Option<RoutingDecision>, crate::queue::RoutingResolveError> {
+                Ok(None)
+            }
+            fn try_route_with_view(
+                &self,
+                tx: &dyn crate::queue::TransactionRoutingView,
+                _state_view: &crate::state::StateView<'_>,
+            ) -> Result<RoutingDecision, crate::queue::RoutingResolveError> {
+                self.view_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.try_route(tx)
+            }
+        }
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let view_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queue = Queue::test_with_router(
+            QueueConfig::default(),
+            &TimeSource::new_system(),
+            Arc::new(ViewCountingRouter {
+                view_calls: Arc::clone(&view_calls),
+            }),
+        );
+        queue.install_test_router_metadata_for_nexus(&gossiper.state.nexus_snapshot());
+        gossiper.queue = Arc::new(queue);
+        let (first, _) = build_transaction("view-route-once-a");
+        let (second, _) = build_transaction("view-route-once-b");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![first.into(), second.into()],
+            routes: vec![route; 2],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+        assert_eq!(
+            view_calls.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "routing and admission of each input share one view-derived route"
+        );
+    }
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn gossip_batch_republishes_teu_backlog_gauges_after_its_admissions() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
+        Arc::get_mut(&mut gossiper.state)
+            .expect("the fixture gossiper solely owns its State")
+            .telemetry = crate::telemetry::StateTelemetry::new(Arc::clone(&metrics), true);
+        let (first, _) = build_transaction("teu-batch-a");
+        let (second, _) = build_transaction("teu-batch-b");
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![first.into(), second.into()],
+            routes: vec![route; 2],
+            plans: vec![default_plan(), default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+        let committed = metrics
+            .nexus_scheduler_lane_teu_status
+            .read()
+            .expect("lane TEU cache")
+            .get(&LaneId::SINGLE.as_u32())
+            .map(|status| status.committed)
+            .expect("the batch republishes the lane gauge");
+        assert!(committed > 0, "the gauge reflects the admitted pending TEU");
+    }
+    #[test]
+    fn gossip_rejects_changed_signature_after_exact_valid_envelope_warms_cache() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        assert!(gossiper.state.installed_pipeline().stateless_cache_cap > 0);
+        let (valid, _) = build_transaction("signature-cache-identity");
+        let parameters = gossiper.state.transaction_admission_parameters();
+        let max_clock_drift = parameters.sumeragi().max_clock_drift();
+        let limits = parameters.transaction();
+        let (_clock, time_source) = TimeSource::new_mock(valid.creation_time());
+        let accepted = AcceptedTransaction::accept_with_time_source(
+            valid.clone(),
+            gossiper.state.network_id_ref(),
+            max_clock_drift,
+            limits,
+            parameters.require_crypto_policy().unwrap(),
+            &time_source,
+        )
+        .expect("validate the complete original signed envelope");
+        gossiper
+            .state
+            .warm_stateless_validation_cache_for_torii_prechecked_batch([&accepted]);
+        let valid_key = crate::tx::StatelessValidationCacheKey::new(&valid);
+        assert!(
+            gossiper
+                .state
+                .stateless_validation_cache()
+                .lock()
+                .contains_key(&valid_key)
+        );
+        let mut invalid = valid.clone();
+        corrupt_signature(&mut invalid);
+        assert_eq!(
+            valid.hash_as_entrypoint(),
+            invalid.hash_as_entrypoint(),
+            "the signature substitution preserves logical transaction identity"
+        );
+        assert_ne!(
+            valid_key,
+            crate::tx::StatelessValidationCacheKey::new(&invalid)
+        );
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![invalid.into()],
+            routes: vec![GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            }],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(
+            gossiper.queue.queued_len(),
+            0,
+            "an invalid signature cannot reuse the valid envelope's precheck"
+        );
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![valid.into()],
+            routes: vec![GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            }],
+            plans: vec![default_plan()],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 1);
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn gossip_skips_already_known_transaction_hashes() {
         let temp_dir = tempdir().expect("temp dir");
         let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
+            init_mode: iroha_config::kura::InitMode::Strict,
             store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
             max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
             blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+            native_context_archive_max_bytes:
+                iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity:
+                iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+            block_hash_history_bytes:
+                iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+            transaction_history_bytes:
+                iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+            fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
             fsync_mode: FsyncMode::Batched,
             fsync_interval: defaults::kura::FSYNC_INTERVAL,
         };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
+        let (kura, _) =
+            Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &LaneGeometry::default())
+                .expect("init kura");
         let live_query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
+        let state = Arc::new(State::new_for_testing(world_with_alice(), kura, live_query));
+        install_active_single_lane_nexus(state.as_ref());
         let queue = Arc::new(Queue::test(
             QueueConfig::default(),
             &TimeSource::new_system(),
         ));
-
         let network = IrohaNetwork::closed_for_tests();
-
         let (known_signed, _) = build_transaction("known");
         queue
             .push(
@@ -4169,10 +5635,8 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             )
             .expect("seed queue with known tx");
         assert_eq!(queue.queued_len(), 1, "queue should contain the seeded tx");
-
         let now = Instant::now();
         let gossiper = TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
             gossip_period: Duration::from_millis(50),
             gossip_size: NonZeroU32::new(1).expect("nonzero size"),
             gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
@@ -4183,9 +5647,10 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             ],
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
-            last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),
+            last_drop_count: tx_gossip_relay_drop_count(),
             last_drop_at: None,
             network,
+            self_peer_id: PeerId::new(PEER_KEYPAIR.public_key().clone()),
             queue: Arc::clone(&queue),
             state,
             tx_frame_cap: 1024,
@@ -4193,149 +5658,45 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         };
-
         gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
             txs: vec![known_signed.into()],
             routes: vec![GossipRoute {
                 lane_id: LaneId::SINGLE,
                 dataspace_id: DataSpaceId::UNIVERSAL,
             }],
+            plans: vec![default_plan()],
             plane: GossipPlane::Public,
         }));
-
         assert_eq!(
             queue.queued_len(),
             1,
             "already-known gossip should be ignored without queue churn"
         );
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn gossip_drops_route_mismatch() {
         struct FixedRouter {
             lane: LaneId,
             dataspace: DataSpaceId,
         }
-
         impl LaneRouter for FixedRouter {
-            fn route(&self, _tx: &crate::tx::AcceptedTransaction<'_>) -> RoutingDecision {
-                RoutingDecision::new(self.lane, self.dataspace)
+            fn try_route(
+                &self,
+                _tx: &dyn crate::queue::TransactionRoutingView,
+            ) -> Result<RoutingDecision, crate::queue::RoutingResolveError> {
+                Ok(RoutingDecision::new(self.lane, self.dataspace))
             }
         }
-
-        let temp_dir = tempdir().expect("temp dir");
-        let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
-            max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: FsyncMode::Batched,
-            fsync_interval: defaults::kura::FSYNC_INTERVAL,
-        };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
-        let live_query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
-        let queue = Arc::new(Queue::test_with_router(
-            QueueConfig::default(),
-            &TimeSource::new_system(),
-            Arc::new(FixedRouter {
-                lane: LaneId::new(1),
-                dataspace: DataSpaceId::new(7),
-            }),
-        ));
-
-        let now = Instant::now();
-        let gossiper = TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
-            gossip_period: Duration::from_millis(50),
-            gossip_size: NonZeroU32::new(1).expect("nonzero size"),
-            gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
-            gossip_tick: 0,
-            gossip_deferred: vec![
-                Vec::new();
-                defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS.get() as usize
-            ],
-            peer_recently_sent: BTreeMap::new(),
-            peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
-            last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),
-            last_drop_at: None,
-            network: IrohaNetwork::closed_for_tests(),
-            queue: Arc::clone(&queue),
-            state,
-            tx_frame_cap: 1024,
-            dataspace_cfg: DataspaceGossip::default(),
-            public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
-            restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
-        };
-
-        let (signed, _) = build_transaction("route-mismatch");
-        let route = GossipRoute {
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-        };
-        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
-            txs: vec![signed.into()],
-            routes: vec![route],
-            plane: GossipPlane::Public,
-        }));
-
-        assert_eq!(queue.queued_len(), 0);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::too_many_lines)]
-    async fn gossip_accepts_restricted_route_match() {
-        struct FixedRouter {
-            lane: LaneId,
-            dataspace: DataSpaceId,
-        }
-
-        impl LaneRouter for FixedRouter {
-            fn route(&self, _tx: &crate::tx::AcceptedTransaction<'_>) -> RoutingDecision {
-                RoutingDecision::new(self.lane, self.dataspace)
-            }
-        }
-
-        let temp_dir = tempdir().expect("temp dir");
-        let kura_cfg = KuraConfig {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_path_buf()),
-            max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-            block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-            eviction_required_replicas:
-                iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: FsyncMode::Batched,
-            fsync_interval: defaults::kura::FSYNC_INTERVAL,
-        };
-        let (kura, _) = Kura::new(&kura_cfg, &LaneGeometry::default()).expect("init kura");
-        let live_query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::new(), kura, live_query));
-
-        let restricted_dataspace = DataSpaceId::new(7);
-        let restricted_lane = LaneId::new(1);
+        let mismatched_lane = LaneId::new(1);
+        let mismatched_dataspace = DataSpaceId::new(7);
         let lane_catalog = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lanes"),
             vec![
+                iroha_data_model::nexus::LaneConfig::default(),
                 iroha_data_model::nexus::LaneConfig {
-                    id: LaneId::SINGLE,
-                    alias: "public".to_string(),
-                    ..iroha_data_model::nexus::LaneConfig::default()
-                },
-                iroha_data_model::nexus::LaneConfig {
-                    id: restricted_lane,
-                    dataspace_id: restricted_dataspace,
-                    alias: "restricted".to_string(),
-                    visibility: LaneVisibility::Restricted,
+                    id: mismatched_lane,
+                    dataspace_id: mismatched_dataspace,
+                    alias: "mismatched".to_string(),
                     ..iroha_data_model::nexus::LaneConfig::default()
                 },
             ],
@@ -4344,38 +5705,41 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         let dataspace_catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
-                id: restricted_dataspace,
-                alias: "restricted".to_string(),
+                id: mismatched_dataspace,
+                alias: "mismatched".to_string(),
                 description: None,
                 fault_tolerance: 1,
             },
         ])
         .expect("dataspace catalog");
-        {
-            let mut nexus = state.nexus.write();
-            nexus.enabled = true;
-            nexus.fees.base_fee = iroha_primitives::numeric::Numeric::zero();
-            nexus.fees.per_byte_fee = iroha_primitives::numeric::Numeric::zero();
-            nexus.fees.per_instruction_fee = iroha_primitives::numeric::Numeric::zero();
-            nexus.fees.per_gas_unit_fee = iroha_primitives::numeric::Numeric::zero();
-            nexus.lane_catalog = lane_catalog.clone();
-            nexus.lane_config = LaneGeometry::from_catalog(&lane_catalog);
-            nexus.dataspace_catalog = dataspace_catalog;
-        }
-
-        let queue = Arc::new(Queue::test_with_router_for_routes(
-            QueueConfig::default(),
-            &TimeSource::new_system(),
-            Arc::new(FixedRouter {
-                lane: restricted_lane,
-                dataspace: restricted_dataspace,
-            }),
-            &[(restricted_lane, restricted_dataspace)],
+        let nexus = iroha_config::parameters::actual::Nexus {
+            lane_catalog: lane_catalog.clone(),
+            lane_config: LaneGeometry::from_catalog(&lane_catalog),
+            dataspace_catalog: dataspace_catalog.clone(),
+            ..Default::default()
+        };
+        let state = Arc::new(State::new_with_nexus_for_testing(
+            world_with_alice(),
+            nexus,
+            LiveQueryStore::start_test(),
         ));
-
+        let lane_catalog = Arc::new(lane_catalog);
+        let dataspace_catalog = Arc::new(dataspace_catalog);
+        let queue = Arc::new(Queue::from_config_with_router_limits_and_catalogs(
+            QueueConfig::default(),
+            tokio::sync::broadcast::Sender::new(1),
+            Arc::new(FixedRouter {
+                lane: mismatched_lane,
+                dataspace: mismatched_dataspace,
+            }),
+            crate::queue::QueueLimits::default(),
+            &lane_catalog,
+            &dataspace_catalog,
+            None,
+        ));
+        queue.install_test_router_metadata_for_nexus(&state.nexus_snapshot());
         let now = Instant::now();
         let gossiper = TransactionGossiper {
-            chain_id: "test-chain".parse().expect("chain id"),
             gossip_period: Duration::from_millis(50),
             gossip_size: NonZeroU32::new(1).expect("nonzero size"),
             gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
@@ -4386,9 +5750,10 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             ],
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
-            last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),
+            last_drop_count: tx_gossip_relay_drop_count(),
             last_drop_at: None,
             network: IrohaNetwork::closed_for_tests(),
+            self_peer_id: PeerId::new(PEER_KEYPAIR.public_key().clone()),
             queue: Arc::clone(&queue),
             state,
             tx_frame_cap: 1024,
@@ -4396,18 +5761,129 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         };
-
-        let (signed, _) = build_transaction("restricted-route");
+        let (signed, accepted) = build_transaction("route-mismatch");
+        // Establish successful admission and local routing before exercising
+        // advertised-route drift; a missing fixture policy is not that rejection.
+        let parameters = gossiper.state.transaction_admission_parameters();
+        AcceptedTransaction::validate_with_now(
+            &signed,
+            gossiper.state.network_id_ref(),
+            Duration::ZERO,
+            parameters.transaction(),
+            parameters
+                .require_crypto_policy()
+                .expect("explicit gossip fixture crypto policy"),
+            signed.creation_time(),
+        )
+        .expect("the original envelope passes stateless admission");
+        assert_eq!(
+            gossiper
+                .queue
+                .route_plan_for_gossip_with_state(&accepted, gossiper.state.as_ref())
+                .expect("the local fixture route is available")
+                .coordinator_route(),
+            RoutingDecision::new(mismatched_lane, mismatched_dataspace)
+        );
         let route = GossipRoute {
-            lane_id: restricted_lane,
-            dataspace_id: restricted_dataspace,
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
         };
         gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
             txs: vec![signed.into()],
             routes: vec![route],
-            plane: GossipPlane::Restricted,
+            plans: vec![plan_for_route(route)],
+            plane: GossipPlane::Public,
         }));
-
-        assert_eq!(queue.queued_len(), 1);
+        assert_eq!(queue.queued_len(), 0);
+    }
+    include!("gossiper/certified_single_owner_tests.rs");
+    include!("gossiper_network_domain_tests.rs");
+    include!("gossiper_restricted_route_tests.rs");
+    #[test]
+    fn lazy_gossip_materialization_retains_every_complete_original_carrier() {
+        use iroha_data_model::transaction::signed::SealedTransactionReveal;
+        let (signed, _) = build_transaction("complete-gossip-carrier");
+        let inputs = [
+            TransactionEntrypoint::External(signed.clone()),
+            build_sealed_commitment_entrypoint(),
+            TransactionEntrypoint::SealedReveal(SealedTransactionReveal::new(
+                iroha_crypto::Hash::new(b"original-gossip-commitment"),
+                signed,
+                [0x91; 32],
+            )),
+        ];
+        for input in inputs {
+            let bytes = Arc::new(encode_transaction_entrypoint(&input));
+            let (decoded, used) =
+                <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(&bytes)
+                    .expect("decode the canonical complete carrier");
+            assert_eq!(used, bytes.len());
+            assert!(!decoded.is_entrypoint_materialized());
+            assert_eq!(
+                decoded.hash(),
+                None,
+                "identity follows the canonical decode"
+            );
+            let original_frame = decoded.payload();
+            for _ in 0..2 {
+                let (retained, frame) = decoded.clone().into_entrypoint_with_payload().unwrap();
+                assert_eq!(retained, input);
+                assert_eq!(retained.hash(), input.hash());
+                assert_eq!(frame.as_slice(), bytes.as_slice());
+                assert!(Arc::ptr_eq(&frame, &original_frame));
+                assert!(
+                    !decoded.is_entrypoint_materialized(),
+                    "an owned decode never populates a cache shared with other holders"
+                );
+            }
+        }
+    }
+    #[test]
+    fn lazy_gossip_decode_error_preserves_unmaterialized_original_for_retry() {
+        let (signed, _) = build_transaction("refused-gossip-carrier");
+        let original = Arc::new(vec![0_u8; ncore::Header::SIZE]);
+        let item = GossipTransaction::lazy_from_encoded(
+            Arc::clone(&original),
+            signed.hash_as_entrypoint(),
+        );
+        let identity = item.hash();
+        for _ in 0..2 {
+            assert!(item.clone().into_entrypoint_with_payload().is_err());
+            assert!(!item.is_entrypoint_materialized());
+            assert!(Arc::ptr_eq(&item.payload(), &original));
+            assert_eq!(item.payload().as_slice(), original.as_slice());
+            assert_eq!(item.hash(), identity);
+        }
+    }
+    #[test]
+    fn native_gossip_item_is_one_canonical_frame_and_rejects_retired_prefixes() {
+        let (signed, _) = build_transaction("native-gossip-frame");
+        let frame = payload_for(&signed);
+        let item = GossipTransaction::with_encoded(signed.clone(), Arc::clone(&frame));
+        let bytes = item.encode();
+        assert_eq!(bytes.as_slice(), frame.as_slice());
+        assert_eq!(item.encoded_len_exact(), Some(frame.len()));
+        let (decoded, used) =
+            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(&bytes)
+                .expect("canonical item");
+        assert_eq!(used, bytes.len());
+        assert_eq!(
+            decoded.clone().into_entrypoint_with_payload().unwrap().0,
+            TransactionEntrypoint::External(signed.clone())
+        );
+        for retired_tag in [0, 1] {
+            let mut retired = vec![retired_tag];
+            retired.extend_from_slice(&bytes);
+            assert!(
+                <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(&retired).is_err()
+            );
+        }
+        let mut followed = bytes.clone();
+        followed.extend_from_slice(&[0xA5, 0x5A]);
+        let (_, boundary) =
+            <GossipTransaction as ncore::DecodeFromSlice>::decode_from_slice(&followed)
+                .expect("bounded prefix");
+        assert_eq!(boundary, bytes.len());
+        assert_eq!(&followed[boundary..], &[0xA5, 0x5A]);
     }
 }

@@ -1,5 +1,6 @@
 [package]
 name = "norito_derive"
+autotests = false
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
@@ -12,7 +13,6 @@ proc-macro = true
 syn = { workspace = true, features = ["default", "full"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
-heck = { workspace = true }
 
 [features]
 default = []
@@ -23,8 +23,13 @@ workspace = true
 optional = true
 
 [dev-dependencies]
-norito = {path = "../norito"}
+norito = { path = "../norito", default-features = false, features = ["node-codec"] }
+
+[[test]]
+name = "strict_json"
+path = "tests/strict_json.rs"
 
 [[test]]
 name = "ui"
+path = "tests/ui.rs"
 required-features = ["trybuild-tests"]

@@ -1,363 +1,525 @@
 ---
 name: sora-taira-testnet
-description: "Work against the SORA Taira testnet through its deployed Torii MCP endpoint for live account, asset, alias, contract, governance, Musubi package-registry, and transaction workflows. Use when Codex needs to inspect or mutate the Taira testnet, verify or add `https://taira.sora.org/v1/mcp`, prefer the curated `iroha.*` tool surface, classify Taira ingress and chain-health failures correctly, or handle runtime-only signing inputs such as `authority` and `private_key`."
+description: "Work against the SORA Taira testnet through its deployed Torii MCP endpoint, or operate the repository's disposable four-validator Taira devnet. Use for live account, asset, alias, contract, governance, Musubi, transaction, endpoint-health, and local deployment workflows."
 ---
 
 # SORA Taira Testnet
 
-Use the Taira testnet through native Torii MCP.
+Use current compiled Iroha surfaces and native Torii MCP. Do not reconstruct
+API contracts in shell scripts.
 
-## Quick Start
+## Select the workflow
 
-1. Confirm a Taira MCP server is available in the current Codex environment.
-2. Treat `https://taira.sora.org` as the primary public Torii/API origin on the current deployment and `https://taira.sora.org/v1/mcp` as its native MCP endpoint.
-3. Before long or stateful writes, sample public health first. Prefer proceeding only when blocks are advancing, `queue_size` is low, `tx_queue_saturated=false`, and `teu_dataspace_backlog` is not climbing.
-4. Prefer curated `iroha.*` tools over raw `torii.*` tools.
-5. Stay read-only until the user explicitly asks to mutate live state.
-6. Treat any signing inputs, API tokens, or forwarded auth headers as runtime-only secrets.
+- For a disposable local four-validator testnet, use
+  `python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`.
+- For live public Taira reads, prefer the curated `iroha.*` MCP tools at
+  `https://taira.sora.org/v1/mcp`.
+- For public endpoint diagnostics, use the same-revision compiled
+  `iroha taira doctor --public-root https://taira.sora.org --json`.
+- For explicitly authorized ordinary account onboarding or funding, use the
+  same-revision integrated `musubi wallet create`, `musubi wallet fund`, and
+  `musubi wallet namespace <full-domain>` workflow. Funding reads the independently
+  trusted public faucet policy from the exact pinned network. The advanced native
+  `iroha taira account onboard` or `iroha taira account faucet` workflows retain
+  their separate `prepare`, `submit`, and read-only `resume` actions; obtain their
+  explicit trusted issuer and any onboarding token from the deployment operator.
+- For a public write canary, require explicit user authorization and use the
+  same-revision `iroha taira public-reset apply` coordinator. Its
+  `write-canary` child is a low-level singular prepared-operation surface, not
+  a standalone aggregate command.
 
-## MCP Endpoint
+Stay read-only until the user explicitly asks to mutate live state. Treat
+`authority`, `private_key`, bearer tokens, onboarding tokens, and forwarded
+authorization headers as runtime-only secrets; never persist them in tracked
+files or committed documentation.
 
-Use the public Taira MCP endpoint:
+## Disposable deployment
 
-- `https://taira.sora.org/v1/mcp`
-
-The matching public Torii/API root is:
-
-- `https://taira.sora.org`
-
-If the endpoint is not configured locally, instruct the user to add a user-local
-MCP entry that points at that URL.
-
-If the endpoint returns `404`, report that native Torii MCP is not enabled on
-the deployment yet and stop before attempting live-network actions.
-
-If the MCP endpoint or the public Torii root returns `502` or `503`, report
-public ingress / rollout health degradation before attempting writes. Treat
-that as deployment health, not user input failure.
-
-If reads work but live writes fail with `route_unavailable`, report that the
-public ingress still cannot reach authoritative peers for the target lane and
-point operators at
-`configs/soranexus/taira/check_mcp_rollout.sh --public-root https://taira.sora.org --write-config <runtime-only client.toml>`.
-For that runtime-only signer config, prefer
-`configs/soranexus/taira/taira-canary-client.example.toml`; the generic
-`defaults/client.toml` targets the zero chain id and is not valid for Taira.
-When `--write-config` is omitted, the rollout scripts now bootstrap
-`/run/secrets/taira-canary-client.toml` automatically by generating a fresh
-ordinary signer, onboarding it on Taira, and attempting an initial faucet claim
-before the write canary. For that public onboarding flow, keep aliases
-dataspace-scoped like `<label>@universal`; do not invent domain-scoped aliases
-such as `@wonderland.universal`.
-If the rollout is still using hand-edited validator configs, point them at
-`configs/soranexus/taira/validator_roster.example.toml`,
-`configs/soranexus/taira/validator_secrets.example.toml`, and
-`python3 scripts/render_taira_validator_bundle.py --roster ... --secrets ... --output-dir ...`
-so every validator shares the same `trusted_peers` / `trusted_peers_pop` roster.
-
-If writes fail with `Transaction expired`, classify that as chain health,
-consensus latency, or queue saturation first. Sample `/status` and
-`/v1/sumeragi/status` and report the current `blocks`, `commit_qc_height`,
-`highest_qc_height`, `queue_size`, `tx_queue_depth`, `tx_queue_saturated`,
-`teu_dataspace_backlog`, and `view_change_causes.last_cause` before blaming
-the caller.
-
-## Working Rules
-
-1. Prefer `iroha.*` aliases. They are the intended agent-facing surface for
-   deployed networks.
-2. Use explicit JSON `body` payloads when a write flow needs more than a couple
-   of flat shortcut arguments.
-3. Keep `authority`, `private_key`, bearer tokens, and forwarded auth headers
-   out of files, docs, and commits.
-4. Before long write flows, verify the signer on-chain first: the account
-   exists on the current Taira chain, holds a positive fee asset balance, and
-   has the permissions required for the specific mutation.
-5. For Soracloud releases or site publishes, verify the signer still has
-   `CanManageSoracloud` and `CanPublishSpaceDirectoryManifest` before starting
-   a large upload.
-6. If Taira was recently reset or redeployed, treat cached or previously
-   faucet-funded signers as suspect until their balance and permissions are
-   re-checked on-chain.
-7. For pre-signed transaction envelopes, use
-   `iroha.transactions.submit_and_wait`.
-8. If a mutation would affect live state, restate the intended change clearly
-   before executing it unless the user already gave a direct mutation request.
-9. For Taira SoraFS or app-api rollout, treat the public read path as healthy
-   only when `/v1/app-api/cid/<cid>` is stable `200` and
-   `/v1/sorafs/capacity/state` shows `declaration_count >= 1`. Mixed `200` /
-   `404` reads or zero declarations are rollout health problems, not a bad CID.
-10. For Musubi package-registry writes, use the pre-signing helpers only:
-    `iroha.musubi.instructions.publish_release`,
-    `iroha.musubi.instructions.yank_release`,
-    `iroha.musubi.instructions.set_alias`, and
-    `iroha.musubi.instructions.assert_release_exists`. They return unsigned
-    Norito-framed instructions; sign and submit them from the client side.
-
-## Public-Node Diagnostics
-
-1. Treat `https://taira.sora.org` as the default public Torii vantage point on
-   the current deployment. It is still only one public view, not proof of full
-   validator-set health.
-2. Do not invent or assume direct per-validator public hostnames. They may
-   exist on some deployments and may be intentionally absent on others.
-3. Do not infer validator-set size from `/status.peers`. That field is the
-   queried node's current remote-peer count, not the network's validator-set
-   length.
-4. When diagnosing public-write or finality issues, prefer this read bundle:
-   - `iroha.status`
-   - `iroha.sumeragi.status`
-   - `iroha.blocks.list`
-   - `iroha.transactions.status` or `iroha.transactions.wait`
-   - `GET https://taira.sora.org/status`
-5. If the latest committed block timestamp stops advancing and Sumeragi shows
-   signals such as `membership.height > commit_qc.height`,
-   `view_change_causes.last_cause = "missing_qc"`, or
-   `view_change_causes.last_cause = "quorum_timeout"`, or
-   `worker_loop.stage = "idle"`, report that the queried public Torii finality
-   path appears stalled. Do not claim the entire validator set is down unless
-   you also have direct validator or operator visibility.
-6. If `iroha.transactions.status` returns `404 not_found` for a previously
-   submitted hash, report only that the queried public node currently has no
-   visibility for that transaction hash. Do not infer commit, reject, or
-   network-wide disappearance from that result alone.
-7. If public reads are healthy but generic signed writes still expire while a
-   dedicated lane like SoraFS capacity declaration succeeds, call that a
-   partial public-node or public-finality-path failure first, not proof that
-   the user payload is malformed.
-8. If staged validator lanes are only reachable from the edge host, validate
-   them through an SSH tunnel or the rollout scripts' `--resolve-host` path
-   before treating the problem as an application bug.
-9. If an operator-side nginx reload fails after a config edit on the Homebrew
-   edge, check for backup `.conf` files left under the `servers/` include
-   directory. Duplicate upstream definitions there will block reload.
-
-## Known Failure Patterns
-
-1. `route_unavailable` while public reads still work usually means the public
-   ingress can answer read traffic but cannot reach an authoritative peer for
-   the target write lane. Treat that as rollout health first and point
-   operators at `configs/soranexus/taira/check_mcp_rollout.sh`.
-2. Stable `404` on `/v1/app-api/cid/<cid>` together with
-   `/v1/sorafs/capacity/state.declaration_count = 0` usually means public
-   SoraFS provider capacity was never declared on-chain or the publish surface
-   is pointed at a node that cannot hydrate the CID.
-3. Mixed `200` and `404` from repeated `/v1/app-api/cid/<cid>` probes usually
-   means the edge is balancing across validators with inconsistent SoraFS
-   manifest visibility. Treat that as a rollout or edge-routing problem, not a
-   corrupted CID.
-4. `check_sorafs_rollout.sh` can pass while `check_mcp_rollout.sh` still fails.
-   That means the SoraFS-specific route and declaration path are healthy enough
-   for the app-api read surface, but the generic signed-transaction or finality
-   lane is still degraded.
-5. `Transaction expired` on generic signed writes while a dedicated SoraFS
-   declaration succeeds usually points at partial public finality trouble such
-   as `missing_qc` or `quorum_timeout`, not necessarily a malformed request.
-6. `502` or `503` from `/v1/mcp` or the public Torii root usually means nginx
-   or upstream rollout breakage, not a signer or payload problem.
-
-## Preferred Triage Sequence
-
-1. Start with read-only public health:
-   - `GET https://taira.sora.org/status`
-   - `iroha.status`
-   - `iroha.sumeragi.status`
-2. If the task involves SoraFS or app-api rollout, check the public read path
-   before any write:
-   - `GET /v1/sorafs/capacity/state`
-   - repeated `GET /v1/app-api/cid/<cid>`
-3. If shell access is available, run the read-only public SoraFS ingress check
-   first:
-   - `bash configs/soranexus/taira/check_sorafs_rollout.sh --public-root https://taira.sora.org --skip-write-canary`
-4. If the public read path looks healthy and the task needs generic signed
-   writes or native MCP validation, run:
-   - `bash configs/soranexus/taira/check_mcp_rollout.sh --skip-local --public-root https://taira.sora.org --skip-write-canary`
-5. Only after those checks are green should the agent spend time on signer or
-   payload debugging. If the user wants a live write canary, then move to the
-   full write checks with either an explicit `--write-config` or the automatic
-   runtime-only canary bootstrap.
-6. When using the rollout scripts, pass the Torii root as `--public-root`
-   (`https://taira.sora.org`), not the MCP URL. The scripts derive `/v1/mcp`
-   themselves.
-
-## MCP Write Recipes
-
-### Bootstrap a fresh runtime-only signer
-
-If the user wants a fresh ordinary signer for rollout checks, prefer the helper
-script over hand-editing TOML:
+Before the first run on each native AArch64 Linux validator, install root-owned,
+single-link executable implementations at `/usr/bin/qemu-system-aarch64`,
+`/usr/bin/setpriv`, `/usr/bin/ldd`, `/usr/bin/bwrap`, `/usr/bin/nsenter`, and
+`/usr/bin/socat`. All listed entries except `socat` must be direct files.
+The packager authenticates every component of package-managed `socat`, dynamic
+loader, and library symlink chains; its published runtime contains direct files.
+Then create the fixed parent and package the immutable runtime from the
+`optimizations` checkout:
 
 ```bash
-python3 scripts/taira_bootstrap_canary.py \
-  --torii-root https://taira.sora.org \
-  --output-config /run/secrets/taira-canary-client.toml
+sudo install -d -o root -g root -m 0755 /opt/iroha
+sudo -- python3 scripts/ci/package_inrou_runtime_v1.py
 ```
 
-That flow generates a new local Ed25519 keypair, onboards it on Taira, attempts
-the public faucet claim, and writes a runtime-only client config with rollout-
-specific TTL and status timeout. Keep the generated config out of tracked repo
-state unless the user explicitly asks to persist it.
+The packager publishes only the previously absent
+`/opt/iroha/inrou-runtime-v1/{root,manifest.sha256}` and never replaces it. Its
+CLI exposes only canonical absolute `--qemu`, `--setpriv`, and `--ldd` source
+overrides; use the defaults for Taira AArch64. The host must also provide
+root-custodied `/usr/bin/qemu-img`, a supported standard-path `iptables`, KVM
+API 12, and unified cgroup-v2 `cpu`, `io`, `memory`, and `pids` controllers.
+The daemon's bounded startup probe verifies the remaining namespace, QEMU
+user-network listener/private connector, QMP, firewall, and cgroup posture. It
+does not start or verify the workload loopback bridge.
 
-### Verify the bootstrapped signer before writes
+Run from the repository root:
 
-After bootstrap, confirm the alias, account, and fee balance before debugging
-permissions or payloads:
+```bash
+python3 scripts/taira_devnet.py up \
+  --inrou-canary-dir /private/runtime/taira-inrou-canary
+python3 scripts/taira_devnet.py check
+python3 scripts/taira_devnet.py down
+```
 
-- resolve the alias with `iroha.aliases.resolve`
-- fetch the canonical account with `iroha.accounts.get`
-- inspect balances with `iroha.accounts.assets`
+`up`, `check`, and `down` serialize on the owner-only managed marker. `down` is
+destructive by design: after it proves the exact managed cohort is stopped, it
+atomically quarantines the cleanup directory, proves the same inode again, and
+removes the complete tree, including configs, logs, state, and runtime
+credentials. If either proof fails, it preserves the tree or quarantined racing
+replacement for operator recovery.
 
-If the signer is missing entirely, re-run the bootstrap flow. If the signer
-exists but has no fee asset balance, treat that as a faucet or funding problem
-before blaming the write payload.
+All three disposable-deployment commands require Linux pidfds and procfs.
+Kagami records each peer only as owner-only `peerN.process.json` schema V1,
+binding its boot ID, process start time, executable path/device/inode, exact
+argv/config, UID/GID, session, and process group. Every observation, restart,
+signal, and exit wait reopens and holds a pidfd; signaling uses only
+`pidfd_send_signal` and waiting uses the pidfd readiness event. Never add a
+`ps`, numeric-PID signal, shell-kill, or non-Linux fallback. Retired
+`peerN.pid` files are an error and are not migrated.
 
-### Submit a pre-signed transaction envelope
+`up` builds the current Kagami, daemon, CLI, and SoraFS node and replaces one
+marked owner-only directory under `/var/lib/iroha-taira-devnet/` by default. It
+generates exactly four fresh-key NPoS validators on the canonical Taira chain,
+binds them to loopback, validates all four configs with the current daemon,
+stages and preseeds the required Inrou guest, starts the validators, requires
+health/readiness, submits a signed ping, waits for its typed `Applied` status,
+requires four-peer height convergence, performs a semantic MCP
+initialize/tools-list smoke, and proves the exact four-replica workload route.
+The preseed helper emits one canonical ready receipt while holding every store
+lock, waits for parent stdin EOF, then emits the exact V1 `released`
+acknowledgment; the parent requires all three protocol events in that order.
 
-For pre-built signed transactions, prefer `iroha.transactions.submit_and_wait`
-instead of lower-level polling:
+Treat `up` as the startup-boundary and guest-workload qualification command. It requires
+Linux/AArch64, uid 0, KVM API version 12, and the four canonical locked Inrou
+identities. Each daemon runs an artifact-free probe of the production machine
+type and host CPU under KVM, private namespaces, cgroup limits, anonymous QMP,
+QEMU user networking, the private loopback connector, and the owner firewall.
+It then proves guest boot, a workload, four placements, and the public route
+from the required canary workspace. `up` builds the fixed `local-release`
+binaries for the exact native target, records the `optimizations` HEAD plus a
+pre/post tracked-diff and non-ignored-untracked worktree observation, hashes the
+selected executables, and verifies live validator and CLI build identities. The
+report calls this `source_observation` and sets
+`cargo_source_consumption` to `not_proven`; ignored files, Cargo configuration,
+external build-script inputs, toolchains, and caches are outside its scope.
+`check` is read-only live verification and requires the owner-only exact V1
+guest qualification record emitted by `up`. It rehashes the retained input
+snapshot, revalidates the retained stage with the exact recorded CLI binary,
+requires that binary, the current `optimizations` HEAD, and every live
+validator still match the recorded source/target identities, then invokes
+exactly one `iroha taira inrou-check`. That command performs an account-signed
+service-status read, compares the live container and service manifest hashes
+with the fully revalidated stage, and observes all four exact route identities.
+It does not repeat KVM qualification, submit a ping, register an artifact, or
+submit an Inrou mutation. The historical deploy receipt is reported only as
+`inrou_stored_deploy_receipt`; fresh evidence is `inrou_live_check`.
+
+Keep the required `--inrou-canary-dir` workspace outside the repository and
+disjoint from both `--dir` and the qualification Cargo target. Every
+ancestor must be direct, root-owned, and non-writable by group/other. The
+launcher pins each input identity and digest, revalidates it before cohort
+replacement, snapshots it through no-follow descriptors, and reports
+`inrou_canary_input_content_sha256`; the compiled stager consumes only that
+owner-only snapshot.
+
+Add `--full-doctor` to the mandatory `up --inrou-canary-dir ...` command only
+when the broad public-product route surface is part of the test. The doctor is
+additive and never replaces guest workload qualification.
+
+This optional local diagnostic does not qualify a public ingress. Run the
+same-revision `iroha taira doctor` directly against the public ingress under
+test for that purpose.
+
+The generated bundle contains private keys and tokens. Do not print, move,
+archive, or commit it. On failure the command prints bounded peer log tails,
+attempts bounded teardown, and destroys the bundle after proving shutdown and
+directory identity. If either proof fails, it warns and retains the complete
+bundle instead of claiming cleanup.
+
+The local `iroha taira public-reset source-manifest --source-root /absolute/iroha`
+command prints the exact Norito source manifest consumed by admission. Capture
+stdout outside the checkout after its reviewed signed checkpoint. Export requires
+one clean `optimizations` HEAD/tree and does not grant release authority; preflight
+also requires the revision to match the compiled CLI. Every tracked entry is
+bound: regular files retain exact modes and match their indexed Git blob bytes
+through one streaming Git process, the unbuilt SDK symlink retains its
+Git-authenticated relative target text with an absent in-root referent, and an
+empty gitlink directory retains its exact indexed commit. Populated gitlinks or
+materialized symlink referents require an explicitly supported closure; never
+ignore them or relabel working-tree observations as a committed release.
+
+Build the public-reset evidence binary with the release profile, then admit the
+signed local inputs and all five read-only host targets from the Linux controller
+before starting mutation:
+
+```bash
+cargo build --locked --profile release -p iroha_cli --bin iroha
+target/release/iroha taira public-reset preflight \
+  --inventory /private/runtime/taira-public-reset/inventory.json \
+  --authorization /private/runtime/taira-public-reset/authorization.json \
+  --trusted-public-key /private/runtime/taira-public-reset/trusted-public-key.json \
+  --ssh-identity /private/runtime/taira-public-reset/id_ed25519 \
+  --known-hosts /private/runtime/taira-public-reset/known_hosts
+```
+
+`iroha taira public-reset preflight` and `iroha taira public-reset apply` are
+the only public-reset admission and execution surfaces. The local
+`source-manifest` command only exports source metadata. There is no Python controller, compatibility
+alias, or parallel V1 schema. Preflight performs local fail-closed admission and
+then checks the four validators and edge through pinned SSH without creating a
+journal, host lease, lock, progress or durable receipt. It does not load canary
+signing inputs, tokens or runtime stages. Each host uses the signed install
+timeout, and any host failure fails preflight. Apply repeats these host checks
+and is the live mutating operation. Apply requires explicit owner-private,
+runtime-only authorization, SSH, and canary inputs and every admitted host must
+already contain the trusted compiled dispatcher and reset guard. Never persist
+those inputs in the repository or let the candidate provision its own host
+authority.
+
+## Public MCP endpoint
+
+The default public Torii root is `https://taira.sora.org`; its native MCP
+endpoint is `https://taira.sora.org/v1/mcp`. If the operator supplies another
+Torii root, use that exact deployment instead.
+
+If MCP returns `404`, report that native Torii MCP is not enabled. If the MCP
+endpoint or public root returns `502` or `503`, classify it as ingress or
+upstream deployment degradation before investigating a signer or payload.
+
+Prefer curated `iroha.*` tools over raw route wrappers. Use each tool's current
+`inputSchema`; rediscover tools when the server reports a changed tool set.
+
+The first-release public contract is exact:
+
+- chain id: `fc56984b-2be7-431d-840e-21514d1883f0`
+- Digital Shekel asset definition: `7ZepsJTHCVLKsrFFNZGSRGZgvBhv`
+- public Digital Shekel alias: `ds#boi.is`
+- Digital Shekel numeric scale: `2`
+- native/fee XOR asset definition: `6TEAJqbb8oEPmLncoNiMRbLEK6tw`
+- public XOR alias: `xor#universal`
+- XOR numeric scale: `9`
+
+Reject the retired `iroha3-taira` chain alias and legacy `<name>#<domain>`
+asset-definition literals in Taira signing inputs. The KAGEMUSHA V1 top-up and
+redemption commands were deleted from the source; do not build Digital Shekel
+top-up or redemption inputs for the deployed `/v1/kagemusha/*` routes.
+
+## Public-node triage
+
+Before long or stateful writes, sample:
+
+- `iroha.health`
+- `iroha.blocks.list`
+- `iroha.transactions.status` or `iroha.transactions.wait`
+- `GET https://taira.sora.org/status`
+
+Iroha does not create empty blocks. An unchanged block height is healthy when
+there is no pending work; do not require idle height advancement or submit
+transactions just to make height increase. Check queue saturation and the
+relevant dataspace backlog. For an authorized write, prove that its exact
+transaction hash reaches state-resolved `Applied`. If certified lane work is
+pending without a canonical application, inspect lane frontiers and merge
+selection as well as consensus status.
+
+Interpret common failures narrowly:
+
+- `route_unavailable` with healthy reads usually means public ingress cannot
+  reach an authoritative peer for the write lane.
+- `Transaction expired` usually indicates slow/stalled finality or queue
+  saturation. Report `blocks`, `commit_qc_height`, `highest_qc_height`,
+  `queue_size`, `tx_queue_depth`, `tx_queue_saturated`,
+  `teu_dataspace_backlog`, and `view_change_causes.last_cause` when available.
+- A transaction-status `404` means only that the queried node cannot currently
+  see that hash; it does not prove commit, rejection, or network-wide loss.
+- `Failed to find asset` during a signed canary usually means the signer is not
+  funded for the fee asset.
+- `403` after a chain reset is usually a signer existence or permission issue.
+
+Do not infer validator-set size from `/status.peers`; that is the queried
+node's current remote-peer count. Do not claim a whole-network outage from one
+public node without validator/operator evidence.
+
+## Public CLI diagnostics
+
+Run the read-only public diagnostic without loading client configuration or
+signing material:
+
+```bash
+target/release/iroha \
+  taira doctor --public-root https://taira.sora.org --json
+```
+
+The `mcp_discovery` check validates native stateless `server/discover`. The
+doctor is an independently invoked diagnostic; deployment completion uses the
+actual validator cohort, retained state and readiness.
+
+Both doctor scopes also require the exact operator-signature challenge from
+`/v1/runtime/release` and `/v1/runtime/upgrades`. These are protected operator
+reads, not anonymous release or selection advertisements. A passing challenge
+establishes route posture only. To inspect their contents, use `iroha --config
+<runtime-client.toml> --operator-private-key-file <runtime-operator.key> ops runtime
+release` and `ops runtime upgrade list` with the dedicated allow-listed operator key.
+Do not substitute an account key, bearer token or a Parliament permission.
+If release metadata returns `route_not_found`, compare each serving validator's
+`/status` build with the corresponding source route inventory before changing
+ingress. A binary that lacks the route requires a history-preserving release
+rollout; removing authentication does not repair it.
+
+## Ordinary account onboarding and funding
+
+For the ordinary Musubi developer flow, create or select runtime custody outside
+the project, fund native XOR, and acquire the exact domain used by the contract
+alias:
+
+```bash
+musubi wallet create
+musubi wallet fund
+musubi wallet balance
+musubi wallet namespace developer.universal
+musubi network configure taira --wallet default \
+  --contract coffee-club --alias coffee::developer.universal
+musubi deploy
+musubi view --contract coffee-club --entrypoint quote --args '{"coffees":"3"}'
+```
+
+Choose an available domain and retain the same suffix in its contract alias.
+The wallet pins the genesis-derived `NetworkId`, canonical Taira chain label,
+profile 369 and trusted HTTPS root. Native public capability discovery supplies
+the admitted signing policy. Funding separately reads
+`/v1/accounts/faucet/policy`, verifies its exact network/profile and canonical XOR
+asset, and uses the advertised issuer and amount as the independent policy for
+native claim verification. The faucet's prepared response cannot choose a
+different issuer, asset, amount or fee policy. This trusted public policy replaces
+manual issuer delivery for integrated `fund`; the explicit issuer native CLI
+path below remains available for operator-admitted contexts.
+
+The deployed node must expose the current faucet-policy route. Its HTTP 404 is a
+rollout prerequisite failure. The current basic and full doctor scopes validate
+both account capabilities and faucet policy through the SDK and fail readiness
+when either is missing or invalid; report that
+specific blocker instead of guessing policy, changing assets, or inferring a
+public reset request. Account creation, namespace acquisition, transfers and
+contract writes use the normal native pipeline with explicit fee payment.
+The faucet pays its funding transaction fees. Transfers and paid namespace
+setup default to authority payment, with SDK-quoted limits in the retained
+signed envelope; an exact sponsor revision can pay transaction fees but does
+not automatically cover transferred principal or domain rent.
+
+Registered, funded developers may publish immutable verified contract code with
+normal fees; ordinary public artifact creation needs no global management
+grant. Paid domain acquisition grants only its exact `CanManageAccountAlias`
+scope. Named alias deployment still requires that scope and exact ownership/CAS
+checks. `CanManageSmartContractCode` is for privileged unreferenced code removal
+and entrypoint delegation; only `CanGrantSmartContractCodeManagement` admits
+later grants/revocations of that management permission. Do not conflate those
+privileged operations with normal developer code creation.
+
+Wallet `fund`, `send` and `namespace` commands can stop at `--prepare`, submit a
+saved envelope with `--submit <journal>`, or reconcile it read-only with
+`--resume <journal>`. `--submit` dispatches only wholly unattempted work and
+recovers an existing attempt without another dispatch. Preserve the printed
+wallet/store selectors and journal path through recovery. Deployment uses its
+own retained plan: `musubi deploy --prepare` followed by
+`musubi deploy --resume <journal>`. Keys and tokens remain runtime-only; a
+completed deployment requires exact Applied and code/address readback.
+
+Use `iroha taira account onboard prepare|submit|resume` for one account and alias,
+or `iroha taira account faucet prepare|submit|resume` for one funding claim. These
+ordinary workflows do not require a public reset. Use a same-revision native CLI
+and a populated client configuration in an owner-only runtime workspace. Pin the
+canonical Taira chain, exact genesis network identity, and address profile 369.
+For these explicit native CLI commands, obtain the onboarding issuer, onboarding
+token, and faucet issuer/asset/amount policy independently from the operator;
+never trust a prepared response to supply its own issuer or funding policy.
+For public discovery, the read-only
+`iroha.accounts.faucet.policy` tool maps to `GET /v1/accounts/faucet/policy`
+and reports the enabled faucet's exact network, address profile, public authority,
+canonical asset, and amount. In these operator-admitted CLI workflows, compare
+this unsigned response with the operator's independent policy; it does not
+establish the trusted preparation inputs.
+
+Prepare a new operation in a previously absent journal directory whose parent
+already exists. For example:
+
+```bash
+iroha --config /private/runtime/taira/client.toml --fee-payer authority \
+  taira account onboard prepare --alias "<account-alias>" \
+  --issuer "<trusted-onboarding-account>" \
+  --token-file /private/runtime/taira/onboarding.token \
+  --journal /private/runtime/taira/onboarding
+iroha --config /private/runtime/taira/client.toml \
+  taira account onboard submit --journal /private/runtime/taira/onboarding \
+  --token-file /private/runtime/taira/onboarding.token
+iroha --config /private/runtime/taira/client.toml \
+  taira account onboard resume --journal /private/runtime/taira/onboarding
+
+iroha --config /private/runtime/taira/client.toml --fee-payer authority \
+  taira account faucet prepare --issuer "<trusted-faucet-account>" \
+  --asset-definition "<canonical-faucet-asset>" --amount "<authorized-amount>" \
+  --journal /private/runtime/taira/funding
+iroha --config /private/runtime/taira/client.toml \
+  taira account faucet submit --journal /private/runtime/taira/funding
+iroha --config /private/runtime/taira/client.toml \
+  taira account faucet resume --journal /private/runtime/taira/funding
+```
+
+Choose the explicit fee intent during preparation; submission reuses the retained
+intent. The CLI generates a fresh public request ID unless `--request-id` supplies
+one canonical 64-character lowercase hexadecimal ID. The public
+`PreparedOperationBindingV1` binds that request and its execution deadline to the
+verified receipt or claim. Preparation verifies the native SDK contract, solves
+faucet PoW with bounded native code, and durably saves the exact signed envelope
+before any submission. Journals contain public evidence, never private keys or
+onboarding tokens. Keep the token in an owner-only runtime file or an explicitly
+inherited descriptor; do not put it in command arguments or repository files.
+
+After an ambiguous submission, use read-only `resume` with the same journal.
+Never reconstruct, re-sign, or replace the retained transaction. Successful
+transaction recovery requires its exact global, state-resolved `Applied` status
+and the same committed signed wire envelope. Cached `Applied`, `Pending`, `Absent`,
+or a successful submit response is not completion. If onboarding requires a
+current-state proof instead of a transaction, the SDK atomically verifies the
+account and alias and reports `AlreadyPresent`; this is not an `Applied`
+transaction or proof of requested permissions. Follow up separately on any
+reported owner auto-renew instruction. Funding does not grant namespace ownership
+or privileged code-management authority: acquire and verify the exact alias
+scope, and obtain operator admission only for operations that require a
+privileged management permission.
+
+## Public reset and canary qualification
+
+For explicitly authorized public reset or write-canary qualification, use the
+admitted same-revision `iroha taira public-reset apply` workflow. It owns the ordered onboarding,
+faucet, and final-canary prepare/persist/submit/recover sequence. Its low-level
+`iroha taira write-canary` child handles exactly one operation and exactly one
+action over inherited numeric descriptors; there is no aggregate or one-shot
+form. Keep the populated
+`configs/soranexus/taira/taira-canary-client.example.toml` copy and onboarding
+token in the owner-only runtime workspace. Do not replace the compiled protocol
+with a parallel Python implementation.
+
+Public-reset inventory, authorization, journal and report explicitly bind
+`qualification_scope`. Use `core_testnet` for basic Taira and BPNG connectivity:
+four-validator convergence, onboarding, faucet and an Applied write, restart
+persistence, public Torii/MCP checks and application connectivity. Advanced
+Inrou workloads are qualified separately. The `inrou` scope additionally runs
+the Inrou mutations and fresh same-revision read-only Inrou checks; retained
+receipts never substitute for current workload liveness. A core testnet result
+does not claim Inrou qualification. The existing host stage/preseed barrier
+remains part of installation in both scopes.
+
+The basic scope restarts one validator and proves all four converge before the
+postrestart onboarding, faucet and Applied write. Inrou qualification exercises
+all four ordered restart waves. `taira doctor --scope basic` is the default
+connectivity check; `--scope full` adds advanced product and synchronized-time
+requirements. Basic reports valid local-clock fallback as a warning. Malformed
+time/MCP responses still fail. Render public validator units with
+`scripts/taira_validator_unit.py`; its Type=exec startup waits for the custody
+launcher before native daemon attestation and readiness begin.
+
+Host cleanup persists one request-bound plan before mutation, then
+removes only marker-admitted upload/release roots and older superseded
+marker-bound Inrou stage roots through crash-resumable tombstones within the
+signed reclaim-byte cap. It does not scan or prune live state, secrets, the
+selected release, its current Inrou stage, rollback state, or durable
+`.operator-preseed-v1` qualifications.
+
+Before other live writes, verify the account exists, holds a positive fee
+asset balance, and has the exact required permission. After any reset, treat
+cached or previously funded signers as suspect until rechecked.
+
+## MCP transaction and package workflows
+
+When the deployed writer profile advertises
+`iroha.accounts.faucet.prepare` and `iroha.accounts.faucet.submit`, use them as
+one exact two-step workflow: send the typed PoW claim, public
+`PreparedOperationBindingV1` request/deadline binding, and explicit fee intent to
+`prepare`, verify its response through the native SDK against the independently
+trusted faucet policy, persist its returned prepared envelope unchanged, then
+send that entire envelope to `submit`. Never reconstruct the
+faucet-signed transaction or place keys, bearer tokens, or runtime authorization
+material inside tool arguments. New prepared envelopes carry a
+signature-bound marker version; consensus consumes the authority-scoped claim
+marker atomically with successful execution, so a duplicate claim through a
+different binding, peer, generic transaction ingress, or restart must be
+treated as a deterministic rejection rather than retried as another payout.
+Use writer tools only when the deployed profile advertises the current verified
+prepared-operation contract and the operator has admitted their authority and fee
+policy. Ordinary account operations use their own public request bindings; the
+public-reset coordinator retains its separate durable reset/canary protocol.
+
+For a pre-signed transaction envelope, prefer
+`iroha.transactions.submit_and_wait`:
 
 ```json
 {
-  "signed_tx_base64": "<base64-encoded SignedTransaction>",
+  "body_base64": "<base64-encoded versioned SignedTransaction>",
+  "hash": "<64-character canonical lowercase Iroha transaction hash>",
   "status_accept": "application/json",
   "timeout_ms": 120000
 }
 ```
 
-### Inspect Musubi packages
+Compute the expected hash locally and require the submit receipt hash, returned
+hash fields, and exact global, state-resolved `Applied` status to match it. The
+wait finality rule is fixed and has no terminal-status override. `Rejected`,
+`Expired`, cached `Applied`, a timeout, or a successful submit without
+state-resolved `Applied` is not success. Do not pass more than one envelope
+encoding.
 
-Use the curated Musubi tools for package reads:
+For Musubi reads, prefer:
 
-- `iroha.musubi.search` with `query`, optional `namespace`, `include_yanked`,
-  `offset`, and `limit`
-- `iroha.musubi.release.get` with `package = "namespace/name@version"`
-- `iroha.musubi.package.releases` with `package = "namespace/name"` and
-  optional `include_yanked`
-- `iroha.musubi.package.versions` with `package = "namespace/name"`
-- `iroha.musubi.alias.resolve` with `alias = "<short-name>"`
+- `iroha.musubi.queries.exact_package`
+- `iroha.musubi.queries.exact_release`
+- `iroha.musubi.queries.resolver_index`
+- `iroha.musubi.queries.versions`
+- `iroha.musubi.queries.maintainers`
+- `iroha.musubi.queries.archive_locations`
+- `iroha.musubi.queries.alias`
+- `iroha.musubi.queries.alias_history`
+- `iroha.musubi.queries.ordered_prefix`
 
-Musubi namespaces intentionally do not use a leading `@`; use literals like
-`universal`, `dex.universal`, and `dex.universal/swap-core`.
+Pass the structural V1 package/release object required by `inputSchema`.
+Human-facing `namespace/package` text is not a substitute for typed
+`home_dataspace`, `scope`, and `name` fields.
 
-### Build Musubi instructions for local signing
+Musubi instruction helpers return unsigned Norito-framed instructions. They do
+not accept signing material. Assemble and sign locally, then submit with
+`iroha.transactions.submit_and_wait`. Common helpers are:
 
-The Musubi instruction tools do not accept `authority`, `private_key`, bearer
-tokens, or any other signing material. They return `wire_id`,
-`instruction_base64`, `instruction_hex`, and an `instruction_json` preview.
-The client must assemble a signed transaction locally and submit it with
-`iroha.transactions.submit_and_wait`.
+- `iroha.musubi.instructions.release_publish`
+- `iroha.musubi.instructions.release_yank_set`
+- `iroha.musubi.instructions.alias_register`
+- `iroha.musubi.instructions.release_digest_assert`
 
-Example yank instruction payload:
+## SoraFS and application reads
 
-```json
-{
-  "package": "dex.universal/swap-core@1.2.3",
-  "reason": "superseded"
-}
-```
+For SoraFS/app-api diagnosis, sample both:
 
-Use `signed_tx_base64` or `tx_base64` for base64 envelopes, or the hex variants
-for hex-encoded envelopes. Do not pass multiple envelope encodings in the same
-request. If the call returns `Transaction expired`, go back to the public
-health and Sumeragi checks before rebuilding the transaction.
+- `GET /v1/sorafs/capacity/state`
+- repeated `GET /v1/app-api/cid/<cid>`
 
-### Rollout reads for SoraFS and app-api
+A stable app-api `404` with zero capacity declarations suggests missing provider
+publication. Mixed `200`/`404` responses suggest inconsistent upstream manifest
+visibility, not a bad CID.
 
-For public trader/app rollout checks, use this read bundle before attempting a
-republish or signer mutation:
+## Response handling and safety
 
-- `iroha.status`
-- `iroha.sumeragi.status`
-- `GET https://taira.sora.org/v1/sorafs/capacity/state`
-- repeated `GET https://taira.sora.org/v1/app-api/cid/<cid>`
-
-If shell access is available, prefer the bundled rollout checks:
-
-```bash
-bash configs/soranexus/taira/check_sorafs_rollout.sh \
-  --public-root https://taira.sora.org \
-  --skip-write-canary
-
-bash configs/soranexus/taira/check_mcp_rollout.sh \
-  --skip-local \
-  --public-root https://taira.sora.org \
-  --skip-write-canary
-```
-
-Treat `check_sorafs_rollout.sh` as the SoraFS/app-api surface check and
-`check_mcp_rollout.sh` as the generic signed-write and native MCP surface
-check. They can fail independently.
-
-## Common Flows
-
-### Accounts and aliases
-
-- `iroha.accounts.get`
-- `iroha.accounts.query`
-- `iroha.aliases.resolve`
-- `iroha.accounts.assets`
-
-### Assets and balances
-
-- `iroha.assets.get`
-- `iroha.asset-definitions.get`
-- `iroha.accounts.assets`
-
-### Contracts
-
-- `iroha.contracts.deploy`
-- `iroha.contracts.instance.create`
-- `iroha.contracts.instance.activate`
-- `iroha.contracts.call`
-- `iroha.contracts.call_and_wait`
-
-### Governance and network state
-
-- `iroha.gov.*`
-- `iroha.blocks.*`
-- `iroha.transactions.wait`
-
-### Transaction submission
-
-- `iroha.transactions.submit`
-- `iroha.transactions.submit_and_wait`
-
-## Response Handling
-
-1. Use each tool's `inputSchema` as the source of truth for accepted fields.
-2. Re-run tool discovery if the MCP server reports that the tool list changed.
-3. When a write tool succeeds, summarize the resulting transaction hash or the
-   returned status, not just the request payload.
-4. When a write tool fails, surface the server error and say whether the issue
-   looks like auth, validation, missing tool exposure, or endpoint availability.
-5. Treat `route_unavailable` as deployment health, not user input failure:
-   the public Torii node is up but the write route still cannot reach an
-   authoritative peer.
-6. Treat `502` or `503` from the MCP endpoint or public Torii root as ingress
-   or rollout-health failures first.
-7. Treat `Transaction expired` as a likely stalled, saturated, or slow chain
-   path first; report the public `/status` and `/v1/sumeragi/status` sample
-   alongside the failure.
-8. Treat `403 Forbidden` after a chain reset as a likely signer-permission
-   problem first, not a malformed request.
-9. Treat `Failed to find asset` on the signed rollout canary as a likely
-   unfunded-signer condition first; use the rollout smoke or the public faucet
-   endpoints before assuming the chain rejected the signer itself.
-10. If `/v1/app-api/cid/<cid>` flaps between `200` and `404` and
-    `/v1/sorafs/capacity/state` shows `declaration_count = 0`, classify it as
-    a public SoraFS provider-capacity or read-path failure first, not a bad
-    CID.
-11. If public reads succeed but finality appears stalled, describe the issue as
-    a public-node or public-finality-path observation unless you have
-    validator-side evidence. Avoid overstating that as a full-network outage.
-
-## Safety
-
-- Do not invent or claim pre-existing operator key material.
-- If the user explicitly asks for a fresh runtime-only signer, it is valid to
-  generate a new local keypair, onboard it on Taira, and fund it through the
-  public faucet. Do not present it as a shared or pre-existing credential.
-- Persist runtime credentials only when the user explicitly asks, and then keep
-  them in ignored user-local files rather than tracked repo state.
-- Do not assume operator-only routes are available on public Taira.
-- Prefer anonymous/public reads first when investigating state.
+1. Treat a routed read as incomplete when the
+   `x-iroha-fanout-routes-*` headers show any failed, denied, unavailable, or
+   not-found route, even when HTTP status is 2xx. Do not reconcile or zero
+   cached wallet state from an incomplete read.
+2. Report transaction hashes and exact global/state `Applied` evidence for successful writes.
+3. Surface server errors and classify them as authentication, validation,
+   missing-tool exposure, endpoint availability, or chain-health failures.
+4. Do not invent operator credentials or direct validator hostnames.
+5. Do not assume operator-only routes are exposed publicly.
+6. Persist a newly generated signer only when the user explicitly requests it,
+   and then only in an ignored owner-only runtime file.

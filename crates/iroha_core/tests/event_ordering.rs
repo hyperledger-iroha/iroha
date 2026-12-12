@@ -1,13 +1,9 @@
 //! Ensure structured data events are emitted in the same order as instructions
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+
 //! execute within a single transaction (WSV Overlays & Commit ordering).
-
-use std::borrow::Cow;
-
-use iroha_core::block::{BlockBuilder, ValidBlock};
+use iroha_model_base::domain::DomainId;
 // no specific event enum imports needed here
 use iroha_data_model::prelude::*;
-
 #[test]
 fn data_events_follow_instruction_order_in_tx() {
     // Build world with a domain, account, and an asset definition
@@ -16,35 +12,26 @@ fn data_events_follow_instruction_order_in_tx() {
     let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
     let acc = Account::new(authority_id.clone()).build(&authority_id);
     let ad: AssetDefinition = AssetDefinition::new(
-        iroha_data_model::asset::AssetDefinitionId::new(
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "rose".parse().unwrap(),
         ),
+        "rose".to_owned(),
         NumericSpec::default(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
     )
     .build(&authority_id);
     let world = iroha_core::state::World::with([domain], [acc], [ad]);
-    let kura = iroha_core::kura::Kura::blank_kura_for_testing();
-    let query = iroha_core::query::store::LiveQueryStore::start_test();
-    let state = {
-        #[cfg(feature = "telemetry")]
-        {
-            iroha_core::state::State::new(
-                world,
-                kura,
-                query,
-                iroha_core::telemetry::StateTelemetry::default(),
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            iroha_core::state::State::new(world, kura, query)
-        }
-    };
-
+    let mut chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(
+        iroha_core::sumeragi::test_chain::TestChainConfig::new(world, 0),
+    )
+    .expect("native genesis");
+    let network_id = chain.network_id();
+    chain.take_events().unwrap();
     // Single transaction: three instructions in a fixed order
     let asset = AssetId::of(
-        iroha_data_model::asset::AssetDefinitionId::new(
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "rose".parse().unwrap(),
         ),
@@ -61,32 +48,22 @@ fn data_events_follow_instruction_order_in_tx() {
         )
         .into(),
         // 3) Mint creates the asset (first time)
-        Mint::asset_numeric(10_u32, asset.clone()).into(),
+        Mint::asset_quantity(10_u32, asset.clone()).into(),
     ];
-    let tx = TransactionBuilder::new(ChainId::from("chain"), authority_id.clone())
-        .with_instructions(instrs)
-        .sign(kp.private_key());
-
-    // Build and validate block with one tx
-    let acc = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let new_block = BlockBuilder::new(vec![acc])
-        .chain(0, None)
-        .sign(kp.private_key())
-        .unpack(|_| {});
-    let mut sb = state.block(new_block.header());
-    let vb = ValidBlock::validate_unchecked(new_block.into(), &mut sb).unpack(|_| {});
-    let cb = vb.commit_unchecked().unpack(|_| {});
-    let events = sb.apply_without_execution(&cb, Vec::new());
-
-    // Extract Data events in emission order
-    let data_events: Vec<_> = events
-        .into_iter()
-        .filter_map(|ev| match ev {
-            iroha_data_model::events::EventBox::Data(d) => Some(d),
-            _ => None,
-        })
-        .collect();
-
-    // Expect at least three data events; basic sanity on count
-    assert!(data_events.len() >= 3, "expected multiple data events");
+    let tx = TransactionBuilder::new(
+        network_id,
+        authority_id.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions(instrs)
+    .sign(kp.private_key());
+    chain.commit(vec![tx]);
+    let committed = chain.committed(chain.height());
+    assert!(committed.block().output_error(0).is_none());
+    let events = chain.take_events().expect("native publication events");
+    let data_events = events
+        .iter()
+        .filter(|event| matches!(event, iroha_data_model::events::EventBox::Data(_)))
+        .count();
+    assert!(data_events >= 3, "expected multiple data events");
 }

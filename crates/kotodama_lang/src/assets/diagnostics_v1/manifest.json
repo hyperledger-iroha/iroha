@@ -1,0 +1,39 @@
+{
+  "format_version": 1,
+  "source_slice_hash_scope": "current Rust compile-time include consumer",
+  "assets": [
+    {
+      "path": "diagnostic_explanations_v1.tsv",
+      "byte_length": 64923,
+      "sha256": "29924a408893160bd29f47ea00e5d266a0da951f4791243a01a5e2c602c598f2",
+      "layout": "header and schema followed by 321 tab-separated code, phase, summary, help, bad-example, and fixed-example rows with backslash escapes; `-` marks an absent example",
+      "source_preimages": [
+        {
+          "path": "../../../build.rs"
+        }
+      ]
+    },
+    {
+      "path": "compile_fail_cases_v1.tsv",
+      "byte_length": 16688,
+      "sha256": "e4241ed158f4d61f4bc2f26e15711ba888238c909537bb2f05854e7a352e840e",
+      "layout": "header and schema followed by 84 tab-separated compile-fail case rows with backslash escapes",
+      "source_preimages": [
+        {
+          "path": "../../../build.rs"
+        }
+      ]
+    },
+    {
+      "path": "secret_reject_cases_v1.tsv",
+      "byte_length": 3525,
+      "sha256": "cbb124b4bda971357c61de40bf82566436efecf593e4bb5f9df8e4ac77b678db",
+      "layout": "header and schema followed by 13 tab-separated secret-flow rejection rows with backslash escapes",
+      "source_preimages": [
+        {
+          "path": "../../../build.rs"
+        }
+      ]
+    }
+  ]
+}

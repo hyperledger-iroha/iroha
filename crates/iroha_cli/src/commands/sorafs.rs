@@ -1,25 +1,12 @@
 //! `SoraFS` helper commands for interacting with Torii REST endpoints.
-#![allow(clippy::size_of_ref)]
-
 use super::{
     da::{normalize_ticket_hex, persist_manifest_bundle},
     da_common::DaManifestFetcher,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    convert::TryFrom,
-    fmt::{self, Write as _},
-    fs,
-    io::{self, Write},
-    num::{NonZeroU64, NonZeroUsize},
-    path::{Path, PathBuf},
-    str::FromStr,
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-
-use crate::cli_output::print_with_optional_text;
-use crate::{CliOutputFormat, Run, RunContext};
+mod hedging_billing_response;
+/// Local artifact compilation and archive packaging.
+pub mod toolkit;
+use crate::{CliOutputFormat, Run, RunContext, cli_output::print_with_optional_text};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -28,94 +15,54 @@ use eyre::{Result, WrapErr, eyre};
 use hex::{decode, decode_to_slice, encode};
 use iroha::{
     client::{
-        Client, SorafsAliasListFilter, SorafsGatewayFetchOptions, SorafsGatewayScoreboardOptions,
-        SorafsPinAlias, SorafsPinListFilter, SorafsPinRegisterArgs, SorafsRepairStatusFilter,
-        SorafsRepairWorkerClaimRequest, SorafsRepairWorkerCompleteRequest,
-        SorafsRepairWorkerFailRequest, SorafsReplicationListFilter, SorafsTokenOverrides,
+        AccountTransactionDraft, Client, SORAFS_MODERATION_TRANSACTION_TTL, SorafsAliasListFilter,
+        SorafsAppealFinanceReadbackFilter, SorafsBillingAcknowledgementProof,
+        SorafsBillingStatementListFilter, SorafsHedgingProjectionFilter,
+        SorafsModerationBallotEventsFilter, SorafsModerationBallotsFilter,
+        SorafsModerationModelRegistryFilter, SorafsModerationQuarantineFilter,
+        SorafsModerationQuarantineObjectStoreRequest, SorafsModerationQuarantineReleaseRequest,
+        SorafsModerationQuarantineReviewRequest, SorafsModerationScreeningResultRequest,
+        SorafsModerationScreeningResultsFilter, SorafsPinAlias, SorafsPinFinalizedAnchor,
+        SorafsPinListFilter, SorafsPinRegisterArgs, SorafsRepairFinalizedAnchor,
+        SorafsRepairTasksFilter, SorafsReplicationListFilter, SorafsReplicationStatus,
+        SorafsTokenOverrides, SorafsTransparencyReadbackFilter,
     },
-    config::Config,
     http::{Response, StatusCode},
 };
-use iroha_config::{
-    client_api::{
-        ConfigUpdateDTO, Logger as LoggerDTO, NetworkUpdate, ResumeHashDirective,
-        SoranetHandshakePowUpdate, SoranetHandshakePuzzleUpdate, SoranetHandshakeSummary,
-        SoranetHandshakeUpdate,
-    },
-    parameters::defaults,
-};
-use iroha_core::soranet_incentives::{RelayEarningsAccumulator, RelayPayoutLedger};
+use iroha_config::parameters::defaults;
 use iroha_crypto::{
-    HybridPublicKey, HybridSuite, SignatureOf,
+    HashOf, HybridSuite,
     soranet::{
         blinding::canonical_cache_key,
-        certificate::CertificateValidationPhase,
-        directory::GuardDirectorySnapshotV2,
+        directory::{
+            GuardDirectorySnapshotV2, compute_snapshot_digest, read_guard_directory_snapshot_file,
+        },
         token::{AdmissionToken, MintError as AdmissionTokenMintError, compute_issuer_fingerprint},
     },
 };
-use norito::{
-    codec::Encode,
-    json::{Map, Number, Value},
-};
-use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
-use reqwest::blocking::Client as BlockingHttpClient;
-use sorafs_car::{
-    CarBuildPlan, CarChunk, CarWriteStats, CarWriter, ChunkStore, FilePlan, PorMerkleTree,
-    fetch_plan::{chunk_fetch_specs_from_json, chunk_fetch_specs_to_json, parse_digest_hex},
-};
-use sorafs_chunker::ChunkProfile;
-use sorafs_manifest::chunker_registry;
-use sorafs_manifest::deal::{MICRO_XOR_PER_XOR, XorAmount};
-use sorafs_manifest::repair::{
-    REPAIR_ESCALATION_APPROVAL_VERSION_V1, REPAIR_SLASH_PROPOSAL_VERSION_V1,
-    REPAIR_WORKER_SIGNATURE_VERSION_V1, RepairEscalationApprovalV1, RepairSlashProposalV1,
-    RepairTicketId, RepairWorkerActionV1, RepairWorkerSignaturePayloadV1,
-};
-use sorafs_manifest::{
-    ChunkingProfileV1, DagCodecId, GovernanceProofs, ManifestBuilder, ManifestV1, PinPolicy,
-    StorageClass as ManifestStorageClass,
-    hosts::{DirectCarLocator, HostMappingInput, HostMappingSummary},
-    hybrid_envelope::{
-        HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, HybridPayloadEnvelopeV1, encrypt_payload,
-    },
-    manifest_capabilities::{
-        ChunkProfileSummary, ManifestCapabilitySummary, detect_manifest_capabilities,
-    },
-    provider_admission::ProviderAdmissionEnvelopeV1,
-    provider_advert::{CapabilityType, ProviderCapabilityRangeV1},
-};
-use sorafs_orchestrator::{
-    AnonymityPolicy, PolicyOverride, TransportPolicy, WriteModeHint,
-    incentives::{RelayRewardEngine, RewardConfig},
-    prelude::{
-        GatewayFetchConfig, GatewayProviderInput, GuardCacheKey, GuardRetention, GuardSelector,
-        GuardSet, PayoutServiceError, RelayDirectory, RewardLedgerError,
-    },
-    treasury::{
-        AdjustmentKind, AdjustmentRequest, DisputeId, DisputeResolution, DisputeStatus,
-        EarningsDashboard, EarningsRow, LedgerReconciliationReport, LedgerTransferMismatch,
-        LedgerTransferRecord, MismatchReason, PayoutInput, RelayPayoutService, ResolutionKind,
-        RewardDispute, RewardLedgerSnapshot, TransferKind,
-    },
-};
-use soranet_pq::MlDsaSuite;
-use time::{Duration as TimeDelta, OffsetDateTime, format_description::well_known::Rfc3339};
-use tiny_keccak::{Hasher as _, Sha3};
-use tokio::runtime::Runtime;
-
+use iroha_data_model::sorafs::pin_registry::PinStatusKindV1;
 use iroha_data_model::{
     account::AccountId,
     asset::{AssetDefinitionId, AssetId},
-    isi::{InstructionBox, Transfer},
-    metadata::Metadata,
-    name::Name,
-    prelude::ChainId,
+    isi::{
+        InstructionBox, Transfer,
+        sorafs::{
+            ApplySorafsRepairTaskAction, FinalizeSorafsModerationCase, SorafsRepairClaimV1,
+            SorafsRepairCompleteV1, SorafsRepairEscalateV1, SorafsRepairFailV1,
+            SorafsRepairRenewV1, SorafsRepairTaskActionV1, SubmitSorafsModerationCommit,
+            SubmitSorafsModerationReveal,
+        },
+    },
     sorafs::{
         gar::{GarEnforcementActionV1, GarEnforcementReceiptV1},
+        moderation::{
+            AdversarialCorpusManifestV1, ModerationReproManifestV1, SoraFsModerationBallotCommitV1,
+            SoraFsModerationBallotRevealV1,
+        },
         pin_registry::StorageClass,
         reserve::{
-            ReserveDuration, ReserveLedgerProjection, ReservePolicyV1, ReserveQuote, ReserveTier,
+            ReserveDuration, ReserveLedgerProjection, ReserveLifecycleProjection,
+            ReserveLifecycleStage, ReservePolicyV1, ReserveQuote, ReserveTier,
         },
     },
     soranet::{
@@ -125,13 +72,218 @@ use iroha_data_model::{
             RelayEpochMetricsV1, RelayRewardInstructionV1,
         },
     },
+    transaction::{FeePaymentIntent, SignedTransaction},
 };
-use iroha_primitives::numeric::Numeric;
+use iroha_fs::FileMetadata;
+use iroha_model_base::chain::ChainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+use iroha_primitives::numeric::{Numeric, Quantity};
+use iroha_service_model::soranet::{AnonymityPolicy, TransportPolicy, WriteModeHint};
+use iroha_storage_client::client::{
+    SorafsGatewayFetchOptions, SorafsGatewayScoreboardOptions, StorageClient,
+};
+use iroha_torii_shared::configuration::SoranetHandshakeSummary;
+use iroha_torii_shared::sorafs_hedging_billing_api::BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1 as SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1;
+use norito::json::{Map, Number, Value};
 use norito::{NoritoSerialize, decode_from_bytes};
+use rand::{
+    CryptoRng, Rng, SeedableRng,
+    rand_core::{TryCryptoRng, TryRng},
+    rngs::{StdRng, SysRng},
+};
+use reqwest::blocking::Client as BlockingHttpClient;
+use sorafs_car::{
+    CarBuildPlan, CarChunk, FilePlan,
+    fetch_plan::{chunk_fetch_plan_from_json, parse_digest_hex},
+};
+use sorafs_chunker::ChunkProfile;
+use sorafs_manifest::chunker_registry;
+use sorafs_manifest::deal::XorQuantity;
+use sorafs_manifest::repair::{
+    REPAIR_SLASH_PROPOSAL_VERSION_V1, RepairSlashProposalV1, RepairTicketId,
+};
+use sorafs_manifest::{
+    ManifestV1, StorageClass as ManifestStorageClass,
+    hosts::{DirectCarLocator, HostMappingInput, HostMappingSummary},
+    hybrid_envelope::{HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, HybridPayloadEnvelopeV1},
+    manifest_capabilities::{
+        ChunkProfileSummary, ManifestCapabilitySummary, detect_manifest_capabilities,
+    },
+    provider_admission::ProviderAdmissionEnvelopeV1,
+    provider_advert::{CapabilityType, ProviderCapabilityRangeV1},
+};
+use sorafs_orchestrator::{
+    PolicyOverride,
+    incentives::{RelayRewardEngine, RewardConfig},
+    prelude::{
+        BrowserExtensionManifest, GUARD_CACHE_MAX_BYTES_V1, GatewayFetchConfig,
+        GatewayProviderInput, GuardCacheKey, GuardRetention, GuardSelector, GuardSet,
+        PayoutServiceError, RelayDirectory, RewardLedgerError,
+    },
+    treasury::{
+        AdjustmentKind, AdjustmentRequest, DisputeId, DisputeResolution, DisputeStatus,
+        EarningsDashboard, EarningsRow, LedgerAmountArithmeticError, LedgerAmountSource,
+        LedgerReconciliationReport, LedgerTransferMismatch, LedgerTransferRecord, MismatchReason,
+        PayoutInput, QuantityToNanosError, RelayPayoutService, ResolutionKind, RewardDispute,
+        RewardLedgerSnapshot, TransferKind,
+    },
+};
+use soranet_incentives::{RelayEarningsAccumulator, RelayPayoutLedger};
+use soranet_pq::MlDsaSuite;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    convert::TryFrom,
+    fmt::{self, Write as _},
+    fs,
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use time::{Duration as TimeDelta, OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::runtime::Runtime;
+use zeroize::{Zeroize as _, Zeroizing};
 
-#[allow(dead_code)]
+macro_rules! impl_run_with_client_methods {
+    ($args:ty, $($method:path),+ $(,)?) => {
+        impl Run for $args {
+            fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+                self.run_with(context, $($method),+)
+            }
+        }
+    };
+}
+
+macro_rules! impl_run_for_subcommand {
+    ($(#[$attribute:meta])* $command:ident => $($variant:ident),+ $(,)?) => {
+        impl Run for $command {
+            $(#[$attribute])*
+            fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+                match self {
+                    $(Self::$variant(args) => args.run(context)),+
+                }
+            }
+        }
+    };
+}
+
+macro_rules! impl_json_limit_run_with {
+    ($args:ident => $filter:ident) => {
+        impl $args {
+            fn run_with<C, F>(&self, context: &mut C, request: F) -> Result<()>
+            where
+                C: RunContext,
+                F: FnOnce(&Client, $filter) -> Result<Response<Vec<u8>>>,
+            {
+                let filter = $filter { limit: self.limit };
+                let client = context.client_from_config()?;
+                let response = request(&client, filter)?;
+                render_json_response(context, response)
+            }
+        }
+    };
+}
+
+macro_rules! impl_appeal_finance_submit_run_with {
+    ($args:ident => $label:literal, $status:expr) => {
+        impl $args {
+            fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+            where
+                C: RunContext,
+                F: FnOnce(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+            {
+                run_appeal_finance_json_submit(context, &self.input, $label, submit, $status)
+            }
+        }
+    };
+}
+
+macro_rules! impl_json_payload_run_with {
+    ($args:ident.$field:ident => $label:literal, $render:path) => {
+        impl $args {
+            fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+            where
+                C: RunContext,
+                F: FnOnce(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+            {
+                let payload = load_sorafs_json_payload(&self.$field, $label)?;
+                let client = context.client_from_config()?;
+                let response = submit(&client, &payload)?;
+                $render(context, response)
+            }
+        }
+    };
+}
+
+macro_rules! impl_moderation_operator_derived_response {
+    ($name:ident => $builder:path, $output:ident, $error:literal) => {
+        fn $name(
+            &self,
+            quarantine_id_hex: &str,
+            limit: Option<u32>,
+        ) -> ModerationOperatorHttpResponse {
+            let body = match self.operator_panel_body(quarantine_id_hex, limit) {
+                Ok(body) => body,
+                Err(response) => return response,
+            };
+            match moderation_operator_payload_free_panel_json(&body)
+                .and_then(|panel| $builder(quarantine_id_hex, &panel))
+            {
+                Ok($output) => moderation_operator_json_response(StatusCode::OK, &$output),
+                Err(err) => moderation_operator_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!($error, err = err),
+                ),
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+macro_rules! assert_eq_compact {
+    ($left:expr => $right:expr $(; $($arg:tt)*)?) => {
+        assert_eq!($left, $right $(, $($arg)*)?)
+    };
+}
+#[cfg(test)]
+macro_rules! assert_compact {
+    ($condition:expr $(; $($arg:tt)*)?) => {
+        assert!($condition $(, $($arg)*)?)
+    };
+}
+
+#[cfg(test)]
+macro_rules! json_response_fixture {
+    ($status:expr, $body:expr $(,)?) => {
+        Ok(Response::builder()
+            .status($status)
+            .header("Content-Type", "application/json")
+            .body(norito::json::to_vec($body)?)
+            .unwrap())
+    };
+    ($status:expr, $body:expr, $message:expr) => {
+        Ok(Response::builder()
+            .status($status)
+            .header("Content-Type", "application/json")
+            .body(norito::json::to_vec($body)?)
+            .expect($message))
+    };
+}
+
+#[cfg(test)]
+macro_rules! test_items {
+    ($($item:item)*) => {
+        $(#[test] $item)*
+    };
+}
+
+#[cfg(test)]
 const ML_KEM_768_PUBLIC_LEN: usize = 1184;
-
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
 enum MlDsaSuiteArg {
     #[default]
@@ -142,7 +294,6 @@ enum MlDsaSuiteArg {
     #[value(name = "mldsa87")]
     MlDsa87,
 }
-
 impl MlDsaSuiteArg {
     fn as_suite(self) -> MlDsaSuite {
         match self {
@@ -151,7 +302,6 @@ impl MlDsaSuiteArg {
             Self::MlDsa87 => MlDsaSuite::MlDsa87,
         }
     }
-
     fn label(self) -> &'static str {
         match self {
             Self::MlDsa44 => "ML-DSA-44",
@@ -160,7 +310,6 @@ impl MlDsaSuiteArg {
         }
     }
 }
-
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum StorageClassArg {
     #[value(name = "hot")]
@@ -170,7 +319,6 @@ enum StorageClassArg {
     #[value(name = "cold")]
     Cold,
 }
-
 impl StorageClassArg {
     fn to_storage_class(self) -> StorageClass {
         match self {
@@ -180,7 +328,6 @@ impl StorageClassArg {
         }
     }
 }
-
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum ReserveTierArg {
     #[value(name = "tier-a")]
@@ -190,7 +337,6 @@ enum ReserveTierArg {
     #[value(name = "tier-c")]
     TierC,
 }
-
 impl ReserveTierArg {
     fn to_policy_tier(self) -> ReserveTier {
         match self {
@@ -200,7 +346,6 @@ impl ReserveTierArg {
         }
     }
 }
-
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum ReserveDurationArg {
     #[value(name = "monthly")]
@@ -210,7 +355,6 @@ enum ReserveDurationArg {
     #[value(name = "annual")]
     Annual,
 }
-
 impl ReserveDurationArg {
     fn to_policy_duration(self) -> ReserveDuration {
         match self {
@@ -220,23 +364,17 @@ impl ReserveDurationArg {
         }
     }
 }
-
 #[cfg(test)]
 mod capture_path_tests {
     use super::{default_orchestrator_capture_dir, scoreboard_capture_paths};
     use std::path::PathBuf;
-
     #[test]
     fn defaults_use_artifacts_directory() {
         let capture = scoreboard_capture_paths(None, None);
         let expected_dir = default_orchestrator_capture_dir();
         assert_eq!(capture.scoreboard, expected_dir.join("scoreboard.json"));
-        assert_eq!(
-            capture.summary.as_ref(),
-            Some(&expected_dir.join("summary.json"))
-        );
+        assert_eq_compact! { capture.summary.as_ref() => Some(&expected_dir.join("summary.json")) };
     }
-
     #[test]
     fn scoreboard_override_preserves_parent_for_summary() {
         let base = PathBuf::from("/tmp/custom");
@@ -244,7 +382,6 @@ mod capture_path_tests {
         assert_eq!(capture.scoreboard, base.join("sb.json"));
         assert_eq!(capture.summary.as_ref(), Some(&base.join("summary.json")));
     }
-
     #[test]
     fn summary_override_wins() {
         let summary = PathBuf::from("/tmp/out.json");
@@ -252,48 +389,29 @@ mod capture_path_tests {
         assert_eq!(capture.summary.as_ref(), Some(&summary));
     }
 }
-
 #[cfg(test)]
 mod provider_count_tests {
     use super::{ProviderCounts, insert_provider_counts};
     use norito::json::Value;
-
     #[test]
     fn provider_counts_include_gateway_only_runs() {
         let mut summary = norito::json::Map::new();
         insert_provider_counts(&mut summary, ProviderCounts::new(0, 3));
-        assert_eq!(
-            summary.get("provider_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            summary
-                .get("gateway_provider_count")
-                .and_then(Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            summary.get("provider_mix").and_then(Value::as_str),
-            Some("gateway-only")
-        );
+        assert_eq_compact! { summary.get("provider_count").and_then(Value::as_u64) => Some(0) };
+        assert_eq_compact! { summary.get("gateway_provider_count").and_then(Value::as_u64) => Some(3) };
+        assert_eq_compact! { summary.get("provider_mix").and_then(Value::as_str) => Some("gateway-only") };
     }
-
     #[test]
     fn provider_counts_report_mixed_classifications() {
         let mut summary = norito::json::Map::new();
         insert_provider_counts(&mut summary, ProviderCounts::new(2, 2));
-        assert_eq!(
-            summary.get("provider_mix").and_then(Value::as_str),
-            Some("mixed")
-        );
+        assert_eq_compact! { summary.get("provider_mix").and_then(Value::as_str) => Some("mixed") };
     }
 }
-
 #[cfg(test)]
 mod transport_policy_summary_tests {
     use super::{TransportPolicy, insert_transport_policy};
     use norito::json::Value;
-
     #[test]
     fn summary_records_transport_policy_overrides() {
         let mut summary = norito::json::Map::new();
@@ -302,78 +420,41 @@ mod transport_policy_summary_tests {
             Some(TransportPolicy::SoranetPreferred),
             Some(TransportPolicy::DirectOnly),
         );
-        assert_eq!(
-            summary.get("transport_policy").and_then(Value::as_str),
-            Some("direct-only")
-        );
-        assert_eq!(
-            summary
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            summary
-                .get("transport_policy_override_label")
-                .and_then(Value::as_str),
-            Some("direct-only")
-        );
+        assert_eq_compact! { summary.get("transport_policy").and_then(Value::as_str) => Some("direct-only") };
+        assert_eq_compact! { summary.get("transport_policy_override").and_then(Value::as_bool) => Some(true) };
+        assert_eq_compact! { summary.get("transport_policy_override_label").and_then(Value::as_str) => Some("direct-only") };
     }
-
     #[test]
     fn summary_defaults_transport_policy_without_override() {
         let mut summary = norito::json::Map::new();
         insert_transport_policy(&mut summary, None, None);
-        assert_eq!(
-            summary.get("transport_policy").and_then(Value::as_str),
-            Some("soranet-first")
-        );
-        assert_eq!(
-            summary
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            summary
-                .get("transport_policy_override_label")
-                .is_none_or(Value::is_null)
-        );
+        assert_eq_compact! { summary.get("transport_policy").and_then(Value::as_str) => Some("soranet-first") };
+        assert_eq_compact! { summary.get("transport_policy_override").and_then(Value::as_bool) => Some(false) };
+        assert_compact! { summary.get("transport_policy_override_label").is_none_or(Value::is_null) };
     }
 }
-
 #[cfg(test)]
 mod telemetry_summary_tests {
     use super::{insert_summary_telemetry_region, insert_summary_telemetry_source};
     use norito::json::Value;
-
     #[test]
     fn summary_records_telemetry_label() {
         let mut summary = norito::json::Map::new();
         insert_summary_telemetry_source(&mut summary, Some("otel::prod"));
-        assert_eq!(
-            summary.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::prod")
-        );
+        assert_eq_compact! { summary.get("telemetry_source").and_then(Value::as_str) => Some("otel::prod") };
     }
-
     #[test]
     fn summary_omits_telemetry_label_when_missing() {
         let mut summary = norito::json::Map::new();
         insert_summary_telemetry_source(&mut summary, None);
         assert!(!summary.contains_key("telemetry_source"));
     }
-
     #[test]
     fn summary_records_telemetry_region() {
         let mut summary = norito::json::Map::new();
         insert_summary_telemetry_region(&mut summary, Some("iad-prod"));
-        assert_eq!(
-            summary.get("telemetry_region").and_then(Value::as_str),
-            Some("iad-prod")
-        );
+        assert_eq_compact! { summary.get("telemetry_region").and_then(Value::as_str) => Some("iad-prod") };
     }
-
     #[test]
     fn summary_omits_telemetry_region_when_missing() {
         let mut summary = norito::json::Map::new();
@@ -381,13 +462,11 @@ mod telemetry_summary_tests {
         assert!(!summary.contains_key("telemetry_region"));
     }
 }
-
 impl fmt::Display for MlDsaSuiteArg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
     }
 }
-
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
 enum TokenOutputFormat {
     #[default]
@@ -398,7 +477,6 @@ enum TokenOutputFormat {
     #[value(name = "binary")]
     Binary,
 }
-
 impl TokenOutputFormat {
     fn describe(self) -> &'static str {
         match self {
@@ -408,7 +486,6 @@ impl TokenOutputFormat {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
@@ -421,7 +498,7 @@ pub enum Command {
     /// List replication orders.
     #[command(subcommand)]
     Replication(ReplicationCommand),
-    /// Storage helpers (pin, etc.).
+    /// Storage token helpers.
     #[command(subcommand)]
     Storage(StorageCommand),
     /// Gateway policy and configuration helpers.
@@ -430,363 +507,2802 @@ pub enum Command {
     /// Offline helpers for relay payouts, disputes, and dashboards.
     #[command(subcommand)]
     Incentives(IncentivesCommand),
-    /// Observe or modify the Torii `SoraNet` handshake configuration.
+    /// Observe the Torii `SoraNet` handshake configuration or manage admission tokens.
     #[command(subcommand)]
     Handshake(HandshakeCommand),
     /// Local tooling for packaging manifests and payloads.
     #[command(subcommand)]
-    Toolkit(ToolkitCommand),
+    Toolkit(toolkit::Command),
     /// Guard directory helpers (fetch/verify snapshots).
     #[command(subcommand)]
     GuardDirectory(GuardDirectoryCommand),
     /// Reserve + rent policy helpers.
     #[command(subcommand)]
     Reserve(ReserveCommand),
+    /// Appeal pricing and finance handoff helpers.
+    #[command(subcommand)]
+    Appeals(AppealsCommand),
     /// GAR policy evidence helpers.
     #[command(subcommand)]
     Gar(GarCommand),
+    /// Transparency ledger readback and source-entry ingest helpers.
+    #[command(subcommand)]
+    Transparency(TransparencyCommand),
+    /// Moderation queue and quarantine workflow helpers.
+    #[command(subcommand)]
+    Moderation(ModerationCommand),
     /// Repair queue helpers (list, claim, close, escalate).
     #[command(subcommand)]
     Repair(RepairCommand),
+    /// Authenticated billing statement and reconciliation reads.
+    #[command(subcommand)]
+    Billing(BillingCommand),
+    /// Authenticated finalized hedging projection reads.
+    #[command(subcommand)]
+    Hedging(HedgingCommand),
     /// GC inspection helpers (no manual deletions).
     #[command(subcommand)]
     Gc(GcCommand),
     /// Orchestrate multi-provider chunk fetches via gateways.
     Fetch(FetchArgs),
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum ReserveCommand {
     /// Quote reserve requirements and effective rent for a given tier/capacity.
     Quote(ReserveQuoteArgs),
     /// Convert a reserve quote into rent/reserve transfer instructions.
     Ledger(ReserveLedgerArgs),
+    /// Project reserve lifecycle stage and automatic credit draw state.
+    Lifecycle(ReserveLifecycleArgs),
 }
-
-impl Run for ReserveCommand {
+impl_run_for_subcommand!(ReserveCommand => Quote, Ledger, Lifecycle);
+const SORAFS_HEDGING_BILLING_MAX_PAGE_ITEMS_V1: u16 = 100;
+fn required_nonzero_lower_hex32(value: &str, flag: &str) -> Result<String> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(eyre!(
+            "{flag} must be exactly 64 lowercase hexadecimal characters"
+        ));
+    }
+    if value.bytes().all(|byte| byte == b'0') {
+        return Err(eyre!("{flag} must be non-zero"));
+    }
+    Ok(value.to_owned())
+}
+fn required_hedging_billing_page_limit(limit: u16) -> Result<u16> {
+    if !(1..=SORAFS_HEDGING_BILLING_MAX_PAGE_ITEMS_V1).contains(&limit) {
+        return Err(eyre!(
+            "--limit must be within 1..={SORAFS_HEDGING_BILLING_MAX_PAGE_ITEMS_V1}"
+        ));
+    }
+    Ok(limit)
+}
+/// Authenticated `SoraFS` billing statement and reconciliation commands.
+#[derive(clap::Subcommand, Debug)]
+pub enum BillingCommand {
+    /// Fetch the supervised billing projector status and current anchor.
+    Status(BillingStatusArgs),
+    /// List owner-isolated published statements from an exact checkpoint.
+    Statements(BillingStatementsArgs),
+    /// Fetch one exact published statement as canonical Norito.
+    Statement(BillingStatementArgs),
+    /// Submit an externally authenticated owner acknowledgement.
+    Acknowledge(BillingAcknowledgeArgs),
+    /// Fetch payload-free delivery reconciliation status.
+    Reconciliation(BillingReconciliationArgs),
+}
+impl_run_for_subcommand!(BillingCommand => Status, Statements, Statement, Acknowledge, Reconciliation);
+/// Fetch supervised billing projector status.
+#[derive(clap::Args, Debug, Default)]
+pub struct BillingStatusArgs {}
+impl_run_with_client_methods!(BillingStatusArgs, Client::get_sorafs_billing_status);
+impl BillingStatusArgs {
+    #[expect(
+        clippy::unused_self,
+        reason = "The shared command dispatch macro and injected-client tests use the same method interface for empty and populated arguments"
+    )]
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client) -> Result<Response<Vec<u8>>>,
+    {
+        let client = context.client_from_config()?;
+        render_json_response(context, get(&client)?)
+    }
+}
+/// List owner-isolated published billing statements.
+#[derive(clap::Args, Debug)]
+pub struct BillingStatementsArgs {
+    /// Exact non-zero lowercase checkpoint fingerprint from billing status.
+    #[arg(long = "expected-checkpoint-fingerprint", value_name = "HEX")]
+    expected_checkpoint_fingerprint: String,
+    /// Optional exclusive non-zero lowercase statement identifier.
+    #[arg(long = "after-statement-id", value_name = "HEX")]
+    after_statement_id: Option<String>,
+    /// Required page size in the inclusive range 1 through 100.
+    #[arg(long, value_name = "COUNT")]
+    limit: u16,
+}
+impl_run_with_client_methods!(BillingStatementsArgs, Client::get_sorafs_billing_statements);
+impl BillingStatementsArgs {
+    fn run_with<C, F>(&self, context: &mut C, list: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, SorafsBillingStatementListFilter<'_>) -> Result<Response<Vec<u8>>>,
+    {
+        let checkpoint = required_nonzero_lower_hex32(
+            &self.expected_checkpoint_fingerprint,
+            "--expected-checkpoint-fingerprint",
+        )?;
+        let after_statement_id = self
+            .after_statement_id
+            .as_deref()
+            .map(|value| required_nonzero_lower_hex32(value, "--after-statement-id"))
+            .transpose()?;
+        let limit = required_hedging_billing_page_limit(self.limit)?;
+        let filter = SorafsBillingStatementListFilter {
+            expected_checkpoint_fingerprint_hex: &checkpoint,
+            after_statement_id_hex: after_statement_id.as_deref(),
+            limit,
+        };
+        let client = context.client_from_config()?;
+        hedging_billing_response::render(context, list(&client, filter)?, &checkpoint)
+    }
+}
+/// Fetch one published billing statement.
+#[derive(clap::Args, Debug)]
+pub struct BillingStatementArgs {
+    /// Exact non-zero lowercase statement identifier.
+    #[arg(long = "statement-id", value_name = "HEX")]
+    statement_id: String,
+    /// Exact non-zero lowercase checkpoint fingerprint from billing status.
+    #[arg(long = "expected-checkpoint-fingerprint", value_name = "HEX")]
+    expected_checkpoint_fingerprint: String,
+    /// Destination for the canonical Norito statement bytes.
+    #[arg(long, value_name = "PATH")]
+    output: PathBuf,
+}
+impl_run_with_client_methods!(BillingStatementArgs, Client::get_sorafs_billing_statement);
+impl BillingStatementArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, &str) -> Result<Response<Vec<u8>>>,
+    {
+        let statement_id = required_nonzero_lower_hex32(&self.statement_id, "--statement-id")?;
+        let checkpoint = required_nonzero_lower_hex32(
+            &self.expected_checkpoint_fingerprint,
+            "--expected-checkpoint-fingerprint",
+        )?;
+        let client = context.client_from_config()?;
+        let response = get(&client, &statement_id, &checkpoint)?;
+        write_billing_statement_response(
+            context,
+            response,
+            &self.output,
+            &statement_id,
+            &checkpoint,
+        )
+    }
+}
+fn write_billing_statement_response<C: RunContext>(
+    context: &mut C,
+    response: Response<Vec<u8>>,
+    output: &Path,
+    statement_id: &str,
+    checkpoint: &str,
+) -> Result<()> {
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .map(str::to_owned);
+    let body = response.into_body();
+    if status != StatusCode::OK {
+        return Err(make_http_error(status, &body));
+    }
+    if content_type.as_deref() != Some("application/x-norito") {
+        return Err(eyre!(
+            "billing statement response for `{statement_id}` must use application/x-norito"
+        ));
+    }
+    if body.is_empty() {
+        return Err(eyre!(
+            "billing statement response for `{statement_id}` was empty"
+        ));
+    }
+    let mut output_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .wrap_err_with(|| {
+            format!(
+                "failed to create canonical billing statement `{}` without replacing an existing path",
+                output.display()
+            )
+        })?;
+    let output_metadata = output_file.metadata().wrap_err_with(|| {
+        format!(
+            "failed to inspect newly created canonical billing statement `{}`",
+            output.display()
+        )
+    })?;
+    if !output_metadata.is_file() {
+        return Err(eyre!(
+            "canonical billing statement output `{}` must be a regular file",
+            output.display()
+        ));
+    }
+    output_file.write_all(&body).wrap_err_with(|| {
+        format!(
+            "failed to write canonical billing statement `{}`",
+            output.display()
+        )
+    })?;
+    output_file.flush().wrap_err_with(|| {
+        format!(
+            "failed to flush canonical billing statement `{}`",
+            output.display()
+        )
+    })?;
+    context.print_data(&norito::json!({
+        "statement_id": statement_id,
+        "expected_checkpoint_fingerprint": checkpoint,
+        "output": (output.display().to_string()),
+        "bytes_written": (u64::try_from(body.len()).unwrap_or(u64::MAX)),
+        "content_type": "application/x-norito"
+    }))
+}
+/// Submit one owner acknowledgement for a published billing statement.
+#[derive(clap::Args, Debug)]
+pub struct BillingAcknowledgeArgs {
+    /// Exact non-zero lowercase statement identifier.
+    #[arg(long = "statement-id", value_name = "HEX")]
+    statement_id: String,
+    /// Exact non-zero lowercase checkpoint fingerprint from billing status.
+    #[arg(long = "expected-checkpoint-fingerprint", value_name = "HEX")]
+    expected_checkpoint_fingerprint: String,
+    /// Non-zero lowercase 32-byte idempotency nonce authenticated by the external proof.
+    #[arg(long = "request-nonce", value_name = "HEX")]
+    request_nonce: String,
+    /// Binary external-authority authentication proof, bounded to 64 KiB.
+    #[arg(long = "authentication-proof", value_name = "PATH")]
+    authentication_proof: PathBuf,
+}
+impl_run_with_client_methods!(
+    BillingAcknowledgeArgs,
+    Client::post_sorafs_billing_statement_acknowledgement,
+);
+impl BillingAcknowledgeArgs {
+    fn run_with<C, F>(&self, context: &mut C, acknowledge: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(
+            &Client,
+            &str,
+            &str,
+            &SorafsBillingAcknowledgementProof,
+        ) -> Result<Response<Vec<u8>>>,
+    {
+        let statement_id = required_nonzero_lower_hex32(&self.statement_id, "--statement-id")?;
+        let checkpoint = required_nonzero_lower_hex32(
+            &self.expected_checkpoint_fingerprint,
+            "--expected-checkpoint-fingerprint",
+        )?;
+        let authentication_proof = read_billing_acknowledgement_proof(&self.authentication_proof)?;
+        let proof = SorafsBillingAcknowledgementProof::try_from_hex(
+            &self.request_nonce,
+            authentication_proof,
+        )?;
+        let client = context.client_from_config()?;
+        render_json_response(
+            context,
+            acknowledge(&client, &statement_id, &checkpoint, &proof)?,
+        )
+    }
+}
+#[cfg(windows)]
+fn billing_proof_file_is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+#[cfg(not(windows))]
+fn billing_proof_file_is_reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
+}
+fn billing_proof_file_is_indirect(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || billing_proof_file_is_reparse_point(metadata)
+}
+#[cfg(unix)]
+fn billing_proof_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.identity() == right.identity()
+        && left.links() == 1
+        && right.links() == 1
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+#[cfg(windows)]
+fn billing_proof_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    left.identity() == right.identity()
+        && left.links() == 1
+        && right.links() == 1
+        && left.file_size() == right.file_size()
+        && left.last_write_time() == right.last_write_time()
+        && left.creation_time() == right.creation_time()
+}
+#[cfg(not(any(unix, windows)))]
+fn billing_proof_metadata_unchanged(_left: &FileMetadata, _right: &FileMetadata) -> bool {
+    false
+}
+#[cfg(unix)]
+fn open_direct_billing_acknowledgement_proof(path: &Path) -> Result<fs::File> {
+    let descriptor = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .wrap_err_with(|| {
+        format!(
+            "failed to securely open billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })?;
+    Ok(fs::File::from(descriptor))
+}
+#[cfg(windows)]
+fn open_direct_billing_acknowledgement_proof(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(0x1) // FILE_SHARE_READ: keep the original bytes and name stable.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options.open(path).wrap_err_with(|| {
+        format!(
+            "failed to securely open billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })
+}
+#[cfg(not(any(unix, windows)))]
+fn open_direct_billing_acknowledgement_proof(path: &Path) -> Result<fs::File> {
+    Err(eyre!(
+        "billing acknowledgement proof `{}` cannot be opened because this platform does not expose a stable direct-file identity",
+        path.display()
+    ))
+}
+fn read_billing_acknowledgement_proof(path: &Path) -> Result<Vec<u8>> {
+    let path_metadata = FileMetadata::symlink_metadata(path).wrap_err_with(|| {
+        format!(
+            "failed to inspect billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })?;
+    if billing_proof_file_is_indirect(&path_metadata)
+        || !path_metadata.file_type().is_file()
+        || path_metadata.links() != 1
+    {
+        return Err(eyre!(
+            "billing acknowledgement proof `{}` must be a regular non-symlink file with a stable single-link identity",
+            path.display()
+        ));
+    }
+    if path_metadata.len() == 0
+        || path_metadata.len() > SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1 as u64
+    {
+        return Err(eyre!(
+            "billing acknowledgement proof `{}` must contain between 1 and {SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1} bytes",
+            path.display()
+        ));
+    }
+    let expected_len = usize::try_from(path_metadata.len()).map_err(|_| {
+        eyre!(
+            "billing acknowledgement proof `{}` length is not representable on this host",
+            path.display()
+        )
+    })?;
+    let mut file = open_direct_billing_acknowledgement_proof(path)?;
+    let opened_metadata = FileMetadata::of(&file).wrap_err_with(|| {
+        format!(
+            "failed to inspect opened billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })?;
+    if billing_proof_file_is_indirect(&opened_metadata)
+        || !opened_metadata.is_file()
+        || !billing_proof_metadata_unchanged(&path_metadata, &opened_metadata)
+    {
+        return Err(eyre!(
+            "billing acknowledgement proof `{}` changed between inspection and open",
+            path.display()
+        ));
+    }
+    let bytes = read_billing_acknowledgement_proof_exact(path, &mut file, expected_len)?;
+    let after_file_metadata = FileMetadata::of(&file).wrap_err_with(|| {
+        format!(
+            "failed to re-inspect opened billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })?;
+    let after_path_metadata = FileMetadata::symlink_metadata(path).wrap_err_with(|| {
+        format!(
+            "failed to re-inspect billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })?;
+    if billing_proof_file_is_indirect(&after_file_metadata)
+        || !after_file_metadata.is_file()
+        || billing_proof_file_is_indirect(&after_path_metadata)
+        || !after_path_metadata.file_type().is_file()
+        || !billing_proof_metadata_unchanged(&opened_metadata, &after_file_metadata)
+        || !billing_proof_metadata_unchanged(&opened_metadata, &after_path_metadata)
+        || after_file_metadata.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+    {
+        return Err(eyre!(
+            "billing acknowledgement proof `{}` changed while it was read",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+fn read_billing_acknowledgement_proof_exact(
+    path: &Path,
+    reader: &mut impl Read,
+    expected_len: usize,
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![0_u8; expected_len];
+    if let Err(error) = reader.read_exact(&mut bytes) {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(eyre!(
+                "billing acknowledgement proof `{}` changed length while it was read",
+                path.display()
+            ));
+        }
+        return Err(error).wrap_err_with(|| {
+            format!(
+                "failed to read billing acknowledgement proof `{}`",
+                path.display()
+            )
+        });
+    }
+    let mut trailing = [0_u8; 1];
+    if reader.read(&mut trailing).wrap_err_with(|| {
+        format!(
+            "failed to finish reading billing acknowledgement proof `{}`",
+            path.display()
+        )
+    })? != 0
+    {
+        return Err(eyre!(
+            "billing acknowledgement proof `{}` changed length while it was read",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+/// Fetch payload-free billing reconciliation status.
+#[derive(clap::Args, Debug, Default)]
+pub struct BillingReconciliationArgs {}
+impl_run_with_client_methods!(
+    BillingReconciliationArgs,
+    Client::get_sorafs_billing_reconciliation,
+);
+impl BillingReconciliationArgs {
+    #[expect(
+        clippy::unused_self,
+        reason = "The shared command dispatch macro and injected-client tests use the same method interface for empty and populated arguments"
+    )]
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client) -> Result<Response<Vec<u8>>>,
+    {
+        let client = context.client_from_config()?;
+        render_json_response(context, get(&client)?)
+    }
+}
+/// Read-only finalized `SoraFS` hedging projections.
+#[derive(clap::Subcommand, Debug)]
+pub enum HedgingCommand {
+    /// List finalized XOR exposure, including below-threshold periods.
+    Exposure(HedgingProjectionArgs),
+    /// List deterministic governed hedge intents without executing them.
+    Intents(HedgingProjectionArgs),
+}
+impl Run for HedgingCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
-            Self::Quote(args) => args.run(context),
-            Self::Ledger(args) => args.run(context),
+            Self::Exposure(args) => args.run_with(context, Client::get_sorafs_hedging_exposure),
+            Self::Intents(args) => args.run_with(context, Client::get_sorafs_hedging_intents),
         }
     }
 }
-
+/// Exact-checkpoint pagination arguments shared by hedging projections.
+#[derive(clap::Args, Debug)]
+pub struct HedgingProjectionArgs {
+    /// Exact non-zero lowercase checkpoint fingerprint from billing status.
+    #[arg(long = "expected-checkpoint-fingerprint", value_name = "HEX")]
+    expected_checkpoint_fingerprint: String,
+    /// Optional exclusive non-zero lowercase opaque cursor.
+    #[arg(long, value_name = "HEX")]
+    after: Option<String>,
+    /// Required page size in the inclusive range 1 through 100.
+    #[arg(long, value_name = "COUNT")]
+    limit: u16,
+}
+impl HedgingProjectionArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, SorafsHedgingProjectionFilter<'_>) -> Result<Response<Vec<u8>>>,
+    {
+        let checkpoint = required_nonzero_lower_hex32(
+            &self.expected_checkpoint_fingerprint,
+            "--expected-checkpoint-fingerprint",
+        )?;
+        let after = self
+            .after
+            .as_deref()
+            .map(|value| required_nonzero_lower_hex32(value, "--after"))
+            .transpose()?;
+        let limit = required_hedging_billing_page_limit(self.limit)?;
+        let filter = SorafsHedgingProjectionFilter {
+            expected_checkpoint_fingerprint_hex: &checkpoint,
+            after_hex: after.as_deref(),
+            limit,
+        };
+        let client = context.client_from_config()?;
+        hedging_billing_response::render(context, get(&client, filter)?, &checkpoint)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum AppealsCommand {
+    /// Appeal pricing helpers.
+    #[command(subcommand)]
+    Pricing(AppealsPricingCommand),
+    /// Appeal finance helpers.
+    #[command(subcommand)]
+    Finance(AppealsFinanceCommand),
+}
+impl_run_for_subcommand!(AppealsCommand => Pricing, Finance);
+#[derive(clap::Subcommand, Debug)]
+pub enum AppealsPricingCommand {
+    /// Print the active local appeal pricing config.
+    Config(AppealsPricingConfigArgs),
+    /// Print appeal pricing status and supported classes.
+    Status(AppealsPricingStatusArgs),
+    /// Quote a deposit from a Torii pricing quote JSON payload.
+    Quote(AppealsPricingQuoteArgs),
+}
+impl_run_for_subcommand!(AppealsPricingCommand => Config, Status, Quote);
+#[derive(clap::Args, Debug)]
+pub struct AppealsPricingConfigArgs;
+impl Run for AppealsPricingConfigArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let client = context.client_from_config()?;
+        render_json_response(context, client.get_sorafs_appeal_pricing_config()?)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct AppealsPricingStatusArgs;
+impl Run for AppealsPricingStatusArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let client = context.client_from_config()?;
+        render_json_response(context, client.get_sorafs_appeal_pricing_status()?)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct AppealsPricingQuoteArgs {
+    /// JSON quote request payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    AppealsPricingQuoteArgs,
+    Client::post_sorafs_appeal_pricing_quote_json,
+);
+impl_json_payload_run_with!(AppealsPricingQuoteArgs.input => "appeal pricing quote", render_json_response);
+#[derive(clap::Subcommand, Debug)]
+pub enum AppealsFinanceCommand {
+    /// Runtime asset-lock deposit helpers.
+    #[command(subcommand)]
+    Deposits(AppealsFinanceDepositsCommand),
+    /// List published appeal finance reports.
+    Reports(AppealsFinanceReportsArgs),
+    /// List published weekly appeal finance rollups.
+    WeeklyRollups(AppealsFinanceWeeklyRollupsArgs),
+    /// List published appeal finance settlement receipts.
+    SettlementReceipts(AppealsFinanceSettlementReceiptsArgs),
+}
+impl_run_for_subcommand!(AppealsFinanceCommand => Deposits, Reports, WeeklyRollups, SettlementReceipts);
+#[derive(clap::Subcommand, Debug)]
+pub enum AppealsFinanceDepositsCommand {
+    /// Build a runtime asset-lock deposit transaction request.
+    Create(AppealsFinanceDepositCreateArgs),
+    /// Confirm a runtime asset-lock deposit after ledger submission.
+    Confirm(AppealsFinanceDepositConfirmArgs),
+    /// Fetch one visible appeal deposit status.
+    Get(AppealsFinanceDepositGetArgs),
+    /// Settle a confirmed deposit locally.
+    Settle(AppealsFinanceDepositSettleArgs),
+    /// Reconcile a confirmed deposit against runtime ledger state.
+    Reconcile(AppealsFinanceDepositReconcileArgs),
+    /// Submit the next settlement transaction step.
+    SubmitSettlement(AppealsFinanceDepositSubmitSettlementArgs),
+}
+impl_run_for_subcommand!(AppealsFinanceDepositsCommand => Create, Confirm, Get, Settle, Reconcile, SubmitSettlement);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceDepositCreateArgs {
+    /// JSON deposit request payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceDepositCreateArgs,
+    Client::post_sorafs_appeal_finance_deposit_json,
+);
+impl_appeal_finance_submit_run_with!(AppealsFinanceDepositCreateArgs => "appeal finance deposit", StatusCode::OK);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceDepositConfirmArgs {
+    /// JSON deposit confirmation payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceDepositConfirmArgs,
+    Client::post_sorafs_appeal_finance_deposit_confirm_json,
+);
+impl_appeal_finance_submit_run_with!(AppealsFinanceDepositConfirmArgs => "appeal finance deposit confirmation", StatusCode::OK);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceDepositGetArgs {
+    /// Hex-encoded asset-lock escrow id.
+    #[arg(long = "escrow-id", value_name = "HEX")]
+    escrow_id: String,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceDepositGetArgs,
+    Client::get_sorafs_appeal_finance_deposit,
+);
+impl AppealsFinanceDepositGetArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str) -> Result<Response<Vec<u8>>>,
+    {
+        let escrow_id = required_trimmed_text(&self.escrow_id, "--escrow-id")?;
+        let client = context.client_from_config()?;
+        let response = get(&client, &escrow_id)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceDepositSettleArgs {
+    /// JSON deposit settlement payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceDepositSettleArgs,
+    Client::post_sorafs_appeal_finance_deposit_settle_json,
+);
+impl_appeal_finance_submit_run_with!(AppealsFinanceDepositSettleArgs => "appeal finance deposit settlement", StatusCode::OK);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceDepositReconcileArgs {
+    /// JSON deposit settlement reconciliation payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceDepositReconcileArgs,
+    Client::post_sorafs_appeal_finance_deposit_reconcile_json,
+);
+impl_appeal_finance_submit_run_with!(AppealsFinanceDepositReconcileArgs => "appeal finance deposit settlement reconciliation", StatusCode::OK);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceDepositSubmitSettlementArgs {
+    /// JSON deposit settlement submission payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceDepositSubmitSettlementArgs,
+    Client::post_sorafs_appeal_finance_deposit_submit_settlement_json,
+);
+impl_appeal_finance_submit_run_with!(AppealsFinanceDepositSubmitSettlementArgs => "appeal finance deposit settlement submission", StatusCode::ACCEPTED);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceReportsArgs {
+    /// Maximum number of report entries to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceReportsArgs,
+    Client::get_sorafs_appeal_finance_reports
+);
+impl_json_limit_run_with!(AppealsFinanceReportsArgs => SorafsAppealFinanceReadbackFilter);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceWeeklyRollupsArgs {
+    /// Maximum number of rollup entries to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceWeeklyRollupsArgs,
+    Client::get_sorafs_appeal_finance_weekly_rollups,
+);
+impl_json_limit_run_with!(AppealsFinanceWeeklyRollupsArgs => SorafsAppealFinanceReadbackFilter);
+#[derive(clap::Args, Debug)]
+pub struct AppealsFinanceSettlementReceiptsArgs {
+    /// Maximum number of settlement receipt entries to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    AppealsFinanceSettlementReceiptsArgs,
+    Client::get_sorafs_appeal_finance_settlement_receipts,
+);
+impl_json_limit_run_with!(AppealsFinanceSettlementReceiptsArgs => SorafsAppealFinanceReadbackFilter);
+fn run_appeal_finance_json_submit<C, F>(
+    context: &mut C,
+    input: &Path,
+    payload_label: &str,
+    submit: F,
+    accepted_status: StatusCode,
+) -> Result<()>
+where
+    C: RunContext,
+    F: FnOnce(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+{
+    let payload = load_sorafs_json_payload(input, payload_label)?;
+    let client = context.client_from_config()?;
+    let response = submit(&client, &payload)?;
+    match accepted_status {
+        StatusCode::ACCEPTED => render_json_response_ok_or_accepted(context, response),
+        StatusCode::OK => render_json_response(context, response),
+        status => Err(eyre!(
+            "unsupported SoraFS appeal finance success status {status}"
+        )),
+    }
+}
 #[derive(clap::Subcommand, Debug)]
 pub enum GarCommand {
     /// Render a GAR enforcement receipt artefact (JSON + optional Norito bytes).
     Receipt(GarReceiptArgs),
 }
-
-impl Run for GarCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            Self::Receipt(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(GarCommand => Receipt);
 #[derive(clap::Subcommand, Debug)]
-pub enum RepairCommand {
-    /// List repair tickets (optionally filtered by manifest/provider/status).
-    List(RepairListArgs),
-    /// Claim a queued repair ticket as a repair worker.
-    Claim(RepairClaimArgs),
-    /// Mark a repair ticket as completed.
-    Complete(RepairCompleteArgs),
-    /// Mark a repair ticket as failed.
-    Fail(RepairFailArgs),
-    /// Escalate a repair ticket into a slash proposal.
-    Escalate(RepairEscalateArgs),
+pub enum TransparencyCommand {
+    /// Inspect published transparency cycles and entry proofs.
+    #[command(subcommand)]
+    Cycles(TransparencyCyclesCommand),
+    /// Fetch the explorer-ready transparency snapshot.
+    Explorer(TransparencyExplorerArgs),
+    /// Probe deployed transparency explorer routes and emit payload-free rollout evidence.
+    ExplorerCanary(TransparencyExplorerCanaryArgs),
+    /// Probe deployed transparency publication readback and emit payload-free evidence.
+    PublicationCanary(TransparencyPublicationCanaryArgs),
+    /// List published proof-token issuance summaries.
+    Tokens(TransparencyTokensArgs),
+    /// Submit proof-token issuance feed payloads and rollout canaries.
+    #[command(subcommand)]
+    TokenIssuance(TransparencyTokenIssuanceCommand),
+    /// Submit privacy aggregate source events and trigger configured due publication.
+    #[command(subcommand)]
+    PrivacyAggregate(TransparencyPrivacyAggregateCommand),
 }
-
-impl Run for RepairCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            RepairCommand::List(args) => args.run(context),
-            RepairCommand::Claim(args) => args.run(context),
-            RepairCommand::Complete(args) => args.run(context),
-            RepairCommand::Fail(args) => args.run(context),
-            RepairCommand::Escalate(args) => args.run(context),
-        }
-    }
+impl_run_for_subcommand!(TransparencyCommand => Cycles, Explorer, ExplorerCanary, PublicationCanary, Tokens, TokenIssuance, PrivacyAggregate);
+#[derive(clap::Subcommand, Debug)]
+pub enum TransparencyCyclesCommand {
+    /// List locally published transparency cycle summaries.
+    List(TransparencyCyclesListArgs),
+    /// Fetch and verify one published transparency cycle.
+    Get(TransparencyCyclesGetArgs),
+    /// Fetch and verify one published transparency entry proof.
+    Entry(TransparencyCyclesEntryArgs),
 }
-
+impl_run_for_subcommand!(TransparencyCyclesCommand => List, Get, Entry);
 #[derive(clap::Args, Debug)]
-pub struct RepairListArgs {
-    /// Optional manifest digest to scope the listing.
-    #[arg(long = "manifest-digest", value_name = "HEX")]
-    manifest_digest: Option<String>,
-    /// Optional status filter (queued, verifying, in_progress, completed, failed, escalated).
+pub struct TransparencyCyclesListArgs {
+    /// Maximum number of cycle summaries to return.
     #[arg(long)]
-    status: Option<String>,
-    /// Optional provider identifier filter (hex-encoded).
-    #[arg(long = "provider-id", value_name = "HEX")]
-    provider_id: Option<String>,
+    limit: Option<u32>,
 }
-
-impl Run for RepairListArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(
-            context,
-            Client::get_sorafs_repair_status_all,
-            Client::get_sorafs_repair_status,
-        )
-    }
+impl_run_with_client_methods!(
+    TransparencyCyclesListArgs,
+    Client::get_sorafs_transparency_cycles,
+);
+impl_json_limit_run_with!(TransparencyCyclesListArgs => SorafsTransparencyReadbackFilter);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyCyclesGetArgs {
+    /// 16-byte cycle id encoded as hexadecimal.
+    #[arg(long = "cycle-id", value_name = "HEX")]
+    cycle_id: String,
+    /// Maximum number of publication proofs to return.
+    #[arg(long)]
+    limit: Option<u32>,
 }
-
-impl RepairListArgs {
-    fn run_with<C, F, G>(&self, context: &mut C, list_all: F, list_manifest: G) -> Result<()>
+impl_run_with_client_methods!(
+    TransparencyCyclesGetArgs,
+    Client::get_sorafs_transparency_cycle,
+);
+impl TransparencyCyclesGetArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
     where
         C: RunContext,
-        F: FnOnce(&Client, &SorafsRepairStatusFilter<'_>) -> Result<Response<Vec<u8>>>,
-        G: FnOnce(&Client, &str, &SorafsRepairStatusFilter<'_>) -> Result<Response<Vec<u8>>>,
+        F: FnOnce(&Client, &str, SorafsTransparencyReadbackFilter) -> Result<Response<Vec<u8>>>,
     {
-        let manifest = self
-            .manifest_digest
-            .as_deref()
-            .map(|hex| normalize_hex_digest::<32>(hex, "--manifest-digest"))
-            .transpose()?;
-        let provider = self
-            .provider_id
-            .as_deref()
-            .map(|hex| normalize_hex_digest::<32>(hex, "--provider-id"))
-            .transpose()?;
-        let filter = SorafsRepairStatusFilter {
-            status: self.status.as_deref(),
-            provider_id: provider.as_deref(),
+        let cycle_id = normalize_hex_16_lower(&self.cycle_id, "--cycle-id")?;
+        let filter = SorafsTransparencyReadbackFilter { limit: self.limit };
+        let client = context.client_from_config()?;
+        let response = get(&client, &cycle_id, filter)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct TransparencyCyclesEntryArgs {
+    /// 16-byte cycle id encoded as hexadecimal.
+    #[arg(long = "cycle-id", value_name = "HEX")]
+    cycle_id: String,
+    /// 16-byte entry id encoded as hexadecimal.
+    #[arg(long = "entry-id", value_name = "HEX")]
+    entry_id: String,
+}
+impl_run_with_client_methods!(
+    TransparencyCyclesEntryArgs,
+    Client::get_sorafs_transparency_cycle_entry,
+);
+impl TransparencyCyclesEntryArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, &str) -> Result<Response<Vec<u8>>>,
+    {
+        let cycle_id = normalize_hex_16_lower(&self.cycle_id, "--cycle-id")?;
+        let entry_id = normalize_hex_16_lower(&self.entry_id, "--entry-id")?;
+        let client = context.client_from_config()?;
+        let response = get(&client, &cycle_id, &entry_id)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct TransparencyExplorerArgs {
+    /// Maximum number of cycle summaries and token issuance entries per array.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    TransparencyExplorerArgs,
+    Client::get_sorafs_transparency_explorer,
+);
+impl_json_limit_run_with!(TransparencyExplorerArgs => SorafsTransparencyReadbackFilter);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyExplorerCanaryArgs {
+    /// Base URL of the deployed Torii or public explorer gateway.
+    #[arg(long = "torii-url", value_name = "URL")]
+    torii_url: Option<String>,
+    /// Maximum number of cycle and proof-token summaries to request.
+    #[arg(long)]
+    limit: Option<u32>,
+    /// HTTP timeout in seconds.
+    #[arg(long = "timeout-secs", default_value_t = 30)]
+    timeout_secs: u64,
+    /// Optional path where the canary evidence JSON will be written.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+impl Run for TransparencyExplorerCanaryArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent("sorafs-cli transparency-explorer-canary")
+            .build()
+            .wrap_err("failed to construct SoraFS transparency explorer canary HTTP client")?;
+        self.run_with_fetch(context, |url| {
+            transparency_explorer_canary_http_get(&client, url)
+        })
+    }
+}
+impl TransparencyExplorerCanaryArgs {
+    fn run_with_fetch<C, F>(&self, context: &mut C, mut fetch: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnMut(&str) -> Result<TransparencyExplorerCanaryHttpResponse>,
+    {
+        let torii_url = match self.torii_url.as_deref() {
+            Some(url) => required_trimmed_text(url, "--torii-url")?,
+            None => context.config().torii_api_url.as_str().trim().to_owned(),
         };
-        let client = context.client_from_config();
-        let response = match manifest.as_deref() {
-            Some(digest) => list_manifest(&client, digest, &filter)?,
-            None => list_all(&client, &filter)?,
+        if torii_url.is_empty() {
+            return Err(eyre!("configured Torii API URL must not be empty"));
+        }
+        let evidence =
+            transparency_explorer_canary_evidence_json(&torii_url, self.limit, &mut fetch)?;
+        if let Some(path) = &self.out {
+            ensure_parent_dir(path)?;
+            let bytes = norito::json::to_vec_pretty(&evidence)
+                .wrap_err("failed to serialize SoraFS transparency explorer canary evidence")?;
+            fs::write(path, bytes).wrap_err_with(|| {
+                format!(
+                    "failed to write SoraFS transparency explorer canary evidence to `{}`",
+                    path.display()
+                )
+            })?;
+        }
+        context.print_data(&evidence)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct TransparencyPublicationCanaryArgs {
+    /// Base URL of the deployed Torii or public transparency gateway.
+    #[arg(long = "torii-url", value_name = "URL")]
+    torii_url: Option<String>,
+    /// Published cycle id to verify through the cycle detail route.
+    #[arg(long = "cycle-id", value_name = "HEX")]
+    cycle_ids: Vec<String>,
+    /// Maximum number of cycle summaries or publication proofs to request.
+    #[arg(long)]
+    limit: Option<u32>,
+    /// HTTP timeout in seconds.
+    #[arg(long = "timeout-secs", default_value_t = 30)]
+    timeout_secs: u64,
+    /// Optional path where the canary evidence JSON will be written.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+impl Run for TransparencyPublicationCanaryArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent("sorafs-cli transparency-publication-canary")
+            .build()
+            .wrap_err("failed to construct SoraFS transparency publication canary HTTP client")?;
+        self.run_with_fetch(context, |url| {
+            transparency_publication_canary_http_get(&client, url)
+        })
+    }
+}
+impl TransparencyPublicationCanaryArgs {
+    fn run_with_fetch<C, F>(&self, context: &mut C, mut fetch: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnMut(&str) -> Result<TransparencyExplorerCanaryHttpResponse>,
+    {
+        let torii_url = match self.torii_url.as_deref() {
+            Some(url) => required_trimmed_text(url, "--torii-url")?,
+            None => context.config().torii_api_url.as_str().trim().to_owned(),
+        };
+        if torii_url.is_empty() {
+            return Err(eyre!("configured Torii API URL must not be empty"));
+        }
+        let cycle_ids = self
+            .cycle_ids
+            .iter()
+            .map(|cycle_id| normalize_hex_16_lower(cycle_id, "--cycle-id"))
+            .collect::<Result<Vec<_>>>()?;
+        let evidence = transparency_publication_canary_evidence_json(
+            &torii_url, &cycle_ids, self.limit, &mut fetch,
+        )?;
+        if let Some(path) = &self.out {
+            write_json_artifact(path, &evidence, "transparency publication canary evidence")?;
+        }
+        context.print_data(&evidence)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct TransparencyTokensArgs {
+    /// Maximum number of proof-token issuance entries to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    TransparencyTokensArgs,
+    Client::get_sorafs_transparency_token_issuances,
+);
+impl_json_limit_run_with!(TransparencyTokensArgs => SorafsTransparencyReadbackFilter);
+#[derive(clap::Subcommand, Debug)]
+pub enum TransparencyTokenIssuanceCommand {
+    /// Submit one proof-token issuance JSON payload.
+    Submit(TransparencyTokenIssuanceSubmitArgs),
+    /// Probe deployed proof-token issuance producer feed routes.
+    Canary(TransparencyTokenIssuanceCanaryArgs),
+}
+impl_run_for_subcommand!(TransparencyTokenIssuanceCommand => Submit, Canary);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyTokenIssuanceSubmitArgs {
+    /// JSON proof-token issuance payload path.
+    #[arg(long = "payload", value_name = "PATH")]
+    payload: PathBuf,
+}
+impl_run_with_client_methods!(
+    TransparencyTokenIssuanceSubmitArgs,
+    Client::post_sorafs_transparency_token_issuance_json,
+);
+impl_json_payload_run_with!(TransparencyTokenIssuanceSubmitArgs.payload => "transparency proof-token issuance", render_json_response_ok_or_accepted);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyTokenIssuanceCanaryArgs {
+    /// Proof-token issuance JSON payload path to submit.
+    #[arg(long = "issuance", value_name = "PATH")]
+    issuances: Vec<PathBuf>,
+    /// Optional path where payload-free canary evidence JSON is written.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+impl_run_with_client_methods!(
+    TransparencyTokenIssuanceCanaryArgs,
+    Client::post_sorafs_transparency_token_issuance_json,
+);
+impl TransparencyTokenIssuanceCanaryArgs {
+    fn run_with<C, F>(&self, context: &mut C, mut submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnMut(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        if self.issuances.is_empty() {
+            return Err(eyre!("at least one --issuance payload is required"));
+        }
+        let client = context.client_from_config()?;
+        let mut probes = Vec::new();
+        for path in &self.issuances {
+            let payload =
+                load_sorafs_json_payload(path, "transparency proof-token issuance canary")?;
+            let response = submit(&client, &payload)?;
+            probes.push(transparency_token_issuance_canary_probe_json(
+                path, &payload, response,
+            ));
+        }
+        let passed_count = probes
+            .iter()
+            .filter(|probe| {
+                probe
+                    .get("response_success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .count();
+        let mut evidence = Map::new();
+        evidence.insert(
+            "schema".into(),
+            Value::from("sorafs.transparency.proof_token_issuance.canary.v1"),
+        );
+        evidence.insert("source".into(), Value::from("iroha_cli"));
+        evidence.insert(
+            "status".into(),
+            Value::from(if passed_count == probes.len() {
+                "passed"
+            } else {
+                "failed"
+            }),
+        );
+        evidence.insert(
+            "probe_count".into(),
+            Value::from(u64::try_from(probes.len()).unwrap_or(u64::MAX)),
+        );
+        evidence.insert(
+            "passed_probe_count".into(),
+            Value::from(u64::try_from(passed_count).unwrap_or(u64::MAX)),
+        );
+        evidence.insert(
+            "issuance_probe_count".into(),
+            Value::from(u64::try_from(self.issuances.len()).unwrap_or(u64::MAX)),
+        );
+        evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+        evidence.insert("proof_token_frames_included".into(), Value::Bool(false));
+        evidence.insert("private_digest_keys_included".into(), Value::Bool(false));
+        evidence.insert("response_bodies_included".into(), Value::Bool(false));
+        evidence.insert("probes".into(), Value::Array(probes));
+        let evidence = Value::Object(evidence);
+        if let Some(path) = &self.out {
+            write_json_artifact(
+                path,
+                &evidence,
+                "transparency proof-token issuance canary evidence",
+            )?;
+        }
+        context.print_data(&evidence)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum TransparencyPrivacyAggregateCommand {
+    /// Submit one privacy aggregate source-event JSON payload.
+    SourceEvent(TransparencyPrivacyAggregateSourceEventArgs),
+    /// Trigger configured due privacy aggregate publication.
+    PublishDue(TransparencyPrivacyAggregatePublishDueArgs),
+    /// Probe deployed privacy aggregate producer/scheduler routes.
+    Canary(TransparencyPrivacyAggregateCanaryArgs),
+}
+impl_run_for_subcommand!(TransparencyPrivacyAggregateCommand => SourceEvent, PublishDue, Canary);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyPrivacyAggregateSourceEventArgs {
+    /// JSON payload path.
+    #[arg(long = "payload", value_name = "PATH")]
+    payload: PathBuf,
+}
+impl_run_with_client_methods!(
+    TransparencyPrivacyAggregateSourceEventArgs,
+    Client::post_sorafs_transparency_privacy_aggregate_source_event_json,
+);
+impl_json_payload_run_with!(TransparencyPrivacyAggregateSourceEventArgs.payload => "transparency privacy aggregate source-event", render_json_response_ok_or_accepted);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyPrivacyAggregatePublishDueArgs {
+    /// JSON payload path.
+    #[arg(long = "payload", value_name = "PATH")]
+    payload: PathBuf,
+}
+impl_run_with_client_methods!(
+    TransparencyPrivacyAggregatePublishDueArgs,
+    Client::post_sorafs_transparency_privacy_aggregate_publish_due_json,
+);
+impl_json_payload_run_with!(TransparencyPrivacyAggregatePublishDueArgs.payload => "transparency privacy aggregate publish-due", render_json_response);
+#[derive(clap::Args, Debug)]
+pub struct TransparencyPrivacyAggregateCanaryArgs {
+    /// Privacy aggregate source-event JSON payload path to submit.
+    #[arg(long = "source-event", value_name = "PATH")]
+    source_events: Vec<PathBuf>,
+    /// Privacy aggregate publish-due JSON payload path to submit.
+    #[arg(long = "publish-due", value_name = "PATH")]
+    publish_due: Vec<PathBuf>,
+    /// Optional path where payload-free canary evidence JSON is written.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+impl_run_with_client_methods!(
+    TransparencyPrivacyAggregateCanaryArgs,
+    Client::post_sorafs_transparency_privacy_aggregate_source_event_json,
+    Client::post_sorafs_transparency_privacy_aggregate_publish_due_json,
+);
+impl TransparencyPrivacyAggregateCanaryArgs {
+    fn run_with<C, FSource, FPublish>(
+        &self,
+        context: &mut C,
+        mut submit_source_event: FSource,
+        mut submit_publish_due: FPublish,
+    ) -> Result<()>
+    where
+        C: RunContext,
+        FSource: FnMut(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+        FPublish: FnMut(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        if self.source_events.is_empty() && self.publish_due.is_empty() {
+            return Err(eyre!(
+                "at least one --source-event or --publish-due payload is required"
+            ));
+        }
+        let client = context.client_from_config()?;
+        let mut probes = Vec::new();
+        for path in &self.source_events {
+            let payload = load_sorafs_json_payload(
+                path,
+                "transparency privacy aggregate canary source-event",
+            )?;
+            let response = submit_source_event(&client, &payload)?;
+            probes.push(transparency_privacy_aggregate_canary_probe_json(
+                "source_event",
+                path,
+                &payload,
+                response,
+            ));
+        }
+        for path in &self.publish_due {
+            let payload = load_sorafs_json_payload(
+                path,
+                "transparency privacy aggregate canary publish-due",
+            )?;
+            let response = submit_publish_due(&client, &payload)?;
+            probes.push(transparency_privacy_aggregate_canary_probe_json(
+                "publish_due",
+                path,
+                &payload,
+                response,
+            ));
+        }
+        let passed_count = probes
+            .iter()
+            .filter(|probe| {
+                probe
+                    .get("response_success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .count();
+        let mut evidence = Map::new();
+        evidence.insert(
+            "schema".into(),
+            Value::from("sorafs.transparency.privacy_aggregate.canary.v1"),
+        );
+        evidence.insert("source".into(), Value::from("iroha_cli"));
+        evidence.insert(
+            "status".into(),
+            Value::from(if passed_count == probes.len() {
+                "passed"
+            } else {
+                "failed"
+            }),
+        );
+        evidence.insert(
+            "probe_count".into(),
+            Value::from(u64::try_from(probes.len()).unwrap_or(u64::MAX)),
+        );
+        evidence.insert(
+            "passed_probe_count".into(),
+            Value::from(u64::try_from(passed_count).unwrap_or(u64::MAX)),
+        );
+        evidence.insert(
+            "source_event_probe_count".into(),
+            Value::from(u64::try_from(self.source_events.len()).unwrap_or(u64::MAX)),
+        );
+        evidence.insert(
+            "publish_due_probe_count".into(),
+            Value::from(u64::try_from(self.publish_due.len()).unwrap_or(u64::MAX)),
+        );
+        evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+        evidence.insert("raw_metric_values_included".into(), Value::Bool(false));
+        evidence.insert("private_payloads_included".into(), Value::Bool(false));
+        evidence.insert("probes".into(), Value::Array(probes));
+        let evidence = Value::Object(evidence);
+        if let Some(path) = &self.out {
+            write_json_artifact(
+                path,
+                &evidence,
+                "transparency privacy aggregate canary evidence",
+            )?;
+        }
+        context.print_data(&evidence)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationCommand {
+    /// Inspect finalized moderation cases and submit native ledger actions.
+    #[command(subcommand)]
+    Ballots(ModerationBallotsCommand),
+    /// Admit and inspect local moderation model registry records.
+    #[command(subcommand)]
+    Registry(ModerationRegistryCommand),
+    /// Submit and inspect deterministic local moderation screening results.
+    #[command(subcommand)]
+    Screening(ModerationScreeningCommand),
+    /// Inspect and advance local moderation quarantine records.
+    #[command(subcommand)]
+    Quarantine(ModerationQuarantineCommand),
+}
+impl_run_for_subcommand!(ModerationCommand => Ballots, Registry, Screening, Quarantine);
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationBallotsCommand {
+    /// List finalized chain-authoritative moderation case projections.
+    List(ModerationBallotsListArgs),
+    /// Get one finalized chain-authoritative moderation case projection.
+    Get(ModerationBallotsGetArgs),
+    /// Get the payload-free no-show plan for one closed moderation ballot.
+    #[command(name = "no-show-plan")]
+    NoShowPlan(ModerationBallotsNoShowPlanArgs),
+    /// List typed committed moderation events.
+    Events(ModerationBallotsEventsArgs),
+    /// Submit a juror commit as an exact caller-signed native transaction.
+    Commit(ModerationBallotsCommitArgs),
+    /// Submit a juror reveal as an exact caller-signed native transaction.
+    Reveal(ModerationBallotsRevealArgs),
+    /// Submit governed native moderation finalization.
+    Tally(ModerationBallotsTallyArgs),
+    /// Execute pending commit/reveal/tally actions from a coordination status.
+    Execute(ModerationBallotsExecuteArgs),
+    /// Generate supervised commit/reveal executor deployment artifacts.
+    ExecutorBundle(ModerationBallotsExecutorBundleArgs),
+    /// Verify a deployed commit/reveal executor bundle and captured run summary.
+    ExecutorCanary(ModerationBallotsExecutorCanaryArgs),
+}
+impl_run_for_subcommand!(ModerationBallotsCommand => List, Get, NoShowPlan, Events, Commit, Reveal, Tally, Execute, ExecutorBundle, ExecutorCanary);
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsListArgs {
+    /// Maximum number of ballots, commits, and reveals to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsListArgs,
+    Client::get_sorafs_moderation_ballots,
+);
+impl_json_limit_run_with!(ModerationBallotsListArgs => SorafsModerationBallotsFilter);
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsGetArgs {
+    /// Moderation or appeal case identifier.
+    #[arg(long = "case-id", value_name = "TEXT")]
+    case_id: String,
+    /// Moderation ballot round identifier.
+    #[arg(long = "round-id", value_name = "TEXT")]
+    round_id: String,
+    /// Maximum number of commits and reveals to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsGetArgs,
+    Client::get_sorafs_moderation_ballot,
+);
+impl ModerationBallotsGetArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, &str, SorafsModerationBallotsFilter) -> Result<Response<Vec<u8>>>,
+    {
+        let case_id = required_trimmed_text(&self.case_id, "--case-id")?;
+        let round_id = required_trimmed_text(&self.round_id, "--round-id")?;
+        let filter = SorafsModerationBallotsFilter { limit: self.limit };
+        let client = context.client_from_config()?;
+        let response = get(&client, &case_id, &round_id, filter)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsNoShowPlanArgs {
+    /// Moderation or appeal case identifier.
+    #[arg(long = "case-id", value_name = "TEXT")]
+    case_id: String,
+    /// Moderation ballot round identifier.
+    #[arg(long = "round-id", value_name = "TEXT")]
+    round_id: String,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsNoShowPlanArgs,
+    Client::get_sorafs_moderation_ballot_no_show_plan,
+);
+impl ModerationBallotsNoShowPlanArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, &str) -> Result<Response<Vec<u8>>>,
+    {
+        let case_id = required_trimmed_text(&self.case_id, "--case-id")?;
+        let round_id = required_trimmed_text(&self.round_id, "--round-id")?;
+        let client = context.client_from_config()?;
+        let response = get(&client, &case_id, &round_id)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsEventsArgs {
+    /// Optional event sequence to resume from.
+    #[arg(long)]
+    since: Option<u64>,
+    /// Maximum number of events to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsEventsArgs,
+    Client::get_sorafs_moderation_ballot_events,
+);
+impl ModerationBallotsEventsArgs {
+    fn run_with<C, F>(&self, context: &mut C, list: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, SorafsModerationBallotEventsFilter) -> Result<Response<Vec<u8>>>,
+    {
+        let filter = SorafsModerationBallotEventsFilter {
+            since: self.since,
+            limit: self.limit,
+        };
+        let client = context.client_from_config()?;
+        let response = list(&client, filter)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsCommitArgs {
+    /// Commit payload path.
+    #[arg(long = "payload", value_name = "PATH")]
+    payload: PathBuf,
+    /// Input format: json or norito.
+    #[arg(long = "format", default_value = "json")]
+    format: String,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsCommitArgs,
+    Client::post_sorafs_moderation_ballot_commit,
+);
+impl ModerationBallotsCommitArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+    {
+        let commit = load_moderation_ballot_commit_payload(&self.payload, self.format.as_str())?;
+        let client = context.client_from_config()?;
+        let transaction = build_moderation_commit_transaction(&client, &commit)?;
+        let hash = submit(&client, &transaction)?;
+        render_moderation_transaction_hash(context, &hash)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsRevealArgs {
+    /// Reveal payload path.
+    #[arg(long = "payload", value_name = "PATH")]
+    payload: PathBuf,
+    /// Input format: json or norito.
+    #[arg(long = "format", default_value = "json")]
+    format: String,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsRevealArgs,
+    Client::post_sorafs_moderation_ballot_reveal,
+);
+impl ModerationBallotsRevealArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+    {
+        let reveal = load_moderation_ballot_reveal_payload(&self.payload, self.format.as_str())?;
+        let client = context.client_from_config()?;
+        let transaction = build_moderation_reveal_transaction(&client, &reveal)?;
+        let hash = submit(&client, &transaction)?;
+        render_moderation_transaction_hash(context, &hash)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsTallyArgs {
+    /// Moderation or appeal case identifier.
+    #[arg(long = "case-id", value_name = "TEXT")]
+    case_id: String,
+    /// Moderation ballot round identifier.
+    #[arg(long = "round-id", value_name = "TEXT")]
+    round_id: String,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsTallyArgs,
+    Client::post_sorafs_moderation_ballot_tally,
+);
+impl ModerationBallotsTallyArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+    {
+        let case_id = required_trimmed_text(&self.case_id, "--case-id")?;
+        let round_id = required_trimmed_text(&self.round_id, "--round-id")?;
+        let client = context.client_from_config()?;
+        let transaction = build_moderation_finalization_transaction(&client, case_id, round_id)?;
+        let hash = submit(&client, &transaction)?;
+        render_moderation_transaction_hash(context, &hash)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsExecuteArgs {
+    /// Payload-free commit/reveal status JSON from the operator workflow service.
+    #[arg(long = "status", value_name = "PATH")]
+    status: PathBuf,
+    /// Commit payload path to submit if the status says the juror is pending.
+    #[arg(long = "commit-payload", value_name = "PATH")]
+    commit_payloads: Vec<PathBuf>,
+    /// Reveal payload path to submit if the status says the juror is pending.
+    #[arg(long = "reveal-payload", value_name = "PATH")]
+    reveal_payloads: Vec<PathBuf>,
+    /// Commit input format: json or norito.
+    #[arg(long = "commit-format", default_value = "json")]
+    commit_format: String,
+    /// Reveal input format: json or norito.
+    #[arg(long = "reveal-format", default_value = "json")]
+    reveal_format: String,
+    /// Submit tally requests for ballots already marked ready in the status.
+    #[arg(long = "submit-tally")]
+    submit_tally: bool,
+}
+impl_run_with_client_methods!(
+    ModerationBallotsExecuteArgs,
+    Client::post_sorafs_moderation_ballot_commit,
+    Client::post_sorafs_moderation_ballot_reveal,
+    Client::post_sorafs_moderation_ballot_tally,
+);
+impl ModerationBallotsExecuteArgs {
+    fn run_with<C, FCommit, FReveal, FTally>(
+        &self,
+        context: &mut C,
+        mut submit_commit: FCommit,
+        mut submit_reveal: FReveal,
+        mut submit_tally: FTally,
+    ) -> Result<()>
+    where
+        C: RunContext,
+        FCommit: FnMut(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+        FReveal: FnMut(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+        FTally: FnMut(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+    {
+        if self.commit_payloads.is_empty() && self.reveal_payloads.is_empty() && !self.submit_tally
+        {
+            return Err(eyre!(
+                "at least one --commit-payload, --reveal-payload, or --submit-tally is required"
+            ));
+        }
+        let status = load_moderation_commit_reveal_status_payload(&self.status)?;
+        let coordination = moderation_commit_reveal_coordination_from_status(&status)?;
+        let client = context.client_from_config()?;
+        let mut actions = Vec::new();
+        for path in &self.commit_payloads {
+            let commit = load_moderation_ballot_commit_payload(path, self.commit_format.as_str())?;
+            let key = ModerationBallotExecutionKey::from_commit(&commit);
+            if !coordination.pending_commits.contains(&key) {
+                return Err(eyre!(
+                    "commit payload for juror `{}` ballot `{}/{}` is not pending in --status",
+                    key.juror,
+                    key.case,
+                    key.round
+                ));
+            }
+            let transaction = build_moderation_commit_transaction(&client, &commit)?;
+            let hash = submit_commit(&client, &transaction)?;
+            actions.push(moderation_ballot_execution_action_json(
+                "commit",
+                &key.case,
+                &key.round,
+                Some(&key.juror),
+                &hash,
+            ));
+        }
+        for path in &self.reveal_payloads {
+            let reveal = load_moderation_ballot_reveal_payload(path, self.reveal_format.as_str())?;
+            let key = ModerationBallotExecutionKey::from_reveal(&reveal);
+            if !coordination.pending_reveals.contains(&key) {
+                return Err(eyre!(
+                    "reveal payload for juror `{}` ballot `{}/{}` is not pending in --status",
+                    key.juror,
+                    key.case,
+                    key.round
+                ));
+            }
+            let transaction = build_moderation_reveal_transaction(&client, &reveal)?;
+            let hash = submit_reveal(&client, &transaction)?;
+            actions.push(moderation_ballot_execution_action_json(
+                "reveal",
+                &key.case,
+                &key.round,
+                Some(&key.juror),
+                &hash,
+            ));
+        }
+        if self.submit_tally {
+            for (case_id, round_id) in &coordination.tally_ready {
+                let transaction =
+                    build_moderation_finalization_transaction(&client, case_id, round_id)?;
+                let hash = submit_tally(&client, &transaction)?;
+                actions.push(moderation_ballot_execution_action_json(
+                    "tally", case_id, round_id, None, &hash,
+                ));
+            }
+        }
+        let mut output = Map::new();
+        output.insert(
+            "schema".into(),
+            Value::from("sorafs.moderation.ballots.execution.v1"),
+        );
+        output.insert("source".into(), Value::from("commit-reveal-status"));
+        output.insert("status".into(), Value::from("executed"));
+        output.insert("action_count".into(), Value::from(actions.len() as u64));
+        output.insert(
+            "commit_action_count".into(),
+            Value::from(self.commit_payloads.len() as u64),
+        );
+        output.insert(
+            "reveal_action_count".into(),
+            Value::from(self.reveal_payloads.len() as u64),
+        );
+        output.insert(
+            "tally_action_count".into(),
+            Value::from(if self.submit_tally {
+                coordination.tally_ready.len() as u64
+            } else {
+                0
+            }),
+        );
+        output.insert("payload_bytes_included".into(), Value::Bool(false));
+        output.insert("private_payloads_included".into(), Value::Bool(false));
+        output.insert("actions".into(), Value::Array(actions));
+        context.print_data(&Value::Object(output))
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsExecutorBundleArgs {
+    /// Runtime path to the payload-free commit/reveal status JSON.
+    #[arg(long = "status", value_name = "PATH")]
+    status: PathBuf,
+    /// Directory to write deployment artifacts into.
+    #[arg(long = "bundle-out", value_name = "DIR")]
+    bundle_out: PathBuf,
+    /// Runtime commit payload path to submit if the status says the juror is pending.
+    #[arg(long = "commit-payload", value_name = "PATH")]
+    commit_payloads: Vec<PathBuf>,
+    /// Runtime reveal payload path to submit if the status says the juror is pending.
+    #[arg(long = "reveal-payload", value_name = "PATH")]
+    reveal_payloads: Vec<PathBuf>,
+    /// Commit input format: json or norito.
+    #[arg(long = "commit-format", default_value = "json")]
+    commit_format: String,
+    /// Reveal input format: json or norito.
+    #[arg(long = "reveal-format", default_value = "json")]
+    reveal_format: String,
+    /// Submit tally requests for ballots already marked ready in the status.
+    #[arg(long = "submit-tally")]
+    submit_tally: bool,
+    /// Iroha CLI binary path used by the generated runner.
+    #[arg(long = "iroha-bin", default_value = "iroha", value_name = "PATH")]
+    iroha_bin: String,
+    /// Service label used for generated systemd and launchd artifacts.
+    #[arg(
+        long = "service-name",
+        default_value = "org.sora.sorafs.ballots-executor"
+    )]
+    service_name: String,
+    /// Service user for the generated systemd unit.
+    #[arg(long = "service-user", default_value = "sorafs-moderation")]
+    service_user: String,
+    /// Service group for the generated systemd unit.
+    #[arg(long = "service-group", default_value = "sorafs-moderation")]
+    service_group: String,
+    /// Scheduler interval for the generated systemd timer and launchd job.
+    #[arg(long = "interval-secs", default_value_t = 60)]
+    interval_secs: u64,
+}
+impl Run for ModerationBallotsExecutorBundleArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        self.run_with(context)
+    }
+}
+impl ModerationBallotsExecutorBundleArgs {
+    fn run_with<C: RunContext>(&self, context: &mut C) -> Result<()> {
+        let summary = write_moderation_ballots_executor_bundle(self)?;
+        context.print_data(&summary)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationBallotsExecutorCanaryArgs {
+    /// Executor bundle directory produced by `executor-bundle`.
+    #[arg(long = "bundle", value_name = "DIR")]
+    bundle: PathBuf,
+    /// Optional payload-free `ballots execute` summary captured from a deployed job run.
+    #[arg(long = "execution-summary", value_name = "PATH")]
+    execution_summary: Option<PathBuf>,
+    /// Optional path to write canary evidence JSON.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+impl Run for ModerationBallotsExecutorCanaryArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        self.run_with(context)
+    }
+}
+impl ModerationBallotsExecutorCanaryArgs {
+    fn run_with<C: RunContext>(&self, context: &mut C) -> Result<()> {
+        let evidence = moderation_ballots_executor_canary_evidence(self)?;
+        if let Some(path) = &self.out {
+            write_json_artifact(
+                path,
+                &evidence,
+                "moderation ballots executor canary evidence",
+            )?;
+        }
+        context.print_data(&evidence)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationRegistryCommand {
+    /// List local moderation model registry records.
+    List(ModerationRegistryListArgs),
+    /// Admit a governance-signed reproducibility manifest.
+    SubmitRepro(ModerationRegistrySubmitReproArgs),
+    /// Admit an adversarial corpus manifest.
+    SubmitCorpus(ModerationRegistrySubmitCorpusArgs),
+}
+impl_run_for_subcommand!(ModerationRegistryCommand => List, SubmitRepro, SubmitCorpus);
+#[derive(clap::Args, Debug)]
+pub struct ModerationRegistryListArgs {
+    /// Maximum number of records to return from each registry section.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationRegistryListArgs,
+    Client::get_sorafs_moderation_model_registry,
+);
+impl_json_limit_run_with!(ModerationRegistryListArgs => SorafsModerationModelRegistryFilter);
+#[derive(clap::Args, Debug)]
+pub struct ModerationRegistrySubmitReproArgs {
+    /// Reproducibility manifest path.
+    #[arg(long = "manifest", value_name = "PATH")]
+    manifest: PathBuf,
+    /// Input format: json or norito.
+    #[arg(long = "format", default_value = "json")]
+    format: String,
+}
+impl_run_with_client_methods!(
+    ModerationRegistrySubmitReproArgs,
+    Client::post_sorafs_moderation_model_registry_repro_manifest,
+);
+impl ModerationRegistrySubmitReproArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        let manifest_bytes =
+            load_moderation_registry_repro_manifest_bytes(&self.manifest, self.format.as_str())?;
+        let client = context.client_from_config()?;
+        let response = submit(&client, &manifest_bytes)?;
+        render_json_response_ok_or_accepted(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationRegistrySubmitCorpusArgs {
+    /// Adversarial corpus manifest path.
+    #[arg(long = "manifest", value_name = "PATH")]
+    manifest: PathBuf,
+    /// Input format: json or norito.
+    #[arg(long = "format", default_value = "json")]
+    format: String,
+}
+impl_run_with_client_methods!(
+    ModerationRegistrySubmitCorpusArgs,
+    Client::post_sorafs_moderation_model_registry_corpus,
+);
+impl ModerationRegistrySubmitCorpusArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        let manifest_bytes =
+            load_moderation_registry_corpus_manifest_bytes(&self.manifest, self.format.as_str())?;
+        let client = context.client_from_config()?;
+        let response = submit(&client, &manifest_bytes)?;
+        render_json_response_ok_or_accepted(context, response)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationScreeningCommand {
+    /// List local moderation screening records.
+    List(ModerationScreeningListArgs),
+    /// Submit one deterministic local screening result JSON file.
+    Submit(ModerationScreeningSubmitArgs),
+}
+impl_run_for_subcommand!(ModerationScreeningCommand => List, Submit);
+#[derive(clap::Args, Debug)]
+pub struct ModerationScreeningListArgs {
+    /// Maximum number of screening records to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationScreeningListArgs,
+    Client::get_sorafs_moderation_screening_results,
+);
+impl_json_limit_run_with!(ModerationScreeningListArgs => SorafsModerationScreeningResultsFilter);
+#[derive(clap::Args, Debug)]
+pub struct ModerationScreeningSubmitArgs {
+    /// JSON request containing canonical signed-result or committee authority.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    ModerationScreeningSubmitArgs,
+    Client::post_sorafs_moderation_screening_result,
+);
+impl ModerationScreeningSubmitArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(
+            &Client,
+            &SorafsModerationScreeningResultRequest<'_>,
+        ) -> Result<Response<Vec<u8>>>,
+    {
+        let payload = load_moderation_screening_submit_payload(&self.input)?;
+        let request = payload.as_request();
+        let client = context.client_from_config()?;
+        let response = submit(&client, &request)?;
+        render_json_response_ok_or_accepted(context, response)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModerationScreeningSubmitPayload {
+    idempotency_key_hex: String,
+    evidence_kind: String,
+    authority_b64: String,
+    committee_member_results_b64: Vec<String>,
+}
+impl ModerationScreeningSubmitPayload {
+    fn as_request(&self) -> SorafsModerationScreeningResultRequest<'_> {
+        SorafsModerationScreeningResultRequest {
+            idempotency_key_hex: self.idempotency_key_hex.as_str(),
+            evidence_kind: self.evidence_kind.as_str(),
+            authority_b64: self.authority_b64.as_str(),
+            committee_member_results_b64: self.committee_member_results_b64.as_slice(),
+        }
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationQuarantineCommand {
+    /// List local moderation quarantine records.
+    List(ModerationQuarantineListArgs),
+    /// Store or read local encrypted quarantine payload objects.
+    #[command(subcommand)]
+    Object(ModerationQuarantineObjectCommand),
+    /// Deliver payload-free juror notification manifests.
+    #[command(subcommand)]
+    Notifications(ModerationQuarantineNotificationsCommand),
+    /// Mark a local moderation quarantine record reviewed.
+    Review(ModerationQuarantineReviewArgs),
+    /// Release a reviewed local moderation quarantine record.
+    Release(ModerationQuarantineReleaseArgs),
+    /// Build a reviewed quarantine appeal finance handoff.
+    AppealHandoff(ModerationQuarantineAppealHandoffArgs),
+    /// Read one role-gated local quarantine operator-panel workflow view.
+    OperatorPanel(ModerationQuarantineOperatorPanelArgs),
+    /// Build a payload-free bridge automation plan from the operator-panel view.
+    BridgePlan(ModerationQuarantineBridgePlanArgs),
+    /// Run a local payload-free operator-panel workflow service.
+    OperatorServe(ModerationQuarantineOperatorServeArgs),
+    /// Probe a deployed operator workflow service and emit payload-free evidence.
+    OperatorCanary(ModerationQuarantineOperatorCanaryArgs),
+}
+impl_run_for_subcommand!(ModerationQuarantineCommand => List, Object, Notifications, Review, Release, AppealHandoff, OperatorPanel, BridgePlan, OperatorServe, OperatorCanary);
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineListArgs {
+    /// Maximum number of quarantine records to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineListArgs,
+    Client::get_sorafs_moderation_quarantine,
+);
+impl_json_limit_run_with!(ModerationQuarantineListArgs => SorafsModerationQuarantineFilter);
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationQuarantineObjectCommand {
+    /// Seal payload bytes into the local encrypted quarantine object store.
+    Store(ModerationQuarantineObjectStoreArgs),
+    /// Read and verify one local encrypted quarantine object.
+    Read(ModerationQuarantineObjectReadArgs),
+}
+impl_run_for_subcommand!(ModerationQuarantineObjectCommand => Store, Read);
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineObjectStoreArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// Path to the quarantined payload bytes to seal.
+    #[arg(long = "payload-file", value_name = "PATH")]
+    payload_file: PathBuf,
+    /// Capture timestamp (RFC3339 or `@unix_seconds`; defaults to local now).
+    #[arg(long = "captured-at", value_name = "RFC3339|@UNIX")]
+    captured_at: Option<String>,
+    /// Optional content type label recorded with the object.
+    #[arg(long = "content-type", value_name = "TEXT")]
+    content_type: Option<String>,
+    /// Optional object-store notes recorded with the object.
+    #[arg(long = "notes", value_name = "TEXT")]
+    notes: Option<String>,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineObjectStoreArgs,
+    Client::post_sorafs_moderation_quarantine_object,
+);
+impl ModerationQuarantineObjectStoreArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(
+            &Client,
+            &str,
+            &SorafsModerationQuarantineObjectStoreRequest<'_>,
+        ) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let payload = fs::read(&self.payload_file).wrap_err_with(|| {
+            format!(
+                "failed to read quarantine payload file `{}`",
+                self.payload_file.display()
+            )
+        })?;
+        if payload.is_empty() {
+            return Err(eyre!(
+                "--payload-file `{}` must not be empty",
+                self.payload_file.display()
+            ));
+        }
+        let captured_at_unix = parse_timestamp_or_now(self.captured_at.as_deref(), "captured-at")?;
+        let content_type = optional_trimmed_text(self.content_type.as_deref(), "--content-type")?;
+        let notes = optional_trimmed_text(self.notes.as_deref(), "--notes")?;
+        let request = SorafsModerationQuarantineObjectStoreRequest {
+            payload: &payload,
+            captured_at_unix: Some(captured_at_unix),
+            content_type: content_type.as_deref(),
+            notes: notes.as_deref(),
+        };
+        let client = context.client_from_config()?;
+        let response = submit(&client, &quarantine_id, &request)?;
+        render_json_response_ok_or_accepted(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineObjectReadArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineObjectReadArgs,
+    Client::get_sorafs_moderation_quarantine_object,
+);
+impl ModerationQuarantineObjectReadArgs {
+    fn run_with<C, F>(&self, context: &mut C, read: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let client = context.client_from_config()?;
+        let response = read(&client, &quarantine_id)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum ModerationQuarantineNotificationsCommand {
+    /// Deliver one payload-free juror notification manifest.
+    Deliver(ModerationQuarantineNotificationsDeliverArgs),
+    /// Probe a deployed juror notification transport and emit payload-free evidence.
+    Canary(ModerationQuarantineNotificationsCanaryArgs),
+}
+impl_run_for_subcommand!(ModerationQuarantineNotificationsCommand => Deliver, Canary);
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineNotificationsDeliverArgs {
+    /// Payload-free juror notification manifest JSON.
+    #[arg(long = "manifest", value_name = "PATH")]
+    manifest: PathBuf,
+    /// Directory where canonical notification JSON files are written.
+    #[arg(long = "out-dir", value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+    /// Optional webhook endpoint that receives each notification JSON.
+    #[arg(long = "webhook-url", value_name = "URL")]
+    webhook_url: Option<String>,
+    /// Webhook request timeout in seconds.
+    #[arg(long = "timeout-secs", default_value_t = 10)]
+    timeout_secs: u64,
+}
+impl Run for ModerationQuarantineNotificationsDeliverArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let http_client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent("iroha-cli sorafs-moderation-notifications")
+            .build()
+            .wrap_err("failed to build SoraFS moderation notification HTTP client")?;
+        self.run_with(context, |url, body| {
+            post_moderation_juror_notification_webhook(&http_client, url, body)
+        })
+    }
+}
+impl ModerationQuarantineNotificationsDeliverArgs {
+    fn run_with<C, F>(&self, context: &mut C, mut post_webhook: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnMut(&str, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        if self.out_dir.is_none() && self.webhook_url.is_none() {
+            return Err(eyre!(
+                "at least one of --out-dir or --webhook-url is required"
+            ));
+        }
+        let webhook_url = self
+            .webhook_url
+            .as_deref()
+            .map(|url| required_trimmed_text(url, "--webhook-url"))
+            .transpose()?;
+        let manifest = load_moderation_juror_notifications_manifest(&self.manifest)?;
+        let notifications = moderation_juror_notification_entries(&manifest)?;
+        if notifications.is_empty() {
+            return Err(eyre!(
+                "juror notification manifest `{}` does not contain notifications to deliver",
+                self.manifest.display()
+            ));
+        }
+        if let Some(out_dir) = &self.out_dir {
+            fs::create_dir_all(out_dir).wrap_err_with(|| {
+                format!(
+                    "failed to create juror notification outbox `{}`",
+                    out_dir.display()
+                )
+            })?;
+        }
+        let mut deliveries = Vec::with_capacity(notifications.len());
+        for notification in notifications {
+            let canonical = norito::json::to_vec(notification.value)
+                .wrap_err("failed to encode juror notification JSON")?;
+            let outbox_path = if let Some(out_dir) = &self.out_dir {
+                let path = out_dir.join(format!(
+                    "{}.json",
+                    safe_moderation_notification_filename(notification.delivery_id)
+                ));
+                fs::write(&path, &canonical).wrap_err_with(|| {
+                    format!(
+                        "failed to write juror notification outbox file `{}`",
+                        path.display()
+                    )
+                })?;
+                Value::from(path.to_string_lossy().into_owned())
+            } else {
+                Value::Null
+            };
+            let mut webhook_status = Value::Null;
+            let mut webhook_response_bytes = Value::Null;
+            let webhook_response_body_blake3 = if let Some(url) = webhook_url.as_deref() {
+                let response = post_webhook(url, &canonical)?;
+                let status = response.status();
+                let body = response.into_body();
+                if !status.is_success() {
+                    return Err(make_http_error(status, &body));
+                }
+                webhook_status = Value::from(u64::from(status.as_u16()));
+                webhook_response_bytes = Value::from(u64::try_from(body.len()).unwrap_or(u64::MAX));
+                Value::from(encode(blake3::hash(&body).as_bytes()))
+            } else {
+                Value::Null
+            };
+            deliveries.push(moderation_juror_notification_delivery_result_json(
+                notification,
+                canonical.len(),
+                &canonical,
+                outbox_path,
+                webhook_status,
+                webhook_response_bytes,
+                webhook_response_body_blake3,
+            ));
+        }
+        let mut output = Map::new();
+        output.insert(
+            "schema".into(),
+            Value::from("sorafs.moderation.juror_notifications.delivery.v1"),
+        );
+        output.insert("source".into(), Value::from("juror-notifications"));
+        output.insert("status".into(), Value::from("delivered"));
+        output.insert(
+            "manifest_path".into(),
+            Value::from(self.manifest.to_string_lossy().into_owned()),
+        );
+        output.insert(
+            "out_dir".into(),
+            self.out_dir.as_ref().map_or(Value::Null, |path| {
+                Value::from(path.to_string_lossy().into_owned())
+            }),
+        );
+        output.insert(
+            "webhook_url".into(),
+            webhook_url.as_deref().map_or(Value::Null, Value::from),
+        );
+        output.insert(
+            "delivery_count".into(),
+            Value::from(deliveries.len() as u64),
+        );
+        output.insert("payload_bytes_included".into(), Value::Bool(false));
+        output.insert("private_payloads_included".into(), Value::Bool(false));
+        output.insert("deliveries".into(), Value::Array(deliveries));
+        context.print_data(&Value::Object(output))
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineNotificationsCanaryArgs {
+    /// Payload-free juror notification manifest JSON used as the canary probe.
+    #[arg(long = "manifest", value_name = "PATH")]
+    manifest: PathBuf,
+    /// Deployed webhook endpoint to probe.
+    #[arg(long = "webhook-url", value_name = "URL")]
+    webhook_url: String,
+    /// Optional path where payload-free canary evidence JSON is written.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+    /// Webhook request timeout in seconds.
+    #[arg(long = "timeout-secs", default_value_t = 10)]
+    timeout_secs: u64,
+}
+impl Run for ModerationQuarantineNotificationsCanaryArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let http_client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent("iroha-cli sorafs-moderation-notification-canary")
+            .build()
+            .wrap_err("failed to build SoraFS moderation notification canary HTTP client")?;
+        self.run_with(context, |url, body| {
+            post_moderation_juror_notification_webhook(&http_client, url, body)
+        })
+    }
+}
+impl ModerationQuarantineNotificationsCanaryArgs {
+    fn run_with<C, F>(&self, context: &mut C, mut post_webhook: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnMut(&str, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        let webhook_url = required_trimmed_text(&self.webhook_url, "--webhook-url")?;
+        let manifest = load_moderation_juror_notifications_manifest(&self.manifest)?;
+        let notifications = moderation_juror_notification_entries(&manifest)?;
+        if notifications.is_empty() {
+            return Err(eyre!(
+                "juror notification canary manifest `{}` does not contain notifications to probe",
+                self.manifest.display()
+            ));
+        }
+        let mut probes = Vec::with_capacity(notifications.len());
+        for notification in notifications {
+            let canonical = norito::json::to_vec(notification.value)
+                .wrap_err("failed to encode juror notification canary JSON")?;
+            let response = post_webhook(&webhook_url, &canonical)?;
+            probes.push(moderation_juror_notification_canary_probe_json(
+                notification,
+                &canonical,
+                response,
+            ));
+        }
+        let status = if probes.iter().all(moderation_canary_probe_ok) {
+            "passed"
+        } else {
+            "failed"
+        };
+        let mut evidence = Map::new();
+        evidence.insert(
+            "schema".into(),
+            Value::from("sorafs.moderation.juror_notifications.transport_canary.v1"),
+        );
+        evidence.insert("source".into(), Value::from("juror-notifications"));
+        evidence.insert("status".into(), Value::from(status));
+        evidence.insert(
+            "manifest_path".into(),
+            Value::from(self.manifest.to_string_lossy().into_owned()),
+        );
+        evidence.insert(
+            "manifest_body_blake3_hex".into(),
+            Value::from(encode(
+                blake3::hash(
+                    &norito::json::to_vec(&manifest)
+                        .wrap_err("failed to encode juror notification canary manifest")?,
+                )
+                .as_bytes(),
+            )),
+        );
+        evidence.insert("webhook_url".into(), Value::from(webhook_url));
+        evidence.insert("probe_count".into(), Value::from(probes.len() as u64));
+        evidence.insert(
+            "accepted_count".into(),
+            Value::from(
+                probes
+                    .iter()
+                    .filter(|probe| moderation_canary_probe_ok(probe))
+                    .count() as u64,
+            ),
+        );
+        evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+        evidence.insert("private_payloads_included".into(), Value::Bool(false));
+        evidence.insert("probes".into(), Value::Array(probes));
+        let evidence = Value::Object(evidence);
+        if let Some(path) = &self.out {
+            write_json_artifact(path, &evidence, "juror notification canary evidence")?;
+        }
+        context.print_data(&evidence)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineReviewArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// Operator identity recorded in the checkpoint (defaults to the CLI account).
+    #[arg(long = "reviewed-by", value_name = "TEXT")]
+    reviewed_by: Option<String>,
+    /// Review timestamp (RFC3339 or `@unix_seconds`; defaults to local now).
+    #[arg(long = "reviewed-at", value_name = "RFC3339|@UNIX")]
+    reviewed_at: Option<String>,
+    /// Optional review notes recorded with the transition.
+    #[arg(long = "notes", value_name = "TEXT")]
+    notes: Option<String>,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineReviewArgs,
+    Client::post_sorafs_moderation_quarantine_review,
+);
+impl ModerationQuarantineReviewArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(
+            &Client,
+            &str,
+            &SorafsModerationQuarantineReviewRequest<'_>,
+        ) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let reviewed_by =
+            moderation_actor_or_default(context, self.reviewed_by.as_deref(), "--reviewed-by")?;
+        let notes = optional_trimmed_text(self.notes.as_deref(), "--notes")?;
+        let reviewed_at_unix = parse_timestamp_or_now(self.reviewed_at.as_deref(), "reviewed-at")?;
+        let request = SorafsModerationQuarantineReviewRequest {
+            reviewed_by: reviewed_by.as_str(),
+            reviewed_at_unix: Some(reviewed_at_unix),
+            notes: notes.as_deref(),
+        };
+        let client = context.client_from_config()?;
+        let response = submit(&client, &quarantine_id, &request)?;
+        render_json_response_ok_or_accepted(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineReleaseArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// Release authority recorded in the checkpoint (defaults to the CLI account).
+    #[arg(long = "release-authority", value_name = "TEXT")]
+    release_authority: Option<String>,
+    /// Release timestamp (RFC3339 or `@unix_seconds`; defaults to local now).
+    #[arg(long = "released-at", value_name = "RFC3339|@UNIX")]
+    released_at: Option<String>,
+    /// Optional release notes recorded with the transition.
+    #[arg(long = "notes", value_name = "TEXT")]
+    notes: Option<String>,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineReleaseArgs,
+    Client::post_sorafs_moderation_quarantine_release,
+);
+impl ModerationQuarantineReleaseArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(
+            &Client,
+            &str,
+            &SorafsModerationQuarantineReleaseRequest<'_>,
+        ) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let release_authority = moderation_actor_or_default(
+            context,
+            self.release_authority.as_deref(),
+            "--release-authority",
+        )?;
+        let notes = optional_trimmed_text(self.notes.as_deref(), "--notes")?;
+        let released_at_unix = parse_timestamp_or_now(self.released_at.as_deref(), "released-at")?;
+        let request = SorafsModerationQuarantineReleaseRequest {
+            release_authority: release_authority.as_str(),
+            released_at_unix: Some(released_at_unix),
+            notes: notes.as_deref(),
+        };
+        let client = context.client_from_config()?;
+        let response = submit(&client, &quarantine_id, &request)?;
+        render_json_response_ok_or_accepted(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineAppealHandoffArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// JSON appeal handoff request payload path.
+    #[arg(long = "input", value_name = "PATH")]
+    input: PathBuf,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineAppealHandoffArgs,
+    Client::post_sorafs_moderation_quarantine_appeal_handoff_json,
+);
+impl ModerationQuarantineAppealHandoffArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, &[u8]) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let payload =
+            load_sorafs_json_payload(&self.input, "moderation quarantine appeal handoff")?;
+        let client = context.client_from_config()?;
+        let response = submit(&client, &quarantine_id, &payload)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineOperatorPanelArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// Maximum number of matching ballots to return.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineOperatorPanelArgs,
+    Client::get_sorafs_moderation_quarantine_operator_panel,
+);
+impl ModerationQuarantineOperatorPanelArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, SorafsModerationQuarantineFilter) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let filter = SorafsModerationQuarantineFilter { limit: self.limit };
+        let client = context.client_from_config()?;
+        let response = get(&client, &quarantine_id, filter)?;
+        render_json_response(context, response)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineBridgePlanArgs {
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// Maximum number of matching ballots to inspect.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+impl_run_with_client_methods!(
+    ModerationQuarantineBridgePlanArgs,
+    Client::get_sorafs_moderation_quarantine_operator_panel,
+);
+const MODERATION_OPERATOR_SERVICE_DEFAULT_LISTEN: &str = "127.0.0.1:9201";
+const MODERATION_OPERATOR_SERVICE_DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+const MODERATION_OPERATOR_CSRF_HEADER: &str = "X-SoraFS-Operator-CSRF";
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineOperatorServeArgs {
+    /// Local host:port for the operator workflow service.
+    #[arg(long, default_value = MODERATION_OPERATOR_SERVICE_DEFAULT_LISTEN)]
+    listen: String,
+    /// Default ballot limit for operator-panel and bridge-plan reads.
+    #[arg(long)]
+    limit: Option<u32>,
+    /// Maximum accepted HTTP request body bytes.
+    #[arg(long, default_value_t = MODERATION_OPERATOR_SERVICE_DEFAULT_MAX_BODY_BYTES)]
+    max_body_bytes: usize,
+}
+#[derive(clap::Args, Debug)]
+pub struct ModerationQuarantineOperatorCanaryArgs {
+    /// Base URL of the deployed operator workflow service.
+    #[arg(long = "operator-url", value_name = "URL")]
+    operator_url: String,
+    /// 16-byte local quarantine id encoded as hexadecimal.
+    #[arg(long = "quarantine-id", value_name = "HEX")]
+    quarantine_id: String,
+    /// Maximum number of matching ballots to request from readback routes.
+    #[arg(long)]
+    limit: Option<u32>,
+    /// HTTP timeout in seconds.
+    #[arg(long = "timeout-secs", default_value_t = 30)]
+    timeout_secs: u64,
+    /// Optional path where the canary evidence JSON will be written.
+    #[arg(long = "out", value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+impl Run for ModerationQuarantineOperatorServeArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let client = context.client_from_config()?;
+        let service = self.service(
+            Arc::new(client),
+            context.config().torii_api_url.as_str().to_string(),
+            context.config().account.to_string(),
+        )?;
+        let listener = TcpListener::bind(&service.listen).wrap_err_with(|| {
+            format!(
+                "failed to bind SoraFS moderation operator service to `{}`",
+                service.listen
+            )
+        })?;
+        context.print_data(&service.status_json())?;
+        let service = Arc::new(service);
+        for stream in listener.incoming() {
+            let service = Arc::clone(&service);
+            match stream {
+                Ok(stream) => {
+                    thread::spawn(move || {
+                        if let Err(err) = moderation_operator_handle_stream(stream, &service) {
+                            eprintln!("SoraFS moderation operator service request failed: {err}");
+                        }
+                    });
+                }
+                Err(err) => {
+                    return Err(eyre!(
+                        "failed to accept SoraFS moderation operator service connection: {err}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Run for ModerationQuarantineOperatorCanaryArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent("sorafs-cli moderation-operator-canary")
+            .build()
+            .wrap_err("failed to construct SoraFS moderation operator canary HTTP client")?;
+        self.run_with_fetch(context, |url| {
+            moderation_operator_canary_http_get(&client, url)
+        })
+    }
+}
+impl ModerationQuarantineOperatorCanaryArgs {
+    fn run_with_fetch<C, F>(&self, context: &mut C, mut fetch: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnMut(&str) -> Result<ModerationOperatorCanaryHttpResponse>,
+    {
+        let operator_url = required_trimmed_text(&self.operator_url, "--operator-url")?;
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let evidence = moderation_operator_canary_evidence_json(
+            &operator_url,
+            &quarantine_id,
+            self.limit,
+            &mut fetch,
+        )?;
+        if let Some(path) = &self.out {
+            ensure_parent_dir(path)?;
+            let bytes = norito::json::to_vec_pretty(&evidence)
+                .wrap_err("failed to serialize SoraFS moderation operator canary evidence")?;
+            fs::write(path, bytes).wrap_err_with(|| {
+                format!(
+                    "failed to write SoraFS moderation operator canary evidence to `{}`",
+                    path.display()
+                )
+            })?;
+        }
+        context.print_data(&evidence)
+    }
+}
+impl ModerationQuarantineOperatorServeArgs {
+    fn service(
+        &self,
+        workflow_source: Arc<dyn ModerationOperatorWorkflowSource>,
+        upstream: String,
+        default_actor: String,
+    ) -> Result<ModerationOperatorService> {
+        if self.listen.trim().is_empty() {
+            return Err(eyre!("--listen must not be empty"));
+        }
+        if self.max_body_bytes == 0 {
+            return Err(eyre!("--max-body-bytes must be greater than zero"));
+        }
+        let csrf_token = generate_moderation_operator_csrf_token()?;
+        Ok(ModerationOperatorService {
+            listen: self.listen.trim().to_string(),
+            default_limit: self.limit,
+            max_body_bytes: self.max_body_bytes,
+            upstream,
+            default_actor,
+            csrf_token,
+            workflow_source,
+        })
+    }
+}
+impl ModerationQuarantineBridgePlanArgs {
+    fn run_with<C, F>(&self, context: &mut C, get: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &str, SorafsModerationQuarantineFilter) -> Result<Response<Vec<u8>>>,
+    {
+        let quarantine_id = normalize_hex_digest::<16>(&self.quarantine_id, "--quarantine-id")?;
+        let filter = SorafsModerationQuarantineFilter { limit: self.limit };
+        let client = context.client_from_config()?;
+        let response = get(&client, &quarantine_id, filter)?;
+        render_moderation_quarantine_bridge_plan_response(context, response, &quarantine_id)
+    }
+}
+#[derive(clap::Subcommand, Debug)]
+pub enum RepairCommand {
+    /// List finalized chain-authoritative repair tasks.
+    List(RepairListArgs),
+    /// Claim a queued repair task with a native ledger action.
+    Claim(RepairClaimArgs),
+    /// Renew the current repair lease with a native ledger action.
+    Renew(RepairRenewArgs),
+    /// Commit a successful terminal repair outcome.
+    Complete(RepairCompleteArgs),
+    /// Commit an unsuccessful terminal repair outcome.
+    Fail(RepairFailArgs),
+    /// Atomically escalate a repair task into a terminal slash proposal.
+    Escalate(RepairEscalateArgs),
+}
+impl_run_for_subcommand!(RepairCommand => List, Claim, Renew, Complete, Fail, Escalate);
+#[derive(clap::Args, Debug)]
+pub struct RepairListArgs {
+    /// Fetch one canonical repair ticket instead of a page.
+    #[arg(long = "ticket-id", value_name = "ID")]
+    ticket_id: Option<String>,
+    /// Bounded task page size (1 through 500).
+    #[arg(long, value_name = "COUNT")]
+    limit: Option<u32>,
+    /// Optional finalized block height; requires `--expected-finalized-block-hash`.
+    #[arg(long = "expected-finalized-height", value_name = "HEIGHT")]
+    expected_finalized_height: Option<u64>,
+    /// Optional finalized block hash; requires `--expected-finalized-height`.
+    #[arg(long = "expected-finalized-block-hash", value_name = "HEX")]
+    expected_finalized_block_hash: Option<String>,
+    /// Optional exclusive immutable task-id cursor.
+    #[arg(long = "after-task-id", value_name = "HEX")]
+    after_task_id: Option<String>,
+}
+impl_run_with_client_methods!(
+    RepairListArgs,
+    Client::get_sorafs_repair_tasks,
+    Client::get_sorafs_repair_task,
+);
+impl RepairListArgs {
+    fn run_with<C, F, G>(&self, context: &mut C, list: F, get: G) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &SorafsRepairTasksFilter<'_>) -> Result<Response<Vec<u8>>>,
+        G: FnOnce(&Client, &str, &SorafsRepairFinalizedAnchor<'_>) -> Result<Response<Vec<u8>>>,
+    {
+        if self.limit.is_some_and(|limit| !(1..=500).contains(&limit)) {
+            return Err(eyre!("--limit must be within 1..=500"));
+        }
+        if self.expected_finalized_height.is_some() != self.expected_finalized_block_hash.is_some()
+        {
+            return Err(eyre!(
+                "--expected-finalized-height and --expected-finalized-block-hash must be supplied together"
+            ));
+        }
+        if self.expected_finalized_height == Some(0) {
+            return Err(eyre!("--expected-finalized-height must be non-zero"));
+        }
+        let finalized_block_hash = self
+            .expected_finalized_block_hash
+            .as_deref()
+            .map(|hex| normalize_hex_digest::<32>(hex, "--expected-finalized-block-hash"))
+            .transpose()?;
+        let after_task_id = self
+            .after_task_id
+            .as_deref()
+            .map(|hex| normalize_hex_digest::<32>(hex, "--after-task-id"))
+            .transpose()?;
+        let finalized = SorafsRepairFinalizedAnchor {
+            expected_finalized_height: self.expected_finalized_height,
+            expected_finalized_block_hash_hex: finalized_block_hash.as_deref(),
+        };
+        let client = context.client_from_config()?;
+        let response = if let Some(ticket_id) = self.ticket_id.as_deref() {
+            if self.limit.is_some() || after_task_id.is_some() {
+                return Err(eyre!(
+                    "--limit and --after-task-id cannot be combined with --ticket-id"
+                ));
+            }
+            let ticket_id = parse_repair_ticket_id(ticket_id, "--ticket-id")?;
+            get(&client, &ticket_id.0, &finalized)?
+        } else {
+            let filter = SorafsRepairTasksFilter {
+                finalized,
+                limit: self.limit,
+                after_task_id_hex: after_task_id.as_deref(),
+            };
+            list(&client, &filter)?
         };
         render_json_response(context, response)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct RepairClaimArgs {
     /// Repair ticket identifier (e.g., `REP-401`).
     #[arg(long = "ticket-id", value_name = "ID")]
     ticket_id: String,
-    /// Manifest digest bound to the ticket (hex-encoded).
-    #[arg(long = "manifest-digest", value_name = "HEX")]
-    manifest_digest: String,
-    /// Provider identifier owning the ticket (hex-encoded).
-    #[arg(long = "provider-id", value_name = "HEX")]
-    provider_id: String,
-    /// Optional timestamp for the claim (RFC3339 or `@unix_seconds`).
-    #[arg(long = "claimed-at", value_name = "RFC3339|@UNIX")]
-    claimed_at: Option<String>,
+    /// Exact task revision observed before claiming.
+    #[arg(long = "expected-revision", value_name = "REVISION")]
+    expected_revision: u64,
+    /// Requested lease duration measured from the committing block time.
+    #[arg(long = "lease-duration-ms", default_value_t = 60_000)]
+    lease_duration_ms: u64,
     /// Optional idempotency key (auto-generated when omitted).
     #[arg(long = "idempotency-key", value_name = "KEY")]
     idempotency_key: Option<String>,
 }
-
-impl Run for RepairClaimArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(context, Client::post_sorafs_repair_claim)
-    }
-}
-
+impl_run_with_client_methods!(RepairClaimArgs, Client::post_sorafs_repair_claim);
 impl RepairClaimArgs {
     fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
     where
         C: RunContext,
-        F: FnOnce(&Client, &SorafsRepairWorkerClaimRequest) -> Result<Response<Vec<u8>>>,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
     {
         ensure_optional_non_empty(self.idempotency_key.as_deref(), "idempotency-key")?;
         let ticket_id = parse_repair_ticket_id(&self.ticket_id, "--ticket-id")?;
-        let manifest_digest = parse_hex_array::<32>(&self.manifest_digest, "--manifest-digest")?;
-        let provider_id = parse_hex_array::<32>(&self.provider_id, "--provider-id")?;
-        let claimed_at_unix = parse_timestamp_or_now(self.claimed_at.as_deref(), "claimed-at")?;
-        let idempotency_key = self
-            .idempotency_key
-            .clone()
-            .unwrap_or_else(|| generate_nonce_hex(12));
-        let action = RepairWorkerActionV1::Claim { claimed_at_unix };
-        let (worker_id, signature) = build_repair_worker_signature(
-            context.config(),
-            &ticket_id,
-            manifest_digest,
-            provider_id,
-            &idempotency_key,
-            action,
-        )?;
-        let request = SorafsRepairWorkerClaimRequest {
-            ticket_id,
-            manifest_digest_hex: encode(manifest_digest),
-            worker_id,
-            claimed_at_unix,
-            idempotency_key,
-            signature,
+        validate_repair_revision(self.expected_revision, "--expected-revision")?;
+        if self.lease_duration_ms == 0 {
+            return Err(eyre!("--lease-duration-ms must be non-zero"));
+        }
+        let idempotency_key = match self.idempotency_key.clone() {
+            Some(idempotency_key) => idempotency_key,
+            None => generate_nonce_hex(12)?,
         };
-        let client = context.client_from_config();
-        let response = submit(&client, &request)?;
-        render_json_response(context, response)
+        let action = SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
+            lease_duration_ms: self.lease_duration_ms,
+            idempotency_key,
+        });
+        let client = context.client_from_config()?;
+        let transaction =
+            build_repair_action_transaction(&client, &ticket_id, self.expected_revision, action)?;
+        let hash = submit(&client, &transaction)?;
+        render_repair_transaction_hash(context, &hash)
     }
 }
-
+#[derive(clap::Args, Debug)]
+pub struct RepairRenewArgs {
+    /// Repair ticket identifier (e.g., `REP-401`).
+    #[arg(long = "ticket-id", value_name = "ID")]
+    ticket_id: String,
+    /// Exact task revision observed before renewing.
+    #[arg(long = "expected-revision", value_name = "REVISION")]
+    expected_revision: u64,
+    /// Exact current lease generation.
+    #[arg(long = "lease-generation", value_name = "GENERATION")]
+    lease_generation: u64,
+    /// Requested lease duration measured from the committing block time.
+    #[arg(long = "lease-duration-ms", default_value_t = 60_000)]
+    lease_duration_ms: u64,
+    /// Optional idempotency key (auto-generated when omitted).
+    #[arg(long = "idempotency-key", value_name = "KEY")]
+    idempotency_key: Option<String>,
+}
+impl_run_with_client_methods!(RepairRenewArgs, Client::post_sorafs_repair_heartbeat);
+impl RepairRenewArgs {
+    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
+    {
+        ensure_optional_non_empty(self.idempotency_key.as_deref(), "idempotency-key")?;
+        let ticket_id = parse_repair_ticket_id(&self.ticket_id, "--ticket-id")?;
+        validate_repair_revision(self.expected_revision, "--expected-revision")?;
+        validate_repair_revision(self.lease_generation, "--lease-generation")?;
+        if self.lease_duration_ms == 0 {
+            return Err(eyre!("--lease-duration-ms must be non-zero"));
+        }
+        let idempotency_key = match self.idempotency_key.clone() {
+            Some(idempotency_key) => idempotency_key,
+            None => generate_nonce_hex(12)?,
+        };
+        let action = SorafsRepairTaskActionV1::Renew(SorafsRepairRenewV1 {
+            lease_generation: self.lease_generation,
+            lease_duration_ms: self.lease_duration_ms,
+            idempotency_key,
+        });
+        let client = context.client_from_config()?;
+        let transaction =
+            build_repair_action_transaction(&client, &ticket_id, self.expected_revision, action)?;
+        let hash = submit(&client, &transaction)?;
+        render_repair_transaction_hash(context, &hash)
+    }
+}
 #[derive(clap::Args, Debug)]
 pub struct RepairCompleteArgs {
     /// Repair ticket identifier (e.g., `REP-401`).
     #[arg(long = "ticket-id", value_name = "ID")]
     ticket_id: String,
-    /// Manifest digest bound to the ticket (hex-encoded).
-    #[arg(long = "manifest-digest", value_name = "HEX")]
-    manifest_digest: String,
-    /// Provider identifier owning the ticket (hex-encoded).
-    #[arg(long = "provider-id", value_name = "HEX")]
-    provider_id: String,
-    /// Optional timestamp for the completion (RFC3339 or `@unix_seconds`).
-    #[arg(long = "completed-at", value_name = "RFC3339|@UNIX")]
-    completed_at: Option<String>,
-    /// Optional resolution notes.
-    #[arg(long = "resolution-notes", value_name = "TEXT")]
-    resolution_notes: Option<String>,
+    /// Exact task revision observed before completion.
+    #[arg(long = "expected-revision", value_name = "REVISION")]
+    expected_revision: u64,
+    /// Exact current lease generation.
+    #[arg(long = "lease-generation", value_name = "GENERATION")]
+    lease_generation: u64,
+    /// Digest of external completion evidence.
+    #[arg(long = "evidence-digest", value_name = "HEX")]
+    evidence_digest: String,
     /// Optional idempotency key (auto-generated when omitted).
     #[arg(long = "idempotency-key", value_name = "KEY")]
     idempotency_key: Option<String>,
 }
-
-impl Run for RepairCompleteArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(context, Client::post_sorafs_repair_complete)
-    }
-}
-
+impl_run_with_client_methods!(RepairCompleteArgs, Client::post_sorafs_repair_complete);
 impl RepairCompleteArgs {
     fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
     where
         C: RunContext,
-        F: FnOnce(&Client, &SorafsRepairWorkerCompleteRequest) -> Result<Response<Vec<u8>>>,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
     {
         ensure_optional_non_empty(self.idempotency_key.as_deref(), "idempotency-key")?;
-        ensure_optional_non_empty(self.resolution_notes.as_deref(), "resolution-notes")?;
         let ticket_id = parse_repair_ticket_id(&self.ticket_id, "--ticket-id")?;
-        let manifest_digest = parse_hex_array::<32>(&self.manifest_digest, "--manifest-digest")?;
-        let provider_id = parse_hex_array::<32>(&self.provider_id, "--provider-id")?;
-        let completed_at_unix =
-            parse_timestamp_or_now(self.completed_at.as_deref(), "completed-at")?;
-        let idempotency_key = self
-            .idempotency_key
-            .clone()
-            .unwrap_or_else(|| generate_nonce_hex(12));
-        let action = RepairWorkerActionV1::Complete {
-            completed_at_unix,
-            resolution_notes: self.resolution_notes.clone(),
+        validate_repair_revision(self.expected_revision, "--expected-revision")?;
+        validate_repair_revision(self.lease_generation, "--lease-generation")?;
+        let evidence_digest = parse_hex_array::<32>(&self.evidence_digest, "--evidence-digest")?;
+        let idempotency_key = match self.idempotency_key.clone() {
+            Some(idempotency_key) => idempotency_key,
+            None => generate_nonce_hex(12)?,
         };
-        let (worker_id, signature) = build_repair_worker_signature(
-            context.config(),
-            &ticket_id,
-            manifest_digest,
-            provider_id,
-            &idempotency_key,
-            action,
-        )?;
-        let request = SorafsRepairWorkerCompleteRequest {
-            ticket_id,
-            manifest_digest_hex: encode(manifest_digest),
-            worker_id,
-            completed_at_unix,
-            resolution_notes: self.resolution_notes.clone(),
+        let action = SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 {
+            lease_generation: self.lease_generation,
+            evidence_digest,
             idempotency_key,
-            signature,
-        };
-        let client = context.client_from_config();
-        let response = submit(&client, &request)?;
-        render_json_response(context, response)
+        });
+        let client = context.client_from_config()?;
+        let transaction =
+            build_repair_action_transaction(&client, &ticket_id, self.expected_revision, action)?;
+        let hash = submit(&client, &transaction)?;
+        render_repair_transaction_hash(context, &hash)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct RepairFailArgs {
     /// Repair ticket identifier (e.g., `REP-401`).
     #[arg(long = "ticket-id", value_name = "ID")]
     ticket_id: String,
-    /// Manifest digest bound to the ticket (hex-encoded).
-    #[arg(long = "manifest-digest", value_name = "HEX")]
-    manifest_digest: String,
-    /// Provider identifier owning the ticket (hex-encoded).
-    #[arg(long = "provider-id", value_name = "HEX")]
-    provider_id: String,
-    /// Optional timestamp for the failure (RFC3339 or `@unix_seconds`).
-    #[arg(long = "failed-at", value_name = "RFC3339|@UNIX")]
-    failed_at: Option<String>,
-    /// Failure reason.
-    #[arg(long = "reason", value_name = "TEXT")]
-    reason: String,
+    /// Exact task revision observed before failure.
+    #[arg(long = "expected-revision", value_name = "REVISION")]
+    expected_revision: u64,
+    /// Exact current lease generation.
+    #[arg(long = "lease-generation", value_name = "GENERATION")]
+    lease_generation: u64,
+    /// Digest of the external failure reason or evidence.
+    #[arg(long = "failure-digest", value_name = "HEX")]
+    failure_digest: String,
     /// Optional idempotency key (auto-generated when omitted).
     #[arg(long = "idempotency-key", value_name = "KEY")]
     idempotency_key: Option<String>,
 }
-
-impl Run for RepairFailArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(context, Client::post_sorafs_repair_fail)
-    }
-}
-
+impl_run_with_client_methods!(RepairFailArgs, Client::post_sorafs_repair_fail);
 impl RepairFailArgs {
     fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
     where
         C: RunContext,
-        F: FnOnce(&Client, &SorafsRepairWorkerFailRequest) -> Result<Response<Vec<u8>>>,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
     {
         ensure_optional_non_empty(self.idempotency_key.as_deref(), "idempotency-key")?;
-        if self.reason.trim().is_empty() {
-            return Err(eyre!("--reason must not be empty"));
-        }
         let ticket_id = parse_repair_ticket_id(&self.ticket_id, "--ticket-id")?;
-        let manifest_digest = parse_hex_array::<32>(&self.manifest_digest, "--manifest-digest")?;
-        let provider_id = parse_hex_array::<32>(&self.provider_id, "--provider-id")?;
-        let failed_at_unix = parse_timestamp_or_now(self.failed_at.as_deref(), "failed-at")?;
-        let idempotency_key = self
-            .idempotency_key
-            .clone()
-            .unwrap_or_else(|| generate_nonce_hex(12));
-        let action = RepairWorkerActionV1::Fail {
-            failed_at_unix,
-            reason: self.reason.clone(),
+        validate_repair_revision(self.expected_revision, "--expected-revision")?;
+        validate_repair_revision(self.lease_generation, "--lease-generation")?;
+        let failure_digest = parse_hex_array::<32>(&self.failure_digest, "--failure-digest")?;
+        let idempotency_key = match self.idempotency_key.clone() {
+            Some(idempotency_key) => idempotency_key,
+            None => generate_nonce_hex(12)?,
         };
-        let (worker_id, signature) = build_repair_worker_signature(
-            context.config(),
-            &ticket_id,
-            manifest_digest,
-            provider_id,
-            &idempotency_key,
-            action,
-        )?;
-        let request = SorafsRepairWorkerFailRequest {
-            ticket_id,
-            manifest_digest_hex: encode(manifest_digest),
-            worker_id,
-            failed_at_unix,
-            reason: self.reason.clone(),
+        let action = SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
+            lease_generation: self.lease_generation,
+            failure_digest,
             idempotency_key,
-            signature,
-        };
-        let client = context.client_from_config();
-        let response = submit(&client, &request)?;
-        render_json_response(context, response)
+        });
+        let client = context.client_from_config()?;
+        let transaction =
+            build_repair_action_transaction(&client, &ticket_id, self.expected_revision, action)?;
+        let hash = submit(&client, &transaction)?;
+        render_repair_transaction_hash(context, &hash)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct RepairEscalateArgs {
     /// Repair ticket identifier (e.g., `REP-401`).
     #[arg(long = "ticket-id", value_name = "ID")]
     ticket_id: String,
+    /// Exact task revision observed before escalation.
+    #[arg(long = "expected-revision", value_name = "REVISION")]
+    expected_revision: u64,
+    /// Exact current lease generation.
+    #[arg(long = "lease-generation", value_name = "GENERATION")]
+    lease_generation: u64,
     /// Manifest digest bound to the ticket (hex-encoded).
     #[arg(long = "manifest-digest", value_name = "HEX")]
     manifest_digest: String,
     /// Provider identifier owning the ticket (hex-encoded).
     #[arg(long = "provider-id", value_name = "HEX")]
     provider_id: String,
-    /// Proposed penalty amount in nano-XOR.
-    #[arg(long = "penalty-nano", value_name = "NANO")]
-    penalty_nano: u128,
+    /// Proposed exact XOR-denominated penalty.
+    #[arg(long = "penalty", value_name = "QUANTITY")]
+    penalty: String,
     /// Escalation rationale for governance review.
     #[arg(long = "rationale", value_name = "TEXT")]
     rationale: String,
@@ -796,39 +3312,24 @@ pub struct RepairEscalateArgs {
     /// Optional timestamp for the proposal (RFC3339 or `@unix_seconds`).
     #[arg(long = "submitted-at", value_name = "RFC3339|@UNIX")]
     submitted_at: Option<String>,
-    /// Optional approval votes in favor of the slash decision.
-    #[arg(long = "approve-votes", value_name = "COUNT")]
-    approve_votes: Option<u32>,
-    /// Optional approval votes against the slash decision.
-    #[arg(long = "reject-votes", value_name = "COUNT")]
-    reject_votes: Option<u32>,
-    /// Optional approval abstain votes.
-    #[arg(long = "abstain-votes", value_name = "COUNT")]
-    abstain_votes: Option<u32>,
-    /// Optional timestamp when approval was recorded (RFC3339 or `@unix_seconds`).
-    #[arg(long = "approved-at", value_name = "RFC3339|@UNIX")]
-    approved_at: Option<String>,
-    /// Optional timestamp when the decision became final after appeals (RFC3339 or `@unix_seconds`).
-    #[arg(long = "finalized-at", value_name = "RFC3339|@UNIX")]
-    finalized_at: Option<String>,
+    /// Optional idempotency key (auto-generated when omitted).
+    #[arg(long = "idempotency-key", value_name = "KEY")]
+    idempotency_key: Option<String>,
 }
-
-impl Run for RepairEscalateArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(context, Client::post_sorafs_repair_slash)
-    }
-}
-
+impl_run_with_client_methods!(RepairEscalateArgs, Client::post_sorafs_repair_slash);
 impl RepairEscalateArgs {
     fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
     where
         C: RunContext,
-        F: FnOnce(&Client, &RepairSlashProposalV1) -> Result<Response<Vec<u8>>>,
+        F: FnOnce(&Client, &SignedTransaction) -> Result<HashOf<SignedTransaction>>,
     {
+        ensure_optional_non_empty(self.idempotency_key.as_deref(), "idempotency-key")?;
         if self.rationale.trim().is_empty() {
             return Err(eyre!("--rationale must not be empty"));
         }
         let ticket_id = parse_repair_ticket_id(&self.ticket_id, "--ticket-id")?;
+        validate_repair_revision(self.expected_revision, "--expected-revision")?;
+        validate_repair_revision(self.lease_generation, "--lease-generation")?;
         let manifest_digest = parse_hex_array::<32>(&self.manifest_digest, "--manifest-digest")?;
         let provider_id = parse_hex_array::<32>(&self.provider_id, "--provider-id")?;
         let auditor_account = match self.auditor.as_deref() {
@@ -837,54 +3338,41 @@ impl RepairEscalateArgs {
         };
         let submitted_at_unix =
             parse_timestamp_or_now(self.submitted_at.as_deref(), "submitted-at")?;
-        let wants_approval = self.approve_votes.is_some()
-            || self.reject_votes.is_some()
-            || self.abstain_votes.is_some()
-            || self.approved_at.is_some()
-            || self.finalized_at.is_some();
-        let approval = if wants_approval {
-            let approve_votes = self.approve_votes.ok_or_else(|| {
-                eyre!("--approve-votes is required when supplying an approval summary")
-            })?;
-            let approved_at = self.approved_at.as_deref().ok_or_else(|| {
-                eyre!("--approved-at is required when supplying an approval summary")
-            })?;
-            let finalized_at = self.finalized_at.as_deref().ok_or_else(|| {
-                eyre!("--finalized-at is required when supplying an approval summary")
-            })?;
-            let approved_at_unix = parse_timestamp_value(approved_at, "approved-at")?;
-            let finalized_at_unix = parse_timestamp_value(finalized_at, "finalized-at")?;
-            Some(RepairEscalationApprovalV1 {
-                version: REPAIR_ESCALATION_APPROVAL_VERSION_V1,
-                approve_votes,
-                reject_votes: self.reject_votes.unwrap_or(0),
-                abstain_votes: self.abstain_votes.unwrap_or(0),
-                approved_at_unix,
-                finalized_at_unix,
-            })
-        } else {
-            None
-        };
+        let proposed_penalty = parse_xor_quantity_labeled(&self.penalty, "--penalty")?;
         let proposal = RepairSlashProposalV1 {
             version: REPAIR_SLASH_PROPOSAL_VERSION_V1,
-            ticket_id,
+            ticket_id: ticket_id.clone(),
             provider_id,
             manifest_digest,
             auditor_account,
-            proposed_penalty_nano: self.penalty_nano,
+            proposed_penalty,
             submitted_at_unix,
             rationale: self.rationale.clone(),
-            approval,
+            // Approval summaries embedded by the proposal submitter are not an
+            // authority source. Governance decisions derive only from
+            // authenticated records committed to the native repair ledger.
+            approval: None,
         };
         proposal
             .validate()
             .map_err(|err| eyre!("invalid repair slash proposal payload: {err}"))?;
-        let client = context.client_from_config();
-        let response = submit(&client, &proposal)?;
-        render_json_response(context, response)
+        let idempotency_key = match self.idempotency_key.clone() {
+            Some(idempotency_key) => idempotency_key,
+            None => generate_nonce_hex(12)?,
+        };
+        let action = SorafsRepairTaskActionV1::Escalate(SorafsRepairEscalateV1 {
+            lease_generation: self.lease_generation,
+            slash_proposal_payload: norito::to_bytes(&proposal)
+                .wrap_err("failed to encode canonical repair slash proposal")?,
+            idempotency_key,
+        });
+        let client = context.client_from_config()?;
+        let transaction =
+            build_repair_action_transaction(&client, &ticket_id, self.expected_revision, action)?;
+        let hash = submit(&client, &transaction)?;
+        render_repair_transaction_hash(context, &hash)
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum GcCommand {
     /// Inspect retained manifests and retention deadlines.
@@ -892,19 +3380,10 @@ pub enum GcCommand {
     /// Report which manifests would be evicted by GC (dry-run only).
     DryRun(GcDryRunArgs),
 }
-
-impl Run for GcCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            GcCommand::Inspect(args) => args.run(context),
-            GcCommand::DryRun(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(GcCommand => Inspect, DryRun);
 #[derive(clap::Args, Debug)]
 pub struct GcInspectArgs {
-    /// Root directory for SoraFS storage data (defaults to the node config default).
+    /// Root directory for `SoraFS` storage data (defaults to the node config default).
     #[arg(long = "data-dir", value_name = "PATH")]
     data_dir: Option<PathBuf>,
     /// Override the reference timestamp (RFC3339 or `@unix_seconds`).
@@ -914,7 +3393,6 @@ pub struct GcInspectArgs {
     #[arg(long = "grace-secs", value_name = "SECONDS")]
     grace_secs: Option<u64>,
 }
-
 impl Run for GcInspectArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let report = build_gc_report(
@@ -927,10 +3405,9 @@ impl Run for GcInspectArgs {
         context.print_data(&report)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct GcDryRunArgs {
-    /// Root directory for SoraFS storage data (defaults to the node config default).
+    /// Root directory for `SoraFS` storage data (defaults to the node config default).
     #[arg(long = "data-dir", value_name = "PATH")]
     data_dir: Option<PathBuf>,
     /// Override the reference timestamp (RFC3339 or `@unix_seconds`).
@@ -940,7 +3417,6 @@ pub struct GcDryRunArgs {
     #[arg(long = "grace-secs", value_name = "SECONDS")]
     grace_secs: Option<u64>,
 }
-
 impl Run for GcDryRunArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let report = build_gc_report(
@@ -953,7 +3429,6 @@ impl Run for GcDryRunArgs {
         context.print_data(&report)
     }
 }
-
 #[derive(Debug)]
 struct GcManifestEntry {
     manifest_id: String,
@@ -964,7 +3439,6 @@ struct GcManifestEntry {
     payload_bytes: u64,
     car_bytes: u64,
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct GcReportOutput {
     mode: String,
@@ -979,7 +3453,6 @@ struct GcReportOutput {
     expired_car_bytes: u64,
     entries: Vec<GcReportEntry>,
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct GcReportEntry {
     manifest_id: String,
@@ -992,10 +3465,8 @@ struct GcReportEntry {
     payload_bytes: u64,
     car_bytes: u64,
 }
-
 const SORAFS_MANIFEST_DIR: &str = "manifests";
 const SORAFS_MANIFEST_FILE: &str = "manifest.to";
-
 fn build_gc_report(
     mode: &str,
     data_dir: Option<&Path>,
@@ -1003,14 +3474,11 @@ fn build_gc_report(
     grace_secs: Option<u64>,
     only_expired: bool,
 ) -> Result<GcReportOutput> {
-    let data_dir = data_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(defaults::sorafs::storage::data_dir);
+    let data_dir = data_dir.map_or_else(defaults::sorafs::storage::data_dir, Path::to_path_buf);
     let now_unix = parse_timestamp_or_now(now, "now")?;
     let grace_secs = grace_secs.unwrap_or(defaults::sorafs::gc::RETENTION_GRACE_SECS);
     let mut entries = load_gc_manifest_entries(&data_dir)?;
     entries.sort_by(|left, right| left.manifest_id.cmp(&right.manifest_id));
-
     let total_manifests = entries.len();
     let mut report_entries = Vec::with_capacity(entries.len());
     let mut total_payload_bytes = 0_u64;
@@ -1018,7 +3486,6 @@ fn build_gc_report(
     let mut expired_count = 0_usize;
     let mut expired_payload_bytes = 0_u64;
     let mut expired_car_bytes = 0_u64;
-
     for entry in entries {
         total_payload_bytes = total_payload_bytes.saturating_add(entry.payload_bytes);
         total_car_bytes = total_car_bytes.saturating_add(entry.car_bytes);
@@ -1044,7 +3511,6 @@ fn build_gc_report(
             car_bytes: entry.car_bytes,
         });
     }
-
     Ok(GcReportOutput {
         mode: mode.to_string(),
         data_dir: data_dir.display().to_string(),
@@ -1059,7 +3525,6 @@ fn build_gc_report(
         entries: report_entries,
     })
 }
-
 fn load_gc_manifest_entries(data_dir: &Path) -> Result<Vec<GcManifestEntry>> {
     let manifests_dir = data_dir.join(SORAFS_MANIFEST_DIR);
     if !manifests_dir.exists() {
@@ -1098,9 +3563,8 @@ fn load_gc_manifest_entries(data_dir: &Path) -> Result<Vec<GcManifestEntry>> {
         let retention_sources = retention_source
             .sources
             .iter()
-            .map(|source| source.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>();
-
         entries.push(GcManifestEntry {
             manifest_id,
             manifest_digest_hex: encode(digest.as_bytes()),
@@ -1113,14 +3577,12 @@ fn load_gc_manifest_entries(data_dir: &Path) -> Result<Vec<GcManifestEntry>> {
     }
     Ok(entries)
 }
-
 fn retention_deadline(retention_epoch: u64, grace_secs: u64) -> Option<u64> {
     if retention_epoch == 0 {
         return None;
     }
     Some(retention_epoch.saturating_add(grace_secs))
 }
-
 const fn manifest_storage_class_label(class: ManifestStorageClass) -> &'static str {
     match class {
         ManifestStorageClass::Hot => "hot",
@@ -1128,7 +3590,6 @@ const fn manifest_storage_class_label(class: ManifestStorageClass) -> &'static s
         ManifestStorageClass::Cold => "cold",
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ReserveQuoteArgs {
     /// Storage class targeted by the commitment (hot, warm, cold).
@@ -1143,7 +3604,7 @@ pub struct ReserveQuoteArgs {
     /// Logical GiB covered by the quote.
     #[arg(long = "gib", value_name = "GIB")]
     pub capacity_gib: u64,
-    /// Reserve balance applied while computing the effective rent (XOR, up to 6 fractional digits).
+    /// Canonical XOR reserve balance applied while computing effective rent (up to 9 fractional digits).
     #[arg(long = "reserve-balance", value_name = "XOR", default_value = "0")]
     pub reserve_balance: String,
     /// Optional path to a JSON-encoded reserve policy (`ReservePolicyV1`).
@@ -1156,13 +3617,12 @@ pub struct ReserveQuoteArgs {
     #[arg(long = "quote-out", value_name = "PATH")]
     pub quote_out: Option<PathBuf>,
 }
-
 impl ReserveQuoteArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let storage_class = self.storage_class.to_storage_class();
         let tier = self.tier.to_policy_tier();
         let duration = self.duration.to_policy_duration();
-        let reserve_balance = parse_xor_amount_decimal(&self.reserve_balance)?;
+        let reserve_balance = parse_xor_quantity(&self.reserve_balance)?;
         let (policy, source_label) = load_reserve_policy_from_paths(
             self.policy_json.as_deref(),
             self.policy_norito.as_deref(),
@@ -1173,7 +3633,7 @@ impl ReserveQuoteArgs {
                 self.capacity_gib,
                 duration,
                 tier,
-                reserve_balance,
+                reserve_balance.clone(),
             )
             .wrap_err("failed to compute reserve quote")?;
         let value = build_reserve_quote_value(
@@ -1182,7 +3642,7 @@ impl ReserveQuoteArgs {
             tier,
             duration,
             self.capacity_gib,
-            reserve_balance,
+            &reserve_balance,
             &quote,
             &source_label,
         )?;
@@ -1192,7 +3652,6 @@ impl ReserveQuoteArgs {
         context.print_data(&value)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ReserveLedgerArgs {
     /// Path to the reserve quote JSON (output of `sorafs reserve quote`).
@@ -1211,7 +3670,6 @@ pub struct ReserveLedgerArgs {
     #[arg(long = "asset-definition", value_name = "AID")]
     pub asset_definition: String,
 }
-
 impl ReserveLedgerArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let quote_contents = fs::read_to_string(&self.quote_path).wrap_err_with(|| {
@@ -1233,7 +3691,7 @@ impl ReserveLedgerArgs {
             .wrap_err("failed to parse --asset-definition")?;
         let plan = build_reserve_ledger_plan(
             &self.quote_path,
-            projection,
+            &(projection),
             &provider,
             &treasury,
             &reserve,
@@ -1242,7 +3700,43 @@ impl ReserveLedgerArgs {
         context.print_data(&plan)
     }
 }
-
+#[derive(clap::Args, Debug)]
+pub struct ReserveLifecycleArgs {
+    /// Path to the reserve quote JSON (output of `sorafs reserve quote`).
+    #[arg(long = "quote", value_name = "PATH")]
+    pub quote_path: PathBuf,
+    /// Days since rent became due.
+    #[arg(long = "days-past-due", value_name = "DAYS", default_value_t = 0)]
+    pub days_past_due: u16,
+    /// Grace window before delinquency.
+    #[arg(long = "grace-days", value_name = "DAYS", default_value_t = 7)]
+    pub grace_period_days: u16,
+    /// Default threshold after the due date.
+    #[arg(long = "default-after-days", value_name = "DAYS", default_value_t = 30)]
+    pub default_after_days: u16,
+}
+impl ReserveLifecycleArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let quote_contents = fs::read_to_string(&self.quote_path).wrap_err_with(|| {
+            format!(
+                "failed to read reserve quote `{}`",
+                self.quote_path.display()
+            )
+        })?;
+        let quote_value: Value =
+            norito::json::from_str(&quote_contents).wrap_err("failed to parse reserve quote")?;
+        let quote = extract_reserve_quote(&quote_value)?;
+        let lifecycle = quote
+            .lifecycle_projection(
+                self.days_past_due,
+                self.grace_period_days,
+                self.default_after_days,
+            )
+            .wrap_err("failed to compute reserve lifecycle projection")?;
+        let value = build_reserve_lifecycle_value(&self.quote_path, &lifecycle)?;
+        context.print_data(&value)
+    }
+}
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum GarActionArg {
     #[value(name = "purge-static-zone")]
@@ -1264,7 +3758,6 @@ enum GarActionArg {
     #[value(name = "custom")]
     Custom,
 }
-
 impl GarActionArg {
     fn to_enforcement_action(self, custom_slug: Option<&str>) -> Result<GarEnforcementActionV1> {
         Ok(match self {
@@ -1285,7 +3778,6 @@ impl GarActionArg {
         })
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct GarReceiptArgs {
     /// Registered GAR name (`SoraDNS` label, e.g., `docs.sora`).
@@ -1337,7 +3829,6 @@ pub struct GarReceiptArgs {
     #[arg(long = "norito-out", value_name = "PATH")]
     norito_out: Option<PathBuf>,
 }
-
 impl GarReceiptArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let receipt_id = parse_receipt_id(self.receipt_id_hex.as_deref())?;
@@ -1381,17 +3872,21 @@ impl GarReceiptArgs {
         context.print_data(&json_value)
     }
 }
-
 fn parse_receipt_id(receipt_id_hex: Option<&str>) -> Result<[u8; 16]> {
+    parse_receipt_id_with_rng(receipt_id_hex, &mut SysRng)
+}
+fn parse_receipt_id_with_rng<R: TryCryptoRng>(
+    receipt_id_hex: Option<&str>,
+    rng: &mut R,
+) -> Result<[u8; 16]> {
     if let Some(hex) = receipt_id_hex {
         return parse_hex_array::<16>(hex, "--receipt-id");
     }
     let mut bytes = [0u8; 16];
-    let mut rng = rand::rng();
-    rng.fill_bytes(&mut bytes);
+    rng.try_fill_bytes(&mut bytes)
+        .map_err(|error| eyre!("SoraFS receipt-id OS RNG failed: {error}"))?;
     Ok(bytes)
 }
-
 fn parse_optional_hex_array<const N: usize>(
     value: Option<&str>,
     field: &str,
@@ -1400,7 +3895,6 @@ fn parse_optional_hex_array<const N: usize>(
         .map(|hex| parse_hex_array::<N>(hex, field))
         .transpose()
 }
-
 fn parse_timestamp_value(input: &str, field: &str) -> Result<u64> {
     if let Some(rest) = input.strip_prefix('@') {
         let value = rest
@@ -1414,7 +3908,6 @@ fn parse_timestamp_value(input: &str, field: &str) -> Result<u64> {
         .try_into()
         .wrap_err("timestamp is negative")
 }
-
 fn parse_timestamp_or_now(value: Option<&str>, field: &str) -> Result<u64> {
     value.map_or_else(
         || {
@@ -1426,30 +3919,25 @@ fn parse_timestamp_or_now(value: Option<&str>, field: &str) -> Result<u64> {
         |input| parse_timestamp_value(input, field),
     )
 }
-
 fn parse_optional_timestamp(value: Option<&str>, field: &str) -> Result<Option<u64>> {
     value
         .map(|input| parse_timestamp_value(input, field))
         .transpose()
 }
-
 #[cfg(test)]
 mod gar_receipt_cli_tests {
     use super::*;
-
     #[test]
     fn parse_timestamp_accepts_rfc3339() {
         let ts = parse_timestamp_value("2026-05-10T10:15:00Z", "triggered-at")
             .expect("timestamp parsed");
         assert_eq!(ts, 1_778_408_100);
     }
-
     #[test]
     fn parse_timestamp_accepts_unix_prefix() {
         let ts = parse_timestamp_value("@1778408100", "triggered-at").expect("timestamp parsed");
         assert_eq!(ts, 1_778_408_100);
     }
-
     #[test]
     fn custom_action_requires_slug() {
         let err = GarActionArg::Custom
@@ -1458,13 +3946,12 @@ mod gar_receipt_cli_tests {
         assert!(err.to_string().contains("--custom-action-slug"));
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct FetchArgs {
-    /// Path to the Norito-encoded manifest (`.to`) describing the payload layout.
+    /// Path to the Norito-encoded manifest (`.norito`) describing the payload layout.
     #[arg(long, value_name = "PATH", required_unless_present = "storage_ticket")]
     pub manifest: Option<PathBuf>,
-    /// Path to the chunk fetch plan JSON (for example, `chunk_fetch_specs` from `iroha sorafs toolkit pack --json-out`).
+    /// Path to a canonical payload-bound `sorafs.chunk_fetch_plan.v1` JSON envelope.
     #[arg(long, value_name = "PATH", required_unless_present = "storage_ticket")]
     pub plan: Option<PathBuf>,
     /// Hex-encoded manifest hash used as the manifest identifier on gateways.
@@ -1474,19 +3961,16 @@ pub struct FetchArgs {
         required_unless_present = "storage_ticket"
     )]
     pub manifest_id: Option<String>,
-    /// Gateway provider descriptor (`name=... , provider-id=... , base-url=... , stream-token=...`).
+    /// Gateway provider descriptor `name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64`.
+    /// The gateway key is its 32-byte public key encoded in hex.
     #[arg(long = "gateway-provider", value_name = "SPEC", required = true)]
     pub gateway_provider: Vec<String>,
     /// Storage ticket identifier to fetch manifest + chunk plan automatically from Torii.
     #[arg(long = "storage-ticket", value_name = "HEX")]
     pub storage_ticket: Option<String>,
-    /// Optional override for the Torii manifest endpoint used with `--storage-ticket`.
-    #[arg(
-        long = "manifest-endpoint",
-        value_name = "URL",
-        requires = "storage_ticket"
-    )]
-    pub manifest_endpoint: Option<String>,
+    /// Optional Torii base URL used with `--storage-ticket` (must end with `/`).
+    #[arg(long = "torii-url", value_name = "URL", requires = "storage_ticket")]
+    pub torii_url: Option<String>,
     /// Directory for storing manifest/chunk-plan artefacts fetched via `--storage-ticket`.
     #[arg(
         long = "manifest-cache-dir",
@@ -1526,7 +4010,8 @@ pub struct FetchArgs {
     /// compliance drills captured in `roadmap.md`.
     #[arg(long = "transport-policy", value_name = "POLICY")]
     pub transport_policy: Option<String>,
-    /// Override the staged anonymity policy (default `stage-a` / `anon-guard-pq`; accepts `anon-*` or `stage-*` labels).
+    /// Override the anonymity policy with an exact V1 label (`anon-guard-pq`,
+    /// `anon-majority-pq`, or `anon-strict-pq`).
     #[arg(long = "anonymity-policy", value_name = "POLICY")]
     pub anonymity_policy: Option<String>,
     /// Hint that tightens PQ expectations for write paths (`read-only` or `upload-pq-only`).
@@ -1535,18 +4020,33 @@ pub struct FetchArgs {
     /// Force the orchestrator to stay on a specific transport stage (`soranet-first`, `soranet-strict`, or `direct-only`).
     #[arg(long = "transport-policy-override", value_name = "POLICY")]
     pub transport_policy_override: Option<String>,
-    /// Force the orchestrator to stay on a specific anonymity stage (`stage-a`, `anon-guard-pq`, etc.).
+    /// Force the orchestrator to stay on an exact V1 anonymity policy.
     #[arg(long = "anonymity-policy-override", value_name = "POLICY")]
     pub anonymity_policy_override: Option<String>,
     /// Path to the persisted guard cache (Norito-encoded guard set).
-    #[arg(long = "guard-cache", value_name = "PATH")]
+    #[arg(
+        long = "guard-cache",
+        value_name = "PATH",
+        requires_all = ["guard_cache_key_file", "guard_directory"]
+    )]
     pub guard_cache: Option<PathBuf>,
-    /// Optional 32-byte hex key used to tag guard caches when persisting to disk.
-    #[arg(long = "guard-cache-key", value_name = "HEX")]
-    pub guard_cache_key: Option<String>,
-    /// Path to a guard directory JSON payload used to refresh guard selections.
+    /// Owner-private file containing the exact 32 raw bytes used to authenticate the guard cache.
+    #[arg(
+        long = "guard-cache-key-file",
+        value_name = "PATH",
+        requires = "guard_cache"
+    )]
+    pub guard_cache_key_file: Option<PathBuf>,
+    /// Path to a Norito guard directory snapshot used to refresh guard selections.
     #[arg(long = "guard-directory", value_name = "PATH")]
     pub guard_directory: Option<PathBuf>,
+    /// Trusted domain-separated BLAKE3 digest of the exact guard directory bytes.
+    #[arg(
+        long = "guard-directory-digest",
+        value_name = "HEX",
+        requires = "guard_directory"
+    )]
+    pub guard_directory_digest: Option<String>,
     /// Target number of entry guards to pin (defaults to 3 when the guard directory is provided).
     #[arg(long = "guard-target", value_name = "COUNT")]
     pub guard_target: Option<usize>,
@@ -1572,33 +4072,28 @@ pub struct FetchArgs {
     #[arg(long = "telemetry-region", value_name = "LABEL")]
     pub telemetry_region: Option<String>,
 }
-
 #[derive(Debug)]
 struct ManifestInputs {
     manifest_path: PathBuf,
     plan_path: PathBuf,
     manifest_id: String,
 }
-
 #[derive(Debug)]
 struct DownloadedManifest {
     manifest_path: PathBuf,
     plan_path: PathBuf,
     manifest_id: String,
 }
-
 #[derive(Debug, Clone)]
 struct ScoreboardCapturePaths {
     scoreboard: PathBuf,
     summary: Option<PathBuf>,
 }
-
 fn default_orchestrator_capture_dir() -> PathBuf {
     PathBuf::from("artifacts")
         .join("sorafs_orchestrator")
         .join("latest")
 }
-
 fn scoreboard_capture_paths(
     scoreboard_override: Option<PathBuf>,
     summary_override: Option<PathBuf>,
@@ -1615,7 +4110,6 @@ fn scoreboard_capture_paths(
         summary,
     }
 }
-
 fn insert_provider_counts(summary: &mut norito::json::Map, counts: ProviderCounts) {
     summary.insert(
         "provider_count".into(),
@@ -1630,7 +4124,6 @@ fn insert_provider_counts(summary: &mut norito::json::Map, counts: ProviderCount
         norito::json::Value::from(counts.mix_label()),
     );
 }
-
 fn insert_transport_policy(
     summary: &mut norito::json::Map,
     transport_policy: Option<TransportPolicy>,
@@ -1648,19 +4141,26 @@ fn insert_transport_policy(
         override_label.map_or(norito::json::Value::Null, norito::json::Value::from),
     );
 }
-
 fn insert_summary_telemetry_source(summary: &mut norito::json::Map, label: Option<&str>) {
     if let Some(value) = label {
         summary.insert("telemetry_source".into(), norito::json::Value::from(value));
     }
 }
-
 fn insert_summary_telemetry_region(summary: &mut norito::json::Map, label: Option<&str>) {
     if let Some(value) = label {
         summary.insert("telemetry_region".into(), norito::json::Value::from(value));
     }
 }
-
+fn public_local_proxy_manifest_value(manifest: &BrowserExtensionManifest) -> norito::json::Value {
+    let mut public_manifest = manifest.clone();
+    public_manifest.client_capability_hex = None;
+    let mut value = norito::json::to_value(&public_manifest)
+        .expect("local proxy manifest should serialise to JSON");
+    if let norito::json::Value::Object(fields) = &mut value {
+        fields.remove("client_capability_hex");
+    }
+    value
+}
 impl Run for FetchArgs {
     #[allow(clippy::too_many_lines)]
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
@@ -1669,30 +4169,38 @@ impl Run for FetchArgs {
         {
             return Err(eyre!("--max-peers must be at least 1 when provided"));
         }
-
         if self.guard_target.is_some() && self.guard_directory.is_none() {
             return Err(eyre!("--guard-target requires --guard-directory"));
         }
-
         if self.guard_retention_days.is_some() && self.guard_directory.is_none() {
             return Err(eyre!("--guard-retention-days requires --guard-directory"));
         }
-
-        let guard_cache_key = match self.guard_cache_key.as_deref() {
-            Some(hex) => Some(
-                GuardCacheKey::from_hex(hex)
-                    .map_err(|err| eyre!("invalid --guard-cache-key value `{hex}`: {err}"))?,
-            ),
-            None => None,
-        };
-
+        if self.guard_directory.is_some() && self.guard_directory_digest.is_none() {
+            return Err(eyre!(
+                "--guard-directory requires --guard-directory-digest from an independent trusted source"
+            ));
+        }
+        if self.guard_cache.is_some() != self.guard_cache_key_file.is_some() {
+            return Err(eyre!(
+                "--guard-cache and --guard-cache-key-file must be supplied together"
+            ));
+        }
+        if self.guard_cache.is_some() && self.guard_directory.is_none() {
+            return Err(eyre!(
+                "--guard-cache requires --guard-directory and its independently trusted --guard-directory-digest; cached guard state is not a freshness trust anchor"
+            ));
+        }
+        let guard_cache_key = self
+            .guard_cache_key_file
+            .as_deref()
+            .map(load_guard_cache_key_file)
+            .transpose()?;
         let manifest_inputs = resolve_manifest_inputs(context, &self)?;
         let ManifestInputs {
             manifest_path,
             plan_path,
             manifest_id,
         } = manifest_inputs;
-
         let manifest_bytes = fs::read(&manifest_path).wrap_err_with(|| {
             format!("failed to read manifest from `{}`", manifest_path.display())
         })?;
@@ -1706,14 +4214,15 @@ impl Run for FetchArgs {
         } else {
             hex::encode(manifest_digest.as_bytes())
         };
-
         let plan_bytes = fs::read(&plan_path).wrap_err_with(|| {
             format!("failed to read chunk plan from `{}`", plan_path.display())
         })?;
         let plan_value: norito::json::Value =
             norito::json::from_slice(&plan_bytes).wrap_err("failed to parse chunk plan JSON")?;
-        let mut chunk_specs = chunk_fetch_specs_from_json(&plan_value)
-            .map_err(|err| eyre!("failed to parse chunk fetch specs: {err}"))?;
+        let parsed_plan = chunk_fetch_plan_from_json(&plan_value)
+            .map_err(|err| eyre!("failed to parse canonical chunk fetch plan: {err}"))?;
+        let plan_payload_digest = parsed_plan.payload_digest;
+        let mut chunk_specs = parsed_plan.chunk_fetch_specs;
         if chunk_specs.is_empty() {
             return Err(eyre!("chunk fetch plan contained no entries"));
         }
@@ -1731,7 +4240,6 @@ impl Run for FetchArgs {
             .map(|spec| spec.offset + u64::from(spec.length))
             .max()
             .expect("non-empty chunk specs");
-
         let manifest_id_bytes = parse_digest_hex(&manifest_id)
             .map_err(|_| eyre!("--manifest-id must be a 64-character hex-encoded BLAKE3 digest"))?;
         if manifest_id_bytes != *manifest_digest.as_bytes() {
@@ -1741,9 +4249,8 @@ impl Run for FetchArgs {
             ));
         }
         let manifest_id_hex = hex::encode(manifest_id_bytes);
-        let payload_digest_hex = hex::encode(manifest.car_digest);
-        let payload_digest = blake3::Hash::from(manifest.car_digest);
-
+        let payload_digest_hex = hex::encode(plan_payload_digest);
+        let payload_digest = blake3::Hash::from_bytes(plan_payload_digest);
         let transport_policy =
             parse_transport_policy_flag(self.transport_policy.as_ref(), "--transport-policy")?;
         let anonymity_policy =
@@ -1759,7 +4266,6 @@ impl Run for FetchArgs {
         )?;
         let policy_override =
             PolicyOverride::new(transport_policy_override, anonymity_policy_override);
-
         let chunk_profile = chunker_registry::lookup(manifest.chunking.profile_id).map_or_else(
             || ChunkProfile {
                 min_size: manifest.chunking.min_size as usize,
@@ -1769,17 +4275,14 @@ impl Run for FetchArgs {
             },
             |descriptor| descriptor.profile,
         );
-
         let chunks: Vec<CarChunk> = chunk_specs
             .iter()
             .map(|spec| CarChunk {
                 offset: spec.offset,
                 length: spec.length,
                 digest: spec.digest,
-                taikai_segment_hint: spec.taikai_segment_hint.clone(),
             })
             .collect();
-
         let plan = CarBuildPlan {
             chunk_profile,
             payload_digest,
@@ -1792,14 +4295,12 @@ impl Run for FetchArgs {
                 size: content_length,
             }],
         };
-
         let chunker_handle = self.chunker_handle.unwrap_or_else(|| {
             format!(
                 "{}.{}@{}",
                 manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
             )
         });
-
         let salt_epoch_cli = self.salt_epoch;
         let mut blinded_cid_b64 = self
             .blinded_cid
@@ -1838,12 +4339,10 @@ impl Run for FetchArgs {
             }
             (None, None) => None,
         };
-
         let manifest_envelope_b64 = match self.manifest_envelope.as_ref() {
             Some(path) => Some(load_manifest_envelope(path)?),
             None => None,
         };
-
         let guard_cache_path = self.guard_cache.clone();
         let mut guard_set = if let Some(path) = guard_cache_path.as_ref() {
             load_guard_set(path, guard_cache_key.as_ref())
@@ -1853,12 +4352,18 @@ impl Run for FetchArgs {
         };
         let mut guard_updated = false;
         let relay_directory = if let Some(directory_path) = self.guard_directory.as_ref() {
-            let directory = load_guard_directory(directory_path).wrap_err_with(|| {
-                format!(
-                    "failed to parse guard directory from `{}`",
-                    directory_path.display()
-                )
-            })?;
+            let expected_digest = self
+                .guard_directory_digest
+                .as_deref()
+                .expect("checked guard directory digest above");
+            let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+            let directory = load_guard_directory(directory_path, expected_digest, now_unix)
+                .wrap_err_with(|| {
+                    format!(
+                        "failed to parse guard directory from `{}`",
+                        directory_path.display()
+                    )
+                })?;
             let target = self.guard_target.unwrap_or(3);
             if target == 0 {
                 return Err(eyre!("--guard-target must be at least 1 when provided"));
@@ -1879,36 +4384,27 @@ impl Run for FetchArgs {
                     .ok_or_else(|| eyre!("guard target must be at least 1 when provided"))?,
             )
             .with_retention(retention);
-            let now_unix = OffsetDateTime::now_utc().unix_timestamp();
             let now_unix = u64::try_from(now_unix).unwrap_or(0);
             let policy = anonymity_policy.unwrap_or(AnonymityPolicy::GuardPq);
-            let selected = selector.select(&directory, guard_set.as_ref(), now_unix, policy);
+            let selected = selector
+                .select(&directory, guard_set.as_ref(), now_unix, policy)
+                .wrap_err("guard directory is not active at the selection timestamp")?;
             guard_set = Some(selected);
             guard_updated = true;
             Some(directory)
         } else {
             None
         };
-
         let mut provider_inputs = Vec::with_capacity(self.gateway_provider.len());
         let mut provider_aliases = Vec::with_capacity(self.gateway_provider.len());
         let mut provider_label_by_id = HashMap::with_capacity(self.gateway_provider.len());
         for spec in &self.gateway_provider {
-            let parsed = parse_gateway_provider_spec(spec)?;
-            provider_label_by_id.insert(
-                parsed.provider_id_hex.to_ascii_lowercase(),
-                parsed.name.clone(),
-            );
+            let parsed = GatewayProviderInput::parse_spec(spec, "--gateway-provider")
+                .map_err(|err| eyre!(err))?;
+            provider_label_by_id.insert(parsed.provider_id_hex.clone(), parsed.name.clone());
             provider_aliases.push(parsed.name.clone());
-            provider_inputs.push(GatewayProviderInput {
-                name: parsed.name,
-                provider_id_hex: parsed.provider_id_hex,
-                base_url: parsed.base_url,
-                stream_token_b64: parsed.stream_token_b64,
-                privacy_events_url: parsed.privacy_events_url,
-            });
+            provider_inputs.push(parsed);
         }
-
         let gateway_config = GatewayFetchConfig {
             manifest_id_hex: manifest_id_hex.clone(),
             chunker_handle,
@@ -1918,9 +4414,7 @@ impl Run for FetchArgs {
             blinded_cid_b64,
             salt_epoch,
             expected_cache_version: None,
-            moderation_token_key_b64: None,
         };
-
         let telemetry_source_label = self
             .telemetry_source_label
             .as_ref()
@@ -1935,7 +4429,6 @@ impl Run for FetchArgs {
                 }
             })
             .transpose()?;
-
         let telemetry_region_label = self
             .telemetry_region
             .as_ref()
@@ -1948,12 +4441,10 @@ impl Run for FetchArgs {
                 }
             })
             .transpose()?;
-
         let gateway_provider_count = provider_inputs.len();
         let capture_paths =
             scoreboard_capture_paths(self.scoreboard_out.clone(), self.json_out.clone());
         let write_mode_hint = write_mode.unwrap_or(WriteModeHint::ReadOnly);
-
         let mut scoreboard_options = SorafsGatewayScoreboardOptions::default();
         if let Some(parent) = capture_paths
             .scoreboard
@@ -1973,6 +4464,7 @@ impl Run for FetchArgs {
         }
         let provider_counts = ProviderCounts::new(0, gateway_provider_count);
         let metadata = cli_scoreboard_metadata(&ScoreboardMetadataInput {
+            version: crate::build_metadata().version(),
             provider_counts,
             max_peers: self.max_peers,
             retry_budget: self.retry_budget,
@@ -1993,7 +4485,6 @@ impl Run for FetchArgs {
             .telemetry_source_label
             .clone_from(&telemetry_source_label);
         let scoreboard_options = Some(scoreboard_options);
-
         let fetch_options = SorafsGatewayFetchOptions {
             retry_budget: self.retry_budget,
             max_peers: self.max_peers,
@@ -2006,23 +4497,19 @@ impl Run for FetchArgs {
             policy_override,
             scoreboard: scoreboard_options,
             expected_cache_version: gateway_config.expected_cache_version.clone(),
-            moderation_token_key_b64: gateway_config.moderation_token_key_b64.clone(),
         };
-
-        let client = context.client_from_config();
+        let client = context.client_from_config()?;
         let runtime = Runtime::new().wrap_err("failed to create Tokio runtime")?;
         let session = runtime
-            .block_on(client.sorafs_fetch_via_gateway(
+            .block_on(StorageClient::new(&client).sorafs_fetch_via_gateway(
                 &plan,
                 gateway_config,
                 provider_inputs,
                 fetch_options,
             ))
             .map_err(|err| eyre!("SoraFS fetch failed: {err}"))?;
-
         let outcome = &session.outcome;
         let policy_report = &session.policy_report;
-
         let assembled = outcome.assemble_payload();
         let computed_digest = blake3::hash(&assembled);
         if computed_digest.as_bytes() != payload_digest.as_bytes() {
@@ -2032,7 +4519,6 @@ impl Run for FetchArgs {
                 payload_digest_hex
             ));
         }
-
         if guard_updated
             && let (Some(path), Some(guard_state)) = (guard_cache_path.as_ref(), guard_set.as_ref())
         {
@@ -2040,18 +4526,15 @@ impl Run for FetchArgs {
                 format!("failed to persist guard cache to `{}`", path.display())
             })?;
         }
-
         let policy = policy_report.policy;
         let soranet_selected = policy_report.selected_soranet_total as u64;
         let pq_selected = policy_report.selected_pq as u64;
         let classical_selected = policy_report.selected_classical() as u64;
         let pq_ratio = policy_report.pq_ratio();
-
         if let Some(path) = &self.output {
             fs::write(path, &assembled)
                 .wrap_err_with(|| format!("failed to write payload to `{}`", path.display()))?;
         }
-
         let provider_reports_json: Vec<norito::json::Value> = outcome
             .provider_reports
             .iter()
@@ -2079,7 +4562,6 @@ impl Run for FetchArgs {
                 norito::json::Value::Object(map)
             })
             .collect();
-
         let chunk_receipts_json: Vec<norito::json::Value> = outcome
             .chunk_receipts
             .iter()
@@ -2114,7 +4596,6 @@ impl Run for FetchArgs {
                 norito::json::Value::Object(map)
             })
             .collect();
-
         let mut summary = norito::json::Map::new();
         summary.insert(
             "manifest_id".into(),
@@ -2161,9 +4642,10 @@ impl Run for FetchArgs {
             norito::json::Value::Array(chunk_receipts_json),
         );
         if let Some(manifest) = &session.local_proxy_manifest {
-            let manifest_json = norito::json::to_value(manifest)
-                .expect("local proxy manifest should serialise to JSON");
-            summary.insert("local_proxy_manifest".into(), manifest_json);
+            summary.insert(
+                "local_proxy_manifest".into(),
+                public_local_proxy_manifest_value(manifest),
+            );
         }
         if let Some(budget) = self.retry_budget {
             summary.insert(
@@ -2238,7 +4720,6 @@ impl Run for FetchArgs {
             "anonymity_uses_classical".into(),
             norito::json::Value::from(policy_report.uses_classical()),
         );
-
         let summary_value = norito::json::Value::Object(summary);
         if let Some(path) = capture_paths.summary.as_ref() {
             if let Some(parent) = path
@@ -2253,96 +4734,14 @@ impl Run for FetchArgs {
             fs::write(path, rendered.as_bytes())
                 .wrap_err_with(|| format!("failed to write summary to `{}`", path.display()))?;
         }
-
         context.print_data(&summary_value)
     }
 }
-
-#[derive(Debug)]
-struct ParsedGatewayProvider {
-    name: String,
-    provider_id_hex: String,
-    base_url: String,
-    stream_token_b64: String,
-    privacy_events_url: Option<String>,
-}
-
-fn parse_gateway_provider_spec(value: &str) -> Result<ParsedGatewayProvider> {
-    let mut name: Option<String> = None;
-    let mut provider_id: Option<String> = None;
-    let mut base_url: Option<String> = None;
-    let mut stream_token: Option<String> = None;
-    let mut privacy_events_url: Option<String> = None;
-
-    for pair in value.split(',') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, val) = pair.split_once('=').ok_or_else(|| {
-            eyre!("--gateway-provider expects comma-separated key=value pairs (got `{value}`)")
-        })?;
-        let val = val.trim();
-        match key {
-            "name" => {
-                if val.is_empty() {
-                    return Err(eyre!("--gateway-provider name must not be empty"));
-                }
-                name = Some(val.to_string());
-            }
-            "provider-id" | "provider_id" => {
-                let normalised = validate_hex_digest(val, "--gateway-provider provider-id")?;
-                provider_id = Some(normalised);
-            }
-            "base-url" | "base_url" => {
-                if val.is_empty() {
-                    return Err(eyre!("--gateway-provider base-url must not be empty"));
-                }
-                base_url = Some(val.to_string());
-            }
-            "stream-token" | "stream_token" => {
-                if val.is_empty() {
-                    return Err(eyre!("--gateway-provider stream-token must not be empty"));
-                }
-                stream_token = Some(val.to_string());
-            }
-            "privacy-url" | "privacy_url" => {
-                if val.is_empty() {
-                    return Err(eyre!("--gateway-provider privacy-url must not be empty"));
-                }
-                privacy_events_url = Some(val.to_string());
-            }
-            other => {
-                return Err(eyre!(
-                    "unknown --gateway-provider key `{other}`; expected name, provider-id, base-url, stream-token, privacy-url"
-                ));
-            }
-        }
-    }
-
-    let name = name.ok_or_else(|| eyre!("--gateway-provider requires name=<alias>"))?;
-    let provider_id_hex =
-        provider_id.ok_or_else(|| eyre!("--gateway-provider requires provider-id=<hex>"))?;
-    let base_url =
-        base_url.ok_or_else(|| eyre!("--gateway-provider requires base-url=<https://...>"))?;
-    let stream_token_b64 =
-        stream_token.ok_or_else(|| eyre!("--gateway-provider requires stream-token=<base64>"))?;
-
-    Ok(ParsedGatewayProvider {
-        name,
-        provider_id_hex,
-        base_url,
-        stream_token_b64,
-        privacy_events_url,
-    })
-}
-
 fn option_usize_to_json_value(value: Option<usize>) -> Value {
     value
         .and_then(|val| u64::try_from(val).ok())
         .map_or(Value::Null, Value::from)
 }
-
 fn transport_policy_labels(
     requested: Option<TransportPolicy>,
     override_policy: Option<TransportPolicy>,
@@ -2352,7 +4751,6 @@ fn transport_policy_labels(
     let effective = override_policy.unwrap_or_else(|| requested.unwrap_or_default());
     (effective.label(), override_flag, override_label)
 }
-
 fn anonymity_policy_labels(
     requested: Option<AnonymityPolicy>,
     override_policy: Option<AnonymityPolicy>,
@@ -2362,26 +4760,21 @@ fn anonymity_policy_labels(
     let effective = override_policy.unwrap_or_else(|| requested.unwrap_or_default());
     (effective.label(), override_flag, override_label)
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ProviderCounts {
     direct: usize,
     gateway: usize,
 }
-
 impl ProviderCounts {
     const fn new(direct: usize, gateway: usize) -> Self {
         Self { direct, gateway }
     }
-
     fn direct_u64(self) -> u64 {
         u64::try_from(self.direct).unwrap_or(u64::MAX)
     }
-
     fn gateway_u64(self) -> u64 {
         u64::try_from(self.gateway).unwrap_or(u64::MAX)
     }
-
     fn mix_label(self) -> &'static str {
         match (self.direct > 0, self.gateway > 0) {
             (true, true) => "mixed",
@@ -2391,9 +4784,9 @@ impl ProviderCounts {
         }
     }
 }
-
 #[derive(Clone)]
 struct ScoreboardMetadataInput {
+    version: &'static str,
     provider_counts: ProviderCounts,
     max_peers: Option<usize>,
     retry_budget: Option<usize>,
@@ -2409,10 +4802,9 @@ struct ScoreboardMetadataInput {
     telemetry_source: Option<String>,
     telemetry_region: Option<String>,
 }
-
 fn cli_scoreboard_metadata(input: &ScoreboardMetadataInput) -> Value {
     let mut metadata = Map::new();
-    metadata.insert("version".into(), Value::from(env!("CARGO_PKG_VERSION")));
+    metadata.insert("version".into(), Value::from(input.version));
     metadata.insert("use_scoreboard".into(), Value::from(true));
     metadata.insert("allow_implicit_metadata".into(), Value::from(false));
     metadata.insert(
@@ -2473,7 +4865,6 @@ fn cli_scoreboard_metadata(input: &ScoreboardMetadataInput) -> Value {
         "gateway_manifest_provided".into(),
         Value::from(input.manifest_envelope_present),
     );
-
     let (transport_label, transport_override_flag, transport_override_label) =
         transport_policy_labels(input.transport_policy, input.transport_policy_override);
     metadata.insert("transport_policy".into(), Value::from(transport_label));
@@ -2485,7 +4876,6 @@ fn cli_scoreboard_metadata(input: &ScoreboardMetadataInput) -> Value {
         "transport_policy_override_label".into(),
         transport_override_label.map_or(Value::Null, Value::from),
     );
-
     let (anonymity_label, anonymity_override_flag, anonymity_override_label) =
         anonymity_policy_labels(input.anonymity_policy, input.anonymity_policy_override);
     metadata.insert("anonymity_policy".into(), Value::from(anonymity_label));
@@ -2503,35 +4893,96 @@ fn cli_scoreboard_metadata(input: &ScoreboardMetadataInput) -> Value {
         "write_mode_enforces_pq".into(),
         Value::from(input.write_mode.enforces_pq_only()),
     );
-
     Value::Object(metadata)
 }
-
-fn load_guard_set(path: &Path, key: Option<&GuardCacheKey>) -> Result<Option<GuardSet>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let bytes = fs::read(path)
-        .wrap_err_with(|| format!("failed to read guard cache from `{}`", path.display()))?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let guard_set = key
-        .map_or_else(
-            || GuardSet::decode(&bytes),
-            |key| GuardSet::decode_with_key(&bytes, Some(key)),
+fn load_guard_cache_key_file(path: &Path) -> Result<GuardCacheKey> {
+    let bytes = read_owner_private_handshake_file(
+        path,
+        GuardCacheKey::LENGTH,
+        Some(GuardCacheKey::LENGTH),
+        "guard cache authentication key",
+    )?;
+    let mut key_bytes = [0_u8; GuardCacheKey::LENGTH];
+    key_bytes.copy_from_slice(bytes.as_slice());
+    let key = GuardCacheKey::from_bytes(key_bytes);
+    key_bytes.zeroize();
+    key.map_err(|error| {
+        eyre!(
+            "invalid guard cache authentication key file `{}`: {error}",
+            path.display()
         )
-        .map_err(|err| {
-            eyre!(
-                "failed to decode guard cache from `{}`: {err}",
-                path.display()
-            )
-        })?;
-    Ok(Some(guard_set))
+    })
+}
+#[cfg(windows)]
+#[path = "sorafs/native_files_windows.rs"]
+mod native_files_windows;
+
+#[cfg(windows)]
+fn load_guard_set(path: &Path, key: Option<&GuardCacheKey>) -> Result<Option<GuardSet>> {
+    let key = key.ok_or_else(|| eyre!("guard cache authentication key is required"))?;
+    native_files_windows::load_guard_set(path, key)
 }
 
+#[cfg(not(windows))]
+fn load_guard_set(path: &Path, key: Option<&GuardCacheKey>) -> Result<Option<GuardSet>> {
+    let key = key.ok_or_else(|| eyre!("guard cache authentication key is required"))?;
+    let named_metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("failed to inspect guard cache `{}`", path.display()));
+        }
+    };
+    if named_metadata.file_type().is_symlink() {
+        return Err(eyre!(
+            "guard cache `{}` must be a direct owner-private file",
+            path.display()
+        ));
+    }
+    let direct_path = canonical_guard_cache_path(path, false)?;
+    let bytes = read_owner_private_handshake_file(
+        &direct_path,
+        GUARD_CACHE_MAX_BYTES_V1,
+        None,
+        "guard cache",
+    )?;
+    let guard_set = GuardSet::decode_authenticated(&bytes, key).map_err(|err| {
+        eyre!(
+            "failed to decode guard cache from `{}`: {err}",
+            path.display()
+        )
+    })?;
+    Ok(Some(guard_set))
+}
 fn persist_guard_set(path: &Path, guard_set: &GuardSet, key: Option<&GuardCacheKey>) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let key = key.ok_or_else(|| eyre!("guard cache authentication key is required"))?;
+    let payload = guard_set
+        .encode_authenticated(key)
+        .map_err(|err| eyre!("failed to encode guard cache: {err}"))?;
+    if payload.is_empty() || payload.len() > GUARD_CACHE_MAX_BYTES_V1 {
+        return Err(eyre!(
+            "encoded guard cache must contain between 1 and {GUARD_CACHE_MAX_BYTES_V1} bytes"
+        ));
+    }
+    persist_owner_private_guard_cache(path, &payload)
+}
+#[cfg(unix)]
+fn canonical_guard_cache_path(path: &Path, create_parent: bool) -> Result<PathBuf> {
+    let file_name = match path.components().next_back() {
+        Some(std::path::Component::Normal(file_name)) => file_name,
+        _ => {
+            return Err(eyre!(
+                "guard cache path `{}` must name a regular file",
+                path.display()
+            ));
+        }
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if create_parent {
         fs::create_dir_all(parent).wrap_err_with(|| {
             format!(
                 "failed to create guard cache directory `{}`",
@@ -2539,59 +4990,275 @@ fn persist_guard_set(path: &Path, guard_set: &GuardSet, key: Option<&GuardCacheK
             )
         })?;
     }
-    let payload = key
-        .map_or_else(
-            || guard_set.encode(),
-            |key| guard_set.encode_with_key(Some(key)),
+    let canonical_parent = fs::canonicalize(parent).wrap_err_with(|| {
+        format!(
+            "failed to canonicalize guard cache directory `{}`",
+            parent.display()
         )
-        .map_err(|err| eyre!("failed to encode guard cache: {err}"))?;
-    fs::write(path, payload)
-        .wrap_err_with(|| format!("failed to write guard cache to `{}`", path.display()))?;
+    })?;
+    validate_guard_cache_parent_chain(&canonical_parent)?;
+    Ok(canonical_parent.join(file_name))
+}
+#[cfg(not(any(unix, windows)))]
+fn canonical_guard_cache_path(path: &Path, _create_parent: bool) -> Result<PathBuf> {
+    Err(eyre!(
+        "guard cache `{}` is unsupported because this platform does not expose the required owner/mode/link custody checks",
+        path.display()
+    ))
+}
+#[cfg(unix)]
+fn validate_guard_cache_parent_chain(parent: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let effective_uid = rustix::process::geteuid().as_raw();
+    let mut ancestors = parent
+        .ancestors()
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    ancestors.reverse();
+    let mut metadata = Vec::with_capacity(ancestors.len());
+    for ancestor in &ancestors {
+        let observed = fs::symlink_metadata(ancestor).wrap_err_with(|| {
+            format!(
+                "failed to inspect guard cache directory ancestor `{}`",
+                ancestor.display()
+            )
+        })?;
+        if observed.file_type().is_symlink() || !observed.is_dir() {
+            return Err(eyre!(
+                "guard cache directory ancestor `{}` must be a direct directory",
+                ancestor.display()
+            ));
+        }
+        if observed.uid() != 0 && observed.uid() != effective_uid {
+            return Err(eyre!(
+                "guard cache directory ancestor `{}` must be owned by root or effective UID {effective_uid}",
+                ancestor.display()
+            ));
+        }
+        metadata.push(observed);
+    }
+    for (index, observed) in metadata.iter().enumerate() {
+        if observed.mode() & 0o022 == 0 {
+            continue;
+        }
+        let protected_sticky_boundary = observed.uid() == 0
+            && observed.mode() & 0o1000 != 0
+            && metadata
+                .get(index + 1)
+                .is_some_and(|child| child.uid() == effective_uid && child.mode() & 0o022 == 0);
+        if !protected_sticky_boundary {
+            return Err(eyre!(
+                "guard cache directory ancestor `{}` is writable by another principal",
+                ancestors[index].display()
+            ));
+        }
+    }
+    let parent_metadata = metadata
+        .last()
+        .ok_or_else(|| eyre!("guard cache path has no parent directory metadata"))?;
+    if parent_metadata.uid() != effective_uid || parent_metadata.mode() & 0o022 != 0 {
+        return Err(eyre!(
+            "guard cache directory `{}` must be owned by effective UID {effective_uid} and not be group/world writable",
+            parent.display()
+        ));
+    }
     Ok(())
 }
+#[cfg(unix)]
+fn validate_guard_cache_destination(metadata: &fs::Metadata, path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
 
-fn load_guard_directory(path: &Path) -> Result<RelayDirectory> {
-    let bytes = fs::read(path)
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(eyre!(
+            "guard cache `{}` must be an owner-private regular non-symlink file with exactly one link",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+fn same_guard_cache_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.uid() == right.uid()
+        && left.mode() == right.mode()
+        && left.nlink() == 1
+        && right.nlink() == 1
+        && left.len() == right.len()
+}
+#[cfg(unix)]
+fn persist_owner_private_guard_cache(path: &Path, payload: &[u8]) -> Result<()> {
+    let direct_path = canonical_guard_cache_path(path, true)?;
+    match fs::symlink_metadata(&direct_path) {
+        Ok(metadata) => validate_guard_cache_destination(&metadata, &direct_path)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).wrap_err_with(|| {
+                format!(
+                    "failed to inspect existing guard cache `{}`",
+                    direct_path.display()
+                )
+            });
+        }
+    }
+
+    let parent = direct_path
+        .parent()
+        .ok_or_else(|| eyre!("guard cache path has no parent directory"))?;
+    let mut nonce = [0_u8; 16];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|error| eyre!("failed to generate guard cache staging name: {error}"))?;
+    let staging_path = parent.join(format!(".guard-cache-{}.tmp", hex::encode(nonce)));
+    nonce.zeroize();
+    let descriptor = rustix::fs::open(
+        &staging_path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .wrap_err_with(|| {
+        format!(
+            "failed to create owner-private guard cache staging file `{}`",
+            staging_path.display()
+        )
+    })?;
+    let mut staging = fs::File::from(descriptor);
+    let write_result = (|| -> Result<()> {
+        rustix::fs::fchmod(&staging, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)
+            .wrap_err_with(|| {
+                format!(
+                    "failed to enforce owner-private guard cache staging permissions `{}`",
+                    staging_path.display()
+                )
+            })?;
+        let created_metadata = staging.metadata().wrap_err_with(|| {
+            format!(
+                "failed to inspect guard cache staging file `{}`",
+                staging_path.display()
+            )
+        })?;
+        validate_guard_cache_destination(&created_metadata, &staging_path)?;
+        staging.write_all(payload).wrap_err_with(|| {
+            format!(
+                "failed to write guard cache staging file `{}`",
+                staging_path.display()
+            )
+        })?;
+        staging.sync_all().wrap_err_with(|| {
+            format!(
+                "failed to sync guard cache staging file `{}`",
+                staging_path.display()
+            )
+        })?;
+        let staged_metadata = staging.metadata().wrap_err_with(|| {
+            format!(
+                "failed to re-inspect guard cache staging file `{}`",
+                staging_path.display()
+            )
+        })?;
+        validate_guard_cache_destination(&staged_metadata, &staging_path)?;
+        if staged_metadata.len() != u64::try_from(payload.len()).unwrap_or(u64::MAX) {
+            return Err(eyre!(
+                "guard cache staging file `{}` changed while it was written",
+                staging_path.display()
+            ));
+        }
+        fs::rename(&staging_path, &direct_path).wrap_err_with(|| {
+            format!(
+                "failed to atomically replace guard cache `{}`",
+                direct_path.display()
+            )
+        })?;
+        let published_metadata = fs::symlink_metadata(&direct_path).wrap_err_with(|| {
+            format!(
+                "failed to inspect published guard cache `{}`",
+                direct_path.display()
+            )
+        })?;
+        validate_guard_cache_destination(&published_metadata, &direct_path)?;
+        if !same_guard_cache_file_identity(&staged_metadata, &published_metadata) {
+            return Err(eyre!(
+                "published guard cache `{}` does not match the staged file",
+                direct_path.display()
+            ));
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        drop(staging);
+        let _ = fs::remove_file(&staging_path);
+    }
+    write_result
+}
+#[cfg(windows)]
+fn persist_owner_private_guard_cache(path: &Path, payload: &[u8]) -> Result<()> {
+    native_files_windows::persist_guard_cache(path, payload)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn persist_owner_private_guard_cache(path: &Path, _payload: &[u8]) -> Result<()> {
+    Err(eyre!(
+        "guard cache `{}` is unsupported because this platform does not expose the required owner/mode/link custody checks",
+        path.display()
+    ))
+}
+fn load_guard_directory(
+    path: &Path,
+    expected_snapshot_digest_hex: &str,
+    at_unix: i64,
+) -> Result<RelayDirectory> {
+    let bytes = read_guard_directory_snapshot_file(path)
         .wrap_err_with(|| format!("failed to read guard directory from `{}`", path.display()))?;
-    RelayDirectory::from_guard_directory_bytes(&bytes).map_err(|err| {
+    let expected_digest = parse_snapshot_digest_hex(expected_snapshot_digest_hex)?;
+    RelayDirectory::from_guard_directory_bytes_at(&bytes, expected_digest, at_unix).map_err(|err| {
         eyre!(
-            "failed to parse guard directory from `{}`: {err} (expected SRCv2 Norito snapshot)",
+            "failed to authenticate guard directory from `{}`: {err} (expected pinned SRCv2 Norito snapshot)",
             path.display(),
         )
     })
 }
-
 #[derive(Debug, Clone, norito::json::JsonSerialize)]
 struct GuardDirectorySummary {
     version: u8,
+    snapshot_digest_hex: String,
+    authentication: &'static str,
     directory_hash_hex: Option<String>,
     published_at_unix: Option<i64>,
     valid_after_unix: Option<i64>,
     valid_until_unix: Option<i64>,
-    validation_phase: Option<&'static str>,
     issuer_count: usize,
     relay_count: usize,
     entry_guards: usize,
     entry_guards_pq: usize,
     entry_guard_pq_ratio: f64,
     exit_relays: usize,
-    dual_signed_relays: usize,
-    pq_certificate_relays: usize,
+    pq_handshake_relays: usize,
     snapshot_size_bytes: usize,
 }
-
 impl GuardDirectorySummary {
     fn from_components(
         snapshot: &GuardDirectorySnapshotV2,
         directory: &RelayDirectory,
         snapshot_size_bytes: usize,
+        snapshot_digest_hex: String,
+        authenticated: bool,
     ) -> Self {
         let mut entry_guards = 0usize;
         let mut pq_entry_guards = 0usize;
         let mut exit_relays = 0usize;
-        let mut dual_signed = 0usize;
-        let mut pq_cert_relays = 0usize;
-
+        let mut pq_handshake_relays = 0usize;
         for descriptor in directory.entries() {
             if descriptor.is_entry_guard() {
                 entry_guards += 1;
@@ -2602,100 +5269,88 @@ impl GuardDirectorySummary {
             if descriptor.roles.exit() {
                 exit_relays += 1;
             }
-            if let Some(metadata) = descriptor.certificate_metadata() {
-                if metadata.has_dual_signatures {
-                    dual_signed += 1;
-                }
-                if metadata.has_pq_key {
-                    pq_cert_relays += 1;
-                }
-            } else if descriptor.is_pq_capable() {
-                pq_cert_relays += 1;
+            if descriptor.is_pq_capable() {
+                pq_handshake_relays += 1;
             }
         }
-
         #[allow(clippy::cast_precision_loss)]
         let pq_ratio = if entry_guards == 0 {
             0.0
         } else {
             pq_entry_guards as f64 / entry_guards as f64
         };
-
         Self {
             version: snapshot.version,
+            snapshot_digest_hex,
+            authentication: if authenticated {
+                "authenticated"
+            } else {
+                "structural_inspection_only"
+            },
             directory_hash_hex: directory.directory_hash().map(hex::encode),
             published_at_unix: directory.published_at(),
             valid_after_unix: directory.valid_after(),
             valid_until_unix: directory.valid_until(),
-            validation_phase: directory.validation_phase().map(validation_phase_label),
             issuer_count: snapshot.issuers.len(),
             relay_count: directory.entries().len(),
             entry_guards,
             entry_guards_pq: pq_entry_guards,
             entry_guard_pq_ratio: pq_ratio,
             exit_relays,
-            dual_signed_relays: dual_signed,
-            pq_certificate_relays: pq_cert_relays,
+            pq_handshake_relays,
             snapshot_size_bytes,
         }
     }
 }
-
 fn inspect_guard_directory_bytes(bytes: &[u8]) -> Result<GuardDirectorySummary> {
-    let snapshot = GuardDirectorySnapshotV2::from_bytes(bytes)
+    let snapshot = GuardDirectorySnapshotV2::inspect_bytes(bytes)
         .wrap_err("failed to decode guard directory snapshot")?;
-    let directory = RelayDirectory::from_guard_directory_bytes(bytes)
-        .wrap_err("guard directory verification failed")?;
+    let directory = RelayDirectory::inspect_guard_directory_bytes(bytes)
+        .wrap_err("guard directory structural inspection failed")?;
     Ok(GuardDirectorySummary::from_components(
         &snapshot,
         &directory,
         bytes.len(),
+        hex::encode(compute_snapshot_digest(bytes)),
+        false,
     ))
 }
-
-fn ensure_expected_directory_hash(
-    summary: &GuardDirectorySummary,
-    expected_hex: Option<&str>,
-) -> Result<()> {
-    if let Some(expected) = expected_hex {
-        let expected_normalised = normalise_directory_hash_hex(expected)?;
-        let actual = summary
-            .directory_hash_hex
-            .as_deref()
-            .ok_or_else(|| eyre!("guard directory snapshot did not advertise `directory_hash`"))?;
-        if actual != expected_normalised {
-            return Err(eyre!(
-                "guard directory hash mismatch (expected {expected_normalised}, got {actual})"
-            ));
-        }
-    }
-    Ok(())
+fn authenticate_guard_directory_bytes(
+    bytes: &[u8],
+    expected_snapshot_digest_hex: &str,
+    at_unix: i64,
+) -> Result<GuardDirectorySummary> {
+    let expected_digest = parse_snapshot_digest_hex(expected_snapshot_digest_hex)?;
+    let snapshot = GuardDirectorySnapshotV2::authenticate_bytes_at(bytes, expected_digest, at_unix)
+        .wrap_err("failed to authenticate guard directory snapshot")?;
+    let directory = RelayDirectory::from_guard_directory_bytes_at(bytes, expected_digest, at_unix)
+        .wrap_err("guard directory authentication failed")?;
+    Ok(GuardDirectorySummary::from_components(
+        &snapshot,
+        &directory,
+        bytes.len(),
+        hex::encode(expected_digest),
+        true,
+    ))
 }
-
-fn normalise_directory_hash_hex(value: &str) -> Result<String> {
+fn parse_snapshot_digest_hex(value: &str) -> Result<[u8; 32]> {
     let trimmed = value.trim();
     if trimmed.len() != 64 {
         return Err(eyre!(
-            "directory hash must contain 64 hex characters (got length {})",
+            "snapshot digest must contain 64 hex characters (got length {})",
             trimmed.len()
         ));
     }
     if !trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(eyre!(
-            "directory hash `{trimmed}` must only contain hexadecimal characters"
+            "snapshot digest `{trimmed}` must only contain hexadecimal characters"
         ));
     }
-    Ok(trimmed.to_ascii_lowercase())
+    let decoded = hex::decode(trimmed).wrap_err("failed to decode snapshot digest")?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&decoded);
+    Ok(digest)
 }
-
-fn validation_phase_label(phase: CertificateValidationPhase) -> &'static str {
-    match phase {
-        CertificateValidationPhase::Phase1AllowSingle => "phase1_allow_single",
-        CertificateValidationPhase::Phase2PreferDual => "phase2_prefer_dual",
-        CertificateValidationPhase::Phase3RequireDual => "phase3_require_dual",
-    }
-}
-
 fn write_guard_directory_snapshot(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     if path.exists() && !overwrite {
         return Err(eyre!(
@@ -2718,17 +5373,15 @@ fn write_guard_directory_snapshot(path: &Path, bytes: &[u8], overwrite: bool) ->
         )
     })
 }
-
 fn parse_transport_policy_flag(
     value: Option<&String>,
     flag: &'static str,
 ) -> Result<Option<TransportPolicy>> {
     if let Some(raw) = value {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             return Err(eyre!("{flag} must not be empty"));
         }
-        TransportPolicy::parse(trimmed)
+        TransportPolicy::parse(raw)
             .ok_or_else(|| {
                 eyre!("{flag} must be one of `soranet-first`, `soranet-strict`, or `direct-only`")
             })
@@ -2737,21 +5390,19 @@ fn parse_transport_policy_flag(
         Ok(None)
     }
 }
-
 fn parse_anonymity_policy_flag(
     value: Option<&String>,
     flag: &'static str,
 ) -> Result<Option<AnonymityPolicy>> {
     if let Some(raw) = value {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             return Err(eyre!("{flag} must not be empty"));
         }
-        AnonymityPolicy::parse(trimmed)
+        AnonymityPolicy::parse(raw)
             .ok_or_else(|| {
                 eyre!(
-                    "{flag} must be one of `anon-guard-pq`, `stage-a`, `anon-majority-pq`, \
-                 `stage-b`, `anon-strict-pq`, or `stage-c`"
+                    "{flag} must be one of `anon-guard-pq`, `anon-majority-pq`, or \
+                     `anon-strict-pq`"
                 )
             })
             .map(Some)
@@ -2759,31 +5410,27 @@ fn parse_anonymity_policy_flag(
         Ok(None)
     }
 }
-
 fn parse_write_mode_flag(
     value: Option<&String>,
     flag: &'static str,
 ) -> Result<Option<WriteModeHint>> {
     if let Some(raw) = value {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             return Err(eyre!("{flag} must not be empty"));
         }
-        WriteModeHint::parse(trimmed).ok_or_else(|| {
-            eyre!("{flag} must be one of `read-only`, `read_only`, `upload-pq-only`, or `upload_pq_only`")
-        }).map(Some)
+        WriteModeHint::parse(raw)
+            .ok_or_else(|| eyre!("{flag} must be one of `read-only` or `upload-pq-only`"))
+            .map(Some)
     } else {
         Ok(None)
     }
 }
-
 fn validate_hex_digest(value: &str, flag: &str) -> Result<String> {
     if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(eyre!("{flag} must be 64 hex characters"));
     }
     Ok(value.to_ascii_lowercase())
 }
-
 fn anonymity_policy_label(policy: AnonymityPolicy) -> &'static str {
     match policy {
         AnonymityPolicy::GuardPq => "anon-guard-pq",
@@ -2791,29 +5438,7 @@ fn anonymity_policy_label(policy: AnonymityPolicy) -> &'static str {
         AnonymityPolicy::StrictPq => "anon-strict-pq",
     }
 }
-
-impl Run for Command {
-    #[allow(clippy::too_many_lines)]
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            Command::Pin(cmd) => cmd.run(context),
-            Command::Alias(cmd) => cmd.run(context),
-            Command::Replication(cmd) => cmd.run(context),
-            Command::Storage(cmd) => cmd.run(context),
-            Command::Gateway(cmd) => cmd.run(context),
-            Command::Incentives(cmd) => cmd.run(context),
-            Command::Handshake(cmd) => cmd.run(context),
-            Command::Toolkit(cmd) => cmd.run(context),
-            Command::GuardDirectory(cmd) => cmd.run(context),
-            Command::Reserve(cmd) => cmd.run(context),
-            Command::Gar(cmd) => cmd.run(context),
-            Command::Repair(cmd) => cmd.run(context),
-            Command::Gc(cmd) => cmd.run(context),
-            Command::Fetch(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(#[allow(clippy::too_many_lines)] Command => Pin, Alias, Replication, Storage, Gateway, Incentives, Handshake, Toolkit, GuardDirectory, Reserve, Appeals, Gar, Transparency, Moderation, Repair, Billing, Hedging, Gc, Fetch);
 #[derive(clap::Subcommand, Debug)]
 pub enum IncentivesCommand {
     /// Compute a relay reward instruction from metrics and bond state.
@@ -2826,18 +5451,7 @@ pub enum IncentivesCommand {
     #[command(subcommand)]
     Service(IncentivesServiceCommand),
 }
-
-impl Run for IncentivesCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            IncentivesCommand::Compute(args) => args.run(context),
-            IncentivesCommand::OpenDispute(args) => args.run(context),
-            IncentivesCommand::Dashboard(args) => args.run(context),
-            IncentivesCommand::Service(cmd) => cmd.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(IncentivesCommand => Compute, OpenDispute, Dashboard, Service);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesComputeArgs {
     /// Path to the reward configuration JSON.
@@ -2861,23 +5475,18 @@ pub struct IncentivesComputeArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesComputeArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let config = read_reward_config(&self.config)?;
         let engine = RelayRewardEngine::new(config)
             .map_err(|err| eyre!("invalid reward configuration: {err}"))?;
-
         let metrics = read_metrics_file(&self.metrics)?;
         let bond = read_bond_entry(&self.bond)?;
         let beneficiary = parse_account_id_str(context, &self.beneficiary, "--beneficiary")?;
-
         let instruction = engine.compute_reward(&metrics, &bond, beneficiary, Metadata::default());
-
         if let Some(path) = &self.norito_out {
             write_norito_payload(path, &instruction)?;
         }
-
         let json_bytes = if self.pretty {
             norito::json::to_vec_pretty(&instruction)?
         } else {
@@ -2888,20 +5497,16 @@ impl Run for IncentivesComputeArgs {
         context.println(output)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesOpenDisputeArgs {
     /// Norito-encoded reward instruction (`RelayRewardInstructionV1`).
     #[arg(long = "instruction", value_name = "PATH")]
     pub instruction: PathBuf,
-    /// Treasury account initiating the dispute.
-    #[arg(long = "treasury-account", value_name = "ACCOUNT_ID")]
-    pub treasury_account: String,
     /// Account ID submitting the dispute.
     #[arg(long = "submitted-by", value_name = "ACCOUNT_ID")]
     pub submitted_by: String,
-    /// Requested adjustment amount (Numeric).
-    #[arg(long = "requested-amount", value_name = "NUMERIC")]
+    /// Requested adjustment quantity.
+    #[arg(long = "requested-amount", value_name = "QUANTITY")]
     pub requested_amount: String,
     /// Reason provided by the operator.
     #[arg(long = "reason", value_name = "TEXT")]
@@ -2918,28 +5523,25 @@ pub struct IncentivesOpenDisputeArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesOpenDisputeArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let instruction = read_reward_instruction(&self.instruction)?;
-        let treasury = parse_account_id_str(context, &self.treasury_account, "--treasury-account")?;
         let submitted_by = parse_account_id_str(context, &self.submitted_by, "--submitted-by")?;
-        let requested_amount = parse_numeric_str(&self.requested_amount, "--requested-amount")?;
+        let requested_amount = parse_quantity_str(&self.requested_amount, "--requested-amount")?;
         let submitted_at = self.submitted_at.unwrap_or_else(unix_now);
-
-        let ledger = RelayPayoutLedger::new(treasury);
-        let dispute = ledger.open_dispute(
+        let dispute = RelayPayoutLedger::open_dispute(
             instruction,
             requested_amount,
             submitted_by,
             submitted_at,
             self.reason,
         );
-
         if let Some(path) = &self.norito_out {
             write_norito_payload(path, &dispute)?;
         }
-
+        if context.output_format() == crate::CliOutputFormat::Json {
+            return context.print_data(&dispute);
+        }
         let json_bytes = if self.pretty {
             norito::json::to_vec_pretty(&dispute)?
         } else {
@@ -2947,10 +5549,9 @@ impl Run for IncentivesOpenDisputeArgs {
         };
         let output = String::from_utf8(json_bytes)
             .map_err(|err| eyre!("dispute JSON is not valid UTF-8: {err}"))?;
-        context.println(output)
+        context.println_data(output)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesDashboardArgs {
     /// Reward instruction payloads to include in the dashboard.
@@ -2962,41 +5563,34 @@ pub struct IncentivesDashboardArgs {
     )]
     pub instructions: Vec<PathBuf>,
 }
-
 impl Run for IncentivesDashboardArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let mut accumulator = RelayEarningsAccumulator::default();
         for path in &self.instructions {
             let instruction = read_reward_instruction(path)?;
-            accumulator.record(&instruction);
+            accumulator.record(&instruction)?;
         }
-
         let mut rows: Vec<_> = accumulator
             .entries()
             .iter()
-            .map(|(relay_id, entry)| {
-                let nanos = u64::try_from(entry.payout_amount_nanos).unwrap_or(u64::MAX);
-                IncentivesDashboardRow {
-                    relay: hex::encode(relay_id),
-                    payout_count: entry.payout_count,
-                    payout_nanos: nanos,
-                }
+            .map(|(relay_id, entry)| IncentivesDashboardRow {
+                relay: hex::encode(relay_id),
+                payout_count: entry.payout_count,
+                payout_amount: entry.payout_amount.clone(),
             })
             .collect();
         rows.sort_by(|a, b| a.relay.cmp(&b.relay));
-        let total_nanos = rows
-            .iter()
-            .fold(0_u64, |acc, row| acc.saturating_add(row.payout_nanos));
-
+        let total_payout = rows.iter().try_fold(Quantity::zero(), |acc, row| {
+            acc.checked_add(&row.payout_amount)
+        })?;
         let summary = IncentivesDashboardSummary {
             total_relays: rows.len(),
-            total_payout_nanos: total_nanos,
+            total_payout,
             rows,
         };
         context.print_data(&summary)
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum IncentivesServiceCommand {
     /// Initialise a new payout ledger state file.
@@ -3019,23 +5613,7 @@ pub enum IncentivesServiceCommand {
     /// Run the treasury daemon against a metrics spool.
     Daemon(IncentivesServiceDaemonArgs),
 }
-
-impl Run for IncentivesServiceCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            IncentivesServiceCommand::Init(args) => args.run(context),
-            IncentivesServiceCommand::Process(args) => args.run(context),
-            IncentivesServiceCommand::Record(args) => args.run(context),
-            IncentivesServiceCommand::Dispute(cmd) => cmd.run(context),
-            IncentivesServiceCommand::Dashboard(args) => args.run(context),
-            IncentivesServiceCommand::Audit(args) => args.run(context),
-            IncentivesServiceCommand::ShadowRun(args) => args.run(context),
-            IncentivesServiceCommand::Reconcile(args) => args.run(context),
-            IncentivesServiceCommand::Daemon(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(IncentivesServiceCommand => Init, Process, Record, Dispute, Dashboard, Audit, ShadowRun, Reconcile, Daemon);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceInitArgs {
     /// Path where the incentives state JSON will be stored.
@@ -3050,11 +5628,7 @@ pub struct IncentivesServiceInitArgs {
     /// Overwrite an existing state file if it already exists.
     #[arg(long = "force", default_value_t = false)]
     pub force: bool,
-    /// Allow missing `budget_approval_id` in the reward configuration (for lab/staging replays).
-    #[arg(long = "allow-missing-budget-approval", default_value_t = false)]
-    pub allow_missing_budget_approval: bool,
 }
-
 impl Run for IncentivesServiceInitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         if self.state.exists() && !self.force {
@@ -3063,30 +5637,22 @@ impl Run for IncentivesServiceInitArgs {
                 self.state.display()
             ));
         }
-
         let config = read_reward_config(&self.config)?;
-        if config.budget_approval_id.is_none() && !self.allow_missing_budget_approval {
+        if config.budget_approval_id.is_none() {
             return Err(eyre!(
                 "reward_config.budget_approval_id is required for incentives"
             ));
         }
-
         let treasury_account =
             parse_account_id_str(context, &self.treasury_account, "--treasury-account")?;
         let state = IncentivesState::new(&config, treasury_account);
         save_incentives_state(&self.state, &state)?;
-        if config.budget_approval_id.is_none() {
-            context.println(format_args!(
-                "warning: proceeding without budget_approval_id in reward config"
-            ))?;
-        }
         context.println(format_args!(
             "initialised incentives state at `{}`",
             self.state.display()
         ))
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceProcessArgs {
     /// Path to the persisted incentives state JSON.
@@ -3116,24 +5682,20 @@ pub struct IncentivesServiceProcessArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceProcessArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         if self.metrics.is_empty() {
             return Err(eyre!("at least one --metrics file must be provided"));
         }
-
         let (mut state, mut service) = load_state_service(&self.state)?;
         let budget_approval_id =
             require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
-
         let metrics: Vec<_> = self
             .metrics
             .iter()
             .map(|path| read_metrics_file(path.as_path()))
             .collect::<Result<_, _>>()?;
         let metrics_count = metrics.len();
-
         let bonds: Vec<_> = if self.bond.is_empty() {
             return Err(eyre!("at least one --bond file must be provided"));
         } else if self.bond.len() == 1 {
@@ -3151,7 +5713,6 @@ impl Run for IncentivesServiceProcessArgs {
                 metrics_count
             ));
         };
-
         let beneficiaries: Vec<_> = if self.beneficiary.is_empty() {
             return Err(eyre!("at least one --beneficiary value must be provided"));
         } else if self.beneficiary.len() == 1 {
@@ -3169,13 +5730,11 @@ impl Run for IncentivesServiceProcessArgs {
                 metrics_count
             ));
         };
-
         if metrics_count > 1 && (self.instruction_out.is_some() || self.transfer_out.is_some()) {
             return Err(eyre!(
                 "`--instruction-out` and `--transfer-out` are only supported when processing a single metrics entry"
             ));
         }
-
         let inputs: Vec<_> = metrics
             .iter()
             .zip(bonds.iter())
@@ -3187,11 +5746,9 @@ impl Run for IncentivesServiceProcessArgs {
                 metadata: Metadata::default(),
             })
             .collect();
-
         let outcomes = service
             .process_batch(inputs)
             .map_err(|err| eyre!("failed to process epoch: {err}"))?;
-
         if metrics_count == 1 {
             if let Some(path) = &self.instruction_out {
                 write_norito_payload(path, &outcomes[0].instruction)?;
@@ -3200,7 +5757,6 @@ impl Run for IncentivesServiceProcessArgs {
                 write_norito_payload(path, &outcomes[0].transfer)?;
             }
         }
-
         let mut transfers_to_submit = Vec::new();
         let mut summaries = Vec::new();
         for outcome in &outcomes {
@@ -3213,13 +5769,11 @@ impl Run for IncentivesServiceProcessArgs {
             summaries.push(ServicePayoutSummary::new(&outcome.instruction, snapshot));
         }
         save_incentives_state(&self.state, &state)?;
-
         if self.submit_transfer && !transfers_to_submit.is_empty() {
             context
                 .finish(transfers_to_submit)
                 .wrap_err("failed to submit payout transfer")?;
         }
-
         if summaries.len() == 1 {
             output_summary(context, &summaries[0], self.pretty)
         } else {
@@ -3227,7 +5781,6 @@ impl Run for IncentivesServiceProcessArgs {
         }
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceRecordArgs {
     /// Path to the persisted incentives state JSON.
@@ -3248,7 +5801,6 @@ pub struct IncentivesServiceRecordArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceRecordArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let instruction = read_reward_instruction(&self.instruction)?;
@@ -3256,7 +5808,6 @@ impl Run for IncentivesServiceRecordArgs {
         let budget_approval_id =
             require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
         ensure_instruction_budget_approval(&instruction, &budget_approval_id)?;
-
         let transfer_instruction = service.payout_ledger().to_transfer(&instruction);
         if self.submit_transfer
             && !instruction.is_zero_amount()
@@ -3266,15 +5817,12 @@ impl Run for IncentivesServiceRecordArgs {
                 .finish(vec![transfer.clone()])
                 .wrap_err("failed to submit payout transfer")?;
         }
-
         service
             .record_reward(instruction.clone())
             .map_err(|err| eyre!("failed to record reward instruction: {err}"))?;
-
         if let (Some(path), Some(transfer)) = (&self.transfer_out, transfer_instruction.clone()) {
             write_norito_payload(path, &transfer)?;
         }
-
         let dashboard = service
             .earnings_dashboard()
             .map_err(|err| eyre!("failed to build earnings dashboard: {err}"))?;
@@ -3284,15 +5832,12 @@ impl Run for IncentivesServiceRecordArgs {
             .find(|row| row.relay_id == instruction.relay_id)
             .map(ServiceLedgerSnapshot::from_row)
             .ok_or_else(|| eyre!("recorded relay not present in earnings dashboard"))?;
-
         store_payout_instruction(&mut state, &instruction);
         save_incentives_state(&self.state, &state)?;
-
         let summary = ServicePayoutSummary::new(&instruction, ledger);
         output_summary(context, &summary, self.pretty)
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum IncentivesServiceDisputeCommand {
     /// File a new dispute against a recorded payout.
@@ -3302,17 +5847,7 @@ pub enum IncentivesServiceDisputeCommand {
     /// Reject a dispute without altering the ledger.
     Reject(IncentivesServiceDisputeRejectArgs),
 }
-
-impl Run for IncentivesServiceDisputeCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            IncentivesServiceDisputeCommand::File(args) => args.run(context),
-            IncentivesServiceDisputeCommand::Resolve(args) => args.run(context),
-            IncentivesServiceDisputeCommand::Reject(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(IncentivesServiceDisputeCommand => File, Resolve, Reject);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDisputeFileArgs {
     /// Path to the persisted incentives state JSON.
@@ -3327,8 +5862,8 @@ pub struct IncentivesServiceDisputeFileArgs {
     /// Account ID submitting the dispute.
     #[arg(long = "submitted-by", value_name = "ACCOUNT_ID")]
     pub submitted_by: String,
-    /// Requested payout amount (Numeric).
-    #[arg(long = "requested-amount", value_name = "NUMERIC")]
+    /// Requested payout quantity.
+    #[arg(long = "requested-amount", value_name = "QUANTITY")]
     pub requested_amount: String,
     /// Free-form reason describing the dispute.
     #[arg(long = "reason", value_name = "TEXT")]
@@ -3339,14 +5874,14 @@ pub struct IncentivesServiceDisputeFileArgs {
     /// Credit adjustment requested by the operator.
     #[arg(
         long = "adjust-credit",
-        value_name = "NUMERIC",
+        value_name = "QUANTITY",
         conflicts_with = "adjust_debit"
     )]
     pub adjust_credit: Option<String>,
     /// Debit adjustment requested by the operator.
     #[arg(
         long = "adjust-debit",
-        value_name = "NUMERIC",
+        value_name = "QUANTITY",
         conflicts_with = "adjust_credit"
     )]
     pub adjust_debit: Option<String>,
@@ -3359,17 +5894,15 @@ pub struct IncentivesServiceDisputeFileArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceDisputeFileArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let (mut state, mut service) = load_state_service(&self.state)?;
         let relay_id = relay_id_from_hex(&self.relay_id)?;
         let submitted_by = parse_account_id_str(context, &self.submitted_by, "--submitted-by")?;
-        let requested_amount = parse_numeric_str(&self.requested_amount, "--requested-amount")?;
+        let requested_amount = parse_quantity_str(&self.requested_amount, "--requested-amount")?;
         let requested_adjustment =
             parse_adjustment_flags(self.adjust_credit.as_ref(), self.adjust_debit.as_ref())?;
         let filed_at = self.filed_at.unwrap_or_else(unix_now);
-
         let dispute = service
             .file_dispute(
                 relay_id,
@@ -3381,19 +5914,15 @@ impl Run for IncentivesServiceDisputeFileArgs {
                 requested_adjustment,
             )
             .map_err(|err| eyre!("failed to file dispute: {err}"))?;
-
         if let Some(path) = &self.norito_out {
             write_norito_payload(path, dispute.norito_record())?;
         }
-
         upsert_dispute_record(&mut state, &dispute);
         save_incentives_state(&self.state, &state)?;
-
         let record = StoredDisputeRecord::from(&dispute);
         output_summary(context, &record, self.pretty)
     }
 }
-
 #[derive(clap::ValueEnum, Clone, Debug)]
 pub enum IncentivesDisputeResolutionKind {
     #[clap(name = "no-change")]
@@ -3403,7 +5932,6 @@ pub enum IncentivesDisputeResolutionKind {
     #[clap(name = "debit")]
     Debit,
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDisputeResolveArgs {
     /// Path to the persisted incentives state JSON.
@@ -3416,7 +5944,7 @@ pub struct IncentivesServiceDisputeResolveArgs {
     #[arg(long = "resolution", value_enum)]
     pub resolution: IncentivesDisputeResolutionKind,
     /// Amount applied when resolving with `credit` or `debit`.
-    #[arg(long = "amount", value_name = "NUMERIC")]
+    #[arg(long = "amount", value_name = "QUANTITY")]
     pub amount: Option<String>,
     /// Resolution notes recorded in the dispute metadata.
     #[arg(long = "notes", value_name = "TEXT")]
@@ -3433,12 +5961,10 @@ pub struct IncentivesServiceDisputeResolveArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceDisputeResolveArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let (mut state, mut service) = load_state_service(&self.state)?;
         let resolved_at = self.resolved_at.unwrap_or_else(unix_now);
-
         let resolution = match self.resolution {
             IncentivesDisputeResolutionKind::NoChange => {
                 if self.amount.is_some() {
@@ -3454,7 +5980,7 @@ impl Run for IncentivesServiceDisputeResolveArgs {
                     .as_ref()
                     .ok_or_else(|| eyre!("--amount is required for credit resolutions"))?;
                 DisputeResolution::Credit {
-                    amount: parse_numeric_str(amount, "--amount")?,
+                    amount: parse_quantity_str(amount, "--amount")?,
                     notes: self.notes.clone(),
                 }
             }
@@ -3464,28 +5990,23 @@ impl Run for IncentivesServiceDisputeResolveArgs {
                     .as_ref()
                     .ok_or_else(|| eyre!("--amount is required for debit resolutions"))?;
                 DisputeResolution::Debit {
-                    amount: parse_numeric_str(amount, "--amount")?,
+                    amount: parse_quantity_str(amount, "--amount")?,
                     notes: self.notes.clone(),
                 }
             }
         };
-
         let outcome = service
             .resolve_dispute(self.dispute_id, resolution, resolved_at)
             .map_err(|err| eyre!("failed to resolve dispute: {err}"))?;
-
         if let (Some(path), Some(transfer)) = (&self.transfer_out, outcome.transfer.as_ref()) {
             write_norito_payload(path, transfer)?;
         }
-
         upsert_dispute_record(&mut state, &outcome.dispute);
         save_incentives_state(&self.state, &state)?;
-
         let record = StoredDisputeRecord::from(&outcome.dispute);
         output_summary(context, &record, self.pretty)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDisputeRejectArgs {
     /// Path to the persisted incentives state JSON.
@@ -3506,31 +6027,25 @@ pub struct IncentivesServiceDisputeRejectArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceDisputeRejectArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let (mut state, mut service) = load_state_service(&self.state)?;
         let rejected_at = self.rejected_at.unwrap_or_else(unix_now);
-
         let dispute = service
             .reject_dispute(self.dispute_id, rejected_at, self.notes.clone())
             .map_err(|err| eyre!("failed to reject dispute: {err}"))?;
-
         upsert_dispute_record(&mut state, &dispute);
         save_incentives_state(&self.state, &state)?;
-
         let record = StoredDisputeRecord::from(&dispute);
         output_summary(context, &record, self.pretty)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDashboardArgs {
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
 }
-
 impl Run for IncentivesServiceDashboardArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let (_state, service) = load_state_service(&self.state)?;
@@ -3541,14 +6056,12 @@ impl Run for IncentivesServiceDashboardArgs {
         context.print_data(&summary)
     }
 }
-
 #[derive(clap::ValueEnum, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IncentiveAuditScope {
     Bond,
     Budget,
     All,
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceAuditArgs {
     /// Path to the persisted incentives state JSON.
@@ -3571,7 +6084,6 @@ pub struct IncentivesServiceAuditArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceAuditArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let state = load_incentives_state(&self.state)?;
@@ -3579,7 +6091,6 @@ impl Run for IncentivesServiceAuditArgs {
             crate::resolve_account_id(context, literal)
         })?;
         let (audit_bond_enabled, audit_budget_enabled) = audit_scope_flags(&self.scopes);
-
         let mut summary = IncentivesAuditSummary::default();
         if audit_bond_enabled {
             let bond_summary = audit_bonds(&config, &state.reward_config)?;
@@ -3589,17 +6100,14 @@ impl Run for IncentivesServiceAuditArgs {
             let budget_summary = audit_budget(&state)?;
             summary.budget = Some(budget_summary);
         }
-
         let failures = summary.failure_count();
         output_summary(context, &summary, self.pretty)?;
         if failures > 0 {
             return Err(eyre!("incentives audit found {failures} issue(s)"));
         }
-
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceShadowRunArgs {
     /// Path to the persisted incentives state JSON.
@@ -3619,37 +6127,17 @@ pub struct IncentivesServiceShadowRunArgs {
     /// Ignored when `--output-format json` is used.
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
-    /// Allow payouts without `budget_approval_id` (for local testing only).
-    #[arg(long = "allow-missing-budget-approval", default_value_t = false)]
-    pub allow_missing_budget_approval: bool,
 }
-
 impl Run for IncentivesServiceShadowRunArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let state = load_incentives_state(&self.state)?;
         let mut state_for_run = state.clone();
-        let mut service = build_clean_payout_service_with_budget_policy(
-            &state_for_run,
-            self.allow_missing_budget_approval,
-        )?;
+        let expected_budget =
+            require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
+        let mut service = build_clean_payout_service(&state_for_run)?;
         let config = load_daemon_config(&self.config, &|literal| {
             crate::resolve_account_id(context, literal)
         })?;
-        let expected_budget =
-            match require_budget_approval_id(state.reward_config.budget_approval_id.as_ref()) {
-                Ok(id) => Some(id),
-                Err(err) => {
-                    if self.allow_missing_budget_approval {
-                        context.println(format_args!(
-                            "warning: proceeding without budget_approval_id enforcement: {err}"
-                        ))?;
-                        None
-                    } else {
-                        return Err(err);
-                    }
-                }
-            };
-
         let iteration_summary = process_daemon_iteration(
             &mut state_for_run,
             &mut service,
@@ -3658,12 +6146,10 @@ impl Run for IncentivesServiceShadowRunArgs {
             None,
             None,
             None,
-            expected_budget.as_ref(),
+            Some(&expected_budget),
         )?;
-
-        if expected_budget.is_some()
-            && (iteration_summary.missing_budget_approval > 0
-                || iteration_summary.mismatched_budget_approval > 0)
+        if iteration_summary.missing_budget_approval > 0
+            || iteration_summary.mismatched_budget_approval > 0
         {
             return Err(eyre!(
                 "shadow run found {} payout(s) missing or mismatching budget_approval_id",
@@ -3672,9 +6158,7 @@ impl Run for IncentivesServiceShadowRunArgs {
                     .saturating_add(iteration_summary.mismatched_budget_approval)
             ));
         }
-
         let report = build_shadow_run_summary(&iteration_summary);
-
         if let Some(path) = &self.report_out {
             let bytes = norito::json::to_vec_pretty(&report)
                 .wrap_err("failed to serialise shadow run report")?;
@@ -3682,11 +6166,9 @@ impl Run for IncentivesServiceShadowRunArgs {
                 format!("failed to write shadow run report to `{}`", path.display())
             })?;
         }
-
         output_summary(context, &report, self.pretty)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceReconcileArgs {
     /// Path to the persisted incentives state JSON.
@@ -3701,7 +6183,6 @@ pub struct IncentivesServiceReconcileArgs {
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
 }
-
 impl Run for IncentivesServiceReconcileArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let (_, service) = load_state_service(&self.state)?;
@@ -3711,7 +6192,6 @@ impl Run for IncentivesServiceReconcileArgs {
         output_summary(context, &summary, self.pretty)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDaemonArgs {
     /// Path to the persisted incentives state JSON.
@@ -3743,17 +6223,12 @@ pub struct IncentivesServiceDaemonArgs {
     /// Ignored when `--output-format json` is used.
     #[arg(long = "pretty", default_value_t = false)]
     pub pretty: bool,
-    /// Allow payouts without `budget_approval_id` (for local testing only).
-    #[arg(long = "allow-missing-budget-approval", default_value_t = false)]
-    pub allow_missing_budget_approval: bool,
 }
-
 impl Run for IncentivesServiceDaemonArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let config = load_daemon_config(&self.config, &|literal| {
             crate::resolve_account_id(context, literal)
         })?;
-
         if let Some(dir) = &self.instruction_out_dir {
             fs::create_dir_all(dir).wrap_err_with(|| {
                 format!(
@@ -3762,7 +6237,6 @@ impl Run for IncentivesServiceDaemonArgs {
                 )
             })?;
         }
-
         if let Some(dir) = &self.transfer_out_dir {
             fs::create_dir_all(dir).wrap_err_with(|| {
                 format!(
@@ -3771,31 +6245,15 @@ impl Run for IncentivesServiceDaemonArgs {
                 )
             })?;
         }
-
         if let Some(dir) = &self.archive_dir {
             fs::create_dir_all(dir).wrap_err_with(|| {
                 format!("failed to create archive directory `{}`", dir.display())
             })?;
         }
-
         let poll_interval = self.poll_interval.max(1);
-        let (mut state, mut service) =
-            load_state_service_with_budget_policy(&self.state, self.allow_missing_budget_approval)?;
+        let (mut state, mut service) = load_state_service(&self.state)?;
         let expected_budget =
-            match require_budget_approval_id(state.reward_config.budget_approval_id.as_ref()) {
-                Ok(id) => Some(id),
-                Err(err) => {
-                    if self.allow_missing_budget_approval {
-                        context.println(format_args!(
-                            "warning: proceeding without budget_approval_id enforcement: {err}"
-                        ))?;
-                        None
-                    } else {
-                        return Err(err);
-                    }
-                }
-            };
-
+            require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
         loop {
             let summary = process_daemon_iteration(
                 &mut state,
@@ -3805,17 +6263,13 @@ impl Run for IncentivesServiceDaemonArgs {
                 self.instruction_out_dir.as_deref(),
                 self.transfer_out_dir.as_deref(),
                 self.archive_dir.as_deref(),
-                expected_budget.as_ref(),
+                Some(&expected_budget),
             )?;
-
             if !summary.processed.is_empty() {
                 save_incentives_state(&self.state, &state)?;
             }
-
             log_daemon_summary(context, &summary, self.pretty)?;
-            if expected_budget.is_some()
-                && (summary.missing_budget_approval > 0 || summary.mismatched_budget_approval > 0)
-            {
+            if summary.missing_budget_approval > 0 || summary.mismatched_budget_approval > 0 {
                 return Err(eyre!(
                     "daemon detected {} payout(s) missing or mismatching budget_approval_id",
                     summary
@@ -3823,18 +6277,14 @@ impl Run for IncentivesServiceDaemonArgs {
                         .saturating_add(summary.mismatched_budget_approval)
                 ));
             }
-
             if self.once {
                 break;
             }
-
             thread::sleep(Duration::from_secs(poll_interval));
         }
-
         Ok(())
     }
 }
-
 fn resolve_manifest_inputs<C: RunContext>(
     context: &mut C,
     args: &FetchArgs,
@@ -3847,7 +6297,6 @@ fn resolve_manifest_inputs<C: RunContext>(
         downloaded.as_ref(),
     )
 }
-
 fn maybe_download_manifest<C: RunContext>(
     context: &mut C,
     args: &FetchArgs,
@@ -3862,8 +6311,8 @@ fn maybe_download_manifest<C: RunContext>(
         .as_ref()
         .expect("storage ticket present when fetch is required");
     let normalized_ticket = normalize_ticket_hex(ticket)?;
-    let fetcher = DaManifestFetcher::new(context.config(), args.manifest_endpoint.as_deref())?;
-    let bundle = fetcher.fetch(&normalized_ticket, None)?;
+    let fetcher = DaManifestFetcher::new(context.config(), args.torii_url.as_deref())?;
+    let bundle = fetcher.fetch(&normalized_ticket)?;
     let persisted = persist_manifest_bundle(
         context,
         &bundle,
@@ -3871,12 +6320,11 @@ fn maybe_download_manifest<C: RunContext>(
         &normalized_ticket,
     )?;
     Ok(Some(DownloadedManifest {
-        manifest_path: persisted.manifest,
+        manifest_path: persisted.manifest_raw,
         plan_path: persisted.chunk_plan,
         manifest_id: bundle.manifest_hash_hex,
     }))
 }
-
 fn merge_manifest_inputs(
     manifest: Option<&PathBuf>,
     plan: Option<&PathBuf>,
@@ -3907,7 +6355,6 @@ fn merge_manifest_inputs(
         manifest_id,
     })
 }
-
 fn validate_manifest_envelope(bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
         return Err(eyre!("manifest envelope must not be empty"));
@@ -3942,19 +6389,16 @@ fn validate_manifest_envelope(bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-
 fn load_manifest_envelope(path: &Path) -> Result<String> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read manifest envelope from `{}`", path.display()))?;
     validate_manifest_envelope(&bytes)?;
     Ok(STANDARD.encode(bytes))
 }
-
 #[cfg(test)]
 mod fetch_args_manifest_tests {
     use super::{DownloadedManifest, merge_manifest_inputs};
     use std::path::PathBuf;
-
     #[test]
     fn merge_inputs_prefers_explicit_values() {
         let manifest = PathBuf::from("/tmp/manifest_explicit.to");
@@ -3976,7 +6420,6 @@ mod fetch_args_manifest_tests {
         assert_eq!(inputs.plan_path, plan);
         assert_eq!(inputs.manifest_id, manifest_id);
     }
-
     #[test]
     fn merge_inputs_uses_fallback_when_missing() {
         let manifest_id = "aa".repeat(32);
@@ -3991,17 +6434,12 @@ mod fetch_args_manifest_tests {
         assert_eq!(inputs.plan_path, fallback.plan_path);
         assert_eq!(inputs.manifest_id, manifest_id);
     }
-
     #[test]
     fn merge_inputs_errors_without_source() {
         let err = merge_manifest_inputs(None, None, None, None).expect_err("expected failure");
-        assert!(
-            err.to_string().contains("`--storage-ticket` provides one"),
-            "error message should mention storage ticket fallback"
-        );
+        assert_compact! { err.to_string().contains("`--storage-ticket` provides one"); "error message should mention storage ticket fallback" };
     }
 }
-
 #[cfg(test)]
 mod manifest_envelope_tests {
     use super::{HybridSuite, load_manifest_envelope};
@@ -4015,21 +6453,16 @@ mod manifest_envelope_tests {
     };
     use std::io::Write;
     use tempfile::NamedTempFile;
-
     #[test]
     fn load_manifest_envelope_rejects_empty_files() {
         let file = NamedTempFile::new().expect("temp file");
         let err = load_manifest_envelope(file.path()).expect_err("empty envelope must fail");
-        assert!(
-            err.to_string().contains("must not be empty"),
-            "error should mention empty envelope"
-        );
+        assert_compact! { err.to_string().contains("must not be empty"); "error should mention empty envelope" };
     }
-
     #[test]
     fn load_manifest_envelope_encodes_valid_envelope() {
         let mut rng = StdRng::seed_from_u64(7);
-        let key_pair = HybridKeyPair::generate(&mut rng);
+        let key_pair = HybridKeyPair::generate(&mut rng).expect("generated hybrid keypair");
         let envelope = encrypt_payload(
             b"manifest payload",
             b"sorafs:manifest:test",
@@ -4044,7 +6477,6 @@ mod manifest_envelope_tests {
         let expected = STANDARD.encode(encoded_bytes);
         assert_eq!(encoded, expected);
     }
-
     #[test]
     fn load_manifest_envelope_rejects_invalid_contents() {
         let mut file = NamedTempFile::new().expect("temp file");
@@ -4062,22 +6494,17 @@ mod manifest_envelope_tests {
         file.write_all(&encoded).expect("write envelope");
         let err =
             load_manifest_envelope(file.path()).expect_err("invalid manifest envelope must fail");
-        assert!(
-            err.to_string()
-                .contains("manifest envelope is missing required KEM or ciphertext fields"),
-            "error should call out missing fields"
-        );
+        assert_compact! { err.to_string().contains("manifest envelope is missing required KEM or ciphertext fields"); "error should call out missing fields" };
     }
 }
-
 #[cfg(test)]
 mod cli_scoreboard_metadata_tests {
     use super::*;
     use norito::json::Value;
-
     #[test]
     fn cli_scoreboard_metadata_records_policy_overrides() {
         let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
+            version: "executable-version",
             provider_counts: ProviderCounts::new(2, 2),
             max_peers: Some(3),
             retry_budget: Some(5),
@@ -4095,56 +6522,22 @@ mod cli_scoreboard_metadata_tests {
         });
         let object = value.as_object().expect("metadata should be a JSON object");
         assert_eq!(
-            object
-                .get("transport_policy")
-                .and_then(Value::as_str)
-                .expect("transport_policy string"),
-            "direct-only"
+            object.get("version").and_then(Value::as_str),
+            Some("executable-version")
         );
-        assert_eq!(
-            object
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            object
-                .get("transport_policy_override_label")
-                .and_then(Value::as_str),
-            Some("direct-only")
-        );
-        assert_eq!(
-            object
-                .get("anonymity_policy")
-                .and_then(Value::as_str)
-                .expect("anonymity label"),
-            "anon-strict-pq"
-        );
-        assert_eq!(
-            object
-                .get("anonymity_policy_override")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            object
-                .get("anonymity_policy_override_label")
-                .and_then(Value::as_str),
-            Some("anon-strict-pq")
-        );
-        assert_eq!(
-            object.get("gateway_manifest_id").and_then(Value::as_str),
-            Some("deadbeef")
-        );
-        assert_eq!(
-            object.get("gateway_manifest_cid").and_then(Value::as_str),
-            Some("c0ffee")
-        );
+        assert_eq_compact! { object.get("transport_policy").and_then(Value::as_str).expect("transport_policy string") => "direct-only" };
+        assert_eq_compact! { object.get("transport_policy_override").and_then(Value::as_bool) => Some(true) };
+        assert_eq_compact! { object.get("transport_policy_override_label").and_then(Value::as_str) => Some("direct-only") };
+        assert_eq_compact! { object.get("anonymity_policy").and_then(Value::as_str).expect("anonymity label") => "anon-strict-pq" };
+        assert_eq_compact! { object.get("anonymity_policy_override").and_then(Value::as_bool) => Some(true) };
+        assert_eq_compact! { object.get("anonymity_policy_override_label").and_then(Value::as_str) => Some("anon-strict-pq") };
+        assert_eq_compact! { object.get("gateway_manifest_id").and_then(Value::as_str) => Some("deadbeef") };
+        assert_eq_compact! { object.get("gateway_manifest_cid").and_then(Value::as_str) => Some("c0ffee") };
     }
-
     #[test]
     fn cli_scoreboard_metadata_includes_timestamp_and_telemetry_label() {
         let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
+            version: "executable-version",
             provider_counts: ProviderCounts::new(1, 0),
             max_peers: None,
             retry_budget: None,
@@ -4161,23 +6554,14 @@ mod cli_scoreboard_metadata_tests {
             telemetry_region: Some("iad-prod".to_string()),
         });
         let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object.get("assume_now").and_then(Value::as_u64),
-            Some(1_700_000_000)
-        );
-        assert_eq!(
-            object.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::prod")
-        );
-        assert_eq!(
-            object.get("telemetry_region").and_then(Value::as_str),
-            Some("iad-prod")
-        );
+        assert_eq_compact! { object.get("assume_now").and_then(Value::as_u64) => Some(1_700_000_000) };
+        assert_eq_compact! { object.get("telemetry_source").and_then(Value::as_str) => Some("otel::prod") };
+        assert_eq_compact! { object.get("telemetry_region").and_then(Value::as_str) => Some("iad-prod") };
     }
-
     #[test]
     fn cli_scoreboard_metadata_defaults_to_soranet_first_transport() {
         let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
+            version: "executable-version",
             provider_counts: ProviderCounts::new(0, 2),
             max_peers: None,
             retry_budget: None,
@@ -4194,32 +6578,15 @@ mod cli_scoreboard_metadata_tests {
             telemetry_region: None,
         });
         let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object
-                .get("transport_policy")
-                .and_then(Value::as_str)
-                .expect("transport_policy string"),
-            "soranet-first"
-        );
-        assert_eq!(
-            object
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            object.get("provider_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            object.get("gateway_provider_count").and_then(Value::as_u64),
-            Some(2)
-        );
+        assert_eq_compact! { object.get("transport_policy").and_then(Value::as_str).expect("transport_policy string") => "soranet-first" };
+        assert_eq_compact! { object.get("transport_policy_override").and_then(Value::as_bool) => Some(false) };
+        assert_eq_compact! { object.get("provider_count").and_then(Value::as_u64) => Some(0) };
+        assert_eq_compact! { object.get("gateway_provider_count").and_then(Value::as_u64) => Some(2) };
     }
-
     #[test]
     fn cli_scoreboard_metadata_distinguishes_gateway_providers() {
         let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
+            version: "executable-version",
             provider_counts: ProviderCounts::new(5, 7),
             max_peers: Some(4),
             retry_budget: Some(6),
@@ -4236,27 +6603,15 @@ mod cli_scoreboard_metadata_tests {
             telemetry_region: None,
         });
         let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object.get("provider_count").and_then(Value::as_u64),
-            Some(5)
-        );
-        assert_eq!(
-            object.get("gateway_provider_count").and_then(Value::as_u64),
-            Some(7)
-        );
-        assert_eq!(
-            object.get("transport_policy").and_then(Value::as_str),
-            Some("soranet-first")
-        );
-        assert_eq!(
-            object.get("anonymity_policy").and_then(Value::as_str),
-            Some("anon-majority-pq")
-        );
+        assert_eq_compact! { object.get("provider_count").and_then(Value::as_u64) => Some(5) };
+        assert_eq_compact! { object.get("gateway_provider_count").and_then(Value::as_u64) => Some(7) };
+        assert_eq_compact! { object.get("transport_policy").and_then(Value::as_str) => Some("soranet-first") };
+        assert_eq_compact! { object.get("anonymity_policy").and_then(Value::as_str) => Some("anon-majority-pq") };
     }
-
     #[test]
     fn cli_scoreboard_metadata_sets_provider_mix() {
         let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
+            version: "executable-version",
             provider_counts: ProviderCounts::new(0, 1),
             max_peers: None,
             retry_budget: None,
@@ -4273,39 +6628,32 @@ mod cli_scoreboard_metadata_tests {
             telemetry_region: None,
         });
         let object = value.as_object().expect("metadata object");
-        assert_eq!(
-            object.get("provider_mix").and_then(Value::as_str),
-            Some("gateway-only")
-        );
+        assert_eq_compact! { object.get("provider_mix").and_then(Value::as_str) => Some("gateway-only") };
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct IncentivesDashboardRow {
     relay: String,
     payout_count: u64,
-    payout_nanos: u64,
+    payout_amount: Quantity,
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct IncentivesDashboardSummary {
     total_relays: usize,
-    total_payout_nanos: u64,
+    total_payout: Quantity,
     rows: Vec<IncentivesDashboardRow>,
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct DaemonProcessedPayoutSummary {
     relay_id_hex: String,
     epoch: u32,
-    payout_amount: Numeric,
+    payout_amount: Quantity,
     budget_approval_id: Option<String>,
     metrics: PayoutMetricsSnapshot,
     instruction_path: Option<String>,
     transfer_path: Option<String>,
     metrics_archived_to: Option<String>,
 }
-
 #[derive(Debug, Default, norito::json::JsonSerialize)]
 struct DaemonIterationSummary {
     processed: Vec<DaemonProcessedPayoutSummary>,
@@ -4317,13 +6665,11 @@ struct DaemonIterationSummary {
     expected_budget_approval: Option<String>,
     errors: Vec<String>,
 }
-
 #[derive(Debug, Default, norito::json::JsonSerialize)]
 struct IncentivesAuditSummary {
     bond: Option<BondAuditSummary>,
     budget: Option<BudgetAuditSummary>,
 }
-
 impl IncentivesAuditSummary {
     fn failure_count(&self) -> usize {
         let bond = self
@@ -4337,7 +6683,6 @@ impl IncentivesAuditSummary {
         bond.saturating_add(budget)
     }
 }
-
 #[derive(Debug, Default, norito::json::JsonSerialize)]
 struct BondAuditSummary {
     total_relays: usize,
@@ -4350,7 +6695,6 @@ struct BondAuditSummary {
     policy_bond_asset_id: String,
     errors: Vec<String>,
 }
-
 impl BondAuditSummary {
     fn failure_count(&self) -> usize {
         self.missing_bond
@@ -4359,7 +6703,6 @@ impl BondAuditSummary {
             .saturating_add(self.errors.len())
     }
 }
-
 #[derive(Debug, Default, norito::json::JsonSerialize)]
 struct BudgetAuditSummary {
     configured_budget_approval_id: Option<String>,
@@ -4367,7 +6710,6 @@ struct BudgetAuditSummary {
     payouts_without_budget: usize,
     mismatched_budget_approval: usize,
 }
-
 impl BudgetAuditSummary {
     fn failure_count(&self) -> usize {
         let missing_config: usize = usize::from(self.configured_budget_approval_id.is_none());
@@ -4376,7 +6718,6 @@ impl BudgetAuditSummary {
             .saturating_add(self.mismatched_budget_approval)
     }
 }
-
 #[derive(Debug)]
 struct MetricsCandidate {
     relay_id: RelayId,
@@ -4385,7 +6726,6 @@ struct MetricsCandidate {
     path: PathBuf,
     file_name: String,
 }
-
 #[derive(Debug, Clone, norito::json::JsonSerialize)]
 struct PayoutMetricsSnapshot {
     availability_per_mille: u16,
@@ -4395,37 +6735,31 @@ struct PayoutMetricsSnapshot {
     score_per_mille: u16,
     exit_bonus_applied: bool,
 }
-
 #[derive(Debug, Clone)]
 struct DaemonConfig {
     relays: HashMap<RelayId, DaemonRelayEntry>,
 }
-
 impl DaemonConfig {
     fn entry(&self, relay_id: &RelayId) -> Option<&DaemonRelayEntry> {
         self.relays.get(relay_id)
     }
 }
-
 #[derive(Debug, Clone)]
 struct DaemonRelayEntry {
     relay_hex: String,
     beneficiary: AccountId,
     bond_path: PathBuf,
 }
-
 #[derive(Debug, norito::json::JsonDeserialize)]
 struct DaemonConfigFile {
     relays: Vec<DaemonRelayConfigFile>,
 }
-
 #[derive(Debug, norito::json::JsonDeserialize)]
 struct DaemonRelayConfigFile {
     relay_id: String,
     beneficiary: String,
     bond_path: String,
 }
-
 fn read_reward_config(path: &Path) -> Result<RewardConfig> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read reward config from `{}`", path.display()))?;
@@ -4433,19 +6767,16 @@ fn read_reward_config(path: &Path) -> Result<RewardConfig> {
         norito::json::from_slice(&bytes).wrap_err("failed to parse reward configuration JSON")?;
     RewardConfig::try_from(state)
 }
-
 fn read_metrics_file(path: &Path) -> Result<RelayEpochMetricsV1> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read metrics from `{}`", path.display()))?;
     norito::decode_from_bytes(&bytes).wrap_err("failed to decode RelayEpochMetricsV1 payload")
 }
-
 fn read_bond_entry(path: &Path) -> Result<RelayBondLedgerEntryV1> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read bond entry from `{}`", path.display()))?;
     norito::decode_from_bytes(&bytes).wrap_err("failed to decode RelayBondLedgerEntryV1 payload")
 }
-
 fn read_reward_instruction(path: &Path) -> Result<RelayRewardInstructionV1> {
     let bytes = fs::read(path).wrap_err_with(|| {
         format!(
@@ -4455,7 +6786,6 @@ fn read_reward_instruction(path: &Path) -> Result<RelayRewardInstructionV1> {
     })?;
     norito::decode_from_bytes(&bytes).wrap_err("failed to decode RelayRewardInstructionV1 payload")
 }
-
 fn read_ledger_export(path: &Path) -> Result<LedgerExportFile> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read ledger export from `{}`", path.display()))?;
@@ -4464,7 +6794,7 @@ fn read_ledger_export(path: &Path) -> Result<LedgerExportFile> {
             if matches!(err, norito::Error::SchemaMismatch) {
                 const SCHEMA_OFFSET: usize = 4 + 1 + 1;
                 const SCHEMA_LEN: usize = 16;
-                let expected = LedgerExportFile::schema_hash();
+                let expected = norito::schema::identity::frame_hash::<LedgerExportFile>();
                 let actual = bytes
                     .get(SCHEMA_OFFSET..SCHEMA_OFFSET + SCHEMA_LEN)
                     .map(|slice| {
@@ -4485,7 +6815,6 @@ fn read_ledger_export(path: &Path) -> Result<LedgerExportFile> {
     export.ensure_current()?;
     Ok(export)
 }
-
 fn write_norito_payload<T>(path: &Path, value: &T) -> Result<()>
 where
     T: NoritoSerialize,
@@ -4494,7 +6823,6 @@ where
     fs::write(path, bytes)
         .wrap_err_with(|| format!("failed to write Norito payload to `{}`", path.display()))
 }
-
 fn load_daemon_config(
     path: &Path,
     resolve: &dyn Fn(&str) -> Result<AccountId>,
@@ -4506,16 +6834,13 @@ fn load_daemon_config(
     let base_dir = path
         .parent()
         .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
-
     let mut relays = HashMap::new();
     for entry in file.relays {
         let normalised = validate_hex_digest(&entry.relay_id, "daemon_config.relays[].relay_id")
             .map_err(|err| eyre!("invalid relay_id `{}`: {err}", entry.relay_id))?;
-
         let mut relay_id = [0_u8; 32];
         decode_to_slice(&normalised, &mut relay_id)
             .map_err(|err| eyre!("failed to decode relay_id `{}`: {err}", entry.relay_id))?;
-
         let beneficiary = resolve(entry.beneficiary.trim()).map_err(|err| {
             eyre!(
                 "invalid beneficiary `{}` for relay {}: {err}",
@@ -4523,15 +6848,12 @@ fn load_daemon_config(
                 normalised
             )
         })?;
-
         let bond_path = resolve_relative_path(&base_dir, entry.bond_path.trim());
-
         let relay_entry = DaemonRelayEntry {
             relay_hex: normalised.clone(),
             beneficiary,
             bond_path,
         };
-
         if relays.insert(relay_id, relay_entry).is_some() {
             return Err(eyre!(
                 "duplicate daemon config entry for relay {}",
@@ -4539,10 +6861,8 @@ fn load_daemon_config(
             ));
         }
     }
-
     Ok(DaemonConfig { relays })
 }
-
 fn audit_scope_flags(scopes: &[IncentiveAuditScope]) -> (bool, bool) {
     let mut bond = false;
     let mut budget = false;
@@ -4564,21 +6884,18 @@ fn audit_scope_flags(scopes: &[IncentiveAuditScope]) -> (bool, bool) {
     }
     (bond, budget)
 }
-
 fn audit_bonds(
     config: &DaemonConfig,
     reward_config: &RewardConfigState,
 ) -> Result<BondAuditSummary> {
     let policy = RelayBondPolicyV1::try_from(reward_config.policy.clone())
         .map_err(|err| eyre!("invalid reward policy in state: {err}"))?;
-
     let mut summary = BondAuditSummary {
         total_relays: config.relays.len(),
         policy_minimum_exit_bond: reward_config.policy.minimum_exit_bond.clone(),
         policy_bond_asset_id: reward_config.policy.bond_asset_id.clone(),
         ..BondAuditSummary::default()
     };
-
     for entry in config.relays.values() {
         let bond_entry = match read_bond_entry(&entry.bond_path) {
             Ok(entry) => entry,
@@ -4592,16 +6909,13 @@ fn audit_bonds(
                 continue;
             }
         };
-
         if bond_entry.exit_capable {
             summary.exit_relays = summary.exit_relays.saturating_add(1);
         }
-
         if bond_entry.meets_exit_minimum(&policy) {
             summary.satisfied = summary.satisfied.saturating_add(1);
             continue;
         }
-
         if bond_entry.bond_asset_id != policy.bond_asset_id {
             summary.asset_mismatch = summary.asset_mismatch.saturating_add(1);
             summary.errors.push(format!(
@@ -4610,17 +6924,14 @@ fn audit_bonds(
             ));
             continue;
         }
-
         summary.insufficient_bond = summary.insufficient_bond.saturating_add(1);
         summary.errors.push(format!(
             "relay {} bonded {} below minimum {}",
             entry.relay_hex, bond_entry.bonded_amount, policy.minimum_exit_bond
         ));
     }
-
     Ok(summary)
 }
-
 #[allow(clippy::unnecessary_wraps)]
 fn audit_budget(state: &IncentivesState) -> Result<BudgetAuditSummary> {
     let mut summary = BudgetAuditSummary {
@@ -4628,13 +6939,11 @@ fn audit_budget(state: &IncentivesState) -> Result<BudgetAuditSummary> {
         total_payouts: state.payouts.len(),
         ..BudgetAuditSummary::default()
     };
-
     let expected_budget =
         match require_budget_approval_id(state.reward_config.budget_approval_id.as_ref()) {
             Ok(id) => id,
             Err(_) => return Ok(summary),
         };
-
     for payout in &state.payouts {
         match payout.budget_approval_id {
             Some(value) if value == expected_budget => {}
@@ -4647,10 +6956,8 @@ fn audit_budget(state: &IncentivesState) -> Result<BudgetAuditSummary> {
             }
         }
     }
-
     Ok(summary)
 }
-
 fn resolve_relative_path(base: &Path, value: &str) -> PathBuf {
     let path = Path::new(value);
     if path.is_absolute() {
@@ -4659,7 +6966,6 @@ fn resolve_relative_path(base: &Path, value: &str) -> PathBuf {
         base.join(path)
     }
 }
-
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 fn process_daemon_iteration(
@@ -4676,7 +6982,6 @@ fn process_daemon_iteration(
         expected_budget_approval: expected_budget.map(hex::encode),
         ..DaemonIterationSummary::default()
     };
-
     let entries = match fs::read_dir(metrics_dir) {
         Ok(entries) => entries,
         Err(err) => {
@@ -4688,7 +6993,6 @@ fn process_daemon_iteration(
             });
         }
     };
-
     let mut candidates = Vec::new();
     for entry in entries {
         let entry = match entry {
@@ -4700,7 +7004,6 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -4712,14 +7015,12 @@ fn process_daemon_iteration(
         if !extension.eq_ignore_ascii_case("to") {
             continue;
         }
-
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_string();
-
         let stem = stem.trim();
         if !stem.starts_with("relay-") {
             summary.errors.push(format!(
@@ -4727,7 +7028,6 @@ fn process_daemon_iteration(
             ));
             continue;
         }
-
         let relay_split = if let Some(split) = stem[6..].split_once("-epoch-") {
             split
         } else {
@@ -4736,14 +7036,12 @@ fn process_daemon_iteration(
             ));
             continue;
         };
-
         let relay_hex_raw = relay_split.0;
         let epoch_segment = relay_split.1;
         let epoch_str = epoch_segment
             .split(['-', '.'])
             .next()
             .unwrap_or(epoch_segment);
-
         let epoch = match epoch_str.parse::<u32>() {
             Ok(epoch) => epoch,
             Err(err) => {
@@ -4753,7 +7051,6 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-
         let normalised = match validate_hex_digest(relay_hex_raw, "metrics relay id") {
             Ok(hex) => hex,
             Err(err) => {
@@ -4763,7 +7060,6 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-
         let mut relay_id = [0_u8; 32];
         if let Err(err) = decode_to_slice(&normalised, &mut relay_id) {
             summary.errors.push(format!(
@@ -4771,7 +7067,6 @@ fn process_daemon_iteration(
             ));
             continue;
         }
-
         candidates.push(MetricsCandidate {
             relay_id,
             relay_hex: normalised,
@@ -4780,13 +7075,11 @@ fn process_daemon_iteration(
             file_name,
         });
     }
-
     candidates.sort_by(|left, right| {
         left.epoch
             .cmp(&right.epoch)
             .then_with(|| left.relay_hex.cmp(&right.relay_hex))
     });
-
     for candidate in candidates {
         let Some(relay_entry) = config.entry(&candidate.relay_id) else {
             summary.skipped_missing_config = summary.skipped_missing_config.saturating_add(1);
@@ -4796,7 +7089,6 @@ fn process_daemon_iteration(
             ));
             continue;
         };
-
         let bond_entry = match read_bond_entry(&relay_entry.bond_path) {
             Ok(entry) => entry,
             Err(err) => {
@@ -4809,7 +7101,6 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-
         let metrics = match read_metrics_file(&candidate.path) {
             Ok(metrics) => metrics,
             Err(err) => {
@@ -4820,7 +7111,6 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-
         if metrics.relay_id != candidate.relay_id {
             summary.errors.push(format!(
                 "metrics snapshot `{}` relay id mismatch (expected {}, found {})",
@@ -4830,7 +7120,6 @@ fn process_daemon_iteration(
             ));
             continue;
         }
-
         if metrics.epoch != candidate.epoch {
             summary.errors.push(format!(
                 "metrics snapshot `{}` epoch mismatch (expected {}, found {})",
@@ -4838,7 +7127,6 @@ fn process_daemon_iteration(
             ));
             continue;
         }
-
         let outcome = match service.process_epoch(
             &metrics,
             &bond_entry,
@@ -4858,7 +7146,6 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-
         if let Some(expected) = expected_budget {
             if let Err(err) = ensure_instruction_budget_approval(&outcome.instruction, expected) {
                 if outcome.instruction.budget_approval_id.is_some() {
@@ -4873,11 +7160,9 @@ fn process_daemon_iteration(
         } else if outcome.instruction.budget_approval_id.is_none() {
             summary.missing_budget_approval = summary.missing_budget_approval.saturating_add(1);
         }
-
         store_payout_instruction(state, &outcome.instruction);
         let metrics_snapshot = extract_payout_metrics(&outcome.instruction, &metrics);
         let budget_approval_id = outcome.instruction.budget_approval_id.map(hex::encode);
-
         let instruction_path = if let Some(dir) = instruction_out_dir {
             let file_name = format!(
                 "relay-{}-epoch-{}.reward.to",
@@ -4897,7 +7182,6 @@ fn process_daemon_iteration(
         } else {
             None
         };
-
         let transfer_path = if let Some(dir) = transfer_out_dir {
             if outcome.instruction.is_zero_amount() {
                 None
@@ -4921,7 +7205,6 @@ fn process_daemon_iteration(
         } else {
             None
         };
-
         let metrics_archived_to = if let Some(dir) = archive_dir {
             match archive_metrics_snapshot(&candidate.path, dir, &candidate.file_name) {
                 Ok(archived_path) => Some(archived_path.to_string_lossy().into_owned()),
@@ -4933,7 +7216,6 @@ fn process_daemon_iteration(
         } else {
             None
         };
-
         summary.processed.push(DaemonProcessedPayoutSummary {
             relay_id_hex: relay_entry.relay_hex.clone(),
             epoch: candidate.epoch,
@@ -4945,17 +7227,14 @@ fn process_daemon_iteration(
             metrics_archived_to,
         });
     }
-
     if summary.missing_budget_approval > 0 && summary.expected_budget_approval.is_some() {
         summary.errors.push(format!(
             "{} payout(s) missing budget_approval_id; set reward_config.budget_approval_id to the signed Parliament hash",
             summary.missing_budget_approval
         ));
     }
-
     Ok(summary)
 }
-
 fn archive_metrics_snapshot(path: &Path, archive_dir: &Path, file_name: &str) -> Result<PathBuf> {
     let mut attempt = 0_u32;
     loop {
@@ -4964,7 +7243,6 @@ fn archive_metrics_snapshot(path: &Path, archive_dir: &Path, file_name: &str) ->
         } else {
             archive_dir.join(format!("{file_name}.{attempt}"))
         };
-
         match fs::rename(path, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -4982,7 +7260,6 @@ fn archive_metrics_snapshot(path: &Path, archive_dir: &Path, file_name: &str) ->
         }
     }
 }
-
 fn log_daemon_summary<C: RunContext>(
     context: &mut C,
     summary: &DaemonIterationSummary,
@@ -5019,7 +7296,6 @@ fn log_daemon_summary<C: RunContext>(
                     let _ =
                         context.println(format_args!("  expected budget approval id: {expected}"));
                 }
-
                 for payout in &summary.processed {
                     let _ = context.println(format_args!(
                         "  relay {} epoch {} payout {}",
@@ -5040,7 +7316,6 @@ fn log_daemon_summary<C: RunContext>(
                         let _ = context.println(format_args!("    archived metrics: {path}"));
                     }
                 }
-
                 if !summary.errors.is_empty() {
                     let _ = context.println(format_args!(
                         "Encountered {} error(s):",
@@ -5053,17 +7328,14 @@ fn log_daemon_summary<C: RunContext>(
             }
         }
     }
-
     if summary.expected_budget_approval.is_some() && summary.missing_budget_approval > 0 {
         return Err(eyre!(
             "budget_approval_id missing for {} payout(s); configure reward_config.budget_approval_id before running payouts",
             summary.missing_budget_approval
         ));
     }
-
     Ok(())
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5082,7 +7354,6 @@ struct RewardConfigState {
     budget_approval_id: Option<String>,
     metrics_log_path: Option<String>,
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5098,7 +7369,6 @@ struct RewardPolicyState {
     slash_penalty_basis_points: u16,
     activation_grace_epochs: u16,
 }
-
 impl From<&RewardConfig> for RewardConfigState {
     fn from(config: &RewardConfig) -> Self {
         Self {
@@ -5116,10 +7386,8 @@ impl From<&RewardConfig> for RewardConfigState {
         }
     }
 }
-
 impl TryFrom<RewardConfigState> for RewardConfig {
     type Error = eyre::Report;
-
     fn try_from(value: RewardConfigState) -> Result<Self> {
         let RewardConfigState {
             policy: policy_state,
@@ -5131,10 +7399,9 @@ impl TryFrom<RewardConfigState> for RewardConfig {
             budget_approval_id,
             metrics_log_path,
         } = value;
-
         let policy = RelayBondPolicyV1::try_from(policy_state)?;
         let base_reward =
-            Numeric::from_str(&base_reward).map_err(|err| eyre!("invalid base_reward: {err}"))?;
+            Quantity::from_str(&base_reward).map_err(|err| eyre!("invalid base_reward: {err}"))?;
         let budget_approval_id = match budget_approval_id {
             Some(hex_value) => {
                 let normalised =
@@ -5147,7 +7414,6 @@ impl TryFrom<RewardConfigState> for RewardConfig {
             None => None,
         };
         let metrics_log_path = metrics_log_path.map(PathBuf::from);
-
         Ok(Self {
             policy,
             base_reward,
@@ -5160,7 +7426,6 @@ impl TryFrom<RewardConfigState> for RewardConfig {
         })
     }
 }
-
 impl From<&RelayBondPolicyV1> for RewardPolicyState {
     fn from(policy: &RelayBondPolicyV1) -> Self {
         Self {
@@ -5172,12 +7437,10 @@ impl From<&RelayBondPolicyV1> for RewardPolicyState {
         }
     }
 }
-
 impl TryFrom<RewardPolicyState> for RelayBondPolicyV1 {
     type Error = eyre::Report;
-
     fn try_from(value: RewardPolicyState) -> Result<Self> {
-        let minimum_exit_bond = Numeric::from_str(&value.minimum_exit_bond)
+        let minimum_exit_bond = Quantity::from_str(&value.minimum_exit_bond)
             .map_err(|err| eyre!("invalid minimum_exit_bond: {err}"))?;
         let bond_asset_id = AssetDefinitionId::parse_address_literal(&value.bond_asset_id)
             .map_err(|err| eyre!("invalid bond_asset_id: {err}"))?;
@@ -5190,7 +7453,6 @@ impl TryFrom<RewardPolicyState> for RelayBondPolicyV1 {
         })
     }
 }
-
 fn require_budget_approval_id(budget_hex: Option<&String>) -> Result<[u8; 32]> {
     let budget_hex = budget_hex
         .map(String::as_str)
@@ -5201,16 +7463,7 @@ fn require_budget_approval_id(budget_hex: Option<&String>) -> Result<[u8; 32]> {
         .map_err(|err| eyre!("invalid budget_approval_id hex: {err}"))?;
     Ok(digest)
 }
-
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(decode_from_slice)]
+#[derive(Debug, Clone, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct IncentivesState {
     version: u16,
     reward_config: RewardConfigState,
@@ -5218,7 +7471,6 @@ struct IncentivesState {
     payouts: Vec<RelayRewardInstructionV1>,
     disputes: Vec<StoredDisputeRecord>,
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5228,14 +7480,14 @@ struct IncentivesState {
     norito::json::JsonDeserialize,
 )]
 #[norito(decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha::commands::sorafs::LedgerExportFile")]
 struct LedgerExportFile {
     version: u16,
     transfers: Vec<LedgerTransferRecord>,
 }
-
 impl LedgerExportFile {
     const VERSION: u16 = 1;
-
     fn ensure_current(&self) -> Result<()> {
         if self.version != Self::VERSION {
             return Err(eyre!(
@@ -5247,10 +7499,8 @@ impl LedgerExportFile {
         Ok(())
     }
 }
-
 impl IncentivesState {
     const VERSION: u16 = 1;
-
     fn new(reward_config: &RewardConfig, treasury_account: AccountId) -> Self {
         Self {
             version: Self::VERSION,
@@ -5260,7 +7510,6 @@ impl IncentivesState {
             disputes: Vec::new(),
         }
     }
-
     fn ensure_current(&self) -> Result<()> {
         if self.version != Self::VERSION {
             return Err(eyre!(
@@ -5272,7 +7521,6 @@ impl IncentivesState {
         Ok(())
     }
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5287,13 +7535,12 @@ struct StoredDisputeRecord {
     relay_id_hex: String,
     epoch: u32,
     submitted_by: AccountId,
-    requested_amount: Numeric,
+    requested_amount: Quantity,
     filed_at_unix: u64,
     reason: String,
     requested_adjustment: Option<StoredAdjustmentRequest>,
     status: StoredDisputeStatus,
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5305,9 +7552,8 @@ struct StoredDisputeRecord {
 #[norito(decode_from_slice)]
 struct StoredAdjustmentRequest {
     kind: StoredAdjustmentKind,
-    amount: Numeric,
+    amount: Quantity,
 }
-
 impl StoredAdjustmentRequest {
     fn to_adjustment_request(&self) -> AdjustmentRequest {
         AdjustmentRequest {
@@ -5316,7 +7562,6 @@ impl StoredAdjustmentRequest {
         }
     }
 }
-
 impl From<&AdjustmentRequest> for StoredAdjustmentRequest {
     fn from(request: &AdjustmentRequest) -> Self {
         Self {
@@ -5325,7 +7570,6 @@ impl From<&AdjustmentRequest> for StoredAdjustmentRequest {
         }
     }
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5343,7 +7587,6 @@ enum StoredAdjustmentKind {
     Credit,
     Debit,
 }
-
 impl From<AdjustmentKind> for StoredAdjustmentKind {
     fn from(kind: AdjustmentKind) -> Self {
         match kind {
@@ -5352,7 +7595,6 @@ impl From<AdjustmentKind> for StoredAdjustmentKind {
         }
     }
 }
-
 impl From<StoredAdjustmentKind> for AdjustmentKind {
     fn from(kind: StoredAdjustmentKind) -> Self {
         match kind {
@@ -5361,7 +7603,6 @@ impl From<StoredAdjustmentKind> for AdjustmentKind {
         }
     }
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5380,7 +7621,6 @@ enum StoredResolutionKind {
     Credit,
     Debit,
 }
-
 impl From<ResolutionKind> for StoredResolutionKind {
     fn from(kind: ResolutionKind) -> Self {
         match kind {
@@ -5390,7 +7630,6 @@ impl From<ResolutionKind> for StoredResolutionKind {
         }
     }
 }
-
 #[derive(
     Debug,
     Clone,
@@ -5410,11 +7649,10 @@ enum StoredDisputeStatus {
     Resolved {
         resolved_at_unix: u64,
         kind: StoredResolutionKind,
-        amount: Option<Numeric>,
+        amount: Option<Quantity>,
         notes: String,
     },
 }
-
 impl From<&DisputeStatus> for StoredDisputeStatus {
     fn from(status: &DisputeStatus) -> Self {
         match status {
@@ -5438,7 +7676,6 @@ impl From<&DisputeStatus> for StoredDisputeStatus {
         }
     }
 }
-
 impl From<&RewardDispute> for StoredDisputeRecord {
     fn from(dispute: &RewardDispute) -> Self {
         let norito_record = dispute.norito_record();
@@ -5458,7 +7695,6 @@ impl From<&RewardDispute> for StoredDisputeRecord {
         }
     }
 }
-
 impl StoredDisputeRecord {
     fn apply_to_service(&self, service: &mut RelayPayoutService) -> Result<()> {
         let relay_id = relay_id_from_hex(&self.relay_id_hex)
@@ -5467,7 +7703,6 @@ impl StoredDisputeRecord {
             .requested_adjustment
             .as_ref()
             .map(StoredAdjustmentRequest::to_adjustment_request);
-
         let dispute = service
             .file_dispute(
                 relay_id,
@@ -5479,7 +7714,6 @@ impl StoredDisputeRecord {
                 requested_adjustment,
             )
             .wrap_err_with(|| format!("failed to replay dispute {}", self.id))?;
-
         if dispute.id != self.id {
             return Err(eyre!(
                 "dispute id mismatch when replaying state: expected {}, got {}",
@@ -5487,7 +7721,6 @@ impl StoredDisputeRecord {
                 dispute.id
             ));
         }
-
         match &self.status {
             StoredDisputeStatus::Open => Ok(()),
             StoredDisputeStatus::Rejected {
@@ -5515,10 +7748,9 @@ impl StoredDisputeRecord {
         }
     }
 }
-
 fn stored_resolution_to_resolution(
     kind: StoredResolutionKind,
-    amount: Option<Numeric>,
+    amount: Option<Quantity>,
     notes: &str,
 ) -> Result<DisputeResolution> {
     Ok(match kind {
@@ -5535,11 +7767,9 @@ fn stored_resolution_to_resolution(
         },
     })
 }
-
 fn parse_incentives_state_snapshot(bytes: &[u8]) -> Result<IncentivesState> {
     norito::json::from_slice(bytes).wrap_err("failed to parse incentives state JSON")
 }
-
 fn load_incentives_state(path: &Path) -> Result<IncentivesState> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read incentives state from `{}`", path.display()))?;
@@ -5547,46 +7777,25 @@ fn load_incentives_state(path: &Path) -> Result<IncentivesState> {
     state.ensure_current()?;
     Ok(state)
 }
-
 fn save_incentives_state(path: &Path, state: &IncentivesState) -> Result<()> {
     let bytes =
         norito::json::to_vec_pretty(state).wrap_err("failed to render incentives state JSON")?;
     fs::write(path, bytes)
         .wrap_err_with(|| format!("failed to write incentives state to `{}`", path.display()))
 }
-
-fn build_clean_payout_service_with_budget_policy(
-    state: &IncentivesState,
-    allow_missing_budget_approval: bool,
-) -> Result<RelayPayoutService> {
+fn build_clean_payout_service(state: &IncentivesState) -> Result<RelayPayoutService> {
     let config = RewardConfig::try_from(state.reward_config.clone())
         .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
-    let engine = if allow_missing_budget_approval {
-        RelayRewardEngine::new_allowing_missing_budget(config, true)
-    } else {
-        RelayRewardEngine::new(config)
-    }
-    .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
+    let engine = RelayRewardEngine::new(config)
+        .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
     Ok(RelayPayoutService::new(
         engine,
         RelayPayoutLedger::new(state.treasury_account.clone()),
     ))
 }
-
-#[allow(dead_code)]
-fn build_clean_payout_service(state: &IncentivesState) -> Result<RelayPayoutService> {
-    build_clean_payout_service_with_budget_policy(state, false)
-}
-
-#[allow(dead_code)]
-fn build_payout_service_with_budget_policy(
-    state: &IncentivesState,
-    allow_missing_budget_approval: bool,
-) -> Result<RelayPayoutService> {
+fn build_payout_service(state: &IncentivesState) -> Result<RelayPayoutService> {
     state.ensure_current()?;
-    let mut service =
-        build_clean_payout_service_with_budget_policy(state, allow_missing_budget_approval)?;
-
+    let mut service = build_clean_payout_service(state)?;
     for instruction in &state.payouts {
         service
             .record_reward(instruction.clone())
@@ -5598,25 +7807,16 @@ fn build_payout_service_with_budget_policy(
                 )
             })?;
     }
-
     let mut disputes = state.disputes.clone();
     disputes.sort_by_key(|d| d.id);
     for dispute in disputes {
         dispute.apply_to_service(&mut service)?;
     }
-
     Ok(service)
 }
-
-#[allow(dead_code)]
-fn build_payout_service(state: &IncentivesState) -> Result<RelayPayoutService> {
-    build_payout_service_with_budget_policy(state, false)
-}
-
 fn store_payout_instruction(state: &mut IncentivesState, instruction: &RelayRewardInstructionV1) {
     state.payouts.push(instruction.clone());
 }
-
 fn upsert_dispute_record(state: &mut IncentivesState, dispute: &RewardDispute) {
     let record = StoredDisputeRecord::from(dispute);
     if let Some(existing) = state
@@ -5630,30 +7830,24 @@ fn upsert_dispute_record(state: &mut IncentivesState, dispute: &RewardDispute) {
         state.disputes.sort_by_key(|entry| entry.id);
     }
 }
-
 fn relay_id_to_hex(relay_id: RelayId) -> String {
     hex::encode(relay_id)
 }
-
 fn saturating_u16(value: u64) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
-
 #[allow(clippy::cast_precision_loss)]
 fn u64_to_f64(value: u64) -> f64 {
     value as f64
 }
-
 #[allow(clippy::cast_precision_loss)]
 fn u128_to_f64(value: u128) -> f64 {
     value as f64
 }
-
 #[allow(clippy::cast_precision_loss)]
 fn usize_to_f64(value: usize) -> f64 {
     value as f64
 }
-
 fn transfer_kind_label(kind: TransferKind) -> &'static str {
     match kind {
         TransferKind::Payout => "payout",
@@ -5661,7 +7855,6 @@ fn transfer_kind_label(kind: TransferKind) -> &'static str {
         TransferKind::Debit => "debit",
     }
 }
-
 fn mismatch_reason_label(reason: MismatchReason) -> &'static str {
     match reason {
         MismatchReason::Amount => "amount",
@@ -5669,29 +7862,52 @@ fn mismatch_reason_label(reason: MismatchReason) -> &'static str {
         MismatchReason::Destination => "destination",
     }
 }
-
-fn numeric_to_nanos(amount: &Numeric) -> Option<u128> {
-    let scale = amount.scale();
-    let mantissa = amount.try_mantissa_u128()?;
-    if scale >= 9 {
-        let divisor = 10u128.checked_pow(scale.saturating_sub(9))?;
-        mantissa.checked_div(divisor)
-    } else {
-        let multiplier = 10u128.checked_pow(9 - scale)?;
-        mantissa.checked_mul(multiplier)
+fn ledger_amount_source_label(source: LedgerAmountSource) -> &'static str {
+    match source {
+        LedgerAmountSource::Expected => "expected",
+        LedgerAmountSource::Exported => "exported",
     }
 }
-
+fn quantity_to_nanos_error_label(error: QuantityToNanosError) -> &'static str {
+    match error {
+        QuantityToNanosError::TooWideMantissa => "too_wide_mantissa",
+        QuantityToNanosError::ScaleOverflow => "scale_overflow",
+        QuantityToNanosError::InexactNanos => "inexact_nanos",
+        QuantityToNanosError::NanosOverflow => "nanos_overflow",
+        QuantityToNanosError::TotalOverflow => "total_overflow",
+    }
+}
+fn quantity_to_nanos_checked(amount: &Quantity) -> Result<u128, QuantityToNanosError> {
+    let scale = amount.scale();
+    let mantissa = amount
+        .as_numeric()
+        .try_mantissa_u128()
+        .ok_or(QuantityToNanosError::TooWideMantissa)?;
+    if scale >= 9 {
+        let divisor = 10u128
+            .checked_pow(scale.saturating_sub(9))
+            .ok_or(QuantityToNanosError::ScaleOverflow)?;
+        if mantissa % divisor != 0 {
+            return Err(QuantityToNanosError::InexactNanos);
+        }
+        Ok(mantissa / divisor)
+    } else {
+        let multiplier = 10u128
+            .checked_pow(9 - scale)
+            .ok_or(QuantityToNanosError::ScaleOverflow)?;
+        mantissa
+            .checked_mul(multiplier)
+            .ok_or(QuantityToNanosError::NanosOverflow)
+    }
+}
 fn metadata_get_u64(metadata: &Metadata, key: &str) -> Option<u64> {
     let name = Name::from_str(key).ok()?;
     metadata.get(&name)?.try_into_any::<u64>().ok()
 }
-
 fn metadata_get_bool(metadata: &Metadata, key: &str) -> Option<bool> {
     let name = Name::from_str(key).ok()?;
     metadata.get(&name)?.try_into_any::<bool>().ok()
 }
-
 fn extract_payout_metrics(
     instruction: &RelayRewardInstructionV1,
     metrics: &RelayEpochMetricsV1,
@@ -5706,19 +7922,15 @@ fn extract_payout_metrics(
             RelayComplianceStatusV1::Suspended => 0,
         },
     );
-
     let exit_bonus_applied =
         metadata_get_bool(&instruction.metadata, "exit_bonus_applied").unwrap_or(false);
-
     let score_per_mille = instruction.reward_score.try_into().unwrap_or(u16::MAX);
-
     let compliance_status = match metrics.compliance {
         RelayComplianceStatusV1::Clean => "clean",
         RelayComplianceStatusV1::Warning => "warning",
         RelayComplianceStatusV1::Suspended => "suspended",
     }
     .to_string();
-
     PayoutMetricsSnapshot {
         availability_per_mille: saturating_u16(availability_raw),
         bandwidth_per_mille: saturating_u16(bandwidth_raw),
@@ -5728,7 +7940,6 @@ fn extract_payout_metrics(
         exit_bonus_applied,
     }
 }
-
 fn relay_id_from_hex(value: &str) -> Result<RelayId> {
     if value.len() != 64 {
         return Err(eyre!("relay id must be 64 hex characters"));
@@ -5738,7 +7949,6 @@ fn relay_id_from_hex(value: &str) -> Result<RelayId> {
         .map_err(|err| eyre!("failed to decode relay id hex: {err}"))?;
     Ok(bytes)
 }
-
 fn ensure_instruction_budget_approval(
     instruction: &RelayRewardInstructionV1,
     expected_budget: &[u8; 32],
@@ -5759,33 +7969,24 @@ fn ensure_instruction_budget_approval(
         )),
     }
 }
-
 fn load_state_service(path: &Path) -> Result<(IncentivesState, RelayPayoutService)> {
-    load_state_service_with_budget_policy(path, false)
-}
-
-fn load_state_service_with_budget_policy(
-    path: &Path,
-    allow_missing_budget_approval: bool,
-) -> Result<(IncentivesState, RelayPayoutService)> {
     let state = load_incentives_state(path)?;
-    let service = build_payout_service_with_budget_policy(&state, allow_missing_budget_approval)?;
+    let service = build_payout_service(&state)?;
     Ok((state, service))
 }
-
 fn parse_adjustment_flags(
     credit: Option<&String>,
     debit: Option<&String>,
 ) -> Result<Option<AdjustmentRequest>> {
     if let Some(value) = credit {
-        let amount = parse_numeric_str(value, "--adjust-credit")?;
+        let amount = parse_quantity_str(value, "--adjust-credit")?;
         return Ok(Some(AdjustmentRequest {
             kind: AdjustmentKind::Credit,
             amount,
         }));
     }
     if let Some(value) = debit {
-        let amount = parse_numeric_str(value, "--adjust-debit")?;
+        let amount = parse_quantity_str(value, "--adjust-debit")?;
         return Ok(Some(AdjustmentRequest {
             kind: AdjustmentKind::Debit,
             amount,
@@ -5793,7 +7994,6 @@ fn parse_adjustment_flags(
     }
     Ok(None)
 }
-
 fn output_summary<C, T>(context: &mut C, summary: &T, pretty: bool) -> Result<()>
 where
     C: RunContext,
@@ -5814,16 +8014,14 @@ where
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ServicePayoutSummary {
     relay_id_hex: String,
     epoch: u32,
-    payout_amount: Numeric,
+    payout_amount: Quantity,
     reward_score: u64,
     ledger: ServiceLedgerSnapshot,
 }
-
 impl ServicePayoutSummary {
     fn new(instruction: &RelayRewardInstructionV1, ledger: ServiceLedgerSnapshot) -> Self {
         Self {
@@ -5835,19 +8033,17 @@ impl ServicePayoutSummary {
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ServiceLedgerSnapshot {
-    total_paid: Numeric,
-    total_rebated: Numeric,
-    total_withheld: Numeric,
+    total_paid: Quantity,
+    total_rebated: Quantity,
+    total_withheld: Quantity,
     net_paid: Numeric,
     epochs_recorded: usize,
     last_epoch: Option<u32>,
     last_reward_score: Option<u64>,
     open_disputes: usize,
 }
-
 impl ServiceLedgerSnapshot {
     fn from_snapshot(snapshot: &RewardLedgerSnapshot) -> Self {
         Self {
@@ -5861,7 +8057,6 @@ impl ServiceLedgerSnapshot {
             open_disputes: 0,
         }
     }
-
     fn from_row(row: &EarningsRow) -> Self {
         Self {
             total_paid: row.total_paid.clone(),
@@ -5875,14 +8070,12 @@ impl ServiceLedgerSnapshot {
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ServiceDashboardSummary {
     total_relays: usize,
     total_open_disputes: usize,
     rows: Vec<ServiceDashboardRow>,
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ReconciliationTransferSummary {
     relay_id: String,
@@ -5890,33 +8083,37 @@ struct ReconciliationTransferSummary {
     kind: String,
     dispute_id: Option<DisputeId>,
     amount: String,
-    amount_nanos: u128,
+    amount_nanos: Option<u128>,
+    amount_conversion_error: Option<String>,
     source_asset: String,
     destination: String,
 }
-
 impl ReconciliationTransferSummary {
     fn from_record(record: &LedgerTransferRecord) -> Self {
+        let (amount_nanos, amount_conversion_error) =
+            match quantity_to_nanos_checked(&record.amount) {
+                Ok(nanos) => (Some(nanos), None),
+                Err(error) => (None, Some(quantity_to_nanos_error_label(error).to_string())),
+            };
         Self {
             relay_id: relay_id_to_hex(record.relay_id),
             epoch: record.epoch,
             kind: transfer_kind_label(record.kind).to_string(),
             dispute_id: record.dispute_id,
             amount: record.amount.to_string(),
-            amount_nanos: numeric_to_nanos(&record.amount).unwrap_or(0),
+            amount_nanos,
+            amount_conversion_error,
             source_asset: record.source_asset.to_string(),
             destination: record.destination.to_string(),
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ReconciliationMismatchSummary {
     expected: ReconciliationTransferSummary,
     actual: ReconciliationTransferSummary,
     reasons: Vec<String>,
 }
-
 impl ReconciliationMismatchSummary {
     fn from_mismatch(mismatch: &LedgerTransferMismatch) -> Self {
         let reasons = mismatch
@@ -5932,19 +8129,31 @@ impl ReconciliationMismatchSummary {
         }
     }
 }
-
+#[derive(Debug, norito::json::JsonSerialize)]
+struct ReconciliationAmountArithmeticSummary {
+    source: String,
+    record: ReconciliationTransferSummary,
+}
+impl ReconciliationAmountArithmeticSummary {
+    fn from_error(error: &LedgerAmountArithmeticError) -> Self {
+        Self {
+            source: ledger_amount_source_label(error.source).to_string(),
+            record: ReconciliationTransferSummary::from_record(&error.record),
+        }
+    }
+}
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ReconciliationReportSummary {
     clean: bool,
     matched_transfers: usize,
     total_expected_transfers: usize,
-    expected_amount_nanos: String,
-    exported_amount_nanos: String,
+    expected_amount: String,
+    exported_amount: String,
     missing_transfers: Vec<ReconciliationTransferSummary>,
     unexpected_transfers: Vec<ReconciliationTransferSummary>,
     mismatched_transfers: Vec<ReconciliationMismatchSummary>,
+    amount_arithmetic_errors: Vec<ReconciliationAmountArithmeticSummary>,
 }
-
 impl ReconciliationReportSummary {
     fn from_report(report: &LedgerReconciliationReport) -> Self {
         let missing_transfers = report
@@ -5962,25 +8171,30 @@ impl ReconciliationReportSummary {
             .iter()
             .map(ReconciliationMismatchSummary::from_mismatch)
             .collect();
-
+        let amount_arithmetic_errors = report
+            .amount_arithmetic_errors
+            .iter()
+            .map(ReconciliationAmountArithmeticSummary::from_error)
+            .collect();
         Self {
             clean: report.is_clean(),
             matched_transfers: report.matched_transfers,
             total_expected_transfers: report.total_expected_transfers,
-            expected_amount_nanos: report.expected_amount_nanos.to_string(),
-            exported_amount_nanos: report.exported_amount_nanos.to_string(),
+            expected_amount: report.expected_amount.to_string(),
+            exported_amount: report.exported_amount.to_string(),
             missing_transfers,
             unexpected_transfers,
             mismatched_transfers,
+            amount_arithmetic_errors,
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ShadowRunRelaySummary {
     relay_id_hex: String,
     epochs: usize,
     payout_nanos: u128,
+    amount_conversion_errors: usize,
     average_payout_nanos: f64,
     average_score_per_mille: f64,
     average_availability_per_mille: f64,
@@ -5989,12 +8203,19 @@ struct ShadowRunRelaySummary {
     suspended_epochs: usize,
     zero_score_epochs: usize,
 }
-
+#[derive(Debug, norito::json::JsonSerialize)]
+struct ShadowRunAmountConversionError {
+    relay_id_hex: String,
+    epoch: u32,
+    amount: String,
+    reason: String,
+}
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ShadowRunSummary {
     processed_payouts: usize,
     total_relays: usize,
     total_payout_nanos: u128,
+    payout_amount_conversion_errors: Vec<ShadowRunAmountConversionError>,
     gini_coefficient: f64,
     top_relay_share: f64,
     zero_score_epochs: usize,
@@ -6011,11 +8232,9 @@ struct ShadowRunSummary {
     errors: Vec<String>,
     relays: Vec<ShadowRunRelaySummary>,
 }
-
 #[allow(clippy::too_many_lines)]
 fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummary {
     use std::collections::BTreeMap;
-
     #[derive(Default)]
     struct RelayAccumulator {
         epochs: usize,
@@ -6026,9 +8245,10 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
         warning_epochs: usize,
         suspended_epochs: usize,
         zero_score_epochs: usize,
+        amount_conversion_errors: usize,
     }
-
     let mut accumulators: BTreeMap<&str, RelayAccumulator> = BTreeMap::new();
+    let mut payout_amount_conversion_errors = Vec::new();
     let mut payout_totals: Vec<u128> = Vec::new();
     let mut sum_availability = 0_u64;
     let mut sum_bandwidth = 0_u64;
@@ -6037,10 +8257,22 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
     let mut suspended_epochs_total = 0_usize;
     let mut zero_score_epochs_total = 0_usize;
     let mut max_relay_payout = 0_u128;
-
     for payout in &summary.processed {
-        let payout_nanos = numeric_to_nanos(&payout.payout_amount).unwrap_or(0);
         let relay_entry = accumulators.entry(&payout.relay_id_hex).or_default();
+        let payout_nanos = match quantity_to_nanos_checked(&payout.payout_amount) {
+            Ok(nanos) => nanos,
+            Err(error) => {
+                relay_entry.amount_conversion_errors =
+                    relay_entry.amount_conversion_errors.saturating_add(1);
+                payout_amount_conversion_errors.push(ShadowRunAmountConversionError {
+                    relay_id_hex: payout.relay_id_hex.clone(),
+                    epoch: payout.epoch,
+                    amount: payout.payout_amount.to_string(),
+                    reason: quantity_to_nanos_error_label(error).to_string(),
+                });
+                0
+            }
+        };
         relay_entry.epochs = relay_entry.epochs.saturating_add(1);
         relay_entry.payout_nanos = relay_entry.payout_nanos.saturating_add(payout_nanos);
         relay_entry.total_score = relay_entry
@@ -6052,7 +8284,6 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
         relay_entry.total_bandwidth = relay_entry
             .total_bandwidth
             .saturating_add(u64::from(payout.metrics.bandwidth_per_mille));
-
         match payout.metrics.compliance_status.as_str() {
             "warning" => {
                 relay_entry.warning_epochs = relay_entry.warning_epochs.saturating_add(1);
@@ -6064,27 +8295,22 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
             }
             _ => {}
         }
-
         if payout.metrics.score_per_mille == 0 {
             relay_entry.zero_score_epochs = relay_entry.zero_score_epochs.saturating_add(1);
             zero_score_epochs_total = zero_score_epochs_total.saturating_add(1);
         }
-
         sum_availability =
             sum_availability.saturating_add(u64::from(payout.metrics.availability_per_mille));
         sum_bandwidth = sum_bandwidth.saturating_add(u64::from(payout.metrics.bandwidth_per_mille));
         total_epochs = total_epochs.saturating_add(1);
         payout_totals.push(payout_nanos);
     }
-
     let total_payout_nanos: u128 = accumulators.values().map(|acc| acc.payout_nanos).sum();
-
     for acc in accumulators.values() {
         if acc.payout_nanos > max_relay_payout {
             max_relay_payout = acc.payout_nanos;
         }
     }
-
     let mut relay_summaries: Vec<ShadowRunRelaySummary> = accumulators
         .into_iter()
         .map(|(relay_id_hex, acc)| {
@@ -6094,6 +8320,7 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
                 relay_id_hex: relay_id_hex.to_string(),
                 epochs,
                 payout_nanos: acc.payout_nanos,
+                amount_conversion_errors: acc.amount_conversion_errors,
                 average_payout_nanos: u128_to_f64(acc.payout_nanos) / epochs_f64,
                 average_score_per_mille: u64_to_f64(acc.total_score) / epochs_f64,
                 average_availability_per_mille: u64_to_f64(acc.total_availability) / epochs_f64,
@@ -6104,37 +8331,33 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
             }
         })
         .collect();
-
     relay_summaries.sort_by(|left, right| {
         right
             .payout_nanos
             .cmp(&left.payout_nanos)
             .then_with(|| left.relay_id_hex.cmp(&right.relay_id_hex))
     });
-
     let gini_coefficient = compute_gini(&payout_totals);
     let top_share = if total_payout_nanos == 0 {
         0.0
     } else {
         u128_to_f64(max_relay_payout) / u128_to_f64(total_payout_nanos)
     };
-
     let average_availability = if total_epochs == 0 {
         0.0
     } else {
         u64_to_f64(sum_availability) / usize_to_f64(total_epochs)
     };
-
     let average_bandwidth = if total_epochs == 0 {
         0.0
     } else {
         u64_to_f64(sum_bandwidth) / usize_to_f64(total_epochs)
     };
-
     ShadowRunSummary {
         processed_payouts: total_epochs,
         total_relays: relay_summaries.len(),
         total_payout_nanos,
+        payout_amount_conversion_errors,
         gini_coefficient,
         top_relay_share: top_share,
         zero_score_epochs: zero_score_epochs_total,
@@ -6152,7 +8375,6 @@ fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummar
         relays: relay_summaries,
     }
 }
-
 fn compute_gini(values: &[u128]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -6170,7 +8392,6 @@ fn compute_gini(values: &[u128]) -> f64 {
     }
     (2.0 * cumulative / (n * sum)) - (n + 1.0) / n
 }
-
 impl ServiceDashboardSummary {
     fn new(dashboard: &EarningsDashboard) -> Self {
         let rows = dashboard
@@ -6185,20 +8406,18 @@ impl ServiceDashboardSummary {
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize)]
 struct ServiceDashboardRow {
     relay_id_hex: String,
-    total_paid: Numeric,
-    total_rebated: Numeric,
-    total_withheld: Numeric,
+    total_paid: Quantity,
+    total_rebated: Quantity,
+    total_withheld: Quantity,
     net_paid: Numeric,
     epochs_recorded: usize,
     last_epoch: Option<u32>,
     last_reward_score: Option<u64>,
     open_disputes: usize,
 }
-
 impl ServiceDashboardRow {
     fn from_row(row: &EarningsRow) -> Self {
         Self {
@@ -6214,13 +8433,1671 @@ impl ServiceDashboardRow {
         }
     }
 }
-
 fn parse_account_id_str<C: RunContext>(context: &C, value: &str, flag: &str) -> Result<AccountId> {
     let trimmed = value.trim();
     crate::resolve_account_id(context, trimmed)
         .wrap_err_with(|| format!("{flag} must be a valid account identifier"))
 }
+fn moderation_actor_or_default<C: RunContext>(
+    context: &C,
+    value: Option<&str>,
+    flag: &str,
+) -> Result<String> {
+    value.map_or_else(
+        || Ok(context.config().account.to_string()),
+        |raw| required_trimmed_text(raw, flag),
+    )
+}
+fn required_trimmed_text(value: &str, flag: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(eyre!("{flag} must not be empty"));
+    }
+    Ok(trimmed.to_owned())
+}
+fn optional_trimmed_text(value: Option<&str>, flag: &str) -> Result<Option<String>> {
+    value
+        .map(|text| required_trimmed_text(text, flag))
+        .transpose()
+}
+fn required_path_string(path: &Path, flag: &str) -> Result<String> {
+    required_trimmed_text(&path.display().to_string(), flag)
+}
+fn required_path_strings(paths: &[PathBuf], flag: &str) -> Result<Vec<String>> {
+    paths
+        .iter()
+        .map(|path| required_path_string(path, flag))
+        .collect()
+}
+fn shell_single_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+fn systemd_quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+fn xml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+const MODERATION_NATIVE_ACTION_INPUT_MAX_BYTES_V1: usize = 2 * 1024 * 1024;
+const MODERATION_COORDINATION_STATUS_MAX_BYTES_V1: usize = 4 * 1024 * 1024;
+fn load_moderation_ballot_commit_payload(
+    path: &Path,
+    format: &str,
+) -> Result<SoraFsModerationBallotCommitV1> {
+    let format = normalize_moderation_ballot_payload_format(format)?;
+    let bytes = read_moderation_ballot_payload_file(path)?;
+    let commit: SoraFsModerationBallotCommitV1 = match format {
+        "json" => norito::json::from_slice(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to parse moderation ballot commit JSON `{}`",
+                path.display()
+            )
+        })?,
+        "norito" => decode_from_bytes(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to decode moderation ballot commit Norito `{}`",
+                path.display()
+            )
+        })?,
+        _ => unreachable!("format normalized"),
+    };
+    commit
+        .validate()
+        .wrap_err("moderation ballot commit validation failed")?;
+    Ok(commit)
+}
+fn load_moderation_ballot_reveal_payload(
+    path: &Path,
+    format: &str,
+) -> Result<SoraFsModerationBallotRevealV1> {
+    let format = normalize_moderation_ballot_payload_format(format)?;
+    let bytes = read_moderation_ballot_payload_file(path)?;
+    let reveal: SoraFsModerationBallotRevealV1 = match format {
+        "json" => norito::json::from_slice(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to parse moderation ballot reveal JSON `{}`",
+                path.display()
+            )
+        })?,
+        "norito" => decode_from_bytes(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to decode moderation ballot reveal Norito `{}`",
+                path.display()
+            )
+        })?,
+        _ => unreachable!("format normalized"),
+    };
+    reveal
+        .validate()
+        .wrap_err("moderation ballot reveal validation failed")?;
+    Ok(reveal)
+}
+fn read_moderation_ballot_payload_file(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_moderation_file(
+        path,
+        "moderation ballot payload",
+        MODERATION_NATIVE_ACTION_INPUT_MAX_BYTES_V1,
+    )
+}
+fn load_moderation_commit_reveal_status_payload(path: &Path) -> Result<Value> {
+    let bytes = read_bounded_moderation_file(
+        path,
+        "moderation commit/reveal status",
+        MODERATION_COORDINATION_STATUS_MAX_BYTES_V1,
+    )?;
+    let status: Value = norito::json::from_slice(&bytes).wrap_err_with(|| {
+        format!(
+            "failed to parse moderation commit/reveal status JSON `{}`",
+            path.display()
+        )
+    })?;
+    ensure_moderation_bridge_plan_has_no_payload(&status)?;
+    Ok(status)
+}
+fn read_bounded_moderation_file(path: &Path, label: &str, maximum: usize) -> Result<Vec<u8>> {
+    let metadata = fs::metadata(path)
+        .wrap_err_with(|| format!("failed to inspect {label} `{}`", path.display()))?;
+    if metadata.len() == 0 || metadata.len() > maximum as u64 {
+        return Err(eyre!(
+            "{label} `{}` must contain between 1 and {maximum} bytes",
+            path.display(),
+        ));
+    }
+    let bytes =
+        fs::read(path).wrap_err_with(|| format!("failed to read {label} `{}`", path.display()))?;
+    if bytes.is_empty() || bytes.len() > maximum {
+        return Err(eyre!(
+            "{label} `{}` must contain between 1 and {maximum} bytes",
+            path.display(),
+        ));
+    }
+    Ok(bytes)
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModerationBallotExecutionKey {
+    case: String,
+    round: String,
+    juror: String,
+}
+impl ModerationBallotExecutionKey {
+    fn from_commit(commit: &SoraFsModerationBallotCommitV1) -> Self {
+        Self {
+            case: commit.context.case_id.clone(),
+            round: commit.round_id.clone(),
+            juror: commit.juror_id.clone(),
+        }
+    }
+    fn from_reveal(reveal: &SoraFsModerationBallotRevealV1) -> Self {
+        Self {
+            case: reveal.context.case_id.clone(),
+            round: reveal.round_id.clone(),
+            juror: reveal.juror_id.clone(),
+        }
+    }
+    fn new(case_id: &str, round_id: &str, juror_id: &str) -> Result<Self> {
+        Ok(Self {
+            case: required_trimmed_text(case_id, "case_id")?,
+            round: required_trimmed_text(round_id, "round_id")?,
+            juror: required_trimmed_text(juror_id, "juror_id")?,
+        })
+    }
+}
+#[derive(Debug, Default)]
+struct ModerationCommitRevealCoordination {
+    pending_commits: BTreeSet<ModerationBallotExecutionKey>,
+    pending_reveals: BTreeSet<ModerationBallotExecutionKey>,
+    tally_ready: BTreeSet<(String, String)>,
+}
+fn moderation_commit_reveal_coordination_from_status(
+    status: &Value,
+) -> Result<ModerationCommitRevealCoordination> {
+    let root = value_object(status, "commit/reveal execution status")?;
+    let schema = required_string_field(root, "schema", "commit/reveal execution status")?;
+    if schema != "sorafs.moderation.quarantine.commit_reveal_status.v1" {
+        return Err(eyre!(
+            "commit/reveal execution status schema `{schema}` is not supported"
+        ));
+    }
+    let ballots = root
+        .get("ballots")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut coordination = ModerationCommitRevealCoordination::default();
+    for ballot in ballots {
+        let ballot_obj = value_object(ballot, "commit/reveal execution ballot")?;
+        let case_id =
+            required_string_field(ballot_obj, "case_id", "commit/reveal execution ballot")?;
+        let round_id =
+            required_string_field(ballot_obj, "round_id", "commit/reveal execution ballot")?;
+        for juror_id in moderation_commit_reveal_juror_list(ballot_obj, "missing_commit_jurors")? {
+            coordination
+                .pending_commits
+                .insert(ModerationBallotExecutionKey::new(
+                    case_id, round_id, juror_id,
+                )?);
+        }
+        for juror_id in moderation_commit_reveal_juror_list(ballot_obj, "missing_reveal_jurors")? {
+            coordination
+                .pending_reveals
+                .insert(ModerationBallotExecutionKey::new(
+                    case_id, round_id, juror_id,
+                )?);
+        }
+        if ballot_obj
+            .get("ready_to_tally")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            coordination.tally_ready.insert((
+                required_trimmed_text(case_id, "case_id")?,
+                required_trimmed_text(round_id, "round_id")?,
+            ));
+        }
+    }
+    Ok(coordination)
+}
+fn moderation_commit_reveal_juror_list<'a>(
+    ballot_obj: &'a Map,
+    field: &str,
+) -> Result<Vec<&'a str>> {
+    let Some(values) = ballot_obj.get(field) else {
+        return Ok(Vec::new());
+    };
+    let values = values
+        .as_array()
+        .ok_or_else(|| eyre!("commit/reveal execution ballot `{field}` must be an array"))?;
+    values
+        .iter()
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                eyre!("commit/reveal execution ballot `{field}` entries must be strings")
+            })
+        })
+        .collect()
+}
+fn build_moderation_transaction(
+    client: &Client,
+    instruction: impl Into<InstructionBox>,
+) -> Result<SignedTransaction> {
+    let account = client.account_client()?;
+    let payload = account.prepare_transaction(
+        AccountTransactionDraft::new(
+            [instruction.into()],
+            FeePaymentIntent::authority(Vec::new(), None),
+            Metadata::default(),
+        )
+        .with_time_to_live(SORAFS_MODERATION_TRANSACTION_TTL),
+    )?;
+    Ok(account.sign_transaction(payload)?)
+}
 
+fn build_moderation_commit_transaction(
+    client: &Client,
+    commit: &SoraFsModerationBallotCommitV1,
+) -> Result<SignedTransaction> {
+    commit
+        .validate()
+        .wrap_err("moderation ballot commit validation failed")?;
+    if commit.committed_at_unix_ms != 0 {
+        return Err(eyre!(
+            "moderation commit committed_at_unix_ms must be zero; the ledger records the accepted timestamp"
+        ));
+    }
+    if commit.juror_id != client.account().to_string() {
+        return Err(eyre!(
+            "moderation commit juror_id must equal the configured transaction authority"
+        ));
+    }
+    let payload = norito::to_bytes(commit).wrap_err("encode canonical moderation commit")?;
+    build_moderation_transaction(client, SubmitSorafsModerationCommit::new(payload))
+        .wrap_err("build caller-signed native moderation commit transaction")
+}
+fn build_moderation_reveal_transaction(
+    client: &Client,
+    reveal: &SoraFsModerationBallotRevealV1,
+) -> Result<SignedTransaction> {
+    reveal
+        .validate()
+        .wrap_err("moderation ballot reveal validation failed")?;
+    if reveal.revealed_at_unix_ms != 0 {
+        return Err(eyre!(
+            "moderation reveal revealed_at_unix_ms must be zero; the ledger records the accepted timestamp"
+        ));
+    }
+    if reveal.juror_id != client.account().to_string() {
+        return Err(eyre!(
+            "moderation reveal juror_id must equal the configured transaction authority"
+        ));
+    }
+    let payload = norito::to_bytes(reveal).wrap_err("encode canonical moderation reveal")?;
+    build_moderation_transaction(client, SubmitSorafsModerationReveal::new(payload))
+        .wrap_err("build caller-signed native moderation reveal transaction")
+}
+fn build_moderation_finalization_transaction(
+    client: &Client,
+    case_id: impl Into<String>,
+    round_id: impl Into<String>,
+) -> Result<SignedTransaction> {
+    build_moderation_transaction(
+        client,
+        FinalizeSorafsModerationCase::new(case_id.into(), round_id.into()),
+    )
+    .wrap_err("build governed native moderation finalization transaction")
+}
+fn render_moderation_transaction_hash<C: RunContext>(
+    context: &mut C,
+    hash: &HashOf<SignedTransaction>,
+) -> Result<()> {
+    context.print_data(&norito::json!({
+        "transaction_hash_hex": (encode(hash.as_ref()))
+    }))
+}
+fn moderation_ballot_execution_action_json(
+    action: &str,
+    case_id: &str,
+    round_id: &str,
+    juror_id: Option<&str>,
+    hash: &HashOf<SignedTransaction>,
+) -> Value {
+    let mut fields = Map::new();
+    fields.insert("action".into(), Value::from(action.to_string()));
+    fields.insert("case_id".into(), Value::from(case_id.to_string()));
+    fields.insert("round_id".into(), Value::from(round_id.to_string()));
+    fields.insert(
+        "juror_id".into(),
+        juror_id.map_or(Value::Null, |value| Value::from(value.to_string())),
+    );
+    fields.insert(
+        "transaction_hash_hex".into(),
+        Value::from(encode(hash.as_ref())),
+    );
+    fields.insert("payload_bytes_included".into(), Value::Bool(false));
+    fields.insert("private_payloads_included".into(), Value::Bool(false));
+    Value::Object(fields)
+}
+fn write_moderation_ballots_executor_bundle(
+    args: &ModerationBallotsExecutorBundleArgs,
+) -> Result<Value> {
+    if args.commit_payloads.is_empty() && args.reveal_payloads.is_empty() && !args.submit_tally {
+        return Err(eyre!(
+            "at least one --commit-payload, --reveal-payload, or --submit-tally is required"
+        ));
+    }
+    if args.interval_secs == 0 {
+        return Err(eyre!("--interval-secs must be greater than zero"));
+    }
+    let status_path = required_path_string(&args.status, "--status")?;
+    let commit_format = normalize_moderation_ballot_payload_format(&args.commit_format)?;
+    let reveal_format = normalize_moderation_ballot_payload_format(&args.reveal_format)?;
+    let iroha_bin = required_trimmed_text(&args.iroha_bin, "--iroha-bin")?;
+    let service_name = required_trimmed_text(&args.service_name, "--service-name")?;
+    if service_name.contains('/') || service_name.contains('\\') {
+        return Err(eyre!("--service-name must not contain path separators"));
+    }
+    let service_user = required_trimmed_text(&args.service_user, "--service-user")?;
+    let service_group = required_trimmed_text(&args.service_group, "--service-group")?;
+    let commit_payloads = required_path_strings(&args.commit_payloads, "--commit-payload")?;
+    let reveal_payloads = required_path_strings(&args.reveal_payloads, "--reveal-payload")?;
+    fs::create_dir_all(&args.bundle_out).wrap_err_with(|| {
+        format!(
+            "failed to create moderation ballots executor bundle directory `{}`",
+            args.bundle_out.display()
+        )
+    })?;
+    let bundle_dir = args
+        .bundle_out
+        .canonicalize()
+        .unwrap_or_else(|_| args.bundle_out.clone());
+    let env_path = bundle_dir.join("executor.env");
+    let run_path = bundle_dir.join("run.sh");
+    let systemd_unit_name = format!("{service_name}.service");
+    let systemd_timer_name = format!("{service_name}.timer");
+    let launchd_plist_name = format!("{service_name}.plist");
+    let metadata_path = bundle_dir.join("bundle.json");
+    let readme_path = bundle_dir.join("README.md");
+    let env = moderation_ballots_executor_bundle_env(
+        &iroha_bin,
+        &status_path,
+        commit_format,
+        reveal_format,
+    );
+    write_text_artifact(&env_path, &env, "moderation ballots executor environment")?;
+    let run_script = moderation_ballots_executor_bundle_run_script(
+        &commit_payloads,
+        &reveal_payloads,
+        args.submit_tally,
+    );
+    write_text_artifact(
+        &run_path,
+        &run_script,
+        "moderation ballots executor run script",
+    )?;
+    set_executable_if_supported(&run_path)?;
+    let systemd_unit = moderation_ballots_executor_bundle_systemd_unit(
+        &service_name,
+        &service_user,
+        &service_group,
+        &bundle_dir,
+        &run_path,
+        &env_path,
+    );
+    write_text_artifact(
+        &bundle_dir.join(&systemd_unit_name),
+        &systemd_unit,
+        "moderation ballots executor systemd unit",
+    )?;
+    let systemd_timer =
+        moderation_ballots_executor_bundle_systemd_timer(&service_name, args.interval_secs);
+    write_text_artifact(
+        &bundle_dir.join(&systemd_timer_name),
+        &systemd_timer,
+        "moderation ballots executor systemd timer",
+    )?;
+    let launchd = moderation_ballots_executor_bundle_launchd_plist(
+        &service_name,
+        &bundle_dir,
+        &run_path,
+        args.interval_secs,
+    );
+    write_text_artifact(
+        &bundle_dir.join(&launchd_plist_name),
+        &launchd,
+        "moderation ballots executor launchd plist",
+    )?;
+    let readme = moderation_ballots_executor_bundle_readme(
+        &status_path,
+        commit_payloads.len(),
+        reveal_payloads.len(),
+        args.submit_tally,
+        args.interval_secs,
+        (&systemd_unit_name, &systemd_timer_name, &launchd_plist_name),
+    );
+    write_text_artifact(
+        &readme_path,
+        &readme,
+        "moderation ballots executor bundle README",
+    )?;
+    let files = vec![
+        "executor.env",
+        "run.sh",
+        systemd_unit_name.as_str(),
+        systemd_timer_name.as_str(),
+        launchd_plist_name.as_str(),
+        "bundle.json",
+        "README.md",
+    ];
+    let summary = moderation_ballots_executor_bundle_summary_json(
+        &bundle_dir,
+        &status_path,
+        commit_format,
+        reveal_format,
+        commit_payloads.len(),
+        reveal_payloads.len(),
+        args.submit_tally,
+        args.interval_secs,
+        &iroha_bin,
+        &service_name,
+        &service_user,
+        &service_group,
+        &systemd_unit_name,
+        &systemd_timer_name,
+        &launchd_plist_name,
+        &files,
+    );
+    write_json_artifact(
+        &metadata_path,
+        &summary,
+        "moderation ballots executor bundle metadata",
+    )?;
+    Ok(summary)
+}
+fn moderation_ballots_executor_bundle_env(
+    iroha_bin: &str,
+    status_path: &str,
+    commit_format: &str,
+    reveal_format: &str,
+) -> String {
+    format!(
+        "IROHA_BIN={}\nSORAFS_BALLOTS_EXECUTOR_STATUS_PATH={}\nSORAFS_BALLOTS_EXECUTOR_COMMIT_FORMAT={}\nSORAFS_BALLOTS_EXECUTOR_REVEAL_FORMAT={}\n",
+        shell_single_quote(iroha_bin),
+        shell_single_quote(status_path),
+        shell_single_quote(commit_format),
+        shell_single_quote(reveal_format)
+    )
+}
+fn moderation_ballots_executor_bundle_run_script(
+    commit_payloads: &[String],
+    reveal_payloads: &[String],
+    submit_tally: bool,
+) -> String {
+    let mut command_args = vec![
+        "  --status=\"$SORAFS_BALLOTS_EXECUTOR_STATUS_PATH\"".to_string(),
+        "  --commit-format=\"$SORAFS_BALLOTS_EXECUTOR_COMMIT_FORMAT\"".to_string(),
+        "  --reveal-format=\"$SORAFS_BALLOTS_EXECUTOR_REVEAL_FORMAT\"".to_string(),
+    ];
+    command_args.extend(
+        commit_payloads
+            .iter()
+            .map(|path| format!("  --commit-payload={}", shell_single_quote(path))),
+    );
+    command_args.extend(
+        reveal_payloads
+            .iter()
+            .map(|path| format!("  --reveal-payload={}", shell_single_quote(path))),
+    );
+    if submit_tally {
+        command_args.push("  --submit-tally".to_string());
+    }
+    format!(
+        "#!/usr/bin/env sh\nset -eu\nSCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nif [ -f \"$SCRIPT_DIR/executor.env\" ]; then\n  . \"$SCRIPT_DIR/executor.env\"\nfi\n: \"${{IROHA_BIN:=iroha}}\"\n: \"${{SORAFS_BALLOTS_EXECUTOR_STATUS_PATH:?set SORAFS_BALLOTS_EXECUTOR_STATUS_PATH in executor.env}}\"\n: \"${{SORAFS_BALLOTS_EXECUTOR_COMMIT_FORMAT:=json}}\"\n: \"${{SORAFS_BALLOTS_EXECUTOR_REVEAL_FORMAT:=json}}\"\nexec \"$IROHA_BIN\" sorafs moderation ballots execute \\\n{}\n",
+        command_args.join(" \\\n")
+    )
+}
+fn moderation_ballots_executor_bundle_systemd_unit(
+    service_name: &str,
+    service_user: &str,
+    service_group: &str,
+    bundle_dir: &Path,
+    run_path: &Path,
+    env_path: &Path,
+) -> String {
+    format!(
+        "[Unit]\nDescription=SoraFS moderation ballot executor ({})\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=oneshot\nUser={}\nGroup={}\nWorkingDirectory={}\nEnvironmentFile={}\nExecStart={}\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=full\n\n[Install]\nWantedBy=multi-user.target\n",
+        service_name,
+        service_user,
+        service_group,
+        systemd_quote(&bundle_dir.display().to_string()),
+        systemd_quote(&env_path.display().to_string()),
+        systemd_quote(&run_path.display().to_string())
+    )
+}
+fn moderation_ballots_executor_bundle_systemd_timer(
+    service_name: &str,
+    interval_secs: u64,
+) -> String {
+    format!(
+        "[Unit]\nDescription=Schedule SoraFS moderation ballot executor ({service_name})\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec={interval_secs}s\nAccuracySec=5s\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+    )
+}
+fn moderation_ballots_executor_bundle_launchd_plist(
+    service_name: &str,
+    bundle_dir: &Path,
+    run_path: &Path,
+    interval_secs: u64,
+) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n  </array>\n  <key>WorkingDirectory</key>\n  <string>{}</string>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>StartInterval</key>\n  <integer>{}</integer>\n  <key>StandardOutPath</key>\n  <string>{}</string>\n  <key>StandardErrorPath</key>\n  <string>{}</string>\n</dict>\n</plist>\n",
+        xml_escape(service_name),
+        xml_escape(&run_path.display().to_string()),
+        xml_escape(&bundle_dir.display().to_string()),
+        interval_secs,
+        xml_escape(&bundle_dir.join("executor.out.log").display().to_string()),
+        xml_escape(&bundle_dir.join("executor.err.log").display().to_string())
+    )
+}
+fn moderation_ballots_executor_bundle_readme(
+    status_path: &str,
+    commit_payload_count: usize,
+    reveal_payload_count: usize,
+    submit_tally: bool,
+    interval_secs: u64,
+    (systemd_unit_name, systemd_timer_name, launchd_plist_name): (&str, &str, &str),
+) -> String {
+    format!(
+        "# SoraFS Moderation Ballot Executor Bundle\n\nThis bundle runs `iroha sorafs moderation ballots execute` as a scheduled local job. It does not copy private commit or reveal payload files; keep those files in an operator-controlled location and update `run.sh` only if their runtime paths change.\n\n- Status path: `{status_path}`\n- Commit payload paths referenced: `{commit_payload_count}`\n- Reveal payload paths referenced: `{reveal_payload_count}`\n- Submit tally requests: `{submit_tally}`\n- Interval seconds: `{interval_secs}`\n\nRun directly:\n\n```sh\n./run.sh\n```\n\nInstall with systemd:\n\n```sh\nsudo cp {systemd_unit_name} {systemd_timer_name} /etc/systemd/system/\nsudo systemctl daemon-reload\nsudo systemctl enable --now {systemd_timer_name}\n```\n\nInstall with launchd:\n\n```sh\ncp {launchd_plist_name} ~/Library/LaunchAgents/\nlaunchctl load ~/Library/LaunchAgents/{launchd_plist_name}\n```\n\nReplace `IROHA_BIN` in `executor.env` with the absolute path to the audited `iroha` binary on the target host before installing.\n"
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn moderation_ballots_executor_bundle_summary_json(
+    bundle_dir: &Path,
+    status_path: &str,
+    commit_format: &str,
+    reveal_format: &str,
+    commit_payload_count: usize,
+    reveal_payload_count: usize,
+    submit_tally: bool,
+    interval_secs: u64,
+    iroha_bin: &str,
+    service_name: &str,
+    service_user: &str,
+    service_group: &str,
+    systemd_unit_name: &str,
+    systemd_timer_name: &str,
+    launchd_plist_name: &str,
+    files: &[&str],
+) -> Value {
+    let mut summary = Map::new();
+    summary.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.ballots.executor_bundle.v1"),
+    );
+    summary.insert("source".into(), Value::from("iroha_cli"));
+    summary.insert(
+        "bundle_dir".into(),
+        Value::from(bundle_dir.display().to_string()),
+    );
+    summary.insert("status_path".into(), Value::from(status_path.to_string()));
+    summary.insert(
+        "commit_format".into(),
+        Value::from(commit_format.to_string()),
+    );
+    summary.insert(
+        "reveal_format".into(),
+        Value::from(reveal_format.to_string()),
+    );
+    summary.insert(
+        "commit_payload_count".into(),
+        Value::from(u64::try_from(commit_payload_count).unwrap_or(u64::MAX)),
+    );
+    summary.insert(
+        "reveal_payload_count".into(),
+        Value::from(u64::try_from(reveal_payload_count).unwrap_or(u64::MAX)),
+    );
+    summary.insert("submit_tally".into(), Value::Bool(submit_tally));
+    summary.insert("interval_secs".into(), Value::from(interval_secs));
+    summary.insert("iroha_bin".into(), Value::from(iroha_bin.to_string()));
+    summary.insert("service_name".into(), Value::from(service_name.to_string()));
+    summary.insert("service_user".into(), Value::from(service_user.to_string()));
+    summary.insert(
+        "service_group".into(),
+        Value::from(service_group.to_string()),
+    );
+    summary.insert(
+        "systemd_unit".into(),
+        Value::from(systemd_unit_name.to_string()),
+    );
+    summary.insert(
+        "systemd_timer".into(),
+        Value::from(systemd_timer_name.to_string()),
+    );
+    summary.insert(
+        "launchd_plist".into(),
+        Value::from(launchd_plist_name.to_string()),
+    );
+    summary.insert(
+        "files".into(),
+        Value::Array(
+            files
+                .iter()
+                .map(|file| Value::from((*file).to_string()))
+                .collect(),
+        ),
+    );
+    summary.insert("payload_bytes_included".into(), Value::Bool(false));
+    summary.insert("private_payloads_included".into(), Value::Bool(false));
+    summary.insert("private_payload_files_copied".into(), Value::Bool(false));
+    Value::Object(summary)
+}
+fn moderation_ballots_executor_canary_evidence(
+    args: &ModerationBallotsExecutorCanaryArgs,
+) -> Result<Value> {
+    let bundle_dir = args
+        .bundle
+        .canonicalize()
+        .unwrap_or_else(|_| args.bundle.clone());
+    let metadata_path = bundle_dir.join("bundle.json");
+    let (metadata, metadata_bytes) = read_json_artifact(
+        &metadata_path,
+        "moderation ballots executor bundle metadata",
+    )?;
+    ensure_moderation_bridge_plan_has_no_payload(&metadata)?;
+    let metadata_fields = value_object(&metadata, "moderation ballots executor bundle metadata")?;
+    let schema = required_string_field(
+        metadata_fields,
+        "schema",
+        "moderation ballots executor bundle metadata",
+    )?;
+    if schema != "sorafs.moderation.ballots.executor_bundle.v1" {
+        return Err(eyre!(
+            "moderation ballots executor bundle metadata schema `{schema}` is not supported"
+        ));
+    }
+    require_json_bool_false(
+        metadata_fields,
+        "payload_bytes_included",
+        "moderation ballots executor bundle metadata",
+    )?;
+    require_json_bool_false(
+        metadata_fields,
+        "private_payloads_included",
+        "moderation ballots executor bundle metadata",
+    )?;
+    require_json_bool_false(
+        metadata_fields,
+        "private_payload_files_copied",
+        "moderation ballots executor bundle metadata",
+    )?;
+    let service_name = required_nonblank_string_field(
+        metadata_fields,
+        "service_name",
+        "moderation ballots executor bundle metadata",
+    )?;
+    let interval_secs = metadata_fields
+        .get("interval_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let systemd_unit = required_nonblank_string_field(
+        metadata_fields,
+        "systemd_unit",
+        "moderation ballots executor bundle metadata",
+    )?;
+    let systemd_timer = required_nonblank_string_field(
+        metadata_fields,
+        "systemd_timer",
+        "moderation ballots executor bundle metadata",
+    )?;
+    let launchd_plist = required_nonblank_string_field(
+        metadata_fields,
+        "launchd_plist",
+        "moderation ballots executor bundle metadata",
+    )?;
+    let artifact_specs = [
+        ("executor.env", "env"),
+        ("run.sh", "run_script"),
+        (systemd_unit, "systemd_unit"),
+        (systemd_timer, "systemd_timer"),
+        (launchd_plist, "launchd_plist"),
+        ("README.md", "readme"),
+        ("bundle.json", "metadata"),
+    ];
+    let mut artifacts = Vec::new();
+    let mut passed_artifact_count = 0_u64;
+    for (name, kind) in artifact_specs {
+        let probe = moderation_ballots_executor_canary_artifact(&bundle_dir, name, kind)?;
+        if probe
+            .get("passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            passed_artifact_count = passed_artifact_count.saturating_add(1);
+        }
+        artifacts.push(probe);
+    }
+    let execution_summary = args
+        .execution_summary
+        .as_deref()
+        .map(moderation_ballots_executor_canary_execution_summary)
+        .transpose()?;
+    let execution_summary_passed = execution_summary
+        .as_ref()
+        .and_then(|summary| summary.get("passed"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| args.execution_summary.is_none());
+    let artifact_count = u64::try_from(artifacts.len()).unwrap_or(u64::MAX);
+    let artifacts_passed = passed_artifact_count == artifact_count;
+    let status = if artifacts_passed && execution_summary_passed {
+        "passed"
+    } else {
+        "failed"
+    };
+    let mut evidence = Map::new();
+    evidence.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.ballots.executor_canary.v1"),
+    );
+    evidence.insert("source".into(), Value::from("executor-bundle"));
+    evidence.insert("status".into(), Value::from(status));
+    evidence.insert(
+        "bundle_dir".into(),
+        Value::from(bundle_dir.display().to_string()),
+    );
+    evidence.insert(
+        "bundle_metadata_bytes".into(),
+        Value::from(u64::try_from(metadata_bytes.len()).unwrap_or(u64::MAX)),
+    );
+    evidence.insert(
+        "bundle_metadata_blake3".into(),
+        Value::from(encode(blake3::hash(&metadata_bytes).as_bytes())),
+    );
+    evidence.insert("service_name".into(), Value::from(service_name.to_string()));
+    evidence.insert("interval_secs".into(), Value::from(interval_secs));
+    evidence.insert("artifact_count".into(), Value::from(artifact_count));
+    evidence.insert(
+        "passed_artifact_count".into(),
+        Value::from(passed_artifact_count),
+    );
+    evidence.insert(
+        "execution_summary_present".into(),
+        Value::Bool(args.execution_summary.is_some()),
+    );
+    evidence.insert(
+        "execution_summary".into(),
+        execution_summary.unwrap_or(Value::Null),
+    );
+    evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+    evidence.insert("private_payloads_included".into(), Value::Bool(false));
+    evidence.insert("private_payload_files_copied".into(), Value::Bool(false));
+    evidence.insert("artifacts".into(), Value::Array(artifacts));
+    Ok(Value::Object(evidence))
+}
+fn moderation_ballots_executor_canary_artifact(
+    bundle_dir: &Path,
+    name: &str,
+    kind: &str,
+) -> Result<Value> {
+    let path = bundle_dir.join(name);
+    let mut fields = Map::new();
+    fields.insert("name".into(), Value::from(name.to_string()));
+    fields.insert("kind".into(), Value::from(kind.to_string()));
+    fields.insert("path".into(), Value::from(path.display().to_string()));
+    fields.insert("payload_bytes_included".into(), Value::Bool(false));
+    fields.insert("private_payloads_included".into(), Value::Bool(false));
+    if !path.exists() {
+        fields.insert("exists".into(), Value::Bool(false));
+        fields.insert("passed".into(), Value::Bool(false));
+        fields.insert("checks".into(), Value::Array(Vec::new()));
+        return Ok(Value::Object(fields));
+    }
+    let bytes = fs::read(&path).wrap_err_with(|| {
+        format!(
+            "failed to read executor canary artifact `{}`",
+            path.display()
+        )
+    })?;
+    let body = String::from_utf8_lossy(&bytes);
+    if body.contains("payload_b64") {
+        return Err(eyre!(
+            "executor canary artifact `{}` unexpectedly contains `payload_b64`",
+            path.display()
+        ));
+    }
+    let checks = moderation_ballots_executor_artifact_checks(kind, &body, &path);
+    let passed = checks.iter().all(|check| {
+        check
+            .get("passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    });
+    fields.insert("exists".into(), Value::Bool(true));
+    fields.insert(
+        "bytes".into(),
+        Value::from(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "body_blake3".into(),
+        Value::from(encode(blake3::hash(&bytes).as_bytes())),
+    );
+    fields.insert("passed".into(), Value::Bool(passed));
+    fields.insert("checks".into(), Value::Array(checks));
+    Ok(Value::Object(fields))
+}
+fn moderation_ballots_executor_artifact_checks(kind: &str, body: &str, path: &Path) -> Vec<Value> {
+    let mut checks = Vec::new();
+    match kind {
+        "env" => {
+            checks.push(check_json(
+                "status_path_env",
+                body.contains("SORAFS_BALLOTS_EXECUTOR_STATUS_PATH="),
+            ));
+            checks.push(check_json(
+                "commit_format_env",
+                body.contains("SORAFS_BALLOTS_EXECUTOR_COMMIT_FORMAT="),
+            ));
+            checks.push(check_json(
+                "reveal_format_env",
+                body.contains("SORAFS_BALLOTS_EXECUTOR_REVEAL_FORMAT="),
+            ));
+        }
+        "run_script" => {
+            checks.push(check_json(
+                "executes_ballots_execute",
+                body.contains("sorafs moderation ballots execute"),
+            ));
+            checks.push(check_json(
+                "uses_status_env",
+                body.contains("--status=\"$SORAFS_BALLOTS_EXECUTOR_STATUS_PATH\""),
+            ));
+            checks.push(check_json("executable", file_is_executable(path)));
+        }
+        "systemd_unit" => {
+            checks.push(check_json("oneshot", body.contains("Type=oneshot")));
+            checks.push(check_json("exec_start", body.contains("ExecStart=")));
+            checks.push(check_json(
+                "no_new_privileges",
+                body.contains("NoNewPrivileges=true"),
+            ));
+        }
+        "systemd_timer" => {
+            checks.push(check_json(
+                "active_interval",
+                body.contains("OnUnitActiveSec="),
+            ));
+            checks.push(check_json("persistent", body.contains("Persistent=true")));
+        }
+        "launchd_plist" => {
+            checks.push(check_json("start_interval", body.contains("StartInterval")));
+            checks.push(check_json("run_at_load", body.contains("RunAtLoad")));
+        }
+        "readme" => {
+            checks.push(check_json(
+                "documents_private_payload_posture",
+                body.contains("does not copy private commit or reveal payload files"),
+            ));
+        }
+        "metadata" => {
+            checks.push(check_json(
+                "metadata_schema",
+                body.contains("sorafs.moderation.ballots.executor_bundle.v1"),
+            ));
+            checks.push(check_json(
+                "metadata_payload_free",
+                body.contains("\"payload_bytes_included\": false"),
+            ));
+        }
+        _ => checks.push(check_json("known_artifact_kind", false)),
+    }
+    checks
+}
+fn moderation_ballots_executor_canary_execution_summary(path: &Path) -> Result<Value> {
+    let (summary, bytes) =
+        read_json_artifact(path, "moderation ballots executor execution summary")?;
+    ensure_moderation_bridge_plan_has_no_payload(&summary)?;
+    let fields = value_object(&summary, "moderation ballots executor execution summary")?;
+    let schema = required_string_field(
+        fields,
+        "schema",
+        "moderation ballots executor execution summary",
+    )?;
+    if schema != "sorafs.moderation.ballots.execution.v1" {
+        return Err(eyre!(
+            "moderation ballots executor execution summary schema `{schema}` is not supported"
+        ));
+    }
+    require_json_bool_false(
+        fields,
+        "payload_bytes_included",
+        "moderation ballots executor execution summary",
+    )?;
+    require_json_bool_false(
+        fields,
+        "private_payloads_included",
+        "moderation ballots executor execution summary",
+    )?;
+    let actions = fields
+        .get("actions")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for action in actions {
+        let action_fields = value_object(action, "moderation ballots executor action summary")?;
+        let transaction_hash_hex = required_string_field(
+            action_fields,
+            "transaction_hash_hex",
+            "moderation ballots executor action summary",
+        )?;
+        let canonical_transaction_hash = normalize_hex_digest::<32>(
+            transaction_hash_hex,
+            "moderation ballots executor action transaction_hash_hex",
+        )?;
+        if transaction_hash_hex != canonical_transaction_hash {
+            return Err(eyre!(
+                "moderation ballots executor action transaction_hash_hex must be canonical lowercase hex"
+            ));
+        }
+        for stale_field in ["response_status", "response_bytes", "response_body_blake3"] {
+            if action_fields.contains_key(stale_field) {
+                return Err(eyre!(
+                    "moderation ballots executor action must not contain legacy `{stale_field}`"
+                ));
+            }
+        }
+        require_json_bool_false(
+            action_fields,
+            "payload_bytes_included",
+            "moderation ballots executor action summary",
+        )?;
+        require_json_bool_false(
+            action_fields,
+            "private_payloads_included",
+            "moderation ballots executor action summary",
+        )?;
+    }
+    let mut evidence = Map::new();
+    evidence.insert("passed".into(), Value::Bool(true));
+    evidence.insert("path".into(), Value::from(path.display().to_string()));
+    evidence.insert(
+        "bytes".into(),
+        Value::from(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+    );
+    evidence.insert(
+        "body_blake3".into(),
+        Value::from(encode(blake3::hash(&bytes).as_bytes())),
+    );
+    evidence.insert(
+        "action_count".into(),
+        fields.get("action_count").cloned().unwrap_or(Value::Null),
+    );
+    evidence.insert(
+        "commit_action_count".into(),
+        fields
+            .get("commit_action_count")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    evidence.insert(
+        "reveal_action_count".into(),
+        fields
+            .get("reveal_action_count")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    evidence.insert(
+        "tally_action_count".into(),
+        fields
+            .get("tally_action_count")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+    evidence.insert("private_payloads_included".into(), Value::Bool(false));
+    Ok(Value::Object(evidence))
+}
+fn check_json(name: &str, passed: bool) -> Value {
+    let mut fields = Map::new();
+    fields.insert("name".into(), Value::from(name.to_string()));
+    fields.insert("passed".into(), Value::Bool(passed));
+    Value::Object(fields)
+}
+fn file_is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+fn post_moderation_juror_notification_webhook(
+    client: &BlockingHttpClient,
+    url: &str,
+    body: &[u8],
+) -> Result<Response<Vec<u8>>> {
+    let response = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body.to_vec())
+        .send()
+        .wrap_err_with(|| format!("failed to deliver juror notification webhook `{url}`"))?;
+    let status = StatusCode::from_u16(response.status().as_u16())
+        .wrap_err("failed to convert juror notification webhook status")?;
+    let body = response
+        .bytes()
+        .wrap_err("failed to read juror notification webhook response body")?
+        .to_vec();
+    Ok(Response::builder().status(status).body(body).unwrap())
+}
+fn load_moderation_juror_notifications_manifest(path: &Path) -> Result<Value> {
+    let bytes = fs::read(path).wrap_err_with(|| {
+        format!(
+            "failed to read juror notification manifest `{}`",
+            path.display()
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(eyre!(
+            "juror notification manifest `{}` must not be empty",
+            path.display()
+        ));
+    }
+    let manifest: Value = norito::json::from_slice(&bytes).wrap_err_with(|| {
+        format!(
+            "failed to parse juror notification manifest JSON `{}`",
+            path.display()
+        )
+    })?;
+    ensure_moderation_bridge_plan_has_no_payload(&manifest)?;
+    Ok(manifest)
+}
+#[derive(Clone, Copy)]
+struct ModerationJurorNotificationEntry<'a> {
+    value: &'a Value,
+    delivery_id: &'a str,
+    dedup_key: &'a str,
+    action: &'a str,
+    case_id: &'a str,
+    round_id: &'a str,
+    juror_id: &'a str,
+}
+fn moderation_juror_notification_entries(
+    manifest: &Value,
+) -> Result<Vec<ModerationJurorNotificationEntry<'_>>> {
+    let root = value_object(manifest, "juror notification manifest")?;
+    let schema = required_string_field(root, "schema", "juror notification manifest")?;
+    if schema != "sorafs.moderation.quarantine.juror_notifications.v1" {
+        return Err(eyre!(
+            "juror notification manifest schema `{schema}` is not supported"
+        ));
+    }
+    require_json_bool_false(
+        root,
+        "payload_bytes_included",
+        "juror notification manifest",
+    )?;
+    require_json_bool_false(
+        root,
+        "private_payloads_included",
+        "juror notification manifest",
+    )?;
+    let notifications = root
+        .get("notifications")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eyre!("juror notification manifest is missing `notifications` array"))?;
+    notifications
+        .iter()
+        .map(moderation_juror_notification_entry)
+        .collect()
+}
+fn moderation_juror_notification_entry(
+    value: &Value,
+) -> Result<ModerationJurorNotificationEntry<'_>> {
+    let fields = value_object(value, "juror notification entry")?;
+    let schema = required_string_field(fields, "schema", "juror notification entry")?;
+    if schema != "sorafs.moderation.juror_notification.v1" {
+        return Err(eyre!(
+            "juror notification entry schema `{schema}` is not supported"
+        ));
+    }
+    require_json_bool_false(fields, "payload_bytes_included", "juror notification entry")?;
+    require_json_bool_false(
+        fields,
+        "private_payload_included",
+        "juror notification entry",
+    )?;
+    Ok(ModerationJurorNotificationEntry {
+        value,
+        delivery_id: required_nonblank_string_field(
+            fields,
+            "delivery_id",
+            "juror notification entry",
+        )?,
+        dedup_key: required_nonblank_string_field(fields, "dedup_key", "juror notification entry")?,
+        action: required_nonblank_string_field(fields, "action", "juror notification entry")?,
+        case_id: required_nonblank_string_field(fields, "case_id", "juror notification entry")?,
+        round_id: required_nonblank_string_field(fields, "round_id", "juror notification entry")?,
+        juror_id: required_nonblank_string_field(fields, "juror_id", "juror notification entry")?,
+    })
+}
+fn require_json_bool_false(fields: &Map, field: &str, context: &str) -> Result<()> {
+    match fields.get(field).and_then(Value::as_bool) {
+        Some(false) => Ok(()),
+        Some(true) => Err(eyre!("{context} must set `{field}` to false")),
+        None => Err(eyre!("{context} is missing boolean `{field}`")),
+    }
+}
+fn required_nonblank_string_field<'a>(
+    fields: &'a Map,
+    field: &str,
+    context: &str,
+) -> Result<&'a str> {
+    let value = required_string_field(fields, field, context)?;
+    if value.trim().is_empty() {
+        return Err(eyre!("{context} string `{field}` must not be empty"));
+    }
+    Ok(value)
+}
+fn safe_moderation_notification_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+fn moderation_juror_notification_delivery_result_json(
+    notification: ModerationJurorNotificationEntry<'_>,
+    notification_bytes: usize,
+    canonical: &[u8],
+    outbox_path: Value,
+    webhook_status: Value,
+    webhook_response_bytes: Value,
+    webhook_response_body_blake3: Value,
+) -> Value {
+    let mut fields = Map::new();
+    fields.insert(
+        "delivery_id".into(),
+        Value::from(notification.delivery_id.to_string()),
+    );
+    fields.insert(
+        "dedup_key".into(),
+        Value::from(notification.dedup_key.to_string()),
+    );
+    fields.insert(
+        "action".into(),
+        Value::from(notification.action.to_string()),
+    );
+    fields.insert(
+        "case_id".into(),
+        Value::from(notification.case_id.to_string()),
+    );
+    fields.insert(
+        "round_id".into(),
+        Value::from(notification.round_id.to_string()),
+    );
+    fields.insert(
+        "juror_id".into(),
+        Value::from(notification.juror_id.to_string()),
+    );
+    fields.insert(
+        "notification_bytes".into(),
+        Value::from(u64::try_from(notification_bytes).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "notification_body_blake3".into(),
+        Value::from(encode(blake3::hash(canonical).as_bytes())),
+    );
+    fields.insert("outbox_path".into(), outbox_path);
+    fields.insert("webhook_status".into(), webhook_status);
+    fields.insert("webhook_response_bytes".into(), webhook_response_bytes);
+    fields.insert(
+        "webhook_response_body_blake3".into(),
+        webhook_response_body_blake3,
+    );
+    fields.insert("payload_bytes_included".into(), Value::Bool(false));
+    fields.insert("private_payloads_included".into(), Value::Bool(false));
+    Value::Object(fields)
+}
+fn moderation_juror_notification_canary_probe_json(
+    notification: ModerationJurorNotificationEntry<'_>,
+    canonical: &[u8],
+    response: Response<Vec<u8>>,
+) -> Value {
+    let status = response.status();
+    let body = response.into_body();
+    let mut fields = Map::new();
+    fields.insert(
+        "delivery_id".into(),
+        Value::from(notification.delivery_id.to_string()),
+    );
+    fields.insert(
+        "dedup_key".into(),
+        Value::from(notification.dedup_key.to_string()),
+    );
+    fields.insert(
+        "action".into(),
+        Value::from(notification.action.to_string()),
+    );
+    fields.insert(
+        "case_id".into(),
+        Value::from(notification.case_id.to_string()),
+    );
+    fields.insert(
+        "round_id".into(),
+        Value::from(notification.round_id.to_string()),
+    );
+    fields.insert(
+        "juror_id".into(),
+        Value::from(notification.juror_id.to_string()),
+    );
+    fields.insert(
+        "notification_bytes".into(),
+        Value::from(u64::try_from(canonical.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "notification_body_blake3".into(),
+        Value::from(encode(blake3::hash(canonical).as_bytes())),
+    );
+    fields.insert(
+        "response_status".into(),
+        Value::from(u64::from(status.as_u16())),
+    );
+    fields.insert("response_success".into(), Value::Bool(status.is_success()));
+    fields.insert(
+        "response_bytes".into(),
+        Value::from(u64::try_from(body.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "response_body_blake3".into(),
+        Value::from(encode(blake3::hash(&body).as_bytes())),
+    );
+    fields.insert("payload_bytes_included".into(), Value::Bool(false));
+    fields.insert("private_payloads_included".into(), Value::Bool(false));
+    Value::Object(fields)
+}
+fn moderation_canary_probe_ok(probe: &Value) -> bool {
+    probe
+        .get("response_success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+fn write_json_artifact(path: &Path, value: &Value, label: &str) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).wrap_err_with(|| {
+            format!("failed to create {label} directory `{}`", parent.display())
+        })?;
+    }
+    fs::write(path, norito::json::to_vec_pretty(value)?)
+        .wrap_err_with(|| format!("failed to write {label} `{}`", path.display()))
+}
+fn read_json_artifact(path: &Path, label: &str) -> Result<(Value, Vec<u8>)> {
+    let bytes =
+        fs::read(path).wrap_err_with(|| format!("failed to read {label} `{}`", path.display()))?;
+    if bytes.is_empty() {
+        return Err(eyre!("{label} `{}` must not be empty", path.display()));
+    }
+    let value = norito::json::from_slice(&bytes)
+        .wrap_err_with(|| format!("failed to parse {label} JSON `{}`", path.display()))?;
+    Ok((value, bytes))
+}
+fn write_text_artifact(path: &Path, value: &str, label: &str) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).wrap_err_with(|| {
+            format!("failed to create {label} directory `{}`", parent.display())
+        })?;
+    }
+    fs::write(path, value).wrap_err_with(|| format!("failed to write {label} `{}`", path.display()))
+}
+fn set_executable_if_supported(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = fs::metadata(path)
+            .wrap_err_with(|| format!("failed to stat `{}`", path.display()))?
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .wrap_err_with(|| format!("failed to chmod `{}`", path.display()))?;
+    }
+    Ok(())
+}
+fn transparency_token_issuance_canary_probe_json(
+    path: &Path,
+    payload: &[u8],
+    response: Response<Vec<u8>>,
+) -> Value {
+    let status = response.status();
+    let body = response.into_body();
+    let mut fields = Map::new();
+    fields.insert(
+        "payload_path".into(),
+        Value::from(path.display().to_string()),
+    );
+    fields.insert(
+        "request_bytes".into(),
+        Value::from(u64::try_from(payload.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "request_body_blake3".into(),
+        Value::from(encode(blake3::hash(payload).as_bytes())),
+    );
+    fields.insert(
+        "response_status".into(),
+        Value::from(u64::from(status.as_u16())),
+    );
+    fields.insert("response_success".into(), Value::Bool(status.is_success()));
+    fields.insert(
+        "response_bytes".into(),
+        Value::from(u64::try_from(body.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "response_body_blake3".into(),
+        Value::from(encode(blake3::hash(&body).as_bytes())),
+    );
+    fields.insert("payload_bytes_included".into(), Value::Bool(false));
+    fields.insert("proof_token_frame_included".into(), Value::Bool(false));
+    fields.insert("private_digest_keys_included".into(), Value::Bool(false));
+    fields.insert("response_body_included".into(), Value::Bool(false));
+    Value::Object(fields)
+}
+fn transparency_privacy_aggregate_canary_probe_json(
+    action: &str,
+    path: &Path,
+    payload: &[u8],
+    response: Response<Vec<u8>>,
+) -> Value {
+    let status = response.status();
+    let body = response.into_body();
+    let mut fields = Map::new();
+    fields.insert("action".into(), Value::from(action.to_string()));
+    fields.insert(
+        "payload_path".into(),
+        Value::from(path.display().to_string()),
+    );
+    fields.insert(
+        "request_bytes".into(),
+        Value::from(u64::try_from(payload.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "request_body_blake3".into(),
+        Value::from(encode(blake3::hash(payload).as_bytes())),
+    );
+    fields.insert(
+        "response_status".into(),
+        Value::from(u64::from(status.as_u16())),
+    );
+    fields.insert("response_success".into(), Value::Bool(status.is_success()));
+    fields.insert(
+        "response_bytes".into(),
+        Value::from(u64::try_from(body.len()).unwrap_or(u64::MAX)),
+    );
+    fields.insert(
+        "response_body_blake3".into(),
+        Value::from(encode(blake3::hash(&body).as_bytes())),
+    );
+    fields.insert("payload_bytes_included".into(), Value::Bool(false));
+    fields.insert("raw_metric_values_included".into(), Value::Bool(false));
+    fields.insert("private_payloads_included".into(), Value::Bool(false));
+    Value::Object(fields)
+}
+fn load_sorafs_json_payload(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let bytes = fs::read(path)
+        .wrap_err_with(|| format!("failed to read {label} payload `{}`", path.display()))?;
+    if bytes.is_empty() {
+        return Err(eyre!(
+            "{label} payload `{}` must not be empty",
+            path.display()
+        ));
+    }
+    let value: Value = norito::json::from_slice(&bytes)
+        .wrap_err_with(|| format!("failed to parse {label} JSON `{}`", path.display()))?;
+    norito::json::to_vec(&value).wrap_err_with(|| format!("failed to encode {label} JSON"))
+}
+fn normalize_moderation_ballot_payload_format(format: &str) -> Result<&'static str> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok("json"),
+        "norito" => Ok("norito"),
+        other => Err(eyre!(
+            "--format must be `json` or `norito` for moderation ballot payloads, got `{other}`"
+        )),
+    }
+}
+fn load_moderation_registry_repro_manifest_bytes(path: &Path, format: &str) -> Result<Vec<u8>> {
+    let format = normalize_moderation_registry_manifest_format(format)?;
+    let bytes = read_moderation_registry_manifest_file(path)?;
+    let manifest: ModerationReproManifestV1 = match format {
+        "json" => norito::json::from_slice(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to parse reproducibility manifest JSON `{}`",
+                path.display()
+            )
+        })?,
+        "norito" => decode_from_bytes(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to decode reproducibility manifest Norito `{}`",
+                path.display()
+            )
+        })?,
+        _ => unreachable!("format normalized"),
+    };
+    manifest
+        .validate()
+        .wrap_err("reproducibility manifest validation failed")?;
+    norito::to_bytes(&manifest).wrap_err("failed to encode canonical reproducibility manifest")
+}
+fn load_moderation_registry_corpus_manifest_bytes(path: &Path, format: &str) -> Result<Vec<u8>> {
+    let format = normalize_moderation_registry_manifest_format(format)?;
+    let bytes = read_moderation_registry_manifest_file(path)?;
+    let manifest: AdversarialCorpusManifestV1 = match format {
+        "json" => norito::json::from_slice(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to parse adversarial corpus manifest JSON `{}`",
+                path.display()
+            )
+        })?,
+        "norito" => decode_from_bytes(&bytes).wrap_err_with(|| {
+            format!(
+                "failed to decode adversarial corpus manifest Norito `{}`",
+                path.display()
+            )
+        })?,
+        _ => unreachable!("format normalized"),
+    };
+    manifest
+        .validate()
+        .wrap_err("adversarial corpus manifest validation failed")?;
+    norito::to_bytes(&manifest).wrap_err("failed to encode canonical adversarial corpus manifest")
+}
+fn read_moderation_registry_manifest_file(path: &Path) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).wrap_err_with(|| {
+        format!(
+            "failed to read moderation registry manifest `{}`",
+            path.display()
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(eyre!(
+            "moderation registry manifest `{}` must not be empty",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+fn normalize_moderation_registry_manifest_format(format: &str) -> Result<&'static str> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok("json"),
+        "norito" => Ok("norito"),
+        other => Err(eyre!(
+            "--format must be `json` or `norito` for moderation registry manifests, got `{other}`"
+        )),
+    }
+}
+fn load_moderation_screening_submit_payload(
+    path: &Path,
+) -> Result<ModerationScreeningSubmitPayload> {
+    const MAX_AUTHENTICATED_SCREENING_JSON_BYTES: u64 = 8 * 1024 * 1024;
+    let metadata = fs::symlink_metadata(path).wrap_err_with(|| {
+        format!(
+            "failed to inspect moderation screening authority JSON `{}`",
+            path.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(eyre!(
+            "moderation screening authority JSON `{}` must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    if metadata.len() == 0 || metadata.len() > MAX_AUTHENTICATED_SCREENING_JSON_BYTES {
+        return Err(eyre!(
+            "moderation screening authority JSON `{}` must contain 1..={} bytes",
+            path.display(),
+            MAX_AUTHENTICATED_SCREENING_JSON_BYTES
+        ));
+    }
+    let bytes = fs::read(path).wrap_err_with(|| {
+        format!(
+            "failed to read moderation screening authority JSON `{}`",
+            path.display()
+        )
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        return Err(eyre!(
+            "moderation screening authority JSON `{}` changed while it was read",
+            path.display()
+        ));
+    }
+    let value: Value = norito::json::from_slice(&bytes).wrap_err_with(|| {
+        format!(
+            "failed to parse moderation screening authority JSON `{}`",
+            path.display()
+        )
+    })?;
+    moderation_screening_submit_payload_from_json(&value)
+}
+fn moderation_screening_submit_payload_from_json(
+    value: &Value,
+) -> Result<ModerationScreeningSubmitPayload> {
+    let Value::Object(fields) = value else {
+        return Err(eyre!("--input must contain a JSON object"));
+    };
+    let idempotency_key_hex = required_json_hex_digest::<32>(fields, "idempotency_key_hex")?;
+    if idempotency_key_hex.bytes().all(|byte| byte == b'0') {
+        return Err(eyre!("idempotency_key_hex must not be all zeroes"));
+    }
+    let evidence_kind = required_json_text(fields, "evidence_kind")?;
+    if !matches!(
+        evidence_kind.as_str(),
+        "signed_result" | "committee_aggregate"
+    ) {
+        return Err(eyre!(
+            "evidence_kind must be `signed_result` or `committee_aggregate`"
+        ));
+    }
+    let authority_b64 = required_json_text(fields, "authority_b64")?;
+    let committee_member_results_b64 =
+        required_json_string_array(fields, "committee_member_results_b64")?;
+    match evidence_kind.as_str() {
+        "signed_result" if !committee_member_results_b64.is_empty() => {
+            return Err(eyre!(
+                "signed_result must not include committee_member_results_b64"
+            ));
+        }
+        "committee_aggregate"
+            if committee_member_results_b64.is_empty()
+                || committee_member_results_b64.len() > 64 =>
+        {
+            return Err(eyre!(
+                "committee_member_results_b64 must contain 1..=64 signed results"
+            ));
+        }
+        _ => {}
+    }
+    Ok(ModerationScreeningSubmitPayload {
+        idempotency_key_hex,
+        evidence_kind,
+        authority_b64,
+        committee_member_results_b64,
+    })
+}
+fn required_json_string_array(fields: &Map, field: &str) -> Result<Vec<String>> {
+    let Some(Value::Array(values)) = fields.get(field) else {
+        return if fields.contains_key(field) {
+            Err(eyre!("{field} must be a JSON string array"))
+        } else {
+            Err(eyre!("{field} is required"))
+        };
+    };
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match value {
+            Value::String(value) if !value.is_empty() && value.trim() == value => Ok(value.clone()),
+            Value::String(_) => Err(eyre!("{field}[{index}] must be non-empty and unpadded")),
+            _ => Err(eyre!("{field}[{index}] must be a JSON string")),
+        })
+        .collect()
+}
+fn required_json_text(fields: &Map, field: &str) -> Result<String> {
+    match fields.get(field) {
+        Some(Value::String(value)) => required_trimmed_text(value, field),
+        Some(_) => Err(eyre!("{field} must be a JSON string")),
+        None => Err(eyre!("{field} is required")),
+    }
+}
+fn optional_json_text(fields: &Map, field: &str) -> Result<Option<String>> {
+    match fields.get(field) {
+        Some(Value::String(value)) => optional_trimmed_text(Some(value), field),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(eyre!("{field} must be a JSON string or null")),
+    }
+}
+fn required_json_hex_digest<const N: usize>(fields: &Map, field: &str) -> Result<String> {
+    let value = required_json_text(fields, field)?;
+    normalize_hex_digest::<N>(&value, field)
+}
+fn optional_json_u64(fields: &Map, field: &str) -> Result<Option<u64>> {
+    match fields.get(field) {
+        Some(Value::Null) | None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| eyre!("{field} must be an unsigned integer or null")),
+    }
+}
 fn parse_repair_ticket_id(value: &str, flag: &str) -> Result<RepairTicketId> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -6232,59 +10109,71 @@ fn parse_repair_ticket_id(value: &str, flag: &str) -> Result<RepairTicketId> {
         .map_err(|err| eyre!("{flag} is invalid: {err}"))?;
     Ok(ticket_id)
 }
-
-fn build_repair_worker_signature(
-    config: &Config,
+fn validate_repair_revision(value: u64, flag: &str) -> Result<()> {
+    if value == 0 {
+        return Err(eyre!("{flag} must be non-zero"));
+    }
+    Ok(())
+}
+fn build_repair_action_transaction(
+    client: &Client,
     ticket_id: &RepairTicketId,
-    manifest_digest: [u8; 32],
-    provider_id: [u8; 32],
-    idempotency_key: &str,
-    action: RepairWorkerActionV1,
-) -> Result<(String, SignatureOf<RepairWorkerSignaturePayloadV1>)> {
-    let worker_id = config.account.to_string();
-    let payload = RepairWorkerSignaturePayloadV1 {
-        version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-        ticket_id: ticket_id.clone(),
-        manifest_digest,
-        provider_id,
-        worker_id: worker_id.clone(),
-        idempotency_key: idempotency_key.to_string(),
-        action,
-    };
-    payload
-        .validate()
-        .map_err(|err| eyre!("invalid repair worker signature payload: {err}"))?;
-    let signature = SignatureOf::new(config.key_pair.private_key(), &payload);
-    Ok((worker_id, signature))
+    expected_revision: u64,
+    action: SorafsRepairTaskActionV1,
+) -> Result<SignedTransaction> {
+    let instruction =
+        ApplySorafsRepairTaskAction::new(ticket_id.0.clone(), expected_revision, action);
+    {
+        let account = client.account_client()?;
+        account
+            .prepare_transaction(AccountTransactionDraft::new(
+                [instruction],
+                FeePaymentIntent::authority(Vec::new(), None),
+                Metadata::default(),
+            ))
+            .and_then(|payload| account.sign_transaction(payload))
+    }
+    .wrap_err("failed to build caller-signed native SoraFS repair transaction")
 }
-
-fn parse_numeric_str(value: &str, flag: &str) -> Result<Numeric> {
-    Numeric::from_str(value).map_err(|err| eyre!("{flag} must be a valid Numeric: {err}"))
+fn render_repair_transaction_hash<C: RunContext>(
+    context: &mut C,
+    hash: &HashOf<SignedTransaction>,
+) -> Result<()> {
+    context.print_data(&norito::json!({
+        "transaction_hash_hex": (encode(hash.as_ref()))
+    }))
 }
-
+fn parse_quantity_str(value: &str, flag: &str) -> Result<Quantity> {
+    Quantity::from_str(value)
+        .map_err(|err| eyre!("{flag} must be a valid non-negative quantity: {err}"))
+}
 fn unix_now() -> u64 {
     let seconds = OffsetDateTime::now_utc().unix_timestamp();
     u64::try_from(seconds.max(0)).unwrap_or(0)
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum HandshakeCommand {
     /// Display the current `SoraNet` handshake summary as reported by Torii.
     Show,
-    /// Update one or more `SoraNet` handshake parameters via `/v1/config`.
-    Update(HandshakeUpdateArgs),
     /// Admission token helpers (issuance, fingerprinting, revocation digests).
     #[command(subcommand)]
-    Token(HandshakeTokenCommand),
+    Token(Box<HandshakeTokenCommand>),
 }
-
 impl Run for HandshakeCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             HandshakeCommand::Show => {
-                let client = context.client_from_config();
-                let config = client
-                    .get_config()
+                let operator_key_pair = context.operator_key_pair().cloned().ok_or_else(|| {
+                    eyre!("handshake configuration read requires --operator-private-key-file")
+                })?;
+                let operator = iroha::blocking::OperatorClient::from_client(
+                    context
+                        .client_from_config()?
+                        .operator_client(operator_key_pair)?,
+                )?;
+                let config = operator
+                    .configuration()
+                    .get()
                     .wrap_err("failed to fetch configuration")?;
                 render_handshake_summary(context, &config.network.soranet_handshake)?;
                 context.println(format_args!(
@@ -6297,314 +10186,10 @@ impl Run for HandshakeCommand {
                 ))?;
                 Ok(())
             }
-            HandshakeCommand::Update(args) => args.run(context),
-            HandshakeCommand::Token(cmd) => cmd.run(context),
+            HandshakeCommand::Token(cmd) => (*cmd).run(context),
         }
     }
 }
-
-#[derive(clap::Args, Debug, Default)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct HandshakeUpdateArgs {
-    /// Override the descriptor commitment advertised during handshake (hex).
-    #[arg(long = "descriptor-commit", value_name = "HEX")]
-    descriptor_commit: Option<String>,
-    /// Override the client capability TLV vector (hex).
-    #[arg(long = "client-capabilities", value_name = "HEX")]
-    client_capabilities: Option<String>,
-    /// Override the relay capability TLV vector (hex).
-    #[arg(long = "relay-capabilities", value_name = "HEX")]
-    relay_capabilities: Option<String>,
-    /// Override the negotiated ML-KEM identifier.
-    #[arg(long = "kem-id", value_parser = clap::value_parser!(u8))]
-    kem_id: Option<u8>,
-    /// Override the negotiated signature suite identifier.
-    #[arg(long = "sig-id", value_parser = clap::value_parser!(u8))]
-    sig_id: Option<u8>,
-    /// Override the resume hash advertised to peers (64 hex chars).
-    #[arg(
-        long = "resume-hash",
-        value_name = "HEX",
-        conflicts_with = "clear_resume_hash"
-    )]
-    resume_hash: Option<String>,
-    /// Clear the configured resume hash.
-    #[arg(long = "clear-resume-hash", action = clap::ArgAction::SetTrue)]
-    clear_resume_hash: bool,
-    /// Require proof-of-work tickets for admission (`--pow-optional` disables).
-    #[arg(long = "pow-required", action = clap::ArgAction::SetTrue, conflicts_with = "pow_optional")]
-    pow_required: bool,
-    /// Disable mandatory proof-of-work tickets.
-    #[arg(long = "pow-optional", action = clap::ArgAction::SetTrue, conflicts_with = "pow_required")]
-    pow_optional: bool,
-    /// Override the proof-of-work difficulty.
-    #[arg(long = "pow-difficulty", value_parser = clap::value_parser!(u8))]
-    pow_difficulty: Option<u8>,
-    /// Override the maximum clock skew accepted on `PoW` tickets (seconds).
-    #[arg(long = "pow-max-future-skew", value_parser = clap::value_parser!(u64))]
-    pow_max_future_skew: Option<u64>,
-    /// Override the minimum `PoW` ticket TTL (seconds).
-    #[arg(long = "pow-min-ttl", value_parser = clap::value_parser!(u64))]
-    pow_min_ttl: Option<u64>,
-    /// Override the `PoW` ticket TTL (seconds).
-    #[arg(long = "pow-ttl", value_parser = clap::value_parser!(u64))]
-    pow_ttl: Option<u64>,
-    /// Enable the Argon2 puzzle gate for handshake admission (`--pow-puzzle-disable` clears).
-    #[arg(long = "pow-puzzle-enable", action = clap::ArgAction::SetTrue, conflicts_with = "pow_puzzle_disable")]
-    pow_puzzle_enable: bool,
-    /// Disable the Argon2 puzzle gate.
-    #[arg(long = "pow-puzzle-disable", action = clap::ArgAction::SetTrue, conflicts_with = "pow_puzzle_enable")]
-    pow_puzzle_disable: bool,
-    /// Override the puzzle memory cost (KiB).
-    #[arg(long = "pow-puzzle-memory", value_parser = clap::value_parser!(u32))]
-    pow_puzzle_memory: Option<u32>,
-    /// Override the puzzle time cost (iterations).
-    #[arg(long = "pow-puzzle-time", value_parser = clap::value_parser!(u32))]
-    pow_puzzle_time: Option<u32>,
-    /// Override the puzzle parallelism (lanes).
-    #[arg(long = "pow-puzzle-lanes", value_parser = clap::value_parser!(u32))]
-    pow_puzzle_lanes: Option<u32>,
-    /// Require peers to match SM helper availability.
-    #[arg(
-        long = "require-sm-handshake-match",
-        action = clap::ArgAction::SetTrue,
-        conflicts_with = "allow_sm_handshake_mismatch"
-    )]
-    require_sm_handshake_match: bool,
-    /// Allow mismatched SM helper availability.
-    #[arg(
-        long = "allow-sm-handshake-mismatch",
-        action = clap::ArgAction::SetTrue,
-        conflicts_with = "require_sm_handshake_match"
-    )]
-    allow_sm_handshake_mismatch: bool,
-    /// Require peers to match the OpenSSL preview flag.
-    #[arg(
-        long = "require-sm-openssl-preview-match",
-        action = clap::ArgAction::SetTrue,
-        conflicts_with = "allow_sm_openssl_preview_mismatch"
-    )]
-    require_sm_openssl_preview_match: bool,
-    /// Allow mismatched OpenSSL preview flags.
-    #[arg(
-        long = "allow-sm-openssl-preview-mismatch",
-        action = clap::ArgAction::SetTrue,
-        conflicts_with = "require_sm_openssl_preview_match"
-    )]
-    allow_sm_openssl_preview_mismatch: bool,
-}
-
-impl HandshakeUpdateArgs {
-    #[cfg(test)]
-    fn into_update(self) -> Result<SoranetHandshakeUpdate> {
-        let (handshake, _) = self.into_payload()?;
-        handshake.ok_or_else(|| {
-            eyre!("no handshake overrides provided; specify at least one handshake option")
-        })
-    }
-
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client = context.client_from_config();
-        let config = client
-            .get_config()
-            .wrap_err("failed to fetch configuration for update")?;
-        let (handshake_update, network_update) = self.into_payload()?;
-
-        let dto = ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: config.logger.level,
-                filter: config.logger.filter.clone(),
-            },
-            network_acl: None,
-            network: network_update,
-            confidential_gas: None,
-            soranet_handshake: handshake_update,
-            transport: None,
-            compute_pricing: None,
-        };
-
-        client
-            .set_config(&dto)
-            .wrap_err("failed to submit SoraNet handshake update")?;
-        context.println("SoraNet handshake updated.")?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn into_payload(self) -> Result<(Option<SoranetHandshakeUpdate>, Option<NetworkUpdate>)> {
-        let mut update = SoranetHandshakeUpdate::default();
-        let descriptor_commit_touched = if let Some(value) = self.descriptor_commit {
-            update.descriptor_commit_hex =
-                Some(Self::normalise_hex(&value, "--descriptor-commit")?);
-            true
-        } else {
-            false
-        };
-        let client_capabilities_touched = if let Some(value) = self.client_capabilities {
-            update.client_capabilities_hex =
-                Some(Self::normalise_hex(&value, "--client-capabilities")?);
-            true
-        } else {
-            false
-        };
-        let relay_capabilities_touched = if let Some(value) = self.relay_capabilities {
-            update.relay_capabilities_hex =
-                Some(Self::normalise_hex(&value, "--relay-capabilities")?);
-            true
-        } else {
-            false
-        };
-        let kem_touched = if let Some(kem_id) = self.kem_id {
-            update.kem_id = Some(kem_id);
-            true
-        } else {
-            false
-        };
-        let sig_touched = if let Some(sig_id) = self.sig_id {
-            update.sig_id = Some(sig_id);
-            true
-        } else {
-            false
-        };
-        let resume_hash_touched = if let Some(hash_hex) = self.resume_hash {
-            update.resume_hash_hex = Some(ResumeHashDirective::Set(Self::normalise_resume_hash(
-                &hash_hex,
-            )?));
-            true
-        } else if self.clear_resume_hash {
-            update.resume_hash_hex = Some(ResumeHashDirective::Clear);
-            true
-        } else {
-            false
-        };
-
-        let mut pow_update = SoranetHandshakePowUpdate::default();
-        if self.pow_required {
-            pow_update.required = Some(true);
-        }
-        if self.pow_optional {
-            pow_update.required = Some(false);
-        }
-        if let Some(value) = self.pow_difficulty {
-            pow_update.difficulty = Some(value);
-        }
-        if let Some(value) = self.pow_max_future_skew {
-            pow_update.max_future_skew_secs = Some(value);
-        }
-        if let Some(value) = self.pow_min_ttl {
-            pow_update.min_ticket_ttl_secs = Some(value);
-        }
-        if let Some(value) = self.pow_ttl {
-            pow_update.ticket_ttl_secs = Some(value);
-        }
-        let mut pow_touched = self.pow_required
-            || self.pow_optional
-            || self.pow_difficulty.is_some()
-            || self.pow_max_future_skew.is_some()
-            || self.pow_min_ttl.is_some()
-            || self.pow_ttl.is_some();
-        let mut puzzle_update = SoranetHandshakePuzzleUpdate::default();
-        if self.pow_puzzle_enable {
-            puzzle_update.enabled = Some(true);
-        }
-        if self.pow_puzzle_disable {
-            puzzle_update.enabled = Some(false);
-        }
-        if let Some(value) = self.pow_puzzle_memory {
-            puzzle_update.memory_kib = Some(value);
-        }
-        if let Some(value) = self.pow_puzzle_time {
-            puzzle_update.time_cost = Some(value);
-        }
-        if let Some(value) = self.pow_puzzle_lanes {
-            puzzle_update.lanes = Some(value);
-        }
-        let puzzle_touched = self.pow_puzzle_enable
-            || self.pow_puzzle_disable
-            || self.pow_puzzle_memory.is_some()
-            || self.pow_puzzle_time.is_some()
-            || self.pow_puzzle_lanes.is_some();
-        if puzzle_touched {
-            pow_update.puzzle = Some(puzzle_update);
-            pow_touched = true;
-        }
-        if pow_touched {
-            update.pow = Some(pow_update);
-        }
-
-        let handshake_update = if descriptor_commit_touched
-            || client_capabilities_touched
-            || relay_capabilities_touched
-            || kem_touched
-            || sig_touched
-            || resume_hash_touched
-            || pow_touched
-        {
-            Some(update)
-        } else {
-            None
-        };
-
-        let mut network_update = NetworkUpdate::default();
-        if self.require_sm_handshake_match {
-            network_update.require_sm_handshake_match = Some(true);
-        }
-        if self.allow_sm_handshake_mismatch {
-            network_update.require_sm_handshake_match = Some(false);
-        }
-        if self.require_sm_openssl_preview_match {
-            network_update.require_sm_openssl_preview_match = Some(true);
-        }
-        if self.allow_sm_openssl_preview_mismatch {
-            network_update.require_sm_openssl_preview_match = Some(false);
-        }
-        let network_touched = self.require_sm_handshake_match
-            || self.allow_sm_handshake_mismatch
-            || self.require_sm_openssl_preview_match
-            || self.allow_sm_openssl_preview_mismatch;
-        let network_update = if network_touched {
-            Some(network_update)
-        } else {
-            None
-        };
-
-        if handshake_update.is_none() && network_update.is_none() {
-            return Err(eyre!(
-                "no handshake or SM policy overrides provided; specify at least one option"
-            ));
-        }
-
-        Ok((handshake_update, network_update))
-    }
-
-    fn normalise_hex(value: &str, flag: &str) -> Result<String> {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return Err(eyre!("{flag} must not be empty"));
-        }
-        let stripped = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-        if !stripped.len().is_multiple_of(2) {
-            return Err(eyre!(
-                "{flag} must contain an even number of hex characters"
-            ));
-        }
-        if !stripped.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(eyre!("{flag} must contain only hex characters [0-9a-fA-F]"));
-        }
-        Ok(stripped.to_ascii_lowercase())
-    }
-
-    fn normalise_resume_hash(value: &str) -> Result<String> {
-        let hex = Self::normalise_hex(value, "--resume-hash")?;
-        if hex.len() != 64 {
-            return Err(eyre!(
-                "--resume-hash must be exactly 64 hex characters (32 bytes)"
-            ));
-        }
-        Ok(hex)
-    }
-}
-
 #[derive(clap::Subcommand, Debug)]
 pub enum HandshakeTokenCommand {
     /// Issue an ML-DSA admission token bound to a relay and transcript hash.
@@ -6614,36 +10199,22 @@ pub enum HandshakeTokenCommand {
     /// Compute the issuer fingerprint from an ML-DSA public key.
     Fingerprint(HandshakeTokenFingerprintArgs),
 }
-
-impl Run for HandshakeTokenCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            HandshakeTokenCommand::Issue(args) => args.run(context),
-            HandshakeTokenCommand::Id(args) => args.run(context),
-            HandshakeTokenCommand::Fingerprint(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(HandshakeTokenCommand => Issue, Id, Fingerprint);
+// Four-byte magic, fixed v1 body, u16 signature length, and the largest
+// signature the frame can structurally advertise.
+const HANDSHAKE_TOKEN_FILE_MAX_BYTES_V1: usize = 65_671;
+const HANDSHAKE_MLDSA_PUBLIC_KEY_MAX_BYTES_V1: usize = 2_592;
 #[derive(clap::Args, Debug)]
 pub struct HandshakeTokenIssueArgs {
     /// ML-DSA suite used to sign the token (mldsa44, mldsa65, mldsa87).
     #[arg(long = "suite", value_enum, default_value_t = MlDsaSuiteArg::default())]
     suite: MlDsaSuiteArg,
     /// Path to the issuer ML-DSA secret key (raw bytes).
-    #[arg(
-        long = "issuer-secret-key",
-        value_name = "PATH",
-        conflicts_with = "issuer_secret_hex"
-    )]
-    issuer_secret_key: Option<PathBuf>,
-    /// Hex-encoded issuer ML-DSA secret key.
-    #[arg(
-        long = "issuer-secret-hex",
-        value_name = "HEX",
-        conflicts_with = "issuer_secret_key"
-    )]
-    issuer_secret_hex: Option<String>,
+    ///
+    /// The file must be owner-private, single-link, and opened without following
+    /// symbolic links. Secret key bytes are never accepted directly on argv.
+    #[arg(long = "issuer-secret-key", value_name = "PATH")]
+    issuer_secret_key: PathBuf,
     /// Path to the issuer ML-DSA public key (raw bytes).
     #[arg(
         long = "issuer-public-key",
@@ -6680,15 +10251,16 @@ pub struct HandshakeTokenIssueArgs {
     /// Token flags (reserved; must be 0 for v1 tokens).
     #[arg(long = "flags", value_parser = clap::value_parser!(u8))]
     flags: Option<u8>,
-    /// Optional path to write the encoded token.
+    /// New path to write the encoded token as an owner-private file.
+    ///
+    /// Existing paths are never overwritten, and the bearer token is not
+    /// printed to standard output.
     #[arg(long = "output", value_name = "PATH")]
-    output: Option<PathBuf>,
+    output: PathBuf,
     /// Encoding used when writing the token to --output (base64, hex, binary).
     #[arg(long = "token-encoding", value_enum, default_value_t = TokenOutputFormat::Base64)]
     token_encoding: TokenOutputFormat,
 }
-
-#[derive(Debug)]
 struct TokenIssueArtifacts {
     token: AdmissionToken,
     token_bytes: Vec<u8>,
@@ -6700,22 +10272,24 @@ struct TokenIssueArtifacts {
     relay_id: [u8; 32],
     transcript_hash: [u8; 32],
 }
-
+impl TokenIssueArtifacts {
+    fn zeroize_encoded_token(&mut self) {
+        self.token_bytes.zeroize();
+    }
+}
+impl Drop for TokenIssueArtifacts {
+    fn drop(&mut self) {
+        self.zeroize_encoded_token();
+    }
+}
 impl HandshakeTokenIssueArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let mut thread_rng = rand::rng();
-        let mut rng = StdRng::from_rng(&mut thread_rng);
+        let mut rng = token_issue_rng()?;
         let now = SystemTime::now();
         let artifacts = self.issue_with_rng(context, &mut rng, now)?;
-        Self::emit(
-            context,
-            &artifacts,
-            self.output.as_deref(),
-            self.token_encoding,
-        )?;
+        Self::emit(context, &artifacts, &self.output, self.token_encoding)?;
         Ok(())
     }
-
     fn issue_with_rng<C, R>(
         &self,
         context: &mut C,
@@ -6724,31 +10298,33 @@ impl HandshakeTokenIssueArgs {
     ) -> Result<TokenIssueArtifacts>
     where
         C: RunContext,
-        R: RngCore + CryptoRng,
+        R: Rng + CryptoRng,
     {
         let suite = self.suite;
-        let secret_key = materialise_key_bytes(
-            self.issuer_secret_key.as_ref(),
-            self.issuer_secret_hex.as_deref(),
+        let secret_key = read_owner_private_handshake_file(
+            &self.issuer_secret_key,
+            suite.as_suite().secret_key_len(),
+            Some(suite.as_suite().secret_key_len()),
             "--issuer-secret-key",
-            "--issuer-secret-hex",
         )?;
         let public_key = materialise_key_bytes(
             self.issuer_public_key.as_ref(),
             self.issuer_public_hex.as_deref(),
             "--issuer-public-key",
             "--issuer-public-hex",
+            suite.as_suite().public_key_len(),
+            Some(suite.as_suite().public_key_len()),
         )?;
         let relay_id = parse_hex_array::<32>(&self.relay_id, "--relay-id")?;
         let transcript_hash = parse_hex_array::<32>(&self.transcript_hash, "--transcript-hash")?;
-
-        let issued_dt = parse_timestamp(self.issued_at.as_deref(), "--issued-at")?
-            .unwrap_or_else(|| OffsetDateTime::from(default_now));
+        let issued_dt = match parse_timestamp(self.issued_at.as_deref(), "--issued-at")? {
+            Some(explicit) => require_whole_second_token_timestamp(explicit, "--issued-at")?,
+            None => canonical_default_token_timestamp(default_now)?,
+        };
         let issued_secs = issued_dt.unix_timestamp();
-
         let expires_dt =
             if let Some(explicit) = parse_timestamp(self.expires_at.as_deref(), "--expires-at")? {
-                explicit
+                require_whole_second_token_timestamp(explicit, "--expires-at")?
             } else {
                 let ttl = self.ttl_secs.unwrap_or(600);
                 if ttl == 0 {
@@ -6761,7 +10337,6 @@ impl HandshakeTokenIssueArgs {
                     ))
                     .ok_or_else(|| eyre!("computed expiry timestamp overflowed"))?
             };
-
         let expires_secs = expires_dt.unix_timestamp();
         if expires_secs <= issued_secs {
             return Err(eyre!("token expiry must be greater than the issuance time"));
@@ -6769,7 +10344,6 @@ impl HandshakeTokenIssueArgs {
         let ttl_secs = u64::try_from(expires_secs - issued_secs).map_err(|_| {
             eyre!("token lifetime overflowed when computing expires_at - issued_at")
         })?;
-
         let issuer_fingerprint = compute_issuer_fingerprint(&public_key);
         let issued_at_instant =
             UNIX_EPOCH
@@ -6781,7 +10355,6 @@ impl HandshakeTokenIssueArgs {
                 eyre!("--expires-at must not be earlier than 1970-01-01T00:00:00Z")
             })?);
         let flags = self.flags.unwrap_or(0);
-
         let token = AdmissionToken::mint(
             suite.as_suite(),
             &secret_key,
@@ -6794,7 +10367,6 @@ impl HandshakeTokenIssueArgs {
             rng,
         )
         .map_err(|err| map_mint_error(&err, context))?;
-
         let token_bytes = token.encode();
         Ok(TokenIssueArtifacts {
             token,
@@ -6808,19 +10380,13 @@ impl HandshakeTokenIssueArgs {
             transcript_hash,
         })
     }
-
     fn emit<C: RunContext>(
         context: &mut C,
         artifacts: &TokenIssueArtifacts,
-        output: Option<&Path>,
+        output: &Path,
         format: TokenOutputFormat,
     ) -> Result<()> {
-        if let Some(path) = output {
-            write_token_to_file(path, format, &artifacts.token_bytes)?;
-        }
-
-        let token_base64 = URL_SAFE_NO_PAD.encode(&artifacts.token_bytes);
-        let token_hex = hex::encode(&artifacts.token_bytes);
+        write_token_to_file(output, format, &artifacts.token_bytes)?;
         let token_id = artifacts.token.token_id();
         let token_id_hex = hex::encode(token_id);
         let token_id_b64 = URL_SAFE_NO_PAD.encode(token_id);
@@ -6828,7 +10394,6 @@ impl HandshakeTokenIssueArgs {
         let fingerprint_b64 = URL_SAFE_NO_PAD.encode(artifacts.issuer_fingerprint);
         let relay_id_hex = hex::encode(artifacts.relay_id);
         let transcript_hash_hex = hex::encode(artifacts.transcript_hash);
-
         let issued_str = artifacts
             .issued_dt
             .format(&Rfc3339)
@@ -6837,11 +10402,8 @@ impl HandshakeTokenIssueArgs {
             .expires_dt
             .format(&Rfc3339)
             .map_err(|err| eyre!("failed to format expires_at: {err}"))?;
-
         let mut obj = Map::new();
         obj.insert("suite".into(), Value::from(artifacts.suite.to_string()));
-        obj.insert("token_base64url".into(), Value::from(token_base64));
-        obj.insert("token_hex".into(), Value::from(token_hex));
         obj.insert(
             "token_length".into(),
             Value::from(artifacts.token_bytes.len() as u64),
@@ -6871,26 +10433,48 @@ impl HandshakeTokenIssueArgs {
         obj.insert("token_encoding".into(), Value::from(format.describe()));
         obj.insert(
             "output_path".into(),
-            output.map_or(Value::Null, |path| {
-                Value::from(path.to_string_lossy().into_owned())
-            }),
+            Value::from(output.to_string_lossy().into_owned()),
         );
-
         let text = render_token_issue_text(artifacts, &obj, output, format.describe());
         print_with_optional_text(context, Some(text), &Value::Object(obj))
     }
 }
-
+fn require_whole_second_token_timestamp(
+    timestamp: OffsetDateTime,
+    field: &str,
+) -> Result<OffsetDateTime> {
+    if timestamp.nanosecond() != 0 {
+        return Err(eyre!(
+            "{field} must use whole-second precision because admission-token v1 stores seconds"
+        ));
+    }
+    Ok(timestamp)
+}
+fn canonical_default_token_timestamp(now: SystemTime) -> Result<OffsetDateTime> {
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| eyre!("current time is earlier than the Unix epoch"))?
+        .as_secs();
+    let seconds = i64::try_from(seconds)
+        .map_err(|_| eyre!("current time cannot be represented as an RFC3339 timestamp"))?;
+    OffsetDateTime::from_unix_timestamp(seconds).map_err(|error| {
+        eyre!("current time cannot be represented as an RFC3339 timestamp: {error}")
+    })
+}
+fn token_issue_rng() -> Result<StdRng> {
+    token_issue_rng_from_rng(&mut SysRng)
+}
+fn token_issue_rng_from_rng<R: TryCryptoRng>(rng: &mut R) -> Result<StdRng> {
+    StdRng::try_from_rng(rng).map_err(|error| {
+        eyre!("failed to seed SoraNet admission-token RNG from OS entropy: {error}")
+    })
+}
 fn render_token_issue_text(
     artifacts: &TokenIssueArtifacts,
     payload: &Map,
-    output: Option<&Path>,
+    output: &Path,
     encoding_label: &str,
 ) -> String {
-    let token_base64 = payload
-        .get("token_base64url")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let token_id_hex = payload
         .get("token_id_hex")
         .and_then(Value::as_str)
@@ -6919,11 +10503,9 @@ fn render_token_issue_text(
         .get("ttl_secs")
         .and_then(Value::as_u64)
         .unwrap_or(artifacts.ttl_secs);
-
     let mut out = String::new();
     let _ = writeln!(out, "SoraNet admission token issued");
     let _ = writeln!(out, "suite: {}", artifacts.suite);
-    let _ = writeln!(out, "token_base64url: {token_base64}");
     let _ = writeln!(out, "token_id_hex: {token_id_hex}");
     let _ = writeln!(out, "issuer_fingerprint_hex: {fingerprint_hex}");
     let _ = writeln!(out, "relay_id_hex: {relay_id_hex}");
@@ -6931,46 +10513,25 @@ fn render_token_issue_text(
     let _ = writeln!(out, "issued_at: {issued_at}");
     let _ = writeln!(out, "expires_at: {expires_at}");
     let _ = writeln!(out, "ttl_secs: {ttl_secs}");
-    if let Some(path) = output {
-        let _ = writeln!(out, "output: {} ({encoding_label})", path.display());
-    }
+    let _ = writeln!(out, "output: {} ({encoding_label})", output.display());
     out
 }
-
 #[derive(clap::Args, Debug)]
 pub struct HandshakeTokenIdArgs {
     /// Path to the admission token frame (binary).
-    #[arg(
-        long = "token",
-        value_name = "PATH",
-        id = "token",
-        conflicts_with_all = ["token_hex", "token_base64"]
-    )]
-    path: Option<PathBuf>,
-    /// Hex-encoded admission token frame.
-    #[arg(
-        long = "token-hex",
-        value_name = "HEX",
-        id = "token_hex",
-        conflicts_with_all = ["token", "token_base64"]
-    )]
-    hex_input: Option<String>,
-    /// Base64url-encoded admission token frame.
-    #[arg(
-        long = "token-base64",
-        value_name = "BASE64",
-        id = "token_base64",
-        conflicts_with_all = ["token", "token_hex"]
-    )]
-    base64_input: Option<String>,
+    ///
+    /// The bearer token must be supplied through an owner-private, single-link
+    /// file and is never accepted directly on argv.
+    #[arg(long = "token", value_name = "PATH")]
+    path: PathBuf,
 }
-
 impl HandshakeTokenIdArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bytes = materialise_token_bytes(
-            self.path.as_deref(),
-            self.hex_input.as_deref(),
-            self.base64_input.as_deref(),
+        let bytes = read_owner_private_handshake_file(
+            &self.path,
+            HANDSHAKE_TOKEN_FILE_MAX_BYTES_V1,
+            None,
+            "--token",
         )?;
         let token =
             AdmissionToken::decode(&bytes).map_err(|err| eyre!("failed to decode token: {err}"))?;
@@ -6988,7 +10549,6 @@ impl HandshakeTokenIdArgs {
                 .map_err(|_| eyre!("expires_at does not fit in i64"))?,
         )
         .map_err(|err| eyre!("invalid expires_at timestamp: {err}"))?;
-
         let issued_str = issued_dt
             .format(&Rfc3339)
             .map_err(|err| eyre!("failed to format issued_at: {err}"))?;
@@ -6996,7 +10556,6 @@ impl HandshakeTokenIdArgs {
             .format(&Rfc3339)
             .map_err(|err| eyre!("failed to format expires_at: {err}"))?;
         let ttl_secs = token.expires_at().saturating_sub(token.issued_at());
-
         let mut obj = Map::new();
         obj.insert("token_id_hex".into(), Value::from(token_id_hex));
         obj.insert("token_id_base64url".into(), Value::from(token_id_b64));
@@ -7012,11 +10571,9 @@ impl HandshakeTokenIdArgs {
         obj.insert("issued_at".into(), Value::from(issued_str));
         obj.insert("expires_at".into(), Value::from(expires_str));
         obj.insert("ttl_secs".into(), Value::from(ttl_secs));
-
         context.print_data(&Value::Object(obj))
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct HandshakeTokenFingerprintArgs {
     /// Path to the ML-DSA public key (raw bytes).
@@ -7034,7 +10591,6 @@ pub struct HandshakeTokenFingerprintArgs {
     )]
     public_key_hex: Option<String>,
 }
-
 impl HandshakeTokenFingerprintArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let public_key = materialise_key_bytes(
@@ -7042,11 +10598,12 @@ impl HandshakeTokenFingerprintArgs {
             self.public_key_hex.as_deref(),
             "--public-key",
             "--public-key-hex",
+            HANDSHAKE_MLDSA_PUBLIC_KEY_MAX_BYTES_V1,
+            None,
         )?;
         let fingerprint = compute_issuer_fingerprint(&public_key);
         let fingerprint_hex = hex::encode(fingerprint);
         let fingerprint_b64 = URL_SAFE_NO_PAD.encode(fingerprint);
-
         let mut obj = Map::new();
         obj.insert(
             "public_key_len".into(),
@@ -7060,86 +10617,366 @@ impl HandshakeTokenFingerprintArgs {
             "issuer_fingerprint_base64url".into(),
             Value::from(fingerprint_b64),
         );
-
         context.print_data(&Value::Object(obj))
     }
 }
-
 fn map_mint_error<C: RunContext>(err: &AdmissionTokenMintError, _context: &C) -> eyre::Report {
     eyre!("failed to mint admission token: {err}")
 }
-
 fn materialise_key_bytes(
     path: Option<&PathBuf>,
     hex: Option<&str>,
     path_flag: &str,
     hex_flag: &str,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
 ) -> Result<Vec<u8>> {
     match (path, hex) {
         (Some(path), None) => {
-            let bytes = fs::read(path)
-                .wrap_err_with(|| format!("failed to read {path_flag} {}", path.display()))?;
-            if bytes.is_empty() {
-                return Err(eyre!("{path_flag} must not be empty"));
-            }
+            read_bounded_direct_handshake_public_file(path, maximum_bytes, exact_bytes, path_flag)
+        }
+        (None, Some(hex)) => {
+            let bytes = decode_hex_string(hex, hex_flag)?;
+            validate_handshake_file_length(
+                bytes.len(),
+                maximum_bytes,
+                exact_bytes,
+                hex_flag,
+                None,
+            )?;
             Ok(bytes)
         }
-        (None, Some(hex)) => decode_hex_string(hex, hex_flag),
         (Some(_), Some(_)) => Err(eyre!(
             "exactly one of {path_flag} or {hex_flag} must be provided"
         )),
         (None, None) => Err(eyre!("either {path_flag} or {hex_flag} must be provided")),
     }
 }
-
-fn materialise_token_bytes(
+fn validate_handshake_file_length(
+    len: usize,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
+    label: &str,
     path: Option<&Path>,
-    hex: Option<&str>,
-    base64: Option<&str>,
-) -> Result<Vec<u8>> {
-    match (path, hex, base64) {
-        (Some(path), None, None) => {
-            let bytes = fs::read(path)
-                .wrap_err_with(|| format!("failed to read --token {}", path.display()))?;
-            if bytes.is_empty() {
-                return Err(eyre!("--token must not be empty"));
-            }
-            Ok(bytes)
-        }
-        (None, Some(hex), None) => decode_hex_string(hex, "--token-hex"),
-        (None, None, Some(b64)) => decode_base64_string(b64, "--token-base64"),
-        _ => Err(eyre!(
-            "provide exactly one of --token, --token-hex, or --token-base64"
-        )),
+) -> Result<()> {
+    let location = path.map_or_else(String::new, |path| format!(" {}", path.display()));
+    if len == 0 {
+        return Err(eyre!(
+            "{label}{location} must contain between 1 and {maximum_bytes} bytes"
+        ));
     }
+    if let Some(expected) = exact_bytes
+        && len != expected
+    {
+        return Err(eyre!(
+            "{label}{location} must contain exactly {expected} bytes, got {len}"
+        ));
+    }
+    if len > maximum_bytes {
+        return Err(eyre!(
+            "{label}{location} must contain between 1 and {maximum_bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+fn read_bounded_direct_handshake_public_file(
+    path: &Path,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let named_before = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to inspect {label} {}", path.display()))?;
+    if named_before.file_type().is_symlink() || !named_before.is_file() {
+        return Err(eyre!(
+            "{label} {} must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    let named_len = usize::try_from(named_before.len())
+        .map_err(|_| eyre!("{label} length cannot be represented on this host"))?;
+    validate_handshake_file_length(named_len, maximum_bytes, exact_bytes, label, Some(path))?;
+    let descriptor = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .wrap_err_with(|| format!("failed to securely open {label} {}", path.display()))?;
+    let mut file = fs::File::from(descriptor);
+    let opened = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect opened {label} {}", path.display()))?;
+    if !opened.is_file() || !same_direct_handshake_file(&named_before, &opened) {
+        return Err(eyre!(
+            "{label} {} changed between inspection and open",
+            path.display()
+        ));
+    }
+    let expected_len = usize::try_from(opened.len())
+        .map_err(|_| eyre!("{label} length cannot be represented on this host"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(expected_len)
+        .map_err(|error| eyre!("failed to reserve {label} buffer: {error}"))?;
+    bytes.resize(expected_len, 0);
+    file.read_exact(&mut bytes)
+        .wrap_err_with(|| format!("failed to read {label} {}", path.display()))?;
+    let mut extra = [0u8; 1];
+    let grew = file
+        .read(&mut extra)
+        .wrap_err_with(|| format!("failed to finish reading {label} {}", path.display()))?
+        != 0;
+    let opened_after = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to re-inspect opened {label} {}", path.display()))?;
+    let named_after = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to re-inspect {label} {}", path.display()))?;
+    if grew
+        || !same_direct_handshake_file(&opened, &opened_after)
+        || !same_direct_handshake_file(&opened, &named_after)
+        || opened_after.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+    {
+        return Err(eyre!(
+            "{label} {} changed while it was read",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+#[cfg(windows)]
+fn read_bounded_direct_handshake_public_file(
+    path: &Path,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
+    label: &str,
+) -> Result<Vec<u8>> {
+    native_files_windows::read_public(path, maximum_bytes, exact_bytes, label)
 }
 
-fn write_token_to_file(path: &Path, format: TokenOutputFormat, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
+#[cfg(not(any(unix, windows)))]
+fn read_bounded_direct_handshake_public_file(
+    path: &Path,
+    _maximum_bytes: usize,
+    _exact_bytes: Option<usize>,
+    label: &str,
+) -> Result<Vec<u8>> {
+    Err(eyre!(
+        "{label} {} is unsupported because this platform does not expose a direct no-follow file open",
+        path.display()
+    ))
+}
+#[cfg(unix)]
+fn same_direct_handshake_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.uid() == right.uid()
+        && left.mode() == right.mode()
+        && left.nlink() == right.nlink()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+#[cfg(unix)]
+fn read_owner_private_handshake_file(
+    path: &Path,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let named_before = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to inspect {label} {}", path.display()))?;
+    validate_owner_private_handshake_metadata(
+        &named_before,
+        maximum_bytes,
+        exact_bytes,
+        label,
+        path,
+    )?;
+    let descriptor = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .wrap_err_with(|| format!("failed to securely open {label} {}", path.display()))?;
+    let mut file = fs::File::from(descriptor);
+    let opened = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect opened {label} {}", path.display()))?;
+    validate_owner_private_handshake_metadata(&opened, maximum_bytes, exact_bytes, label, path)?;
+    if !same_owner_private_handshake_file(&named_before, &opened) {
+        return Err(eyre!(
+            "{label} {} changed between inspection and open",
+            path.display()
+        ));
     }
+    let expected_len = usize::try_from(opened.len())
+        .map_err(|_| eyre!("{label} length cannot be represented on this host"))?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes
+        .try_reserve_exact(expected_len)
+        .map_err(|error| eyre!("failed to reserve {label} buffer: {error}"))?;
+    bytes.resize(expected_len, 0);
+    file.read_exact(bytes.as_mut_slice())
+        .wrap_err_with(|| format!("failed to read {label} {}", path.display()))?;
+    let mut extra = [0u8; 1];
+    let grew = file
+        .read(&mut extra)
+        .wrap_err_with(|| format!("failed to finish reading {label} {}", path.display()))?
+        != 0;
+    extra.zeroize();
+    let opened_after = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to re-inspect opened {label} {}", path.display()))?;
+    let named_after = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to re-inspect {label} {}", path.display()))?;
+    if grew
+        || !same_owner_private_handshake_file(&opened, &opened_after)
+        || !same_owner_private_handshake_file(&opened, &named_after)
+        || opened_after.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+    {
+        return Err(eyre!(
+            "{label} {} changed while it was read",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+#[cfg(unix)]
+fn validate_owner_private_handshake_metadata(
+    metadata: &fs::Metadata,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
+    label: &str,
+    path: &Path,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(eyre!(
+            "{label} {} must be an owner-private regular non-symlink file with exactly one link",
+            path.display()
+        ));
+    }
+    let len = usize::try_from(metadata.len())
+        .map_err(|_| eyre!("{label} length cannot be represented on this host"))?;
+    validate_handshake_file_length(len, maximum_bytes, exact_bytes, label, Some(path))
+}
+#[cfg(unix)]
+fn same_owner_private_handshake_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    same_direct_handshake_file(left, right) && left.nlink() == 1 && right.nlink() == 1
+}
+#[cfg(windows)]
+fn read_owner_private_handshake_file(
+    path: &Path,
+    maximum_bytes: usize,
+    exact_bytes: Option<usize>,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    native_files_windows::read_private(path, maximum_bytes, exact_bytes, label)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_owner_private_handshake_file(
+    path: &Path,
+    _maximum_bytes: usize,
+    _exact_bytes: Option<usize>,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    Err(eyre!(
+        "{label} {} is unsupported because this platform does not expose the required owner/mode/link custody checks",
+        path.display()
+    ))
+}
+#[cfg(windows)]
+fn write_token_to_file(path: &Path, format: TokenOutputFormat, bytes: &[u8]) -> Result<()> {
+    native_files_windows::write_token(path, format, bytes)
+}
+
+#[cfg(not(windows))]
+fn write_token_to_file(path: &Path, format: TokenOutputFormat, bytes: &[u8]) -> Result<()> {
+    let mut file = create_owner_private_token_output(path)?;
+    write_token_encoding(&mut file, format, bytes)?;
+    file.flush()
+        .wrap_err_with(|| format!("failed to flush token output {}", path.display()))?;
+    file.sync_all()
+        .wrap_err_with(|| format!("failed to sync token output {}", path.display()))?;
+    Ok(())
+}
+
+fn write_token_encoding(
+    file: &mut impl Write,
+    format: TokenOutputFormat,
+    bytes: &[u8],
+) -> io::Result<()> {
     match format {
         TokenOutputFormat::Base64 => {
-            let encoded = URL_SAFE_NO_PAD.encode(bytes);
-            fs::write(path, format!("{encoded}\n"))
-                .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+            let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes));
+            file.write_all(encoded.as_bytes())?;
+            file.write_all(b"\n")?;
         }
         TokenOutputFormat::Hex => {
-            let encoded = hex::encode(bytes);
-            fs::write(path, format!("{encoded}\n"))
-                .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+            let encoded = Zeroizing::new(hex::encode(bytes));
+            file.write_all(encoded.as_bytes())?;
+            file.write_all(b"\n")?;
         }
         TokenOutputFormat::Binary => {
-            fs::write(path, bytes)
-                .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+            file.write_all(bytes)?;
         }
     }
     Ok(())
 }
+#[cfg(unix)]
+fn create_owner_private_token_output(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::MetadataExt as _;
 
+    let descriptor = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .wrap_err_with(|| {
+        format!(
+            "failed to create new owner-private token output {}",
+            path.display()
+        )
+    })?;
+    let file = fs::File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect token output {}", path.display()))?;
+
+    if !metadata.is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(eyre!(
+            "token output {} is not an owner-private single-link regular file",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+#[cfg(not(any(unix, windows)))]
+fn create_owner_private_token_output(path: &Path) -> Result<fs::File> {
+    Err(eyre!(
+        "token output {} is unsupported because this platform does not expose the required owner/mode/link custody checks",
+        path.display()
+    ))
+}
 fn decode_hex_string(value: &str, flag: &str) -> Result<Vec<u8>> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -7152,18 +10989,6 @@ fn decode_hex_string(value: &str, flag: &str) -> Result<Vec<u8>> {
     }
     hex::decode(trimmed).map_err(|err| eyre!("failed to decode {flag}: {err}"))
 }
-
-fn decode_base64_string(value: &str, flag: &str) -> Result<Vec<u8>> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(eyre!("{flag} must not be empty"));
-    }
-    URL_SAFE_NO_PAD
-        .decode(trimmed.as_bytes())
-        .or_else(|_| STANDARD.decode(trimmed.as_bytes()))
-        .map_err(|err| eyre!("failed to decode {flag}: {err}"))
-}
-
 fn parse_hex_array<const N: usize>(value: &str, flag: &str) -> Result<[u8; N]> {
     let trimmed = value.trim();
     let without_prefix = trimmed.strip_prefix("0x").unwrap_or(trimmed);
@@ -7178,12 +11003,10 @@ fn parse_hex_array<const N: usize>(value: &str, flag: &str) -> Result<[u8; N]> {
         .map_err(|err| eyre!("failed to decode {flag}: {err}"))?;
     Ok(bytes)
 }
-
 fn normalize_hex_digest<const N: usize>(value: &str, flag: &str) -> Result<String> {
     let bytes = parse_hex_array::<N>(value, flag)?;
     Ok(encode(bytes))
 }
-
 fn parse_alias_label(raw: &str) -> Result<String> {
     let (namespace_raw, name_raw) = raw
         .split_once(':')
@@ -7194,7 +11017,6 @@ fn parse_alias_label(raw: &str) -> Result<String> {
         .map_err(|err| eyre!("invalid alias name `{name_raw}`: {err}"))?;
     Ok(format!("{namespace}:{name}"))
 }
-
 const ROUTE_HEADER_ORDER: &[&str] = &[
     "Sora-Name",
     "Sora-Content-CID",
@@ -7205,11 +11027,9 @@ const ROUTE_HEADER_ORDER: &[&str] = &[
     "Strict-Transport-Security",
     "Permissions-Policy",
 ];
-
 const DEFAULT_ROUTE_CSP: &str = "default-src 'self'; img-src 'self' data:; font-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 const DEFAULT_ROUTE_PERMISSIONS: &str = "accelerometer=(), ambient-light-sensor=(), autoplay=(), camera=(), clipboard-read=(self), clipboard-write=(self), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), speaker-selection=(), usb=(), xr-spatial-tracking=()";
 const DEFAULT_ROUTE_HSTS_MAX_AGE: u32 = 63_072_000;
-
 struct RouteBindingContext {
     manifest_json: PathBuf,
     alias: Option<String>,
@@ -7221,14 +11041,12 @@ struct RouteBindingContext {
     include_hsts: bool,
     generated_at: OffsetDateTime,
 }
-
 struct RouteBindingOutput {
     content_cid: String,
     route_binding: String,
     headers: BTreeMap<String, String>,
     headers_template: String,
 }
-
 fn build_route_binding(context: &RouteBindingContext) -> Result<RouteBindingOutput> {
     let manifest_bytes = fs::read(&context.manifest_json).wrap_err_with(|| {
         format!(
@@ -7249,7 +11067,6 @@ fn build_route_binding(context: &RouteBindingContext) -> Result<RouteBindingOutp
     let content_cid = format!("b{}", encode_base32_lower(&root_bytes));
     let mut headers = BTreeMap::new();
     headers.insert("Sora-Content-CID".into(), content_cid.clone());
-
     if let Some(alias) = context.alias.as_deref() {
         headers.insert("Sora-Name".into(), alias.to_string());
         let proof_payload = norito::json!({
@@ -7265,7 +11082,6 @@ fn build_route_binding(context: &RouteBindingContext) -> Result<RouteBindingOutp
             .unwrap_or_else(|| "ok".to_string());
         headers.insert("Sora-Proof-Status".into(), status);
     }
-
     let generated_at = context
         .generated_at
         .format(&Rfc3339)
@@ -7280,7 +11096,6 @@ fn build_route_binding(context: &RouteBindingContext) -> Result<RouteBindingOutp
     }
     let route_binding = binding_parts.join(";");
     headers.insert("Sora-Route-Binding".into(), route_binding.clone());
-
     if context.include_csp {
         headers.insert("Content-Security-Policy".into(), DEFAULT_ROUTE_CSP.into());
     }
@@ -7296,7 +11111,6 @@ fn build_route_binding(context: &RouteBindingContext) -> Result<RouteBindingOutp
             DEFAULT_ROUTE_PERMISSIONS.into(),
         );
     }
-
     let headers_template = format_headers_template(&headers);
     Ok(RouteBindingOutput {
         content_cid,
@@ -7305,7 +11119,6 @@ fn build_route_binding(context: &RouteBindingContext) -> Result<RouteBindingOutp
         headers_template,
     })
 }
-
 fn manifest_root_bytes(manifest: &Value) -> Result<Vec<u8>> {
     if let Some(array) = manifest.get("root_cid").and_then(Value::as_array) {
         let mut bytes = Vec::with_capacity(array.len());
@@ -7336,12 +11149,10 @@ fn manifest_root_bytes(manifest: &Value) -> Result<Vec<u8>> {
         return decode(hex_value.trim())
             .map_err(|err| eyre!("failed to decode root_cid_hex value: {err}"));
     }
-
     Err(eyre!(
         "manifest JSON is missing `root_cid`, `root_cids_hex`, or `root_cid_hex` fields"
     ))
 }
-
 fn encode_base32_lower(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     if bytes.is_empty() {
@@ -7365,7 +11176,6 @@ fn encode_base32_lower(bytes: &[u8]) -> String {
     }
     output
 }
-
 fn format_headers_template(headers: &BTreeMap<String, String>) -> String {
     let mut lines = Vec::new();
     for &key in ROUTE_HEADER_ORDER {
@@ -7383,7 +11193,6 @@ fn format_headers_template(headers: &BTreeMap<String, String>) -> String {
     rendered.push('\n');
     rendered
 }
-
 fn headers_to_value(headers: &BTreeMap<String, String>) -> Map {
     let mut map = Map::new();
     for (key, value) in headers {
@@ -7391,7 +11200,6 @@ fn headers_to_value(headers: &BTreeMap<String, String>) -> Map {
     }
     map
 }
-
 fn write_optional_output(path: Option<&PathBuf>, contents: &str) -> Result<()> {
     if let Some(path) = path {
         if let Some(parent) = path.parent() {
@@ -7404,7 +11212,6 @@ fn write_optional_output(path: Option<&PathBuf>, contents: &str) -> Result<()> {
     }
     Ok(())
 }
-
 fn build_cache_invalidation_payload(
     aliases: &[String],
     manifest_digest: &str,
@@ -7430,7 +11237,6 @@ fn build_cache_invalidation_payload(
     );
     Value::Object(map)
 }
-
 fn render_cache_invalidation_curl(endpoint: &str, auth_env: &str, payload_json: &str) -> String {
     let mut lines = Vec::new();
     lines.push(format!("curl -X POST {endpoint}"));
@@ -7442,7 +11248,6 @@ fn render_cache_invalidation_curl(endpoint: &str, auth_env: &str, payload_json: 
     lines.push(format!("  --data '{escaped}'"));
     lines.join(" \\\n")
 }
-
 fn shell_escape_single_quotes(input: &str) -> String {
     if input.contains('\'') {
         input.replace('\'', "'\"'\"'")
@@ -7450,7 +11255,6 @@ fn shell_escape_single_quotes(input: &str) -> String {
         input.to_owned()
     }
 }
-
 fn render_handshake_summary<C: RunContext>(
     context: &mut C,
     summary: &SoranetHandshakeSummary,
@@ -7476,7 +11280,6 @@ fn render_handshake_summary<C: RunContext>(
             .as_deref()
             .unwrap_or("<not configured>")
     ))?;
-    context.println(format_args!("pow.required: {}", summary.pow.required))?;
     context.println(format_args!("pow.difficulty: {}", summary.pow.difficulty))?;
     context.println(format_args!(
         "pow.max_future_skew_secs: {}",
@@ -7490,23 +11293,14 @@ fn render_handshake_summary<C: RunContext>(
         "pow.ticket_ttl_secs: {}",
         summary.pow.ticket_ttl_secs
     ))?;
-    if let Some(puzzle) = summary.pow.puzzle {
-        context.println(format_args!("pow.puzzle.enabled: true"))?;
-        context.println(format_args!("pow.puzzle.memory_kib: {}", puzzle.memory_kib))?;
-        context.println(format_args!("pow.puzzle.time_cost: {}", puzzle.time_cost))?;
-        context.println(format_args!("pow.puzzle.lanes: {}", puzzle.lanes))?;
-    } else {
-        context.println(format_args!("pow.puzzle.enabled: false"))?;
-    }
+    let puzzle = summary.pow.puzzle;
+    context.println(format_args!("pow.puzzle.memory_kib: {}", puzzle.memory_kib))?;
+    context.println(format_args!("pow.puzzle.time_cost: {}", puzzle.time_cost))?;
+    context.println(format_args!("pow.puzzle.lanes: {}", puzzle.lanes))?;
     Ok(())
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum GatewayCommand {
-    /// Validate a denylist file against gateway policy rules.
-    LintDenylist(GatewayLintDenylistArgs),
-    /// Apply additions/removals to a denylist bundle with deterministic ordering.
-    UpdateDenylist(GatewayUpdateDenylistArgs),
     /// Emit a TOML snippet with gateway configuration defaults.
     TemplateConfig(GatewayTemplateConfigArgs),
     /// Derive canonical/vanity hostnames for a provider.
@@ -7515,63 +11309,21 @@ pub enum GatewayCommand {
     RoutePlan(GatewayRoutePlanArgs),
     /// Generate a cache invalidation payload and curl snippet for GAR/SoraFS gateways.
     CacheInvalidate(GatewayCacheInvalidateArgs),
-    /// Emit an evidence summary for a denylist bundle.
-    Evidence(GatewayEvidenceArgs),
     /// Direct-mode planning and configuration helpers.
     #[command(subcommand)]
     DirectMode(GatewayDirectModeCommand),
-    /// Merkle snapshot/proof tooling for denylist bundles.
-    #[command(subcommand)]
-    Merkle(GatewayMerkleCommand),
 }
-
-impl Run for GatewayCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            GatewayCommand::LintDenylist(args) => args.run(context),
-            GatewayCommand::UpdateDenylist(args) => args.run(context),
-            GatewayCommand::TemplateConfig(args) => args.run(context),
-            GatewayCommand::GenerateHosts(args) => args.run(context),
-            GatewayCommand::RoutePlan(args) => args.run(context),
-            GatewayCommand::CacheInvalidate(args) => args.run(context),
-            GatewayCommand::Evidence(args) => args.run(context),
-            GatewayCommand::DirectMode(cmd) => cmd.run(context),
-            GatewayCommand::Merkle(cmd) => cmd.run(context),
-        }
-    }
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum ToolkitCommand {
-    /// Package a payload into a CAR + manifest bundle using the canonical tooling.
-    Pack(ToolkitPackArgs),
-}
-
-impl Run for ToolkitCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            ToolkitCommand::Pack(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(GatewayCommand => TemplateConfig, GenerateHosts, RoutePlan, CacheInvalidate, DirectMode);
 #[derive(clap::Subcommand, Debug)]
 pub enum GuardDirectoryCommand {
     /// Fetch a guard directory snapshot over HTTPS, verify it, and emit a summary.
     Fetch(GuardDirectoryFetchArgs),
-    /// Verify a guard directory snapshot stored on disk.
+    /// Authenticate a guard directory snapshot stored on disk.
     Verify(GuardDirectoryVerifyArgs),
+    /// Inspect snapshot structure without claiming authenticity or freshness.
+    Inspect(GuardDirectoryInspectArgs),
 }
-
-impl Run for GuardDirectoryCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            GuardDirectoryCommand::Fetch(args) => args.run(context),
-            GuardDirectoryCommand::Verify(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(GuardDirectoryCommand => Fetch, Verify, Inspect);
 #[derive(clap::Args, Debug)]
 pub struct GuardDirectoryFetchArgs {
     /// URLs publishing the guard directory snapshot (first success wins).
@@ -7580,9 +11332,9 @@ pub struct GuardDirectoryFetchArgs {
     /// Path where the verified snapshot will be stored (optional).
     #[arg(long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
-    /// Expected directory hash (hex). Command fails when the snapshot hash differs.
-    #[arg(long = "expected-directory-hash", value_name = "HEX")]
-    pub expected_directory_hash: Option<String>,
+    /// Trusted domain-separated BLAKE3 digest of the exact snapshot bytes.
+    #[arg(long = "expected-snapshot-digest", value_name = "HEX")]
+    pub expected_snapshot_digest: String,
     /// HTTP timeout in seconds (defaults to 30s).
     #[arg(long = "timeout-secs", value_name = "SECS", default_value = "30")]
     pub timeout_secs: u64,
@@ -7590,7 +11342,6 @@ pub struct GuardDirectoryFetchArgs {
     #[arg(long = "overwrite")]
     pub overwrite: bool,
 }
-
 impl Run for GuardDirectoryFetchArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         if self.url.is_empty() {
@@ -7598,28 +11349,29 @@ impl Run for GuardDirectoryFetchArgs {
                 "at least one --url must be supplied when fetching guard directory snapshots"
             ));
         }
-
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let client = BlockingHttpClient::builder()
             .timeout(timeout)
             .user_agent("sorafs-cli guard-directory")
             .build()
             .wrap_err("failed to construct HTTP client")?;
-
         let mut errors = Vec::new();
         let mut snapshot: Option<Vec<u8>> = None;
         for url in &self.url {
             match client.get(url).send() {
                 Ok(response) => match response.error_for_status() {
-                    Ok(success) => match success.bytes() {
-                        Ok(bytes) => {
-                            snapshot = Some(bytes.to_vec());
-                            break;
+                    Ok(mut success) => {
+                        let content_length = success.content_length();
+                        match read_guard_directory_http_body_bounded(&mut success, content_length) {
+                            Ok(bytes) => {
+                                snapshot = Some(bytes);
+                                break;
+                            }
+                            Err(err) => {
+                                errors.push(format!("{url}: failed to read body: {err}"));
+                            }
                         }
-                        Err(err) => {
-                            errors.push(format!("{url}: failed to read body: {err}"));
-                        }
-                    },
+                    }
                     Err(err) => {
                         errors.push(format!("{url}: HTTP error {err}"));
                     }
@@ -7629,7 +11381,6 @@ impl Run for GuardDirectoryFetchArgs {
                 }
             }
         }
-
         let bytes = snapshot.ok_or_else(|| {
             eyre!(
                 "failed to fetch guard directory from {} url(s): {}",
@@ -7637,42 +11388,100 @@ impl Run for GuardDirectoryFetchArgs {
                 errors.join("; ")
             )
         })?;
-
-        let summary = inspect_guard_directory_bytes(&bytes)?;
-        ensure_expected_directory_hash(&summary, self.expected_directory_hash.as_deref())?;
-
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let summary =
+            authenticate_guard_directory_bytes(&bytes, &self.expected_snapshot_digest, now_unix)?;
         if let Some(path) = &self.output {
             write_guard_directory_snapshot(path, &bytes, self.overwrite)?;
         }
-
         context.print_data(&summary)
     }
 }
-
+fn read_guard_directory_http_body_bounded<R: Read>(
+    reader: R,
+    content_length: Option<u64>,
+) -> io::Result<Vec<u8>> {
+    read_guard_directory_http_body_with_limit(
+        reader,
+        content_length,
+        iroha_crypto::soranet::directory::GUARD_DIRECTORY_SNAPSHOT_MAX_BYTES_V1,
+    )
+}
+fn read_guard_directory_http_body_with_limit<R: Read>(
+    mut reader: R,
+    content_length: Option<u64>,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let max_bytes_u64 = u64::try_from(max_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guard directory HTTP body limit cannot be represented as u64",
+        )
+    })?;
+    if content_length.is_some_and(|length| length > max_bytes_u64) {
+        return Err(guard_directory_http_body_too_large(max_bytes));
+    }
+    let capacity = content_length
+        .and_then(|length| usize::try_from(length).ok())
+        .unwrap_or(0)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .by_ref()
+        .take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(guard_directory_http_body_too_large(max_bytes));
+    }
+    Ok(bytes)
+}
+fn guard_directory_http_body_too_large(max_bytes: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("guard directory HTTP body exceeds the {max_bytes}-byte first-release limit"),
+    )
+}
 #[derive(clap::Args, Debug)]
 pub struct GuardDirectoryVerifyArgs {
     /// Path to the guard directory snapshot to verify.
     #[arg(long = "path", value_name = "PATH")]
     pub path: PathBuf,
-    /// Expected directory hash (hex). Command fails when the snapshot hash differs.
-    #[arg(long = "expected-directory-hash", value_name = "HEX")]
-    pub expected_directory_hash: Option<String>,
+    /// Trusted domain-separated BLAKE3 digest of the exact snapshot bytes.
+    #[arg(long = "expected-snapshot-digest", value_name = "HEX")]
+    pub expected_snapshot_digest: String,
 }
-
 impl Run for GuardDirectoryVerifyArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bytes = fs::read(&self.path).wrap_err_with(|| {
+        let bytes = read_guard_directory_snapshot_file(&self.path).wrap_err_with(|| {
+            format!(
+                "failed to read guard directory snapshot from `{}`",
+                self.path.display()
+            )
+        })?;
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let summary =
+            authenticate_guard_directory_bytes(&bytes, &self.expected_snapshot_digest, now_unix)?;
+        context.print_data(&summary)
+    }
+}
+#[derive(clap::Args, Debug)]
+pub struct GuardDirectoryInspectArgs {
+    /// Path to the guard directory snapshot to inspect.
+    #[arg(long = "path", value_name = "PATH")]
+    pub path: PathBuf,
+}
+impl Run for GuardDirectoryInspectArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let bytes = read_guard_directory_snapshot_file(&self.path).wrap_err_with(|| {
             format!(
                 "failed to read guard directory snapshot from `{}`",
                 self.path.display()
             )
         })?;
         let summary = inspect_guard_directory_bytes(&bytes)?;
-        ensure_expected_directory_hash(&summary, self.expected_directory_hash.as_deref())?;
         context.print_data(&summary)
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum GatewayDirectModeCommand {
     /// Analyse manifest/admission data and emit a direct-mode readiness plan.
@@ -7682,222 +11491,7 @@ pub enum GatewayDirectModeCommand {
     /// Emit a configuration snippet restoring default gateway security settings.
     Rollback(GatewayDirectModeRollbackArgs),
 }
-
-impl Run for GatewayDirectModeCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            GatewayDirectModeCommand::Plan(args) => args.run(context),
-            GatewayDirectModeCommand::Enable(args) => args.run(context),
-            GatewayDirectModeCommand::Rollback(args) => args.run(context),
-        }
-    }
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum GatewayMerkleCommand {
-    /// Compute the Merkle root summary for a denylist bundle.
-    Snapshot(GatewayMerkleSnapshotArgs),
-    /// Emit a membership proof for a single denylist entry.
-    Proof(GatewayMerkleProofArgs),
-}
-
-impl Run for GatewayMerkleCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            GatewayMerkleCommand::Snapshot(args) => args.run(context),
-            GatewayMerkleCommand::Proof(args) => args.run(context),
-        }
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct GatewayMerkleSnapshotArgs {
-    /// Path to the denylist JSON bundle.
-    #[arg(
-        long = "denylist",
-        value_name = "PATH",
-        default_value = "docs/source/sorafs_gateway_denylist_sample.json"
-    )]
-    pub denylist_path: PathBuf,
-    /// Optional path to persist the JSON summary.
-    #[arg(
-        long = "json-out",
-        value_name = "PATH",
-        default_value = "artifacts/sorafs_gateway/denylist_merkle_snapshot.json"
-    )]
-    pub json_out: PathBuf,
-    /// Optional path to persist the Norito-encoded snapshot artefact.
-    #[arg(long = "norito-out", value_name = "PATH")]
-    pub norito_out: Option<PathBuf>,
-}
-
-impl Run for GatewayMerkleSnapshotArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let entries = read_gateway_denylist(&self.denylist_path)?;
-        let resolve = |literal: &str| crate::resolve_account_id(context, literal);
-        let summary = build_gateway_merkle_snapshot(&entries, &resolve)?;
-
-        write_gateway_merkle_snapshot(&summary, &self.json_out, self.norito_out.as_deref())?;
-
-        context.println(format!(
-            "denylist Merkle root: {} (leaves={})",
-            summary.root_hex, summary.leaf_count
-        ))?;
-        for entry in &summary.entries {
-            context.println(format!(
-                "#{:04} {:<18} {:<40} {}",
-                entry.index, entry.kind, entry.descriptor, entry.hash_hex
-            ))?;
-        }
-        context.println(format!(
-            "snapshot JSON written to {}",
-            self.json_out.display()
-        ))?;
-        if let Some(path) = &self.norito_out {
-            context.println(format!(
-                "snapshot Norito payload written to {}",
-                path.display()
-            ))?;
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct GatewayMerkleProofArgs {
-    /// Path to the denylist JSON bundle.
-    #[arg(
-        long = "denylist",
-        value_name = "PATH",
-        default_value = "docs/source/sorafs_gateway_denylist_sample.json"
-    )]
-    pub denylist_path: PathBuf,
-    /// Zero-based index of the entry to prove (see the snapshot listing).
-    #[arg(
-        long = "index",
-        value_name = "INDEX",
-        required_unless_present = "descriptor",
-        conflicts_with = "descriptor"
-    )]
-    pub index: Option<usize>,
-    /// Descriptor of the entry to prove (`kind:value` from the snapshot output).
-    #[arg(
-        long = "descriptor",
-        value_name = "KIND:VALUE",
-        required_unless_present = "index",
-        conflicts_with = "index"
-    )]
-    pub descriptor: Option<String>,
-    /// Optional path to persist the JSON proof artefact.
-    #[arg(
-        long = "json-out",
-        value_name = "PATH",
-        default_value = "artifacts/sorafs_gateway/denylist_merkle_proof.json"
-    )]
-    pub json_out: PathBuf,
-    /// Optional path to persist the Norito-encoded proof artefact.
-    #[arg(long = "norito-out", value_name = "PATH")]
-    pub norito_out: Option<PathBuf>,
-}
-
-impl Run for GatewayMerkleProofArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let entries = read_gateway_denylist(&self.denylist_path)?;
-        let resolve = |literal: &str| crate::resolve_account_id(context, literal);
-        let leaves = build_gateway_merkle_leaves(&entries, &resolve)?;
-        let index = self.resolve_entry_index(&leaves)?;
-        let hashes: Vec<[u8; 32]> = leaves.iter().map(|leaf| leaf.hash).collect();
-        let levels = build_merkle_levels(&hashes)?;
-        let root = levels
-            .last()
-            .and_then(|level| level.first())
-            .ok_or_else(|| eyre!("failed to compute Merkle root"))?;
-        let root_hex = format_digest_hex(root);
-        let entry = make_snapshot_entry(index, &leaves[index]);
-        let proof_nodes = build_merkle_proof(&levels, index)?;
-        let proof = GatewayMerkleProofOutput {
-            schema_version: GATEWAY_MERKLE_SCHEMA_VERSION,
-            root_hex: root_hex.clone(),
-            entry: entry.clone(),
-            proof: proof_nodes,
-        };
-        if let Some(parent) = self.json_out.parent() {
-            fs::create_dir_all(parent).wrap_err_with(|| {
-                format!(
-                    "failed to create parent directory for `{}`",
-                    self.json_out.display()
-                )
-            })?;
-        }
-        let rendered =
-            norito::json::to_json_pretty(&proof).wrap_err("failed to render Merkle proof JSON")?;
-        fs::write(&self.json_out, rendered.as_bytes()).wrap_err_with(|| {
-            format!(
-                "failed to write Merkle proof to `{}`",
-                self.json_out.display()
-            )
-        })?;
-
-        if let Some(path) = &self.norito_out {
-            write_norito_payload(path, &proof)?;
-            context.println(format!(
-                "proof Norito payload written to {}",
-                path.display()
-            ))?;
-        }
-
-        context.println(format!(
-            "entry #{:04} ({}) => {}",
-            entry.index, entry.kind, entry.descriptor
-        ))?;
-        context.println(format!("leaf hash: {}", entry.hash_hex))?;
-        context.println(format!("Merkle root: {root_hex}"))?;
-        if proof.proof.is_empty() {
-            context.println("single-leaf tree: proof is empty")?;
-        } else {
-            for (level, step) in proof.proof.iter().enumerate() {
-                context.println(format!(
-                    "level {level}: sibling={} direction={} duplicate={}",
-                    step.sibling_hex, step.direction, step.duplicate
-                ))?;
-            }
-        }
-        context.println(format!("proof JSON written to {}", self.json_out.display()))?;
-
-        Ok(())
-    }
-}
-
-impl GatewayMerkleProofArgs {
-    fn resolve_entry_index(&self, leaves: &[GatewayMerkleLeaf]) -> Result<usize> {
-        if let Some(index) = self.index {
-            if index >= leaves.len() {
-                return Err(eyre!(
-                    "index {index} exceeds denylist entry count {}",
-                    leaves.len()
-                ));
-            }
-            return Ok(index);
-        }
-        if let Some(raw_descriptor) = self.descriptor.as_deref() {
-            let descriptor = raw_descriptor.trim();
-            if descriptor.is_empty() {
-                return Err(eyre!("`--descriptor` must not be empty"));
-            }
-            if let Some((index, _entry)) = find_merkle_entry_by_descriptor(leaves, descriptor) {
-                return Ok(index);
-            }
-            return Err(eyre!(
-                "descriptor `{descriptor}` not found in denylist; run `iroha sorafs gateway merkle snapshot --denylist {}` to inspect valid descriptors",
-                self.denylist_path.display()
-            ));
-        }
-        Err(eyre!(
-            "either `--index` or `--descriptor` must be supplied for the proof command"
-        ))
-    }
-}
+impl_run_for_subcommand!(GatewayDirectModeCommand => Plan, Enable, Rollback);
 #[derive(clap::Args, Debug)]
 pub struct GatewayDirectModePlanArgs {
     /// Path to the Norito-encoded manifest (`.to`) file to analyse.
@@ -7916,7 +11510,6 @@ pub struct GatewayDirectModePlanArgs {
     #[arg(long, default_value = "https")]
     pub scheme: String,
 }
-
 impl Run for GatewayDirectModePlanArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let manifest_bytes = fs::read(&self.manifest).wrap_err_with(|| {
@@ -7928,7 +11521,6 @@ impl Run for GatewayDirectModePlanArgs {
             .digest()
             .wrap_err("failed to compute manifest digest")?;
         let manifest_digest_hex = hex::encode(manifest_digest.as_bytes());
-
         let envelope = if let Some(path) = &self.admission_envelope {
             let bytes = fs::read(path).wrap_err_with(|| {
                 format!(
@@ -7945,7 +11537,6 @@ impl Run for GatewayDirectModePlanArgs {
         } else {
             None
         };
-
         let provider_id = if let Some(hex) = self.provider_id {
             parse_hex_array::<32>(&hex, "provider_id")?
         } else if let Some(env) = envelope.as_ref() {
@@ -7955,11 +11546,9 @@ impl Run for GatewayDirectModePlanArgs {
                 "provider identifier required; pass --provider-id or --admission-envelope"
             ));
         };
-
         let chain_id = self
             .chain_id
             .unwrap_or_else(|| context.config().chain.as_str().to_owned());
-
         let host_input = HostMappingInput {
             chain_id: chain_id.as_str(),
             provider_id: &provider_id,
@@ -7968,12 +11557,10 @@ impl Run for GatewayDirectModePlanArgs {
         let direct_car = host_input
             .direct_car_locator(&self.scheme, &manifest_digest_hex)
             .wrap_err("invalid URL scheme for direct CAR locator")?;
-
         let capability_summary = detect_manifest_capabilities(
             Some(&manifest),
             envelope.as_ref().map(|env| &env.advert_body),
         );
-
         let plan = DirectModePlanOutput::from_components(
             &chain_id,
             provider_id,
@@ -7982,588 +11569,32 @@ impl Run for GatewayDirectModePlanArgs {
             direct_car,
             capability_summary,
         );
-
         context.print_data(&plan)
     }
 }
-
-#[derive(clap::Args, Debug)]
-pub struct ToolkitPackArgs {
-    /// Payload path (file or directory) to package into a CAR archive.
-    pub input: PathBuf,
-    /// Path to write the Norito manifest (`.to`). If omitted, no manifest file is emitted.
-    #[arg(long = "manifest-out", value_name = "PATH")]
-    pub manifest_out: Option<PathBuf>,
-    /// Path to write the CAR archive.
-    #[arg(long = "car-out", value_name = "PATH")]
-    pub car_out: Option<PathBuf>,
-    /// Path to write the JSON report (defaults to stdout).
-    #[arg(long = "json-out", value_name = "PATH")]
-    pub json_out: Option<PathBuf>,
-    /// Path to write the hybrid payload envelope (binary).
-    #[arg(long = "hybrid-envelope-out", value_name = "PATH")]
-    pub hybrid_envelope_out: Option<PathBuf>,
-    /// Path to write the hybrid payload envelope (JSON).
-    #[arg(long = "hybrid-envelope-json-out", value_name = "PATH")]
-    pub hybrid_envelope_json_out: Option<PathBuf>,
-    /// Hex-encoded X25519 public key used for hybrid envelope encryption.
-    #[arg(long = "hybrid-recipient-x25519", value_name = "HEX")]
-    pub hybrid_recipient_x25519: Option<String>,
-    /// Hex-encoded Kyber public key used for hybrid envelope encryption.
-    #[arg(long = "hybrid-recipient-kyber", value_name = "HEX")]
-    pub hybrid_recipient_kyber: Option<String>,
-}
-
-impl Run for ToolkitPackArgs {
-    #[allow(clippy::too_many_lines)]
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let ToolkitPackArgs {
-            input,
-            manifest_out,
-            car_out,
-            json_out,
-            hybrid_envelope_out,
-            hybrid_envelope_json_out,
-            hybrid_recipient_x25519,
-            hybrid_recipient_kyber,
-        } = self;
-
-        let descriptor = chunker_registry::default_descriptor();
-        let (plan, payload) = build_pack_plan(&input, descriptor.profile)?;
-        if plan.chunk_profile != descriptor.profile {
-            return Err(eyre!("computed chunk plan used unexpected profile"));
-        }
-
-        let mut chunk_store = ChunkStore::with_profile(descriptor.profile);
-        chunk_store.ingest_plan(&payload, &plan);
-        if chunk_store.por_tree().chunks().len() != plan.chunks.len() {
-            return Err(eyre!("chunk store PoR layout diverged from CAR plan"));
-        }
-
-        let car_stats = write_pack_car(car_out.as_ref(), &plan, &payload)?;
-        if car_stats.chunk_profile != descriptor.profile {
-            return Err(eyre!("computed CAR used unexpected chunking profile"));
-        }
-
-        let root_cid = car_stats
-            .root_cids
-            .first()
-            .cloned()
-            .ok_or_else(|| eyre!("CAR emission produced no root CID"))?;
-        let mut car_payload_digest = [0u8; 32];
-        car_payload_digest.copy_from_slice(car_stats.car_payload_digest.as_bytes());
-
-        let produce_hybrid_envelope = hybrid_envelope_out.is_some()
-            || hybrid_envelope_json_out.is_some()
-            || hybrid_recipient_x25519.is_some()
-            || hybrid_recipient_kyber.is_some();
-
-        let mut metadata: Vec<(String, String)> = Vec::new();
-        let hybrid_recipient = if produce_hybrid_envelope {
-            let x25519_hex = hybrid_recipient_x25519.as_deref().ok_or_else(|| {
-                eyre!("hybrid manifest envelopes require --hybrid-recipient-x25519")
-            })?;
-            let kyber_hex = hybrid_recipient_kyber.as_deref().ok_or_else(|| {
-                eyre!("hybrid manifest envelopes require --hybrid-recipient-kyber")
-            })?;
-            let x25519_bytes =
-                decode(x25519_hex).wrap_err("invalid hex for --hybrid-recipient-x25519")?;
-            let kyber_bytes =
-                decode(kyber_hex).wrap_err("invalid hex for --hybrid-recipient-kyber")?;
-            ensure_metadata_entry(&mut metadata, "manifest.requires_envelope", "true");
-            let suite_label = HybridSuite::X25519MlKem768ChaCha20Poly1305.to_string();
-            ensure_metadata_entry(&mut metadata, "manifest.hybrid_suite", &suite_label);
-            Some(
-                HybridPublicKey::from_bytes(&x25519_bytes, &kyber_bytes)
-                    .wrap_err("invalid hybrid recipient key material")?,
-            )
-        } else {
-            None
-        };
-
-        let chunk_profile = ChunkingProfileV1::from_descriptor(descriptor);
-        let mut builder = ManifestBuilder::new()
-            .root_cid(root_cid.clone())
-            .dag_codec(DagCodecId(car_stats.dag_codec))
-            .chunking_profile(chunk_profile.clone())
-            .content_length(plan.content_length)
-            .car_digest(car_payload_digest)
-            .car_size(car_stats.car_size)
-            .pin_policy(PinPolicy {
-                min_replicas: 3,
-                storage_class: ManifestStorageClass::Hot,
-                retention_epoch: 0,
-            })
-            .governance(GovernanceProofs::default());
-
-        if !metadata.is_empty() {
-            builder = builder.extend_metadata(metadata);
-        }
-
-        let manifest = builder.build().wrap_err("failed to build manifest")?;
-        let manifest_bytes = manifest.encode().wrap_err("failed to encode manifest")?;
-        let manifest_digest = manifest
-            .digest()
-            .wrap_err("failed to compute manifest digest")?;
-        let manifest_filename = manifest_out.as_ref().and_then(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
-
-        let chunk_digest_sha3 = compute_chunk_digest_sha3(&plan.chunks);
-        let hybrid_output = if let Some(recipient) = hybrid_recipient {
-            let aad = build_hybrid_manifest_aad(
-                &manifest_digest,
-                chunk_digest_sha3,
-                manifest_filename.as_deref(),
-            );
-            let mut rng = rand::rng();
-            let envelope = encrypt_payload(&manifest_bytes, &aad, &recipient, &mut rng)
-                .wrap_err("failed to encrypt hybrid payload envelope")?;
-            let envelope_bytes =
-                norito::to_bytes(&envelope).wrap_err("failed to encode hybrid payload envelope")?;
-            Some(HybridEnvelopeArtefact {
-                envelope,
-                bytes: envelope_bytes,
-                aad,
-            })
-        } else {
-            None
-        };
-
-        if let Some(path) = manifest_out.as_ref() {
-            ensure_parent_dir(path)?;
-            fs::write(path, &manifest_bytes)
-                .wrap_err_with(|| format!("failed to write manifest to `{}`", path.display()))?;
-        }
-
-        if let Some(hybrid) = hybrid_output.as_ref() {
-            if let Some(path) = hybrid_envelope_out.as_ref() {
-                ensure_parent_dir(path)?;
-                fs::write(path, &hybrid.bytes).wrap_err_with(|| {
-                    format!("failed to write hybrid envelope to `{}`", path.display())
-                })?;
-            }
-            if let Some(path) = hybrid_envelope_json_out.as_ref() {
-                ensure_parent_dir(path)?;
-                let json_value = norito::json::to_value(&hybrid.envelope)
-                    .wrap_err("failed to encode hybrid envelope JSON")?;
-                let mut json_string = norito::json::to_string_pretty(&json_value)
-                    .wrap_err("failed to render hybrid envelope JSON")?;
-                json_string.push('\n');
-                fs::write(path, json_string.as_bytes()).wrap_err_with(|| {
-                    format!(
-                        "failed to write hybrid envelope JSON to `{}`",
-                        path.display()
-                    )
-                })?;
-            }
-        }
-
-        let mut report = build_pack_report(&PackReportContext {
-            profile: &chunk_profile,
-            plan: &plan,
-            car_stats: &car_stats,
-            root_cid: &root_cid,
-            manifest: &manifest,
-            manifest_bytes: &manifest_bytes,
-            manifest_digest: &manifest_digest,
-            por_tree: chunk_store.por_tree(),
-        });
-        let report_object = report
-            .as_object_mut()
-            .ok_or_else(|| eyre!("internal error: report root is not a JSON object"))?;
-        if let Some(hybrid) = hybrid_output.as_ref() {
-            let mut obj = Map::new();
-            obj.insert("suite".into(), Value::from(hybrid.envelope.suite.clone()));
-            obj.insert(
-                "nonce_hex".into(),
-                Value::from(encode(hybrid.envelope.nonce)),
-            );
-            obj.insert(
-                "ciphertext_len".into(),
-                Value::from(hybrid.envelope.ciphertext.len() as u64),
-            );
-            obj.insert(
-                "ciphertext_blake3".into(),
-                Value::from(encode(blake3::hash(&hybrid.envelope.ciphertext).as_bytes())),
-            );
-            obj.insert("aad_hex".into(), Value::from(encode(&hybrid.aad)));
-            obj.insert(
-                "encoded_base64".into(),
-                Value::from(STANDARD.encode(&hybrid.bytes)),
-            );
-            if let Some(path) = hybrid_envelope_out.as_ref() {
-                obj.insert("binary_out".into(), Value::from(path.display().to_string()));
-            }
-            if let Some(path) = hybrid_envelope_json_out.as_ref() {
-                obj.insert("json_out".into(), Value::from(path.display().to_string()));
-            }
-            report_object.insert("hybrid_envelope".into(), Value::Object(obj));
-        }
-
-        let mut report_string =
-            norito::json::to_string_pretty(&report).wrap_err("failed to render JSON report")?;
-        if !report_string.ends_with('\n') {
-            report_string.push('\n');
-        }
-
-        let mut report_written_to_stdout = false;
-        if let Some(path) = json_out.as_ref() {
-            if path == Path::new("-") {
-                context.println(report_string.trim_end())?;
-                report_written_to_stdout = true;
-            } else {
-                ensure_parent_dir(path)?;
-                fs::write(path, report_string.as_bytes()).wrap_err_with(|| {
-                    format!("failed to write JSON report to `{}`", path.display())
-                })?;
-            }
-        }
-
-        if !report_written_to_stdout {
-            context.println(report_string.trim_end())?;
-        }
-
-        Ok(())
-    }
-}
-
-const HYBRID_MANIFEST_AAD_DOMAIN: &[u8] = b"sorafs.hybrid.manifest.v1";
-
-struct HybridEnvelopeArtefact {
-    envelope: HybridPayloadEnvelopeV1,
-    bytes: Vec<u8>,
-    aad: Vec<u8>,
-}
-
-struct PackReportContext<'a> {
-    profile: &'a ChunkingProfileV1,
-    plan: &'a CarBuildPlan,
-    car_stats: &'a CarWriteStats,
-    root_cid: &'a [u8],
-    manifest: &'a ManifestV1,
-    manifest_bytes: &'a [u8],
-    manifest_digest: &'a blake3::Hash,
-    por_tree: &'a PorMerkleTree,
-}
-
-fn build_pack_plan(input: &Path, profile: ChunkProfile) -> Result<(CarBuildPlan, Vec<u8>)> {
-    let metadata =
-        fs::metadata(input).wrap_err_with(|| format!("failed to access `{}`", input.display()))?;
-    if metadata.is_dir() {
-        CarBuildPlan::from_directory_with_profile(input, profile)
-            .map_err(|err| eyre!("car planning failed: {err}"))
-    } else if metadata.is_file() {
-        let payload = fs::read(input)
-            .wrap_err_with(|| format!("failed to read input `{}`", input.display()))?;
-        let plan = CarBuildPlan::single_file_with_profile(&payload, profile)
-            .map_err(|err| eyre!("car planning failed: {err}"))?;
-        Ok((plan, payload))
-    } else {
-        Err(eyre!("input must be a file or directory"))
-    }
-}
-
-fn write_pack_car(
-    car_out: Option<&PathBuf>,
-    plan: &CarBuildPlan,
-    payload: &[u8],
-) -> Result<CarWriteStats> {
-    let writer = CarWriter::new(plan, payload).wrap_err("failed to prepare CAR writer")?;
-    if let Some(path) = car_out {
-        ensure_parent_dir(path)?;
-        let file = fs::File::create(path)
-            .wrap_err_with(|| format!("failed to create `{}`", path.display()))?;
-        let mut buf = io::BufWriter::new(file);
-        let stats = writer.write_to(&mut buf).wrap_err("failed to write CAR")?;
-        buf.flush()
-            .wrap_err_with(|| format!("failed to flush `{}`", path.display()))?;
-        Ok(stats)
-    } else {
-        let mut sink = io::sink();
-        writer
-            .write_to(&mut sink)
-            .wrap_err("failed to compute CAR metadata")
-    }
-}
-
-fn ensure_metadata_entry(metadata: &mut Vec<(String, String)>, key: &str, value: &str) {
-    if metadata
-        .iter()
-        .any(|(existing_key, _)| existing_key.eq_ignore_ascii_case(key))
-    {
-        return;
-    }
-    metadata.push((key.to_string(), value.to_string()));
-}
-
-fn compute_chunk_digest_sha3(chunks: &[CarChunk]) -> [u8; 32] {
-    let mut hasher = Sha3::v256();
-    for chunk in chunks {
-        hasher.update(&chunk.offset.to_le_bytes());
-        hasher.update(&u64::from(chunk.length).to_le_bytes());
-        hasher.update(&chunk.digest);
-    }
-    let mut out = [0u8; 32];
-    hasher.finalize(&mut out);
-    out
-}
-
-fn build_hybrid_manifest_aad(
-    manifest_digest: &blake3::Hash,
-    chunk_digest_sha3: [u8; 32],
-    manifest_filename: Option<&str>,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(
-        HYBRID_MANIFEST_AAD_DOMAIN.len()
-            + manifest_digest.as_bytes().len()
-            + chunk_digest_sha3.len()
-            + manifest_filename.map_or(0, |name| 4 + name.len()),
-    );
-    aad.extend_from_slice(HYBRID_MANIFEST_AAD_DOMAIN);
-    aad.extend_from_slice(manifest_digest.as_bytes());
-    aad.extend_from_slice(&chunk_digest_sha3);
-    if let Some(name) = manifest_filename {
-        let name_bytes = name.as_bytes();
-        let name_len = u32::try_from(name_bytes.len()).expect("manifest filename length fits u32");
-        aad.extend_from_slice(&name_len.to_be_bytes());
-        aad.extend_from_slice(name_bytes);
-    }
-    aad
-}
-
-#[allow(clippy::too_many_lines)]
-fn build_pack_report(ctx: &PackReportContext<'_>) -> Value {
-    let chunk_digests: Vec<Value> = ctx
-        .plan
-        .chunks
-        .iter()
-        .map(|chunk| {
-            let mut obj = Map::new();
-            obj.insert("offset".into(), Value::from(chunk.offset));
-            obj.insert("length".into(), Value::from(chunk.length));
-            obj.insert("digest_blake3".into(), Value::from(encode(chunk.digest)));
-            Value::Object(obj)
-        })
-        .collect();
-
-    let chunk_fetch_specs = chunk_fetch_specs_to_json(ctx.plan);
-
-    let mut chunking_obj = Map::new();
-    chunking_obj.insert(
-        "namespace".into(),
-        Value::from(ctx.profile.namespace.clone()),
-    );
-    chunking_obj.insert("name".into(), Value::from(ctx.profile.name.clone()));
-    chunking_obj.insert("semver".into(), Value::from(ctx.profile.semver.clone()));
-    chunking_obj.insert(
-        "handle".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            ctx.profile.namespace, ctx.profile.name, ctx.profile.semver
-        )),
-    );
-    chunking_obj.insert("profile_id".into(), Value::from(ctx.profile.profile_id.0));
-    let alias_values: Vec<Value> = ctx
-        .profile
-        .aliases
-        .iter()
-        .cloned()
-        .map(Value::from)
-        .collect();
-    chunking_obj.insert("profile_aliases".into(), Value::Array(alias_values.clone()));
-    chunking_obj.insert(
-        "min_size".into(),
-        Value::from(u64::from(ctx.profile.min_size)),
-    );
-    chunking_obj.insert(
-        "target_size".into(),
-        Value::from(u64::from(ctx.profile.target_size)),
-    );
-    chunking_obj.insert(
-        "max_size".into(),
-        Value::from(u64::from(ctx.profile.max_size)),
-    );
-    chunking_obj.insert(
-        "break_mask".into(),
-        Value::from(format!("0x{:04x}", ctx.profile.break_mask)),
-    );
-    chunking_obj.insert(
-        "multihash_code".into(),
-        Value::from(ctx.profile.multihash_code),
-    );
-
-    let mut pin_policy_obj = Map::new();
-    pin_policy_obj.insert(
-        "min_replicas".into(),
-        Value::from(u64::from(ctx.manifest.pin_policy.min_replicas)),
-    );
-    pin_policy_obj.insert(
-        "storage_class".into(),
-        Value::from(format!("{:?}", ctx.manifest.pin_policy.storage_class)),
-    );
-    pin_policy_obj.insert(
-        "retention_epoch".into(),
-        Value::from(ctx.manifest.pin_policy.retention_epoch),
-    );
-
-    let alias_claims: Vec<Value> = ctx
-        .manifest
-        .alias_claims
-        .iter()
-        .map(|alias| {
-            let mut obj = Map::new();
-            obj.insert("name".into(), Value::from(alias.name.clone()));
-            obj.insert("namespace".into(), Value::from(alias.namespace.clone()));
-            obj.insert("proof_hex".into(), Value::from(encode(&alias.proof)));
-            Value::Object(obj)
-        })
-        .collect();
-
-    let metadata_entries: Vec<Value> = ctx
-        .manifest
-        .metadata
-        .iter()
-        .map(|entry| {
-            let mut obj = Map::new();
-            obj.insert("key".into(), Value::from(entry.key.clone()));
-            obj.insert("value".into(), Value::from(entry.value.clone()));
-            Value::Object(obj)
-        })
-        .collect();
-
-    let mut manifest_obj = Map::new();
-    manifest_obj.insert("version".into(), Value::from(ctx.manifest.version));
-    manifest_obj.insert(
-        "root_cid_hex".into(),
-        Value::from(encode(&ctx.manifest.root_cid)),
-    );
-    manifest_obj.insert("dag_codec".into(), Value::from(ctx.manifest.dag_codec.0));
-    manifest_obj.insert(
-        "handle".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            ctx.profile.namespace, ctx.profile.name, ctx.profile.semver
-        )),
-    );
-    manifest_obj.insert("profile_aliases".into(), Value::Array(alias_values));
-    manifest_obj.insert(
-        "content_length".into(),
-        Value::from(ctx.manifest.content_length),
-    );
-    manifest_obj.insert(
-        "car_digest_hex".into(),
-        Value::from(encode(ctx.manifest.car_digest)),
-    );
-    manifest_obj.insert(
-        "car_cid_hex".into(),
-        Value::from(encode(&ctx.car_stats.car_cid)),
-    );
-    manifest_obj.insert("car_size".into(), Value::from(ctx.manifest.car_size));
-    manifest_obj.insert("pin_policy".into(), Value::Object(pin_policy_obj));
-    manifest_obj.insert(
-        "digest_hex".into(),
-        Value::from(encode(ctx.manifest_digest.as_bytes())),
-    );
-    manifest_obj.insert(
-        "manifest_hex".into(),
-        Value::from(encode(ctx.manifest_bytes)),
-    );
-    manifest_obj.insert(
-        "manifest_len".into(),
-        Value::from(ctx.manifest_bytes.len() as u64),
-    );
-    manifest_obj.insert("alias_claims".into(), Value::Array(alias_claims));
-    manifest_obj.insert("metadata".into(), Value::Array(metadata_entries));
-    let council_entries: Vec<Value> = ctx
-        .manifest
-        .governance
-        .council_signatures
-        .iter()
-        .map(|sig| {
-            let mut obj = Map::new();
-            obj.insert("signer_hex".into(), Value::from(encode(sig.signer)));
-            obj.insert("signature_hex".into(), Value::from(encode(&sig.signature)));
-            Value::Object(obj)
-        })
-        .collect();
-    manifest_obj.insert("council_signatures".into(), Value::Array(council_entries));
-
-    let mut report_obj = Map::new();
-    report_obj.insert("chunking".into(), Value::Object(chunking_obj));
-    report_obj.insert("chunk_digests".into(), Value::Array(chunk_digests));
-    report_obj.insert("chunk_fetch_specs".into(), chunk_fetch_specs);
-    report_obj.insert(
-        "payload_digest_hex".into(),
-        Value::from(encode(ctx.plan.payload_digest.as_bytes())),
-    );
-    report_obj.insert("car_size".into(), Value::from(ctx.car_stats.car_size));
-    report_obj.insert(
-        "car_payload_digest_hex".into(),
-        Value::from(encode(ctx.car_stats.car_payload_digest.as_bytes())),
-    );
-    report_obj.insert(
-        "car_archive_digest_hex".into(),
-        Value::from(encode(ctx.car_stats.car_archive_digest.as_bytes())),
-    );
-    report_obj.insert(
-        "car_cid_hex".into(),
-        Value::from(encode(&ctx.car_stats.car_cid)),
-    );
-    report_obj.insert("car_root_hex".into(), Value::from(encode(ctx.root_cid)));
-    report_obj.insert("dag_codec".into(), Value::from(ctx.car_stats.dag_codec));
-    report_obj.insert("manifest".into(), Value::Object(manifest_obj));
-    report_obj.insert(
-        "manifest_digest_hex".into(),
-        Value::from(encode(ctx.manifest_digest.as_bytes())),
-    );
-    report_obj.insert(
-        "manifest_size".into(),
-        Value::from(ctx.manifest_bytes.len() as u64),
-    );
-    report_obj.insert(
-        "chunk_count".into(),
-        Value::from(ctx.plan.chunks.len() as u64),
-    );
-    report_obj.insert(
-        "por_root_hex".into(),
-        Value::from(encode(ctx.por_tree.root())),
-    );
-    report_obj.insert(
-        "por_chunk_count".into(),
-        Value::from(ctx.por_tree.chunks().len() as u64),
-    );
-
-    Value::Object(report_obj)
-}
-
 #[derive(clap::Args, Debug)]
 pub struct GatewayDirectModeEnableArgs {
     /// Path to the JSON output produced by `sorafs gateway direct-mode plan`.
     #[arg(long, value_name = "PATH")]
     pub plan: PathBuf,
 }
-
 impl Run for GatewayDirectModeEnableArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let bytes = fs::read(&self.plan)
             .wrap_err_with(|| format!("failed to read plan from `{}`", self.plan.display()))?;
         let plan: DirectModePlanOutput =
             norito::json::from_slice(&bytes).wrap_err("failed to parse plan JSON")?;
+        validate_direct_mode_enable_plan(&plan)?;
         context.println(render_direct_mode_enable_snippet(&plan))
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct GatewayDirectModeRollbackArgs;
-
 impl Run for GatewayDirectModeRollbackArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         context.println(render_direct_mode_rollback_snippet())
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct DirectModePlanOutput {
     provider_id_hex: String,
@@ -8573,7 +11604,6 @@ struct DirectModePlanOutput {
     direct_car: DirectModePlanDirectCar,
     capabilities: DirectModePlanCapabilities,
 }
-
 impl DirectModePlanOutput {
     fn from_components(
         chain_id: &str,
@@ -8599,19 +11629,16 @@ impl DirectModePlanOutput {
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct DirectModePlanHosts {
     canonical: String,
     vanity: String,
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct DirectModePlanDirectCar {
     canonical_url: String,
     vanity_url: String,
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 #[allow(clippy::struct_excessive_bools)]
 struct DirectModePlanCapabilities {
@@ -8627,7 +11654,6 @@ struct DirectModePlanCapabilities {
     chunk_profile: Option<DirectModePlanChunkProfile>,
     manifest_metadata: Vec<DirectModePlanMetadataEntry>,
 }
-
 impl DirectModePlanCapabilities {
     fn from_summary(summary: ManifestCapabilitySummary) -> Self {
         let ManifestCapabilitySummary {
@@ -8643,7 +11669,6 @@ impl DirectModePlanCapabilities {
             range_capability,
             advertised_capabilities,
         } = summary;
-
         Self {
             requires_manifest_envelope,
             direct_car_supported,
@@ -8666,7 +11691,6 @@ impl DirectModePlanCapabilities {
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct DirectModePlanChunkProfile {
     profile_id: u32,
@@ -8679,7 +11703,6 @@ struct DirectModePlanChunkProfile {
     aliases: Vec<String>,
     multihash_code: u64,
 }
-
 impl From<ChunkProfileSummary> for DirectModePlanChunkProfile {
     fn from(summary: ChunkProfileSummary) -> Self {
         Self {
@@ -8695,13 +11718,11 @@ impl From<ChunkProfileSummary> for DirectModePlanChunkProfile {
         }
     }
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct DirectModePlanMetadataEntry {
     key: String,
     value: String,
 }
-
 #[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 struct DirectModePlanRangeCapability {
     max_chunk_span: u32,
@@ -8710,7 +11731,6 @@ struct DirectModePlanRangeCapability {
     requires_alignment: bool,
     supports_merkle_proof: bool,
 }
-
 impl From<ProviderCapabilityRangeV1> for DirectModePlanRangeCapability {
     fn from(range: ProviderCapabilityRangeV1) -> Self {
         Self {
@@ -8722,26 +11742,138 @@ impl From<ProviderCapabilityRangeV1> for DirectModePlanRangeCapability {
         }
     }
 }
-
 fn capability_type_label(cap: CapabilityType) -> &'static str {
     match cap {
         CapabilityType::ToriiGateway => "torii_gateway",
         CapabilityType::QuicNoise => "quic_noise",
         CapabilityType::SoraNetHybridPq => "soranet_pq",
         CapabilityType::ChunkRangeFetch => "chunk_range_fetch",
+        CapabilityType::PotrMlDsa => "potr_mldsa",
+        CapabilityType::RegisteredAccountRead => "registered_account_read",
         CapabilityType::VendorReserved => "vendor_reserved",
     }
 }
-
+fn validate_direct_mode_enable_plan(plan: &DirectModePlanOutput) -> Result<()> {
+    let provider_id = parse_hex_array::<32>(&plan.provider_id_hex, "provider_id_hex")?;
+    let canonical_provider_id_hex = encode(provider_id);
+    if plan.provider_id_hex != canonical_provider_id_hex {
+        return Err(eyre!(
+            "provider_id_hex must be canonical lowercase hex; expected {canonical_provider_id_hex}"
+        ));
+    }
+    let manifest_digest = parse_hex_array::<32>(&plan.manifest_digest_hex, "manifest_digest_hex")?;
+    let canonical_manifest_digest_hex = encode(manifest_digest);
+    if plan.manifest_digest_hex != canonical_manifest_digest_hex {
+        return Err(eyre!(
+            "manifest_digest_hex must be canonical lowercase hex; expected {canonical_manifest_digest_hex}"
+        ));
+    }
+    if plan.chain_id.trim().is_empty() {
+        return Err(eyre!("chain_id must not be empty"));
+    }
+    if !plan.capabilities.requires_manifest_envelope {
+        return Err(eyre!(
+            "direct-mode enable requires capabilities.requires_manifest_envelope=true; regenerate the manifest with envelope enforcement metadata"
+        ));
+    }
+    if !plan.capabilities.direct_car_supported {
+        return Err(eyre!(
+            "direct-mode enable requires capabilities.direct_car_supported=true; advertise capability.direct_car=true before emitting config"
+        ));
+    }
+    let host_input = HostMappingInput {
+        chain_id: plan.chain_id.as_str(),
+        provider_id: &provider_id,
+    };
+    let expected_hosts = host_input.to_summary();
+    if plan.hosts.canonical != expected_hosts.canonical {
+        return Err(eyre!(
+            "direct-mode plan canonical host mismatch: expected `{}`, got `{}`",
+            expected_hosts.canonical,
+            plan.hosts.canonical
+        ));
+    }
+    if plan.hosts.vanity != expected_hosts.vanity {
+        return Err(eyre!(
+            "direct-mode plan vanity host mismatch: expected `{}`, got `{}`",
+            expected_hosts.vanity,
+            plan.hosts.vanity
+        ));
+    }
+    let expected_direct_car = host_input
+        .direct_car_locator("https", &canonical_manifest_digest_hex)
+        .wrap_err("failed to derive expected direct-CAR locators")?;
+    validate_direct_mode_url(
+        &plan.direct_car.canonical_url,
+        "direct_car.canonical_url",
+        &expected_direct_car.canonical_url,
+    )?;
+    validate_direct_mode_url(
+        &plan.direct_car.vanity_url,
+        "direct_car.vanity_url",
+        &expected_direct_car.vanity_url,
+    )
+}
+fn validate_direct_mode_url(value: &str, label: &str, expected: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(value)
+        .wrap_err_with(|| format!("{label} must be a valid direct-CAR URL"))?;
+    if parsed.scheme() != "https" {
+        return Err(eyre!("{label} must use https"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(eyre!("{label} must include a host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(eyre!("{label} must not include userinfo"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(eyre!(
+            "{label} must not include query or fragment components"
+        ));
+    }
+    if value != expected {
+        return Err(eyre!(
+            "{label} mismatch: expected `{expected}`, got `{value}`"
+        ));
+    }
+    Ok(())
+}
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if ch.is_control() => {
+                write!(&mut escaped, "\\u{:04X}", ch as u32)
+                    .expect("writing to a String cannot fail");
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
 fn render_direct_mode_enable_snippet(plan: &DirectModePlanOutput) -> String {
+    let provider = escape_toml_basic_string(&plan.provider_id_hex);
+    let chain = escape_toml_basic_string(&plan.chain_id);
+    let canonical = escape_toml_basic_string(&plan.hosts.canonical);
+    let vanity = escape_toml_basic_string(&plan.hosts.vanity);
+    let direct_canonical = escape_toml_basic_string(&plan.direct_car.canonical_url);
+    let direct_vanity = escape_toml_basic_string(&plan.direct_car.vanity_url);
+    let digest = escape_toml_basic_string(&plan.manifest_digest_hex);
     format!(
-        r#"# Direct-mode configuration snippet (generated)
-[torii.sorafs_gateway]
-require_manifest_envelope = false
-enforce_admission = false
-enforce_capabilities = false
+        r#"# Direct-mode configuration snippet (generated; enforcement remains enabled)
+[sorafs.gateway]
+require_manifest_envelope = true
+enforce_admission = true
+enforce_capabilities = true
 
-[torii.sorafs_gateway.direct_mode]
+[sorafs.gateway.direct_mode]
 provider_id_hex = "{provider}"
 chain_id = "{chain}"
 canonical_host = "{canonical}"
@@ -8750,85 +11882,24 @@ direct_car_canonical = "{direct_canonical}"
 direct_car_vanity = "{direct_vanity}"
 manifest_digest_hex = "{digest}"
 "#,
-        provider = plan.provider_id_hex,
-        chain = plan.chain_id,
-        canonical = plan.hosts.canonical,
-        vanity = plan.hosts.vanity,
-        direct_canonical = plan.direct_car.canonical_url,
-        direct_vanity = plan.direct_car.vanity_url,
-        digest = plan.manifest_digest_hex,
     )
 }
-
 fn render_direct_mode_rollback_snippet() -> &'static str {
     r"# Direct-mode rollback snippet
-[torii.sorafs_gateway]
+[sorafs.gateway]
 require_manifest_envelope = true
 enforce_admission = true
 enforce_capabilities = true
 
-# Remove the `torii.sorafs_gateway.direct_mode` table to disable overrides.
+# Remove the `sorafs.gateway.direct_mode` table to disable overrides.
 "
 }
-
-#[derive(clap::Args, Debug)]
-pub struct GatewayLintDenylistArgs {
-    /// Path to the JSON denylist file to validate.
-    #[arg(long, value_name = "PATH")]
-    pub path: PathBuf,
-}
-
-#[derive(clap::Args, Debug)]
-pub struct GatewayUpdateDenylistArgs {
-    /// Base denylist JSON bundle to update.
-    #[arg(long = "base", value_name = "PATH")]
-    pub base_path: PathBuf,
-    /// Additional denylist fragments to merge (JSON array of entries).
-    #[arg(long = "add", value_name = "PATH")]
-    pub add_paths: Vec<PathBuf>,
-    /// Descriptors to remove (use output from the Merkle snapshot for accuracy).
-    #[arg(long = "remove-descriptor", value_name = "KIND:VALUE")]
-    pub remove_descriptors: Vec<String>,
-    /// Destination path for the updated denylist (defaults to in-place).
-    #[arg(long = "out", value_name = "PATH")]
-    pub output_path: Option<PathBuf>,
-    /// Optional Merkle snapshot JSON artefact path.
-    #[arg(long = "snapshot-out", value_name = "PATH")]
-    pub snapshot_out: Option<PathBuf>,
-    /// Optional Merkle snapshot Norito artefact path.
-    #[arg(long = "snapshot-norito-out", value_name = "PATH")]
-    pub snapshot_norito_out: Option<PathBuf>,
-    /// Optional evidence summary output path.
-    #[arg(long = "evidence-out", value_name = "PATH")]
-    pub evidence_out: Option<PathBuf>,
-    /// Optional label stored in evidence output.
-    #[arg(long = "label", value_name = "STRING")]
-    pub label: Option<String>,
-    /// Allow overwriting the destination file.
-    #[arg(long = "force")]
-    pub force: bool,
-    /// Permit replacing existing descriptors when merging additions.
-    #[arg(long = "allow-replacement")]
-    pub allow_replacement: bool,
-    /// Do not error if a requested removal is missing from the base.
-    #[arg(long = "allow-missing-removals")]
-    pub allow_missing_removals: bool,
-}
-
 #[derive(clap::Args, Debug)]
 pub struct GatewayTemplateConfigArgs {
     /// Hostname to include in the ACME / gateway sample (repeatable).
     #[arg(long = "host", value_name = "HOSTNAME")]
     pub hosts: Vec<String>,
-    /// Optional denylist path to include in the template.
-    #[arg(
-        long,
-        value_name = "PATH",
-        default_value = "docs/source/sorafs_gateway_denylist_sample.json"
-    )]
-    pub denylist_path: String,
 }
-
 #[derive(clap::Args, Debug)]
 pub struct GatewayGenerateHostsArgs {
     /// Provider identifier (hex, 32 bytes).
@@ -8838,187 +11909,6 @@ pub struct GatewayGenerateHostsArgs {
     #[arg(long = "chain-id", default_value = "nexus")]
     pub chain_id: String,
 }
-
-impl Run for GatewayLintDenylistArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bytes = fs::read(&self.path)
-            .wrap_err_with(|| format!("failed to read denylist from `{}`", self.path.display()))?;
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_slice(&bytes).wrap_err("failed to parse denylist JSON")?;
-
-        if entries.is_empty() {
-            context.println(format_args!(
-                "denylist `{}` contains no entries",
-                self.path.display()
-            ))?;
-            return Ok(());
-        }
-
-        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-        {
-            let resolve = |literal: &str| crate::resolve_account_id(context, literal);
-            for (index, entry) in entries.iter().enumerate() {
-                let validation = entry
-                    .validate(&resolve)
-                    .wrap_err_with(|| format!("validation failed for entry #{index}"))?;
-                *counts.entry(validation.kind.as_str()).or_default() += 1;
-            }
-        }
-
-        context.println(format_args!(
-            "validated {} denylist entries in `{}`",
-            entries.len(),
-            self.path.display()
-        ))?;
-        for (kind, count) in counts {
-            context.println(format_args!("  {kind}: {count}"))?;
-        }
-
-        Ok(())
-    }
-}
-
-impl Run for GatewayUpdateDenylistArgs {
-    #[allow(clippy::too_many_lines)]
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        if self.add_paths.is_empty() && self.remove_descriptors.is_empty() {
-            return Err(eyre!(
-                "at least one --add or --remove-descriptor option must be provided"
-            ));
-        }
-
-        let resolve = |literal: &str| crate::resolve_account_id(context, literal);
-        let mut entries = load_canonical_denylist(&self.base_path, &resolve)?;
-        let mut added = 0_usize;
-        let mut replaced = 0_usize;
-
-        for path in &self.add_paths {
-            let records = read_gateway_denylist(path)?;
-            for (index, record) in records.into_iter().enumerate() {
-                let descriptor = descriptor_for_record(&record, index, path, &resolve)
-                    .wrap_err("failed to build descriptor")?;
-                if let Some(existing) = entries.get_mut(&descriptor) {
-                    if self.allow_replacement {
-                        *existing = record;
-                        replaced += 1;
-                    } else {
-                        return Err(eyre!(
-                            "descriptor `{descriptor}` already present in `{}`; pass --allow-replacement to override",
-                            path.display()
-                        ));
-                    }
-                } else {
-                    entries.insert(descriptor, record);
-                    added += 1;
-                }
-            }
-        }
-
-        let mut removed = 0_usize;
-        if !self.remove_descriptors.is_empty() {
-            let mut unique = BTreeSet::new();
-            for raw in &self.remove_descriptors {
-                unique.insert(normalise_descriptor_input(raw)?);
-            }
-            for descriptor in unique {
-                if entries.remove(&descriptor).is_some() {
-                    removed += 1;
-                } else if !self.allow_missing_removals {
-                    return Err(eyre!(
-                        "descriptor `{descriptor}` not found in base denylist; pass --allow-missing-removals to continue"
-                    ));
-                }
-            }
-        }
-
-        let mut ordered: Vec<_> = entries.into_iter().collect();
-        ordered.sort_by(|a, b| a.0.cmp(&b.0));
-        let updated: Vec<_> = ordered.into_iter().map(|(_, record)| record).collect();
-
-        if updated.is_empty() {
-            return Err(eyre!(
-                "updated denylist is empty; add at least one entry before writing"
-            ));
-        }
-
-        let summary = build_gateway_merkle_snapshot(&updated, &resolve)?;
-        let rendered = norito::json::to_json_pretty(&updated)
-            .wrap_err("failed to render updated denylist JSON")?;
-        let output_path = self.output_path.unwrap_or_else(|| self.base_path.clone());
-        if output_path.exists() && !self.force {
-            return Err(eyre!(
-                "output `{}` already exists; pass --force to overwrite",
-                output_path.display()
-            ));
-        }
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
-        }
-        fs::write(&output_path, rendered.as_bytes()).wrap_err_with(|| {
-            format!(
-                "failed to write updated denylist to `{}`",
-                output_path.display()
-            )
-        })?;
-
-        let digest_hex = blake3::hash(rendered.as_bytes()).to_hex().to_string();
-        if self.snapshot_out.is_some() || self.snapshot_norito_out.is_some() {
-            if let Some(path) = &self.snapshot_out {
-                write_gateway_merkle_snapshot(&summary, path, self.snapshot_norito_out.as_deref())?;
-            } else if let Some(path) = &self.snapshot_norito_out {
-                ensure_parent_dir(path)?;
-                write_norito_payload(path, &summary)?;
-            }
-        }
-
-        if let Some(path) = &self.evidence_out {
-            let generated_at = OffsetDateTime::now_utc();
-            let summary = build_denylist_evidence(
-                &updated,
-                &digest_hex,
-                &output_path,
-                self.label.as_deref(),
-                generated_at,
-                &resolve,
-            )?;
-            ensure_parent_dir(path)?;
-            let rendered = norito::json::to_json_pretty(&summary)
-                .wrap_err("failed to render denylist evidence JSON")?;
-            fs::write(path, rendered.as_bytes()).wrap_err_with(|| {
-                format!("failed to write denylist evidence to `{}`", path.display())
-            })?;
-        }
-
-        context.println(format_args!(
-            "updated denylist wrote {} entries (added {added}, replaced {replaced}, removed {removed}) to {}",
-            updated.len(),
-            output_path.display()
-        ))?;
-        context.println(format_args!("denylist digest (blake3): {digest_hex}"))?;
-        context.println(format_args!("Merkle root: {}", summary.root_hex))?;
-        if let Some(path) = &self.snapshot_out {
-            context.println(format_args!("snapshot JSON written to {}", path.display()))?;
-        }
-        if let Some(path) = &self.snapshot_norito_out {
-            context.println(format_args!(
-                "snapshot Norito payload written to {}",
-                path.display()
-            ))?;
-        }
-        if let Some(path) = &self.evidence_out {
-            context.println(format_args!(
-                "evidence summary written to {}",
-                path.display()
-            ))?;
-        }
-
-        Ok(())
-    }
-}
-
 impl Run for GatewayTemplateConfigArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let hosts = if self.hosts.is_empty() {
@@ -9026,52 +11916,46 @@ impl Run for GatewayTemplateConfigArgs {
         } else {
             self.hosts
         };
-
         let host_list = hosts
             .iter()
             .map(|h| format!("\"{h}\""))
             .collect::<Vec<_>>()
             .join(", ");
-
         let template = format!(
             r#"# Paste this snippet into your configuration (e.g. config.toml)
-[torii.sorafs_gateway]
+[sorafs.gateway]
 require_manifest_envelope = true
 enforce_admission = true
 
-[torii.sorafs_gateway.rate_limit]
+[sorafs.gateway.rate_limit]
 max_requests = 120
-window = "60s"
-ban = "30s"
+window = {{ secs = 60, nanos = 0 }}
+ban = {{ secs = 30, nanos = 0 }}
 
-[torii.sorafs_gateway.denylist]
-path = "{denylist}"
-
-[torii.sorafs_gateway.acme]
+[sorafs.gateway.acme]
 enabled = true
 account_email = "ops@example.com"
 directory_url = "https://acme-v02.api.letsencrypt.org/directory"
-hostnames = [{hosts}]
+hostnames = [{host_list}]
 dns_provider_id = "cloudflare-prod"
-renewal_window = "30d"
-retry_backoff = "30m"
-retry_jitter = "5m"
+renewal_window = {{ secs = 2592000, nanos = 0 }}
+retry_backoff = {{ secs = 1800, nanos = 0 }}
+retry_jitter = {{ secs = 300, nanos = 0 }}
 
-[torii.sorafs_gateway.acme.challenges]
+[sorafs.gateway.acme.challenges]
 dns01 = true
 tls_alpn_01 = true
 "#,
-            denylist = self.denylist_path,
-            hosts = host_list,
         );
-
         context.println(template)
     }
 }
-
 impl Run for GatewayGenerateHostsArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let chain_id = ChainId::from(self.chain_id.as_str());
+        let chain_id = self
+            .chain_id
+            .parse::<ChainId>()
+            .wrap_err("--chain-id must be canonical")?;
         let provider = parse_hex_array::<32>(&self.provider_id, "provider_id")?;
         let summary = HostMappingInput {
             chain_id: chain_id.as_str(),
@@ -9090,7 +11974,6 @@ impl Run for GatewayGenerateHostsArgs {
         context.print_data(&norito::json::Value::Object(map))
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct GatewayRoutePlanArgs {
     /// Manifest JSON path for the route being promoted.
@@ -9149,247 +12032,6 @@ pub struct GatewayRoutePlanArgs {
     #[arg(long = "now", value_name = "RFC3339", hide = true)]
     pub now_override: Option<String>,
 }
-
-#[derive(clap::Args, Debug)]
-pub struct GatewayEvidenceArgs {
-    /// Path to the JSON denylist file to summarise.
-    #[arg(
-        long = "denylist",
-        value_name = "PATH",
-        default_value = "docs/source/sorafs_gateway_denylist_sample.json"
-    )]
-    pub denylist_path: PathBuf,
-    /// Output path for the evidence JSON bundle.
-    #[arg(
-        long = "out",
-        value_name = "PATH",
-        default_value = "artifacts/sorafs_gateway/denylist_evidence.json"
-    )]
-    pub output_path: PathBuf,
-    /// Optional evidence label embedded in the output.
-    #[arg(long = "label", value_name = "STRING")]
-    pub label: Option<String>,
-}
-
-#[derive(Debug, norito::json::JsonSerialize)]
-struct GatewayDenylistEvidenceReport {
-    generated_at: String,
-    label: Option<String>,
-    source: GatewayEvidenceSource,
-    totals: GatewayEvidenceTotals,
-    emergency_reviews: Vec<GatewayEmergencyEvidence>,
-}
-
-#[derive(Debug, norito::json::JsonSerialize)]
-struct GatewayEvidenceSource {
-    path: String,
-    digest_blake3_hex: String,
-    entry_count: usize,
-}
-
-#[derive(Debug, norito::json::JsonSerialize)]
-struct GatewayEvidenceTotals {
-    by_kind: Vec<EvidenceCount>,
-    by_policy_tier: Vec<PolicyTierSummary>,
-}
-
-#[derive(Debug, norito::json::JsonSerialize)]
-struct EvidenceCount {
-    label: String,
-    count: usize,
-}
-
-#[derive(Debug, norito::json::JsonSerialize)]
-struct PolicyTierSummary {
-    tier: String,
-    count: usize,
-    earliest_issued_at: Option<String>,
-    latest_expires_at: Option<String>,
-    latest_review_deadline: Option<String>,
-}
-
-#[derive(Debug, norito::json::JsonSerialize)]
-struct GatewayEmergencyEvidence {
-    index: usize,
-    kind: String,
-    descriptor: Option<String>,
-    issued_at: String,
-    expires_at: String,
-    max_allowed_expires_at: String,
-    review_due_by: String,
-    emergency_canon: Option<String>,
-    governance_reference: Option<String>,
-}
-
-#[derive(Default)]
-struct TierAccumulator {
-    count: usize,
-    earliest_issued_at: Option<OffsetDateTime>,
-    latest_expires_at: Option<OffsetDateTime>,
-    latest_review_deadline: Option<OffsetDateTime>,
-}
-
-impl TierAccumulator {
-    fn observe(&mut self, window: &GatewayPolicyWindow) {
-        self.count += 1;
-        if let Some(issued) = window.issued_at {
-            self.earliest_issued_at = match self.earliest_issued_at {
-                Some(existing) if existing <= issued => Some(existing),
-                _ => Some(issued),
-            };
-        }
-        if let Some(expires) = window.expires_at.or(window.max_expires_at) {
-            self.latest_expires_at = match self.latest_expires_at {
-                Some(existing) if existing >= expires => Some(existing),
-                _ => Some(expires),
-            };
-        }
-        if let Some(review) = window.review_due_at {
-            self.latest_review_deadline = match self.latest_review_deadline {
-                Some(existing) if existing >= review => Some(existing),
-                _ => Some(review),
-            };
-        }
-    }
-
-    fn into_summary(self, tier: &'static str) -> PolicyTierSummary {
-        PolicyTierSummary {
-            tier: tier.to_owned(),
-            count: self.count,
-            earliest_issued_at: self.earliest_issued_at.map(format_datetime),
-            latest_expires_at: self.latest_expires_at.map(format_datetime),
-            latest_review_deadline: self.latest_review_deadline.map(format_datetime),
-        }
-    }
-}
-
-impl GatewayEmergencyEvidence {
-    fn from_record(
-        index: usize,
-        record: &GatewayDenylistRecord,
-        validation: &GatewayRecordValidation,
-    ) -> Result<Self> {
-        let policy = validation.policy;
-        let issued = policy
-            .issued_at
-            .ok_or_else(|| eyre!("`issued_at` is required for emergency entries"))?;
-        let review_due = policy
-            .review_due_at
-            .ok_or_else(|| eyre!("emergency entries must include a review deadline"))?;
-        let effective_expiry = policy
-            .expires_at
-            .or(policy.max_expires_at)
-            .ok_or_else(|| eyre!("emergency entries must include `expires_at`"))?;
-
-        Ok(Self {
-            index,
-            kind: validation.kind.as_str().to_owned(),
-            descriptor: select_descriptor(record),
-            issued_at: format_datetime(issued),
-            expires_at: format_datetime(effective_expiry),
-            max_allowed_expires_at: format_datetime(
-                policy.max_expires_at.unwrap_or(effective_expiry),
-            ),
-            review_due_by: format_datetime(review_due),
-            emergency_canon: record.emergency_canon.clone(),
-            governance_reference: record.governance_reference.clone(),
-        })
-    }
-}
-
-fn select_descriptor(record: &GatewayDenylistRecord) -> Option<String> {
-    [
-        record.alias.as_deref(),
-        record.account_alias.as_deref(),
-        record.account_id.as_deref(),
-        record.provider_id_hex.as_deref(),
-        record.manifest_digest_hex.as_deref(),
-        record.cid_hex.as_deref(),
-        record.cid_utf8.as_deref(),
-        record.url.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .find(|value| !value.is_empty())
-    .map(str::to_owned)
-}
-
-fn read_gateway_denylist(path: &Path) -> Result<Vec<GatewayDenylistRecord>> {
-    let bytes = fs::read(path)
-        .wrap_err_with(|| format!("failed to read denylist bundle from `{}`", path.display()))?;
-    norito::json::from_slice(&bytes)
-        .wrap_err_with(|| format!("failed to parse denylist JSON `{}`", path.display()))
-}
-
-fn load_canonical_denylist(
-    path: &Path,
-    resolve: &dyn Fn(&str) -> Result<AccountId>,
-) -> Result<BTreeMap<String, GatewayDenylistRecord>> {
-    let records = read_gateway_denylist(path)?;
-    let mut map = BTreeMap::new();
-    for (index, record) in records.into_iter().enumerate() {
-        let descriptor = descriptor_for_record(&record, index, path, resolve)?;
-        if map.insert(descriptor.clone(), record).is_some() {
-            return Err(eyre!(
-                "duplicate denylist descriptor `{descriptor}` in `{}` (entry #{index})",
-                path.display()
-            ));
-        }
-    }
-    Ok(map)
-}
-
-fn descriptor_for_record(
-    record: &GatewayDenylistRecord,
-    index: usize,
-    source: &Path,
-    resolve: &dyn Fn(&str) -> Result<AccountId>,
-) -> Result<String> {
-    let validation = record.validate(resolve).wrap_err_with(|| {
-        format!(
-            "validation failed for entry #{index} in `{}`",
-            source.display()
-        )
-    })?;
-    merkle_descriptor(validation.kind, record).wrap_err_with(|| {
-        format!(
-            "failed to compute descriptor for entry #{index} in `{}`",
-            source.display()
-        )
-    })
-}
-
-fn normalise_descriptor_input(value: &str) -> Result<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(eyre!("descriptor must not be empty"));
-    }
-    if !trimmed.contains(':') {
-        return Err(eyre!(
-            "descriptor `{trimmed}` must include a kind prefix (e.g. provider:..., manifest_digest:...)"
-        ));
-    }
-    let mut segments = trimmed.splitn(2, ':');
-    let kind = segments.next().unwrap_or_default();
-    let rest = segments
-        .next()
-        .ok_or_else(|| eyre!("descriptor `{trimmed}` must include a payload after `:`"))?;
-    let rest = rest.trim();
-    let payload = match kind {
-        "provider" | "manifest_digest" => rest.to_ascii_uppercase(),
-        "perceptual_family" => {
-            if let Some((family, variant)) = rest.split_once(':') {
-                format!("{}:{}", family.trim(), variant.trim())
-            } else {
-                rest.to_owned()
-            }
-        }
-        _ => rest.to_owned(),
-    };
-    Ok(format!("{kind}:{payload}"))
-}
-
 fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -9399,491 +12041,6 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-fn build_gateway_merkle_leaves(
-    entries: &[GatewayDenylistRecord],
-    resolve: &dyn Fn(&str) -> Result<AccountId>,
-) -> Result<Vec<GatewayMerkleLeaf>> {
-    if entries.is_empty() {
-        return Err(eyre!("denylist contains no entries"));
-    }
-
-    let mut leaves = Vec::with_capacity(entries.len());
-    for (index, record) in entries.iter().enumerate() {
-        let validation = record
-            .validate(resolve)
-            .wrap_err_with(|| format!("validation failed for entry #{index}"))?;
-        let leaf = gateway_leaf_from_record(record, &validation)
-            .wrap_err_with(|| format!("failed to canonicalise entry #{index}"))?;
-        leaves.push(leaf);
-    }
-
-    Ok(leaves)
-}
-
-#[allow(clippy::too_many_lines)]
-fn gateway_leaf_from_record(
-    record: &GatewayDenylistRecord,
-    validation: &GatewayRecordValidation,
-) -> Result<GatewayMerkleLeaf> {
-    let descriptor = merkle_descriptor(validation.kind, record)?;
-    let key =
-        match validation.kind {
-            GatewayRecordKind::Provider => {
-                let provider_id = parse_hex_array::<32>(
-                    record.provider_id_hex.as_deref().ok_or_else(|| {
-                        eyre!("`provider_id_hex` is required for provider entries")
-                    })?,
-                    "provider_id_hex",
-                )?;
-                GatewayMerkleLeafKey::Provider { provider_id }
-            }
-            GatewayRecordKind::ManifestDigest => {
-                let digest = parse_hex_array::<32>(
-                    record.manifest_digest_hex.as_deref().ok_or_else(|| {
-                        eyre!("`manifest_digest_hex` is required for manifest entries")
-                    })?,
-                    "manifest_digest_hex",
-                )?;
-                GatewayMerkleLeafKey::ManifestDigest { digest }
-            }
-            GatewayRecordKind::Cid => {
-                let (encoding, payload, _) = canonicalize_cid(record)?;
-                GatewayMerkleLeafKey::Cid { encoding, payload }
-            }
-            GatewayRecordKind::Url => GatewayMerkleLeafKey::Url {
-                url: record
-                    .url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| eyre!("`url` is required for url entries"))?
-                    .to_owned(),
-            },
-            GatewayRecordKind::AccountId => GatewayMerkleLeafKey::AccountId {
-                account: record
-                    .account_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| eyre!("`account_id` is required for account_id entries"))?
-                    .to_owned(),
-            },
-            GatewayRecordKind::AccountAlias => GatewayMerkleLeafKey::AccountAlias {
-                alias: record
-                    .account_alias
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| eyre!("`account_alias` is required for account_alias entries"))?
-                    .to_owned(),
-            },
-            GatewayRecordKind::PerceptualFamily => {
-                let family_id = parse_hex_array::<16>(
-                    record.family_id_hex.as_deref().ok_or_else(|| {
-                        eyre!("`family_id_hex` is required for perceptual entries")
-                    })?,
-                    "family_id_hex",
-                )?;
-                let variant_id = parse_hex_array::<16>(
-                    record.variant_id_hex.as_deref().ok_or_else(|| {
-                        eyre!("`variant_id_hex` is required for perceptual entries")
-                    })?,
-                    "variant_id_hex",
-                )?;
-                let perceptual_hash = parse_hex_array::<32>(
-                    record.perceptual_hash_hex.as_deref().ok_or_else(|| {
-                        eyre!("`perceptual_hash_hex` is required for perceptual entries")
-                    })?,
-                    "perceptual_hash_hex",
-                )?;
-                let hamming_radius = record.perceptual_hamming_radius.ok_or_else(|| {
-                    eyre!("`perceptual_hamming_radius` is required for perceptual entries")
-                })?;
-                GatewayMerkleLeafKey::PerceptualFamily {
-                    family_id,
-                    variant_id,
-                    perceptual_hash,
-                    hamming_radius,
-                    attack_vector: record
-                        .attack_vector
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToOwned::to_owned),
-                }
-            }
-        };
-
-    let policy = validation.policy;
-    let leaf = GatewayMerkleLeafV1 {
-        schema_version: GATEWAY_MERKLE_SCHEMA_VERSION,
-        key,
-        policy_tier: encode_policy_tier(policy.tier()),
-        issued_at_unix: policy.issued_at.map(OffsetDateTime::unix_timestamp),
-        expires_at_unix: policy.expires_at.map(OffsetDateTime::unix_timestamp),
-        review_due_at_unix: policy.review_due_at.map(OffsetDateTime::unix_timestamp),
-        max_expires_at_unix: policy.max_expires_at.map(OffsetDateTime::unix_timestamp),
-        jurisdiction: trimmed_option(record.jurisdiction.as_deref()),
-        reason: trimmed_option(record.reason.as_deref()),
-        alias: record
-            .alias
-            .as_deref()
-            .or(record.account_alias.as_deref())
-            .and_then(trimmed_option_str),
-        emergency_canon: trimmed_option(record.emergency_canon.as_deref()),
-        governance_reference: trimmed_option(record.governance_reference.as_deref()),
-    };
-    let hash = hash_leaf(&leaf.encode());
-
-    Ok(GatewayMerkleLeaf {
-        kind: validation.kind,
-        descriptor,
-        policy_tier: policy.tier(),
-        hash,
-    })
-}
-
-fn encode_policy_tier(tier: GatewayRecordPolicyTier) -> u8 {
-    match tier {
-        GatewayRecordPolicyTier::Standard => 0,
-        GatewayRecordPolicyTier::Emergency => 1,
-        GatewayRecordPolicyTier::Permanent => 2,
-    }
-}
-
-fn trimmed_option(value: Option<&str>) -> Option<String> {
-    value.and_then(trimmed_option_str)
-}
-
-fn trimmed_option_str(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn canonicalize_cid(
-    record: &GatewayDenylistRecord,
-) -> Result<(GatewayMerkleCidEncoding, Vec<u8>, String)> {
-    if let Some(b64) = record.cid_b64.as_deref() {
-        let trimmed = b64.trim();
-        let payload = decode_base64_string(trimmed, "cid_b64")?;
-        return Ok((
-            GatewayMerkleCidEncoding::Base64,
-            payload,
-            trimmed.to_owned(),
-        ));
-    }
-    if let Some(hex_value) = record.cid_hex.as_deref() {
-        let trimmed = hex_value.trim();
-        let payload =
-            hex::decode(trimmed).map_err(|err| eyre!("failed to decode cid hex payload: {err}"))?;
-        return Ok((GatewayMerkleCidEncoding::Hex, payload, trimmed.to_owned()));
-    }
-    if let Some(text) = record.cid_utf8.as_deref() {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(eyre!("`cid_utf8` must not be empty"));
-        }
-        return Ok((
-            GatewayMerkleCidEncoding::Utf8,
-            trimmed.as_bytes().to_vec(),
-            trimmed.to_owned(),
-        ));
-    }
-    Err(eyre!(
-        "cid entries require `cid_b64`, `cid_hex`, or `cid_utf8` field"
-    ))
-}
-
-fn merkle_descriptor(kind: GatewayRecordKind, record: &GatewayDenylistRecord) -> Result<String> {
-    match kind {
-        GatewayRecordKind::Provider => {
-            let bytes = parse_hex_array::<32>(
-                record
-                    .provider_id_hex
-                    .as_deref()
-                    .ok_or_else(|| eyre!("`provider_id_hex` missing for provider entry"))?,
-                "provider_id_hex",
-            )?;
-            Ok(format!("provider:{}", hex::encode_upper(bytes)))
-        }
-        GatewayRecordKind::ManifestDigest => {
-            let bytes = parse_hex_array::<32>(
-                record
-                    .manifest_digest_hex
-                    .as_deref()
-                    .ok_or_else(|| eyre!("`manifest_digest_hex` missing for manifest entry"))?,
-                "manifest_digest_hex",
-            )?;
-            Ok(format!("manifest_digest:{}", hex::encode_upper(bytes)))
-        }
-        GatewayRecordKind::Cid => {
-            let (encoding, _, literal) = canonicalize_cid(record)?;
-            let label = match encoding {
-                GatewayMerkleCidEncoding::Base64 => "b64",
-                GatewayMerkleCidEncoding::Hex => "hex",
-                GatewayMerkleCidEncoding::Utf8 => "utf8",
-            };
-            Ok(format!("cid:{label}:{literal}"))
-        }
-        GatewayRecordKind::Url => record
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| format!("url:{value}"))
-            .ok_or_else(|| eyre!("`url` is required for url entries")),
-        GatewayRecordKind::AccountId => record
-            .account_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| format!("account_id:{value}"))
-            .ok_or_else(|| eyre!("`account_id` is required for account_id entries")),
-        GatewayRecordKind::AccountAlias => record
-            .account_alias
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| format!("account_alias:{value}"))
-            .ok_or_else(|| eyre!("`account_alias` is required for account_alias entries")),
-        GatewayRecordKind::PerceptualFamily => {
-            let family = record
-                .family_id_hex
-                .as_deref()
-                .ok_or_else(|| eyre!("`family_id_hex` is required for perceptual entries"))?;
-            let variant = record
-                .variant_id_hex
-                .as_deref()
-                .ok_or_else(|| eyre!("`variant_id_hex` is required for perceptual entries"))?;
-            Ok(format!(
-                "perceptual_family:{}:{}",
-                family.trim(),
-                variant.trim()
-            ))
-        }
-    }
-}
-
-fn hash_leaf(bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(bytes).as_bytes()
-}
-
-fn build_merkle_levels(leaves: &[[u8; 32]]) -> Result<Vec<Vec<[u8; 32]>>> {
-    if leaves.is_empty() {
-        return Err(eyre!("cannot compute Merkle levels for zero leaves"));
-    }
-    let mut current = leaves.to_vec();
-    let mut levels = vec![current.clone()];
-
-    while current.len() > 1 {
-        let mut next = Vec::with_capacity(current.len().div_ceil(2));
-        for chunk in current.chunks(2) {
-            let parent = if chunk.len() == 2 {
-                hash_pair(&chunk[0], &chunk[1])
-            } else {
-                hash_pair(&chunk[0], &chunk[0])
-            };
-            next.push(parent);
-        }
-        levels.push(next.clone());
-        current = next;
-    }
-
-    Ok(levels)
-}
-
-fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(left);
-    hasher.update(right);
-    *hasher.finalize().as_bytes()
-}
-
-fn build_merkle_proof(
-    levels: &[Vec<[u8; 32]>],
-    mut index: usize,
-) -> Result<Vec<GatewayMerkleProofNode>> {
-    if levels.is_empty() || levels[0].is_empty() {
-        return Err(eyre!("cannot build Merkle proof without leaves"));
-    }
-    if index >= levels[0].len() {
-        return Err(eyre!(
-            "requested proof index {index} exceeds leaf count {}",
-            levels[0].len()
-        ));
-    }
-    if levels.len() == 1 {
-        return Ok(Vec::new());
-    }
-
-    let mut proof = Vec::with_capacity(levels.len() - 1);
-    for nodes in levels.iter().take(levels.len() - 1) {
-        let sibling_index = if index.is_multiple_of(2) {
-            index + 1
-        } else {
-            index.saturating_sub(1)
-        };
-        if sibling_index < nodes.len() {
-            let direction = if index.is_multiple_of(2) {
-                "right"
-            } else {
-                "left"
-            };
-            proof.push(GatewayMerkleProofNode {
-                direction: direction.to_owned(),
-                sibling_hex: format_digest_hex(&nodes[sibling_index]),
-                duplicate: false,
-            });
-        } else {
-            proof.push(GatewayMerkleProofNode {
-                direction: "right".to_owned(),
-                sibling_hex: format_digest_hex(&nodes[index]),
-                duplicate: true,
-            });
-        }
-        index /= 2;
-    }
-
-    Ok(proof)
-}
-
-fn format_digest_hex(digest: &[u8; 32]) -> String {
-    hex::encode_upper(digest)
-}
-
-fn make_snapshot_entry(index: usize, leaf: &GatewayMerkleLeaf) -> GatewayMerkleSnapshotEntry {
-    GatewayMerkleSnapshotEntry {
-        index,
-        kind: leaf.kind.as_str().to_owned(),
-        descriptor: leaf.descriptor.clone(),
-        hash_hex: format_digest_hex(&leaf.hash),
-        policy_tier: leaf.policy_tier.as_str().to_owned(),
-    }
-}
-
-fn find_merkle_entry_by_descriptor(
-    leaves: &[GatewayMerkleLeaf],
-    descriptor: &str,
-) -> Option<(usize, GatewayMerkleSnapshotEntry)> {
-    let needle = descriptor.trim();
-    if needle.is_empty() {
-        return None;
-    }
-    leaves.iter().enumerate().find_map(|(index, leaf)| {
-        let entry = make_snapshot_entry(index, leaf);
-        if entry.descriptor == needle {
-            Some((index, entry))
-        } else {
-            None
-        }
-    })
-}
-
-fn build_gateway_merkle_snapshot(
-    entries: &[GatewayDenylistRecord],
-    resolve: &dyn Fn(&str) -> Result<AccountId>,
-) -> Result<GatewayMerkleSnapshotSummary> {
-    let leaves = build_gateway_merkle_leaves(entries, resolve)?;
-    let hashes: Vec<[u8; 32]> = leaves.iter().map(|leaf| leaf.hash).collect();
-    let levels = build_merkle_levels(&hashes)?;
-    let root = levels
-        .last()
-        .and_then(|level| level.first())
-        .ok_or_else(|| eyre!("failed to compute Merkle root"))?;
-    let summary_entries: Vec<_> = leaves
-        .iter()
-        .enumerate()
-        .map(|(index, leaf)| make_snapshot_entry(index, leaf))
-        .collect();
-    Ok(GatewayMerkleSnapshotSummary {
-        schema_version: GATEWAY_MERKLE_SCHEMA_VERSION,
-        root_hex: format_digest_hex(root),
-        leaf_count: summary_entries.len(),
-        entries: summary_entries,
-    })
-}
-
-fn write_gateway_merkle_snapshot(
-    summary: &GatewayMerkleSnapshotSummary,
-    json_out: &Path,
-    norito_out: Option<&Path>,
-) -> Result<()> {
-    ensure_parent_dir(json_out)?;
-    let rendered =
-        norito::json::to_json_pretty(summary).wrap_err("failed to render Merkle snapshot JSON")?;
-    fs::write(json_out, rendered.as_bytes()).wrap_err_with(|| {
-        format!(
-            "failed to write Merkle snapshot to `{}`",
-            json_out.display()
-        )
-    })?;
-
-    if let Some(path) = norito_out {
-        ensure_parent_dir(path)?;
-        write_norito_payload(path, summary)?;
-    }
-
-    Ok(())
-}
-
-fn build_denylist_evidence(
-    entries: &[GatewayDenylistRecord],
-    digest_hex: &str,
-    source_path: &Path,
-    label: Option<&str>,
-    generated_at: OffsetDateTime,
-    resolve: &dyn Fn(&str) -> Result<AccountId>,
-) -> Result<GatewayDenylistEvidenceReport> {
-    let mut kind_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut tier_counts: BTreeMap<&'static str, TierAccumulator> = BTreeMap::new();
-    let mut emergency_reviews = Vec::new();
-
-    for (index, record) in entries.iter().enumerate() {
-        let validation = record
-            .validate(resolve)
-            .wrap_err_with(|| format!("validation failed for entry #{index}"))?;
-        *kind_counts.entry(validation.kind.as_str()).or_default() += 1;
-        tier_counts
-            .entry(validation.policy.tier().as_str())
-            .or_default()
-            .observe(&validation.policy);
-        if validation.policy.tier() == GatewayRecordPolicyTier::Emergency {
-            emergency_reviews.push(GatewayEmergencyEvidence::from_record(
-                index,
-                record,
-                &validation,
-            )?);
-        }
-    }
-
-    let totals = GatewayEvidenceTotals {
-        by_kind: kind_counts
-            .into_iter()
-            .map(|(label, count)| EvidenceCount {
-                label: label.to_owned(),
-                count,
-            })
-            .collect(),
-        by_policy_tier: tier_counts
-            .into_iter()
-            .map(|(tier, acc)| acc.into_summary(tier))
-            .collect(),
-    };
-
-    Ok(GatewayDenylistEvidenceReport {
-        generated_at: format_datetime(generated_at),
-        label: label.map(str::to_owned),
-        source: GatewayEvidenceSource {
-            path: source_path.display().to_string(),
-            digest_blake3_hex: digest_hex.to_owned(),
-            entry_count: entries.len(),
-        },
-        totals,
-        emergency_reviews,
-    })
-}
-
 #[allow(clippy::too_many_lines)]
 impl Run for GatewayRoutePlanArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
@@ -9909,7 +12066,6 @@ impl Run for GatewayRoutePlanArgs {
         let include_csp = !self.no_csp;
         let include_permissions = !self.no_permissions_policy;
         let include_hsts = !self.no_hsts;
-
         let primary_context = RouteBindingContext {
             manifest_json: self.manifest_json.clone(),
             alias: alias.clone(),
@@ -9923,7 +12079,6 @@ impl Run for GatewayRoutePlanArgs {
         };
         let primary_binding = build_route_binding(&primary_context)?;
         write_optional_output(headers_out.as_ref(), &primary_binding.headers_template)?;
-
         let rollback_value = if let Some(rollback_manifest) = self.rollback_manifest_json.as_ref() {
             let rollback_context = RouteBindingContext {
                 manifest_json: rollback_manifest.clone(),
@@ -9962,7 +12117,6 @@ impl Run for GatewayRoutePlanArgs {
         } else {
             None
         };
-
         if let Some(parent) = self.output_path.parent() {
             fs::create_dir_all(parent).wrap_err_with(|| {
                 format!(
@@ -9971,7 +12125,6 @@ impl Run for GatewayRoutePlanArgs {
                 )
             })?;
         }
-
         let mut plan = Map::new();
         plan.insert("version".into(), Value::from(1u64));
         plan.insert("generated_at".into(), Value::from(generated_at));
@@ -10014,7 +12167,6 @@ impl Run for GatewayRoutePlanArgs {
         if let Some(rollback) = rollback_value {
             plan.insert("rollback".into(), rollback);
         }
-
         let mut payload = norito::json::to_vec_pretty(&Value::Object(plan))?;
         payload.push(b'\n');
         fs::write(&self.output_path, &payload).wrap_err_with(|| {
@@ -10023,7 +12175,6 @@ impl Run for GatewayRoutePlanArgs {
                 self.output_path.display()
             )
         })?;
-
         context.println(format_args!("wrote {}", self.output_path.display()))?;
         if let Some(path) = headers_out.as_ref() {
             context.println(format_args!("headers written to {}", path.display()))?;
@@ -10036,54 +12187,9 @@ impl Run for GatewayRoutePlanArgs {
                 path.display()
             ))?;
         }
-
         Ok(())
     }
 }
-
-impl Run for GatewayEvidenceArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bytes = fs::read(&self.denylist_path).wrap_err_with(|| {
-            format!(
-                "failed to read denylist from `{}`",
-                self.denylist_path.display()
-            )
-        })?;
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_slice(&bytes).wrap_err("failed to parse denylist JSON")?;
-        let digest_hex = blake3::hash(&bytes).to_hex().to_string();
-        let generated_at = OffsetDateTime::now_utc();
-        let resolve = |literal: &str| crate::resolve_account_id(context, literal);
-        let report = build_denylist_evidence(
-            &entries,
-            &digest_hex,
-            &self.denylist_path,
-            self.label.as_deref(),
-            generated_at,
-            &resolve,
-        )?;
-
-        if let Some(parent) = self.output_path.parent() {
-            fs::create_dir_all(parent)
-                .wrap_err_with(|| format!("failed to create `{}`", parent.display()))?;
-        }
-        let payload = norito::json::to_vec_pretty(&report)?;
-        fs::write(&self.output_path, &payload).wrap_err_with(|| {
-            format!(
-                "failed to write evidence bundle to `{}`",
-                self.output_path.display()
-            )
-        })?;
-        context.println(format_args!(
-            "wrote denylist evidence for {} entries to {} (digest {})",
-            report.source.entry_count,
-            self.output_path.display(),
-            report.source.digest_blake3_hex,
-        ))?;
-        Ok(())
-    }
-}
-
 #[derive(clap::Args, Debug)]
 pub struct GatewayCacheInvalidateArgs {
     /// Cache invalidation API endpoint (HTTP/S).
@@ -10112,7 +12218,6 @@ pub struct GatewayCacheInvalidateArgs {
     #[arg(long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
 }
-
 impl Run for GatewayCacheInvalidateArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         if self.endpoint.trim().is_empty() {
@@ -10155,524 +12260,10 @@ impl Run for GatewayCacheInvalidateArgs {
         Ok(())
     }
 }
-
-#[derive(Debug, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
-struct GatewayDenylistRecord {
-    kind: String,
-    #[norito(default)]
-    provider_id_hex: Option<String>,
-    #[norito(default)]
-    manifest_digest_hex: Option<String>,
-    #[norito(default)]
-    cid_b64: Option<String>,
-    #[norito(default)]
-    cid_hex: Option<String>,
-    #[norito(default)]
-    cid_utf8: Option<String>,
-    #[norito(default)]
-    url: Option<String>,
-    #[norito(default)]
-    account_id: Option<String>,
-    #[norito(default)]
-    account_alias: Option<String>,
-    #[norito(default)]
-    jurisdiction: Option<String>,
-    #[norito(default)]
-    reason: Option<String>,
-    #[norito(default)]
-    alias: Option<String>,
-    #[norito(default)]
-    issued_at: Option<String>,
-    #[norito(default)]
-    expires_at: Option<String>,
-    #[norito(default)]
-    family_id_hex: Option<String>,
-    #[norito(default)]
-    variant_id_hex: Option<String>,
-    #[norito(default)]
-    attack_vector: Option<String>,
-    #[norito(default)]
-    perceptual_hash_hex: Option<String>,
-    #[norito(default)]
-    perceptual_hamming_radius: Option<u8>,
-    #[norito(default)]
-    policy_tier: Option<String>,
-    #[norito(default)]
-    emergency_canon: Option<String>,
-    #[norito(default)]
-    governance_reference: Option<String>,
-}
-
-const GATEWAY_MERKLE_SCHEMA_VERSION: u16 = 1;
-
-#[allow(clippy::size_of_ref)]
-#[derive(Debug, Encode)]
-struct GatewayMerkleLeafV1 {
-    schema_version: u16,
-    key: GatewayMerkleLeafKey,
-    policy_tier: u8,
-    issued_at_unix: Option<i64>,
-    expires_at_unix: Option<i64>,
-    review_due_at_unix: Option<i64>,
-    max_expires_at_unix: Option<i64>,
-    jurisdiction: Option<String>,
-    reason: Option<String>,
-    alias: Option<String>,
-    emergency_canon: Option<String>,
-    governance_reference: Option<String>,
-}
-
-#[allow(clippy::size_of_ref)]
-#[derive(Debug, Encode)]
-enum GatewayMerkleLeafKey {
-    Provider {
-        provider_id: [u8; 32],
-    },
-    ManifestDigest {
-        digest: [u8; 32],
-    },
-    Cid {
-        encoding: GatewayMerkleCidEncoding,
-        payload: Vec<u8>,
-    },
-    Url {
-        url: String,
-    },
-    AccountId {
-        account: String,
-    },
-    AccountAlias {
-        alias: String,
-    },
-    PerceptualFamily {
-        family_id: [u8; 16],
-        variant_id: [u8; 16],
-        perceptual_hash: [u8; 32],
-        hamming_radius: u8,
-        attack_vector: Option<String>,
-    },
-}
-
-#[allow(clippy::size_of_ref)]
-#[derive(Debug, Encode, Copy, Clone)]
-enum GatewayMerkleCidEncoding {
-    Base64,
-    Hex,
-    Utf8,
-}
-
-#[derive(Clone, Debug)]
-struct GatewayMerkleLeaf {
-    kind: GatewayRecordKind,
-    descriptor: String,
-    policy_tier: GatewayRecordPolicyTier,
-    hash: [u8; 32],
-}
-
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-struct GatewayMerkleSnapshotSummary {
-    schema_version: u16,
-    root_hex: String,
-    leaf_count: usize,
-    entries: Vec<GatewayMerkleSnapshotEntry>,
-}
-
-#[derive(
-    Clone,
-    Debug,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-struct GatewayMerkleSnapshotEntry {
-    index: usize,
-    kind: String,
-    descriptor: String,
-    hash_hex: String,
-    policy_tier: String,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-struct GatewayMerkleProofOutput {
-    schema_version: u16,
-    root_hex: String,
-    entry: GatewayMerkleSnapshotEntry,
-    proof: Vec<GatewayMerkleProofNode>,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-struct GatewayMerkleProofNode {
-    direction: String,
-    sibling_hex: String,
-    duplicate: bool,
-}
-
-const STANDARD_POLICY_TTL: Duration = defaults::sorafs::gateway::denylist::STANDARD_TTL;
-const EMERGENCY_POLICY_TTL: Duration = defaults::sorafs::gateway::denylist::EMERGENCY_TTL;
-const EMERGENCY_REVIEW_WINDOW: Duration =
-    defaults::sorafs::gateway::denylist::EMERGENCY_REVIEW_WINDOW;
-const PERMANENT_NEEDS_REFERENCE: bool =
-    defaults::sorafs::gateway::denylist::REQUIRE_GOVERNANCE_REFERENCE;
-
-impl GatewayDenylistRecord {
-    fn validate(
-        &self,
-        resolve: &dyn Fn(&str) -> Result<AccountId>,
-    ) -> Result<GatewayRecordValidation> {
-        ensure_optional_non_empty(self.jurisdiction.as_deref(), "jurisdiction")?;
-        ensure_optional_non_empty(self.reason.as_deref(), "reason")?;
-        ensure_optional_non_empty(self.alias.as_deref(), "alias")?;
-
-        let policy = self.policy_window()?;
-
-        let kind = match self.kind.as_str() {
-            "provider" => {
-                let hex = self
-                    .provider_id_hex
-                    .as_deref()
-                    .ok_or_else(|| eyre!("`provider_id_hex` is required for provider entries"))?;
-                let _: [u8; 32] = parse_hex_array::<32>(hex, "provider_id_hex")?;
-                Ok(GatewayRecordKind::Provider)
-            }
-            "manifest_digest" => {
-                let hex = self.manifest_digest_hex.as_deref().ok_or_else(|| {
-                    eyre!("`manifest_digest_hex` is required for manifest_digest entries")
-                })?;
-                let _: [u8; 32] = parse_hex_array::<32>(hex, "manifest_digest_hex")?;
-                Ok(GatewayRecordKind::ManifestDigest)
-            }
-            "cid" => {
-                self.validate_cid_fields()?;
-                Ok(GatewayRecordKind::Cid)
-            }
-            "url" => {
-                let value = self
-                    .url
-                    .as_deref()
-                    .ok_or_else(|| eyre!("`url` is required for url entries"))?;
-                if value.trim().is_empty() {
-                    return Err(eyre!("`url` must not be empty"));
-                }
-                Ok(GatewayRecordKind::Url)
-            }
-            "account_id" => {
-                let value = self
-                    .account_id
-                    .as_deref()
-                    .ok_or_else(|| eyre!("`account_id` is required for account_id entries"))?;
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    return Err(eyre!("`account_id` must not be empty"));
-                }
-                // Validate as a strict canonical I105 account literal.
-                resolve(trimmed).wrap_err("failed to resolve `account_id`")?;
-                if let Some(alias) = self.account_alias.as_deref()
-                    && alias.trim().is_empty()
-                {
-                    return Err(eyre!("`account_alias` must not be empty when supplied"));
-                }
-                Ok(GatewayRecordKind::AccountId)
-            }
-            "account_alias" => {
-                let alias = self.account_alias.as_deref().ok_or_else(|| {
-                    eyre!("`account_alias` is required for account_alias entries")
-                })?;
-                let trimmed = alias.trim();
-                if trimmed.is_empty() {
-                    return Err(eyre!("`account_alias` must not be empty"));
-                }
-                if !trimmed.contains('@') {
-                    return Err(eyre!(
-                        "`account_alias` must include an `@` separator (got `{trimmed}`)"
-                    ));
-                }
-                Ok(GatewayRecordKind::AccountAlias)
-            }
-            "perceptual_family" => {
-                let family_hex = self.family_id_hex.as_deref().ok_or_else(|| {
-                    eyre!("`family_id_hex` is required for perceptual_family entries")
-                })?;
-                let _: [u8; 16] = parse_hex_array::<16>(family_hex, "family_id_hex")?;
-
-                let variant_hex = self.variant_id_hex.as_deref().ok_or_else(|| {
-                    eyre!("`variant_id_hex` is required for perceptual_family entries")
-                })?;
-                let _: [u8; 16] = parse_hex_array::<16>(variant_hex, "variant_id_hex")?;
-
-                let hash_hex = self.perceptual_hash_hex.as_deref().ok_or_else(|| {
-                    eyre!("`perceptual_hash_hex` is required for perceptual_family entries")
-                })?;
-                let _: [u8; 32] = parse_hex_array::<32>(hash_hex, "perceptual_hash_hex")?;
-
-                let radius = self.perceptual_hamming_radius.ok_or_else(|| {
-                    eyre!("`perceptual_hamming_radius` is required for perceptual_family entries")
-                })?;
-                if radius == 0 {
-                    return Err(eyre!(
-                        "`perceptual_hamming_radius` must be greater than zero"
-                    ));
-                }
-                ensure_optional_non_empty(self.attack_vector.as_deref(), "attack_vector")?;
-                Ok(GatewayRecordKind::PerceptualFamily)
-            }
-            other => Err(eyre!("unsupported denylist kind `{other}`")),
-        }?;
-
-        Ok(GatewayRecordValidation { kind, policy })
-    }
-
-    fn validate_cid_fields(&self) -> Result<()> {
-        if let Some(b64) = self.cid_b64.as_deref() {
-            let decoded = STANDARD
-                .decode(b64.trim())
-                .wrap_err("invalid base64 payload in `cid_b64`")?;
-            if decoded.is_empty() {
-                return Err(eyre!("`cid_b64` must not decode to an empty payload"));
-            }
-            return Ok(());
-        }
-
-        if let Some(hex_value) = self.cid_hex.as_deref() {
-            let decoded =
-                hex::decode(hex_value.trim()).wrap_err("invalid hex payload in `cid_hex`")?;
-            if decoded.is_empty() {
-                return Err(eyre!("`cid_hex` must not decode to an empty payload"));
-            }
-            return Ok(());
-        }
-
-        if let Some(text) = self.cid_utf8.as_deref() {
-            if text.trim().is_empty() {
-                return Err(eyre!("`cid_utf8` must not be empty"));
-            }
-            return Ok(());
-        }
-
-        Err(eyre!(
-            "cid entries require `cid_b64`, `cid_hex`, or `cid_utf8` field"
-        ))
-    }
-
-    fn policy_window(&self) -> Result<GatewayPolicyWindow> {
-        let issued_at = parse_timestamp(self.issued_at.as_deref(), "issued_at")?;
-        let expires_at = parse_timestamp(self.expires_at.as_deref(), "expires_at")?;
-        if let (Some(issued), Some(expires)) = (issued_at, expires_at)
-            && expires <= issued
-        {
-            return Err(eyre!(
-                "`expires_at` must be later than `issued_at` ({} <= {})",
-                expires,
-                issued
-            ));
-        }
-
-        let tier = GatewayRecordPolicyTier::parse(self.policy_tier.as_deref())?;
-        let mut max_expires_at = None;
-        let mut review_due_at = None;
-
-        match tier {
-            GatewayRecordPolicyTier::Standard => {
-                let issued = issued_at
-                    .ok_or_else(|| eyre!("`issued_at` is required for standard entries"))?;
-                let dead_line = add_datetime_duration(issued, STANDARD_POLICY_TTL, "standard TTL")?;
-                let expires = expires_at.unwrap_or(dead_line);
-                if expires > dead_line {
-                    return Err(eyre!(
-                        "`expires_at` exceeds the {}-second standard TTL",
-                        STANDARD_POLICY_TTL.as_secs()
-                    ));
-                }
-                max_expires_at = Some(dead_line);
-            }
-            GatewayRecordPolicyTier::Emergency => {
-                let issued = issued_at
-                    .ok_or_else(|| eyre!("`issued_at` is required for emergency entries"))?;
-                if tier.requires_canon()
-                    && self
-                        .emergency_canon
-                        .as_deref()
-                        .is_none_or(|value| value.trim().is_empty())
-                {
-                    return Err(eyre!("`emergency_canon` is required for emergency entries"));
-                }
-                let max_expiry =
-                    add_datetime_duration(issued, EMERGENCY_POLICY_TTL, "emergency TTL")?;
-                let expires = expires_at.unwrap_or(max_expiry);
-                if expires > max_expiry {
-                    return Err(eyre!(
-                        "`expires_at` exceeds the {}-second emergency TTL",
-                        EMERGENCY_POLICY_TTL.as_secs()
-                    ));
-                }
-                let review_deadline = add_datetime_duration(
-                    issued,
-                    EMERGENCY_REVIEW_WINDOW,
-                    "emergency review window",
-                )?;
-                review_due_at = Some(review_deadline);
-                max_expires_at = Some(max_expiry);
-            }
-            GatewayRecordPolicyTier::Permanent => {
-                if expires_at.is_some() {
-                    return Err(eyre!("permanent entries must omit `expires_at`"));
-                }
-                if PERMANENT_NEEDS_REFERENCE
-                    && tier.requires_governance_reference()
-                    && self
-                        .governance_reference
-                        .as_deref()
-                        .is_none_or(|value| value.trim().is_empty())
-                {
-                    return Err(eyre!(
-                        "`governance_reference` is required for permanent entries"
-                    ));
-                }
-            }
-        }
-
-        Ok(GatewayPolicyWindow {
-            tier,
-            issued_at,
-            expires_at,
-            max_expires_at,
-            review_due_at,
-        })
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
-enum GatewayRecordKind {
-    Provider,
-    ManifestDigest,
-    Cid,
-    Url,
-    AccountId,
-    AccountAlias,
-    PerceptualFamily,
-}
-
-impl GatewayRecordKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            GatewayRecordKind::Provider => "provider",
-            GatewayRecordKind::ManifestDigest => "manifest_digest",
-            GatewayRecordKind::Cid => "cid",
-            GatewayRecordKind::Url => "url",
-            GatewayRecordKind::AccountId => "account_id",
-            GatewayRecordKind::AccountAlias => "account_alias",
-            GatewayRecordKind::PerceptualFamily => "perceptual_family",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GatewayPolicyWindow {
-    tier: GatewayRecordPolicyTier,
-    issued_at: Option<OffsetDateTime>,
-    expires_at: Option<OffsetDateTime>,
-    max_expires_at: Option<OffsetDateTime>,
-    review_due_at: Option<OffsetDateTime>,
-}
-
-impl GatewayPolicyWindow {
-    fn tier(self) -> GatewayRecordPolicyTier {
-        self.tier
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GatewayRecordValidation {
-    kind: GatewayRecordKind,
-    policy: GatewayPolicyWindow,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum GatewayRecordPolicyTier {
-    Standard,
-    Emergency,
-    Permanent,
-}
-
-impl GatewayRecordPolicyTier {
-    fn parse(value: Option<&str>) -> Result<Self> {
-        let Some(label) = value.map(|raw| raw.trim().to_ascii_lowercase()) else {
-            return Ok(Self::Standard);
-        };
-        match label.as_str() {
-            "standard" | "default" => Ok(Self::Standard),
-            "emergency" => Ok(Self::Emergency),
-            "permanent" => Ok(Self::Permanent),
-            other => Err(eyre!(
-                "unsupported policy tier `{other}`; expected standard|emergency|permanent"
-            )),
-        }
-    }
-
-    fn requires_canon(self) -> bool {
-        matches!(self, Self::Emergency)
-    }
-
-    fn requires_governance_reference(self) -> bool {
-        matches!(self, Self::Permanent)
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Emergency => "emergency",
-            Self::Permanent => "permanent",
-        }
-    }
-}
-
 #[cfg(test)]
 mod gateway_tests {
-    use super::tests::TestContext;
+    use super::tests::{TestContext, assert_sorafs_config_snippet_is_schema_valid};
     use super::*;
-    use std::fs;
-    use tempfile::TempDir;
-
-    fn resolve_account_literal(literal: &str) -> Result<AccountId> {
-        AccountId::parse_encoded(literal)
-            .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-            .wrap_err_with(|| format!("invalid test account literal `{literal}`"))
-    }
-
-    #[test]
-    fn sample_denylist_is_valid() {
-        let json = include_str!("../../../../docs/source/sorafs_gateway_denylist_sample.json");
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_str(json).expect("parse sample denylist");
-        assert!(!entries.is_empty(), "sample denylist should not be empty");
-        for entry in entries {
-            entry
-                .validate(&resolve_account_literal)
-                .expect("sample entry validation");
-        }
-    }
-
     #[test]
     fn template_config_uses_host_override() {
         let args = GatewayTemplateConfigArgs {
@@ -10680,17 +12271,33 @@ mod gateway_tests {
                 "gateway-a.example.com".to_owned(),
                 "gateway-b.example.com".to_owned(),
             ],
-            denylist_path: "denylist.json".to_owned(),
         };
-
         let mut ctx = TestContext::new();
         args.run(&mut ctx).expect("template command runs");
         let rendered = ctx.outputs().join("\n");
+        let config = assert_sorafs_config_snippet_is_schema_valid(&rendered);
+        assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60));
+        assert_eq!(config.gateway.rate_limit.ban, Some(Duration::from_secs(30)));
+        assert_eq_compact! { config.gateway.acme.renewal_window => Duration::from_hours(30 * 24) };
+        assert_eq_compact! { config.gateway.acme.retry_backoff => Duration::from_mins(30) };
+        assert_eq_compact! { config.gateway.acme.retry_jitter => Duration::from_mins(5) };
+        assert!(rendered.contains("[sorafs.gateway]"));
+        assert!(!rendered.contains("[torii.sorafs_gateway]"));
         assert!(rendered.contains("gateway-a.example.com"));
         assert!(rendered.contains("gateway-b.example.com"));
-        assert!(rendered.contains("denylist.json"));
+        assert!(!rendered.contains("denylist"));
     }
-
+    #[test]
+    fn direct_mode_documentation_fixture_satisfies_config_schema() {
+        let fixture = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/documentation/sorafs_gateway_direct_mode.toml"
+        ));
+        let config = assert_sorafs_config_snippet_is_schema_valid(fixture);
+        assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60));
+        assert_eq_compact! { config.gateway.rate_limit.ban => Some(Duration::from_mins(10)) };
+        assert!(config.gateway.direct_mode.is_some());
+    }
     #[test]
     fn generate_hosts_outputs_summary() {
         let args = GatewayGenerateHostsArgs {
@@ -10700,472 +12307,14 @@ mod gateway_tests {
         };
         let mut ctx = TestContext::new();
         args.run(&mut ctx).expect("generate-hosts runs");
-        assert!(
-            !ctx.outputs().is_empty(),
-            "expected at least one daemon output entry"
-        );
+        assert_compact! { !ctx.outputs().is_empty(); "expected at least one daemon output entry" };
         let output = &ctx.outputs()[0];
         assert!(output.contains("canonical"));
         assert!(output.contains("vanity"));
         assert!(output.contains("aaaaaaaa.nexus.sorafs"));
         assert!(output.contains("aaaa.nexus.direct.sorafs"));
     }
-
-    #[test]
-    fn rejects_missing_provider_hex() {
-        let record = GatewayDenylistRecord {
-            kind: "provider".to_owned(),
-            provider_id_hex: None,
-            manifest_digest_hex: None,
-            cid_b64: None,
-            cid_hex: None,
-            cid_utf8: None,
-            url: None,
-            account_id: None,
-            account_alias: None,
-            jurisdiction: None,
-            reason: None,
-            alias: None,
-            issued_at: None,
-            expires_at: None,
-            family_id_hex: None,
-            variant_id_hex: None,
-            attack_vector: None,
-            perceptual_hash_hex: None,
-            perceptual_hamming_radius: None,
-            policy_tier: None,
-            emergency_canon: None,
-            governance_reference: None,
-        };
-        assert!(record.validate(&resolve_account_literal).is_err());
-    }
-
-    #[test]
-    fn evidence_builder_reports_emergency_entries() {
-        let json = r#"
-        [
-            {
-                "kind": "account_id",
-                "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                "policy_tier": "standard",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-06-30T00:00:00Z"
-            },
-            {
-                "kind": "account_alias",
-                "account_alias": "hotline@banka",
-                "policy_tier": "emergency",
-                "issued_at": "2026-01-15T00:00:00Z",
-                "expires_at": "2026-01-20T00:00:00Z",
-                "emergency_canon": "csam-hotline"
-            }
-        ]
-        "#;
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_str(json).expect("parse fixture");
-        let timestamp = OffsetDateTime::from_unix_timestamp(1_735_488_000).expect("timestamp");
-        let report = build_denylist_evidence(
-            &entries,
-            "deadbeef",
-            Path::new("denylist.json"),
-            Some("test-bundle"),
-            timestamp,
-            &resolve_account_literal,
-        )
-        .expect("evidence");
-        assert_eq!(report.source.entry_count, 2);
-        assert_eq!(report.label.as_deref(), Some("test-bundle"));
-        assert_eq!(report.totals.by_kind.len(), 2);
-        assert_eq!(report.totals.by_policy_tier.len(), 2);
-        assert_eq!(report.emergency_reviews.len(), 1);
-        assert_eq!(
-            report.emergency_reviews[0].descriptor.as_deref(),
-            Some("hotline@banka")
-        );
-    }
-
-    #[test]
-    fn merkle_snapshot_summary_matches_expected_descriptors() {
-        let json = r#"
-        [
-            {
-                "kind": "account_id",
-                "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                "policy_tier": "standard",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-06-15T00:00:00Z"
-            },
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "emergency",
-                "issued_at": "2026-02-01T00:00:00Z",
-                "expires_at": "2026-02-15T00:00:00Z",
-                "emergency_canon": "csam-hotline"
-            }
-        ]
-        "#;
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_str(json).expect("parse fixture");
-        let leaves = build_gateway_merkle_leaves(&entries, &resolve_account_literal)
-            .expect("canonical leaves");
-        let hashes: Vec<[u8; 32]> = leaves.iter().map(|leaf| leaf.hash).collect();
-        let levels = build_merkle_levels(&hashes).expect("build levels");
-        let root_hex = levels
-            .last()
-            .and_then(|level| level.first())
-            .map(format_digest_hex)
-            .expect("root hex");
-        assert_eq!(leaves.len(), 2);
-        assert_eq!(root_hex.len(), 64);
-        let summary_entries: Vec<_> = leaves
-            .iter()
-            .enumerate()
-            .map(|(index, leaf)| make_snapshot_entry(index, leaf))
-            .collect();
-        assert_eq!(summary_entries[0].kind, "account_id");
-        assert_eq!(
-            summary_entries[0].descriptor,
-            "account_id:sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
-        );
-        assert_eq!(summary_entries[1].kind, "provider");
-        assert_eq!(
-            summary_entries[1].descriptor,
-            "provider:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        );
-        assert_eq!(summary_entries[0].hash_hex.len(), 64);
-        assert_eq!(summary_entries[1].hash_hex.len(), 64);
-    }
-
-    #[test]
-    fn merkle_proof_round_trips() {
-        let json = r#"
-        [
-            {
-                "kind": "account_id",
-                "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                "policy_tier": "standard",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-06-15T00:00:00Z"
-            },
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "emergency",
-                "issued_at": "2026-02-01T00:00:00Z",
-                "expires_at": "2026-02-15T00:00:00Z",
-                "emergency_canon": "csam-hotline"
-            }
-        ]
-        "#;
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_str(json).expect("parse fixture");
-        let leaves = build_gateway_merkle_leaves(&entries, &resolve_account_literal)
-            .expect("canonical leaves");
-        let hashes: Vec<[u8; 32]> = leaves.iter().map(|leaf| leaf.hash).collect();
-        let levels = build_merkle_levels(&hashes).expect("build levels");
-        let root = levels
-            .last()
-            .and_then(|level| level.first())
-            .copied()
-            .expect("root");
-        let proof = build_merkle_proof(&levels, 1).expect("proof");
-        let recomputed = verify_hex_proof(leaves[1].hash, &proof);
-        assert_eq!(format_digest_hex(&recomputed), format_digest_hex(&root));
-    }
-
-    #[test]
-    fn merkle_snapshot_emits_norito_payload() {
-        let sample = r#"
-        [
-            {
-                "kind": "account_id",
-                "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                "account_alias": "routing@dataspace",
-                "policy_tier": "standard",
-                "issued_at": "2025-01-01T00:00:00Z",
-                "expires_at": "2025-02-01T00:00:00Z"
-            },
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "emergency",
-                "emergency_canon": "csam-hotline",
-                "issued_at": "2025-02-01T00:00:00Z",
-                "expires_at": "2025-02-10T00:00:00Z"
-            }
-        ]
-        "#;
-        let temp = TempDir::new().expect("tempdir");
-        let denylist_path = temp.path().join("denylist.json");
-        fs::write(&denylist_path, sample).expect("write denylist");
-        let json_out = temp.path().join("snapshot.json");
-        let norito_out = temp.path().join("snapshot.to");
-        let args = GatewayMerkleSnapshotArgs {
-            denylist_path,
-            json_out,
-            norito_out: Some(norito_out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("snapshot command");
-        let bytes = fs::read(&norito_out).expect("read norito");
-        let summary: GatewayMerkleSnapshotSummary =
-            decode_from_bytes(&bytes).expect("decode snapshot");
-        assert!(!summary.entries.is_empty());
-        assert_eq!(summary.root_hex.len(), 64);
-    }
-
-    #[test]
-    fn merkle_proof_emits_norito_payload() {
-        let sample = r#"
-        [
-            {
-                "kind": "account_id",
-                "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                "account_alias": "routing@dataspace",
-                "policy_tier": "standard",
-                "issued_at": "2025-01-01T00:00:00Z",
-                "expires_at": "2025-02-01T00:00:00Z"
-            },
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "emergency",
-                "emergency_canon": "csam-hotline",
-                "issued_at": "2025-02-01T00:00:00Z",
-                "expires_at": "2025-02-10T00:00:00Z"
-            }
-        ]
-        "#;
-        let temp = TempDir::new().expect("tempdir");
-        let denylist_path = temp.path().join("denylist.json");
-        fs::write(&denylist_path, sample).expect("write denylist");
-        let json_out = temp.path().join("proof.json");
-        let norito_out = temp.path().join("proof.to");
-        let args = GatewayMerkleProofArgs {
-            denylist_path,
-            index: Some(1),
-            descriptor: None,
-            json_out,
-            norito_out: Some(norito_out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("proof command");
-        let bytes = fs::read(&norito_out).expect("read norito proof");
-        let proof: GatewayMerkleProofOutput = decode_from_bytes(&bytes).expect("decode proof");
-        assert_eq!(proof.entry.index, 1);
-        assert!(!proof.proof.is_empty());
-        assert_eq!(proof.root_hex.len(), 64);
-    }
-
-    #[test]
-    fn merkle_proof_descriptor_selection() {
-        let sample = r#"
-        [
-            {
-                "kind": "account_id",
-                "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                "account_alias": "routing@dataspace",
-                "policy_tier": "standard",
-                "issued_at": "2025-01-01T00:00:00Z",
-                "expires_at": "2025-02-01T00:00:00Z"
-            },
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "emergency",
-                "emergency_canon": "csam-hotline",
-                "issued_at": "2025-02-01T00:00:00Z",
-                "expires_at": "2025-02-10T00:00:00Z"
-            }
-        ]
-        "#;
-        let temp = TempDir::new().expect("tempdir");
-        let denylist_path = temp.path().join("denylist.json");
-        fs::write(&denylist_path, sample).expect("write denylist");
-        let json_out = temp.path().join("proof_by_descriptor.json");
-        let args = GatewayMerkleProofArgs {
-            denylist_path,
-            index: None,
-            descriptor: Some(
-                "provider:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                    .to_owned(),
-            ),
-            json_out,
-            norito_out: None,
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("proof command");
-        assert!(
-            ctx.outputs()
-                .iter()
-                .any(|line| line.contains("entry #0001")),
-            "stdout should mention the resolved descriptor"
-        );
-    }
-
-    #[test]
-    fn denylist_update_merges_entries_and_emits_artifacts() {
-        let temp = TempDir::new().expect("tempdir");
-        let base_path = temp.path().join("base.json");
-        let add_path = temp.path().join("add.json");
-        let output_path = temp.path().join("updated.json");
-        let snapshot_json = temp.path().join("snapshot.json");
-        let snapshot_norito = temp.path().join("snapshot.to");
-        let evidence_path = temp.path().join("evidence.json");
-
-        let base = r#"
-        [
-            {
-                "kind": "account_alias",
-                "account_alias": "alias@dataspace",
-                "policy_tier": "standard",
-                "issued_at": "2026-01-01T00:00:00Z",
-                "expires_at": "2026-06-01T00:00:00Z"
-            },
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "standard",
-                "issued_at": "2026-02-01T00:00:00Z",
-                "expires_at": "2026-03-01T00:00:00Z"
-            }
-        ]
-        "#;
-        fs::write(&base_path, base).expect("write base denylist");
-
-        let addition = r#"
-        [
-            {
-                "kind": "manifest_digest",
-                "manifest_digest_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "policy_tier": "standard",
-                "issued_at": "2026-02-10T00:00:00Z",
-                "expires_at": "2026-03-10T00:00:00Z"
-            }
-        ]
-        "#;
-        fs::write(&add_path, addition).expect("write addition denylist");
-
-        let args = GatewayUpdateDenylistArgs {
-            base_path: base_path.clone(),
-            add_paths: vec![add_path],
-            remove_descriptors: vec!["account_alias:alias@dataspace".to_owned()],
-            output_path: Some(output_path.clone()),
-            snapshot_out: Some(snapshot_json.clone()),
-            snapshot_norito_out: Some(snapshot_norito.clone()),
-            evidence_out: Some(evidence_path.clone()),
-            label: Some("test-run".to_owned()),
-            force: false,
-            allow_replacement: false,
-            allow_missing_removals: false,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("update command runs");
-
-        let rendered = fs::read(&output_path).expect("read updated denylist");
-        let entries: Vec<GatewayDenylistRecord> =
-            norito::json::from_slice(&rendered).expect("parse updated denylist");
-        assert_eq!(entries.len(), 2);
-        assert!(
-            ctx.outputs()
-                .iter()
-                .any(|line| line.contains("Merkle root")),
-            "stdout should print merkle root"
-        );
-
-        let snapshot_bytes = fs::read(&snapshot_norito).expect("read norito snapshot");
-        let summary: GatewayMerkleSnapshotSummary =
-            decode_from_bytes(&snapshot_bytes).expect("decode norito snapshot");
-        assert_eq!(summary.leaf_count, 2);
-        assert_eq!(summary.root_hex.len(), 64);
-
-        let evidence_bytes = fs::read(&evidence_path).expect("read evidence");
-        let evidence: norito::json::Value =
-            norito::json::from_slice(&evidence_bytes).expect("parse evidence json");
-        assert_eq!(evidence["label"].as_str(), Some("test-run"));
-        assert_eq!(evidence["source"]["entry_count"].as_u64(), Some(2));
-    }
-
-    #[test]
-    fn denylist_update_rejects_duplicate_without_replacement() {
-        let temp = TempDir::new().expect("tempdir");
-        let base_path = temp.path().join("base.json");
-        let add_path = temp.path().join("add.json");
-        let output_path = temp.path().join("updated.json");
-
-        let base = r#"
-        [
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "standard",
-                "issued_at": "2026-02-01T00:00:00Z",
-                "expires_at": "2026-03-01T00:00:00Z"
-            }
-        ]
-        "#;
-        fs::write(&base_path, base).expect("write base denylist");
-
-        let addition = r#"
-        [
-            {
-                "kind": "provider",
-                "provider_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "policy_tier": "standard",
-                "issued_at": "2026-04-01T00:00:00Z",
-                "expires_at": "2026-05-01T00:00:00Z"
-            }
-        ]
-        "#;
-        fs::write(&add_path, addition).expect("write addition denylist");
-
-        let args = GatewayUpdateDenylistArgs {
-            base_path,
-            add_paths: vec![add_path],
-            remove_descriptors: Vec::new(),
-            output_path: Some(output_path),
-            snapshot_out: None,
-            snapshot_norito_out: None,
-            evidence_out: None,
-            label: None,
-            force: true,
-            allow_replacement: false,
-            allow_missing_removals: false,
-        };
-
-        let mut ctx = TestContext::new();
-        let result = args.run(&mut ctx);
-        assert!(
-            result.is_err(),
-            "duplicate descriptor should be rejected without allow-replacement"
-        );
-    }
-
-    #[test]
-    fn descriptor_normalisation_uppercases_provider_hex() {
-        let descriptor =
-            normalise_descriptor_input("provider:aabbccdd").expect("normalises descriptor");
-        assert_eq!(descriptor, "provider:AABBCCDD");
-    }
-
-    fn verify_hex_proof(mut acc: [u8; 32], proof: &[GatewayMerkleProofNode]) -> [u8; 32] {
-        for node in proof {
-            let sibling = parse_hex_array::<32>(&node.sibling_hex, "sibling").expect("hex");
-            let next = if node.duplicate {
-                hash_pair(&acc, &acc)
-            } else if node.direction == "right" {
-                hash_pair(&acc, &sibling)
-            } else {
-                hash_pair(&sibling, &acc)
-            };
-            acc = next;
-        }
-        acc
-    }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum PinCommand {
     /// List manifests registered in the pin registry.
@@ -11175,30 +12324,46 @@ pub enum PinCommand {
     /// Register a manifest in the pin registry via Torii.
     Register(PinRegisterArgs),
 }
-
-impl Run for PinCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            PinCommand::List(args) => args.run(context),
-            PinCommand::Show(args) => args.run(context),
-            PinCommand::Register(args) => args.run(context),
+impl_run_for_subcommand!(PinCommand => List, Show, Register);
+#[derive(clap::Args, Debug)]
+pub struct PinListArgs {
+    /// Optional closed lifecycle filter.
+    #[arg(long, value_enum)]
+    pub status: Option<PinStatusSelector>,
+    /// Maximum number of bounded summaries to return (1 through 256).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Maximum canonical encoded page bytes (1024 through 262144).
+    #[arg(long)]
+    pub max_bytes: Option<u32>,
+    /// Exact non-zero lowercase 32-byte exclusive manifest-digest cursor.
+    #[arg(long, value_name = "HEX")]
+    pub after_digest_hex: Option<String>,
+    /// Non-zero finalized block height anchoring this page.
+    #[arg(long, requires = "expected_finalized_block_hash_hex")]
+    pub expected_finalized_height: Option<u64>,
+    /// Canonical lowercase finalized block hash anchoring this page.
+    #[arg(long, value_name = "HEX", requires = "expected_finalized_height")]
+    pub expected_finalized_block_hash_hex: Option<String>,
+}
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum PinStatusSelector {
+    /// Manifests awaiting governance approval.
+    Pending,
+    /// Approved manifests charged for replication.
+    Approved,
+    /// Retired manifests retained as lifecycle evidence.
+    Retired,
+}
+impl From<PinStatusSelector> for PinStatusKindV1 {
+    fn from(value: PinStatusSelector) -> Self {
+        match value {
+            PinStatusSelector::Pending => Self::Pending,
+            PinStatusSelector::Approved => Self::Approved,
+            PinStatusSelector::Retired => Self::Retired,
         }
     }
 }
-
-#[derive(clap::Args, Debug)]
-pub struct PinListArgs {
-    /// Optional status filter (pending, approved, retired).
-    #[arg(long)]
-    pub status: Option<String>,
-    /// Maximum number of manifests to return.
-    #[arg(long)]
-    pub limit: Option<u32>,
-    /// Offset for pagination.
-    #[arg(long)]
-    pub offset: Option<u32>,
-}
-
 impl Run for PinListArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         self.run_with(context, |client, filter| {
@@ -11206,31 +12371,40 @@ impl Run for PinListArgs {
         })
     }
 }
-
 impl PinListArgs {
     fn run_with<C, F>(&self, context: &mut C, fetch: F) -> Result<()>
     where
         C: RunContext,
         F: FnOnce(&Client, &SorafsPinListFilter<'_>) -> Result<Response<Vec<u8>>>,
     {
-        let client = context.client_from_config();
+        let after_digest_hex = self
+            .after_digest_hex
+            .as_deref()
+            .map(|digest| required_nonzero_lower_hex32(digest, "--after-digest-hex"))
+            .transpose()?;
+        let client = context.client_from_config()?;
         let filter = SorafsPinListFilter {
-            status: self.status.as_deref(),
+            finalized: SorafsPinFinalizedAnchor {
+                expected_finalized_height: self.expected_finalized_height,
+                expected_finalized_block_hash_hex: self
+                    .expected_finalized_block_hash_hex
+                    .as_deref(),
+            },
+            status: self.status.map(Into::into),
             limit: self.limit,
-            offset: self.offset,
+            max_bytes: self.max_bytes,
+            after_digest_hex: after_digest_hex.as_deref(),
         };
         let response = fetch(&client, &filter)?;
         render_json_response(context, response)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct PinShowArgs {
-    /// Hex-encoded manifest digest.
+    /// Exact non-zero lowercase 32-byte manifest digest.
     #[arg(long, value_name = "HEX")]
     pub digest: String,
 }
-
 impl Run for PinShowArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         self.run_with(context, |client, digest| {
@@ -11238,38 +12412,29 @@ impl Run for PinShowArgs {
         })
     }
 }
-
 impl PinShowArgs {
     fn run_with<C, F>(&self, context: &mut C, fetch: F) -> Result<()>
     where
         C: RunContext,
         F: FnOnce(&Client, &str) -> Result<Response<Vec<u8>>>,
     {
-        let client = context.client_from_config();
-        let response = fetch(&client, &self.digest)?;
+        let digest = required_nonzero_lower_hex32(&self.digest, "--digest")?;
+        let client = context.client_from_config()?;
+        let response = fetch(&client, &digest)?;
         let status = response.status();
         let body = response.into_body();
         match status {
             StatusCode::OK => render_json_body(context, &body),
-            StatusCode::NOT_FOUND => {
-                context.println(format_args!("manifest `{}` not found", self.digest))
-            }
+            StatusCode::NOT_FOUND => context.println(format_args!("manifest `{digest}` not found")),
             status => Err(make_http_error(status, &body)),
         }
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct PinRegisterArgs {
     /// Path to the Norito-encoded manifest (`.to`) file.
     #[arg(long, value_name = "PATH")]
     pub manifest: PathBuf,
-    /// Hex-encoded SHA3-256 digest of the chunk metadata plan.
-    #[arg(long, value_name = "HEX")]
-    pub chunk_digest: String,
-    /// Epoch recorded when submitting the manifest.
-    #[arg(long)]
-    pub submitted_epoch: u64,
     /// Optional alias namespace to bind alongside the manifest.
     #[arg(long)]
     pub alias_namespace: Option<String>,
@@ -11283,39 +12448,29 @@ pub struct PinRegisterArgs {
     #[arg(long, value_name = "HEX")]
     pub successor_of: Option<String>,
 }
-
 impl Run for PinRegisterArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let manifest_bytes = fs::read(&self.manifest).wrap_err_with(|| {
             format!("failed to read manifest from `{}`", self.manifest.display())
         })?;
-        let manifest: ManifestV1 = norito::decode_from_bytes(&manifest_bytes)
-            .wrap_err("failed to decode manifest payload")?;
-
-        let chunk_digest = parse_hex_array::<32>(&self.chunk_digest, "chunk_digest")?;
+        sorafs_manifest::decode_manifest_v1_canonical(&manifest_bytes)
+            .wrap_err("failed to decode exact canonical manifest payload")?;
         let alias_inputs = self.load_alias_inputs()?;
         let successor = self
             .successor_of
             .as_ref()
             .map(|hex| parse_hex_array::<32>(hex, "successor_of"))
             .transpose()?;
-
-        let config = context.config();
-        let client = context.client_from_config();
-
+        let client = iroha::blocking::Client::new(context.config().clone())
+            .wrap_err("failed to initialize blocking SoraFS client")?;
         let alias_ref = alias_inputs.as_ref().map(|alias| SorafsPinAlias {
             namespace: alias.namespace.as_str(),
             name: alias.name.as_str(),
             proof: alias.proof.as_slice(),
         });
-
         let response = client
             .post_sorafs_pin_register(SorafsPinRegisterArgs {
-                authority: &config.account,
-                private_key: config.key_pair.private_key(),
-                manifest: &manifest,
-                chunk_digest_sha3_256: chunk_digest,
-                submitted_epoch: self.submitted_epoch,
+                manifest_payload: &manifest_bytes,
                 alias: alias_ref,
                 successor_of: successor,
             })
@@ -11323,13 +12478,11 @@ impl Run for PinRegisterArgs {
         context.print_data(&response)
     }
 }
-
 struct AliasInputs {
     namespace: String,
     name: String,
     proof: Vec<u8>,
 }
-
 impl PinRegisterArgs {
     fn load_alias_inputs(&self) -> Result<Option<AliasInputs>> {
         match (&self.alias_namespace, &self.alias_name, &self.alias_proof) {
@@ -11353,21 +12506,12 @@ impl PinRegisterArgs {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum AliasCommand {
     /// List alias bindings exposed via Torii.
     List(AliasListArgs),
 }
-
-impl Run for AliasCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            AliasCommand::List(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(AliasCommand => List);
 #[derive(clap::Args, Debug)]
 pub struct AliasListArgs {
     /// Maximum number of aliases to return.
@@ -11376,52 +12520,63 @@ pub struct AliasListArgs {
     /// Offset for pagination.
     #[arg(long)]
     pub offset: Option<u32>,
-    /// Restrict aliases to a namespace (case-insensitive).
+    /// Restrict aliases to an exact canonical lowercase namespace.
     #[arg(long)]
     pub namespace: Option<String>,
-    /// Restrict aliases bound to a manifest digest (hex-encoded).
+    /// Restrict aliases to an exact non-zero lowercase 32-byte manifest digest.
     #[arg(long, value_name = "HEX")]
     pub manifest_digest: Option<String>,
 }
-
-impl Run for AliasListArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(context, Client::get_sorafs_aliases)
-    }
-}
-
+impl_run_with_client_methods!(AliasListArgs, Client::get_sorafs_aliases);
 impl AliasListArgs {
     fn run_with<C, F>(&self, context: &mut C, fetch: F) -> Result<()>
     where
         C: RunContext,
         F: FnOnce(&Client, &SorafsAliasListFilter<'_>) -> Result<Response<Vec<u8>>>,
     {
-        let client = context.client_from_config();
+        let manifest_digest = self
+            .manifest_digest
+            .as_deref()
+            .map(|digest| required_nonzero_lower_hex32(digest, "--manifest-digest"))
+            .transpose()?;
+        let client = context.client_from_config()?;
         let filter = SorafsAliasListFilter {
             limit: self.limit,
             offset: self.offset,
             namespace: self.namespace.as_deref(),
-            manifest_digest: self.manifest_digest.as_deref(),
+            manifest_digest: manifest_digest.as_deref(),
         };
         let response = fetch(&client, &filter)?;
         render_json_response(context, response)
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum ReplicationCommand {
     /// List replication orders.
     List(ReplicationListArgs),
 }
-
-impl Run for ReplicationCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            ReplicationCommand::List(args) => args.run(context),
+impl_run_for_subcommand!(ReplicationCommand => List);
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum ReplicationStatusSelector {
+    /// Orders still awaiting their required provider completions.
+    Pending,
+    /// Orders whose required provider completions are committed.
+    Completed,
+    /// Orders cancelled when their target pin was retired.
+    Cancelled,
+    /// Incomplete orders expired after their inclusive deadline.
+    Expired,
+}
+impl From<ReplicationStatusSelector> for SorafsReplicationStatus {
+    fn from(value: ReplicationStatusSelector) -> Self {
+        match value {
+            ReplicationStatusSelector::Pending => Self::Pending,
+            ReplicationStatusSelector::Completed => Self::Completed,
+            ReplicationStatusSelector::Cancelled => Self::Cancelled,
+            ReplicationStatusSelector::Expired => Self::Expired,
         }
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ReplicationListArgs {
     /// Maximum number of orders to return.
@@ -11430,14 +12585,13 @@ pub struct ReplicationListArgs {
     /// Offset for pagination.
     #[arg(long)]
     pub offset: Option<u32>,
-    /// Optional status filter (pending, completed, expired).
-    #[arg(long)]
-    pub status: Option<String>,
-    /// Restrict to orders for a manifest digest (hex-encoded).
+    /// Optional exact lifecycle filter.
+    #[arg(long, value_enum)]
+    pub status: Option<ReplicationStatusSelector>,
+    /// Restrict orders to an exact non-zero lowercase 32-byte manifest digest.
     #[arg(long, value_name = "HEX")]
     pub manifest_digest: Option<String>,
 }
-
 impl Run for ReplicationListArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         self.run_with(context, |client, filter| {
@@ -11445,165 +12599,41 @@ impl Run for ReplicationListArgs {
         })
     }
 }
-
 impl ReplicationListArgs {
     fn run_with<C, F>(&self, context: &mut C, fetch: F) -> Result<()>
     where
         C: RunContext,
         F: FnOnce(&Client, &SorafsReplicationListFilter<'_>) -> Result<Response<Vec<u8>>>,
     {
-        let client = context.client_from_config();
+        let manifest_digest = self
+            .manifest_digest
+            .as_deref()
+            .map(|digest| required_nonzero_lower_hex32(digest, "--manifest-digest"))
+            .transpose()?;
+        let client = context.client_from_config()?;
         let filter = SorafsReplicationListFilter {
             limit: self.limit,
             offset: self.offset,
-            status: self.status.as_deref(),
-            manifest_digest: self.manifest_digest.as_deref(),
+            status: self.status.map(Into::into),
+            manifest_digest: manifest_digest.as_deref(),
         };
         let response = fetch(&client, &filter)?;
         render_json_response(context, response)
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum StorageCommand {
-    /// Submit a manifest + payload to local storage for pinning.
-    Pin(StoragePinArgs),
     /// Issue and inspect stream tokens for chunk-range gateways.
     #[command(subcommand)]
     Token(StorageTokenCommand),
 }
-
-impl Run for StorageCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            StorageCommand::Pin(args) => args.run(context),
-            StorageCommand::Token(cmd) => cmd.run(context),
-        }
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct StoragePinArgs {
-    /// Path to the Norito-encoded manifest (`.to` file).
-    #[arg(long, value_name = "PATH")]
-    pub manifest: PathBuf,
-    /// Path to the raw payload bytes referenced by the manifest.
-    #[arg(long, value_name = "PATH")]
-    pub payload: PathBuf,
-}
-
-impl Run for StoragePinArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        self.run_with(context, |client, manifest, payload, files| {
-            client.post_sorafs_storage_pin(manifest, payload, files)
-        })
-    }
-}
-
-impl StoragePinArgs {
-    fn run_with<C, F>(&self, context: &mut C, submit: F) -> Result<()>
-    where
-        C: RunContext,
-        F: FnOnce(
-            &Client,
-            &[u8],
-            &[u8],
-            Option<&[iroha::client::SorafsStorageFileEntry<'_>]>,
-        ) -> Result<Response<Vec<u8>>>,
-    {
-        let manifest_bytes = fs::read(&self.manifest).wrap_err("failed to read manifest file")?;
-        let (payload_bytes, files) = load_storage_pin_payload(&self.payload, &manifest_bytes)?;
-        let borrowed_files = files.as_ref().map(|entries| {
-            entries
-                .iter()
-                .map(|entry| iroha::client::SorafsStorageFileEntry {
-                    path: entry.path.as_slice(),
-                    size: entry.size,
-                })
-                .collect::<Vec<_>>()
-        });
-
-        let client = context.client_from_config();
-        let response = submit(
-            &client,
-            &manifest_bytes,
-            &payload_bytes,
-            borrowed_files.as_deref(),
-        )?;
-        let status = response.status();
-        let body = response.into_body();
-        match status {
-            StatusCode::OK => render_json_body(context, &body),
-            status => Err(make_http_error(status, &body)),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct OwnedStorageFileEntry {
-    path: Vec<String>,
-    size: u64,
-}
-
-fn load_storage_pin_payload(
-    input: &Path,
-    manifest_bytes: &[u8],
-) -> Result<(Vec<u8>, Option<Vec<OwnedStorageFileEntry>>)> {
-    let metadata = fs::metadata(input)
-        .wrap_err_with(|| format!("failed to access payload `{}`", input.display()))?;
-
-    if metadata.is_dir() {
-        let manifest: ManifestV1 = norito::decode_from_bytes(manifest_bytes)
-            .wrap_err("failed to decode manifest payload")?;
-        let profile = chunk_profile_from_manifest(&manifest)?;
-        let (plan, payload) = CarBuildPlan::from_directory_with_profile(input, profile)
-            .map_err(|err| eyre!("failed to build directory payload plan: {err}"))?;
-        let files = plan
-            .files
-            .iter()
-            .map(|file| OwnedStorageFileEntry {
-                path: file.path.clone(),
-                size: file.size,
-            })
-            .collect();
-        return Ok((payload, Some(files)));
-    }
-
-    if metadata.is_file() {
-        let payload = fs::read(input)
-            .wrap_err_with(|| format!("failed to read payload file `{}`", input.display()))?;
-        return Ok((payload, None));
-    }
-
-    Err(eyre!("payload input must be a file or directory"))
-}
-
-fn chunk_profile_from_manifest(manifest: &ManifestV1) -> Result<ChunkProfile> {
-    Ok(ChunkProfile {
-        min_size: usize::try_from(manifest.chunking.min_size)
-            .wrap_err("manifest chunking.min_size exceeds host limits")?,
-        target_size: usize::try_from(manifest.chunking.target_size)
-            .wrap_err("manifest chunking.target_size exceeds host limits")?,
-        max_size: usize::try_from(manifest.chunking.max_size)
-            .wrap_err("manifest chunking.max_size exceeds host limits")?,
-        break_mask: u64::from(manifest.chunking.break_mask),
-    })
-}
-
+impl_run_for_subcommand!(StorageCommand => Token);
 #[derive(clap::Subcommand, Debug)]
 pub enum StorageTokenCommand {
     /// Issue a stream token for a manifest/provider pair.
     Issue(StorageTokenIssueArgs),
 }
-
-impl Run for StorageTokenCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            StorageTokenCommand::Issue(args) => args.run(context),
-        }
-    }
-}
-
+impl_run_for_subcommand!(StorageTokenCommand => Issue);
 #[derive(clap::Args, Debug)]
 pub struct StorageTokenIssueArgs {
     /// Hex-encoded manifest identifier stored on the gateway.
@@ -11631,7 +12661,6 @@ pub struct StorageTokenIssueArgs {
     #[arg(long, value_name = "COUNT")]
     pub requests_per_minute: Option<u32>,
 }
-
 impl Run for StorageTokenIssueArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         self.run_with(
@@ -11642,7 +12671,6 @@ impl Run for StorageTokenIssueArgs {
         )
     }
 }
-
 impl StorageTokenIssueArgs {
     fn run_with<C, F>(&self, context: &mut C, issue: F) -> Result<()>
     where
@@ -11656,15 +12684,17 @@ impl StorageTokenIssueArgs {
             &SorafsTokenOverrides,
         ) -> Result<Response<Vec<u8>>>,
     {
-        let nonce = self.nonce.clone().unwrap_or_else(|| generate_nonce_hex(12));
+        let nonce = match self.nonce.clone() {
+            Some(nonce) => nonce,
+            None => generate_nonce_hex(12)?,
+        };
         let overrides = SorafsTokenOverrides {
             ttl_secs: self.ttl_secs,
             max_streams: self.max_streams,
             rate_limit_bytes: self.rate_limit_bytes,
             requests_per_minute: self.requests_per_minute,
         };
-
-        let client = context.client_from_config();
+        let client = context.client_from_config()?;
         let response = issue(
             &client,
             &self.manifest_id,
@@ -11673,15 +12703,12 @@ impl StorageTokenIssueArgs {
             &nonce,
             &overrides,
         )?;
-
         if self.nonce.is_none() && response.status().is_success() {
             context.println(format!("nonce: {nonce}"))?;
         }
-
         render_json_response(context, response)
     }
 }
-
 fn parse_timestamp(raw: Option<&str>, field: &str) -> Result<Option<OffsetDateTime>> {
     let Some(value) = raw else {
         return Ok(None);
@@ -11694,7 +12721,6 @@ fn parse_timestamp(raw: Option<&str>, field: &str) -> Result<Option<OffsetDateTi
         OffsetDateTime::parse(trimmed, &Rfc3339).wrap_err_with(|| format!("invalid `{field}`"))?;
     Ok(Some(parsed))
 }
-
 fn ensure_optional_non_empty(field: Option<&str>, name: &str) -> Result<()> {
     if let Some(value) = field
         && value.trim().is_empty()
@@ -11703,39 +12729,899 @@ fn ensure_optional_non_empty(field: Option<&str>, name: &str) -> Result<()> {
     }
     Ok(())
 }
-
-fn duration_to_time_delta(delta: Duration, label: &str) -> Result<TimeDelta> {
-    let seconds = i64::try_from(delta.as_secs())
-        .map_err(|_| eyre!("{label} exceeds supported duration range"))?;
-    let nanos = delta.subsec_nanos();
-    TimeDelta::seconds(seconds)
-        .checked_add(TimeDelta::nanoseconds(i64::from(nanos)))
-        .ok_or_else(|| eyre!("{label} overflowed while converting duration"))
+#[derive(Debug)]
+struct ModerationOperatorCanaryHttpResponse {
+    status: StatusCode,
+    content_type: Option<String>,
+    body: Vec<u8>,
 }
-
-fn add_datetime_duration(
-    base: OffsetDateTime,
-    delta: Duration,
-    label: &str,
-) -> Result<OffsetDateTime> {
-    let step = duration_to_time_delta(delta, label)?;
-    base.checked_add(step)
-        .ok_or_else(|| eyre!("{label} overflowed while validating gateway denylist policy"))
+#[derive(Clone)]
+struct ModerationOperatorCanaryRouteSpec {
+    name: &'static str,
+    path: String,
+    expected_schema: Option<&'static str>,
+    expect_html_marker: Option<&'static str>,
+    include_limit: bool,
 }
-
-fn format_datetime(value: OffsetDateTime) -> String {
-    value
-        .format(&Rfc3339)
-        .expect("RFC3339 formatting should be infallible")
+fn moderation_operator_canary_http_get(
+    client: &BlockingHttpClient,
+    url: &str,
+) -> Result<ModerationOperatorCanaryHttpResponse> {
+    let response = client.get(url).send().wrap_err_with(|| {
+        format!("failed to GET SoraFS moderation operator canary route `{url}`")
+    })?;
+    let status = StatusCode::from_u16(response.status().as_u16()).map_err(|err| {
+        eyre!("SoraFS moderation operator canary route `{url}` returned unsupported status: {err}")
+    })?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = response
+        .bytes()
+        .wrap_err_with(|| {
+            format!("failed to read SoraFS moderation operator canary route `{url}` body")
+        })?
+        .to_vec();
+    Ok(ModerationOperatorCanaryHttpResponse {
+        status,
+        content_type,
+        body,
+    })
 }
-
-fn generate_nonce_hex(bytes: usize) -> String {
-    let mut rng = rand::rng();
+#[derive(Debug)]
+struct TransparencyExplorerCanaryHttpResponse {
+    status: StatusCode,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+#[derive(Clone)]
+struct TransparencyExplorerCanaryRouteSpec {
+    name: &'static str,
+    path: &'static str,
+    expected_schema: Option<&'static str>,
+    expect_html_marker: Option<&'static str>,
+    include_limit: bool,
+}
+fn transparency_explorer_canary_http_get(
+    client: &BlockingHttpClient,
+    url: &str,
+) -> Result<TransparencyExplorerCanaryHttpResponse> {
+    let response = client.get(url).send().wrap_err_with(|| {
+        format!("failed to GET SoraFS transparency explorer canary route `{url}`")
+    })?;
+    let status = StatusCode::from_u16(response.status().as_u16()).map_err(|err| {
+        eyre!(
+            "SoraFS transparency explorer canary route `{url}` returned unsupported status: {err}"
+        )
+    })?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = response
+        .bytes()
+        .wrap_err_with(|| {
+            format!("failed to read SoraFS transparency explorer canary route `{url}` body")
+        })?
+        .to_vec();
+    Ok(TransparencyExplorerCanaryHttpResponse {
+        status,
+        content_type,
+        body,
+    })
+}
+fn transparency_publication_canary_http_get(
+    client: &BlockingHttpClient,
+    url: &str,
+) -> Result<TransparencyExplorerCanaryHttpResponse> {
+    let response = client.get(url).send().wrap_err_with(|| {
+        format!("failed to GET SoraFS transparency publication canary route `{url}`")
+    })?;
+    let status = StatusCode::from_u16(response.status().as_u16()).map_err(|err| {
+        eyre!(
+            "SoraFS transparency publication canary route `{url}` returned unsupported status: {err}"
+        )
+    })?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = response
+        .bytes()
+        .wrap_err_with(|| {
+            format!("failed to read SoraFS transparency publication canary route `{url}` body")
+        })?
+        .to_vec();
+    Ok(TransparencyExplorerCanaryHttpResponse {
+        status,
+        content_type,
+        body,
+    })
+}
+fn transparency_explorer_canary_evidence_json<F>(
+    torii_url: &str,
+    limit: Option<u32>,
+    fetch: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<TransparencyExplorerCanaryHttpResponse>,
+{
+    let route_specs = transparency_explorer_canary_route_specs();
+    let mut routes = Vec::with_capacity(route_specs.len());
+    for spec in &route_specs {
+        routes.push(transparency_explorer_canary_probe_route(
+            torii_url, spec, limit, fetch,
+        )?);
+    }
+    let mut evidence = Map::new();
+    evidence.insert(
+        "schema".into(),
+        Value::from("sorafs.transparency.explorer_canary.v1"),
+    );
+    evidence.insert("status".into(), Value::from("passed"));
+    evidence.insert("source".into(), Value::from("iroha_cli"));
+    evidence.insert("torii_url".into(), Value::from(torii_url.to_string()));
+    evidence.insert("limit".into(), limit.map_or(Value::Null, Value::from));
+    evidence.insert(
+        "generated_at_unix".into(),
+        Value::from(current_unix_timestamp()),
+    );
+    evidence.insert("route_count".into(), Value::from(routes.len() as u64));
+    evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+    evidence.insert("private_digest_keys_included".into(), Value::Bool(false));
+    evidence.insert("routes".into(), Value::Array(routes));
+    Ok(Value::Object(evidence))
+}
+fn transparency_publication_canary_evidence_json<F>(
+    torii_url: &str,
+    cycle_ids: &[String],
+    limit: Option<u32>,
+    fetch: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<TransparencyExplorerCanaryHttpResponse>,
+{
+    let mut routes = Vec::with_capacity(1 + cycle_ids.len());
+    routes.push(transparency_publication_canary_probe_route(
+        torii_url,
+        "cycles_list",
+        None,
+        limit,
+        fetch,
+    )?);
+    for cycle_id in cycle_ids {
+        routes.push(transparency_publication_canary_probe_route(
+            torii_url,
+            "cycle_publication",
+            Some(cycle_id),
+            limit,
+            fetch,
+        )?);
+    }
+    let passed_count = routes
+        .iter()
+        .filter(|route| {
+            route
+                .get("passed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .count();
+    let mut evidence = Map::new();
+    evidence.insert(
+        "schema".into(),
+        Value::from("sorafs.transparency.publication_canary.v1"),
+    );
+    evidence.insert(
+        "status".into(),
+        Value::from(if passed_count == routes.len() {
+            "passed"
+        } else {
+            "failed"
+        }),
+    );
+    evidence.insert("source".into(), Value::from("iroha_cli"));
+    evidence.insert("torii_url".into(), Value::from(torii_url.to_string()));
+    evidence.insert("limit".into(), limit.map_or(Value::Null, Value::from));
+    evidence.insert(
+        "generated_at_unix".into(),
+        Value::from(current_unix_timestamp()),
+    );
+    evidence.insert("route_count".into(), Value::from(routes.len() as u64));
+    evidence.insert(
+        "passed_route_count".into(),
+        Value::from(passed_count as u64),
+    );
+    evidence.insert(
+        "cycle_detail_probe_count".into(),
+        Value::from(cycle_ids.len() as u64),
+    );
+    evidence.insert("publisher_identity_required".into(), Value::Bool(true));
+    evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+    evidence.insert("publication_bodies_included".into(), Value::Bool(false));
+    evidence.insert("private_payloads_included".into(), Value::Bool(false));
+    evidence.insert("routes".into(), Value::Array(routes));
+    Ok(Value::Object(evidence))
+}
+fn transparency_publication_canary_probe_route<F>(
+    torii_url: &str,
+    route_name: &'static str,
+    cycle_id: Option<&str>,
+    limit: Option<u32>,
+    fetch: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<TransparencyExplorerCanaryHttpResponse>,
+{
+    let url = transparency_publication_canary_route_url(torii_url, cycle_id, limit)?;
+    let response = fetch(&url)?;
+    let status_success = response.status == StatusCode::OK;
+    let body_blake3_hex = blake3::hash(&response.body).to_hex().to_string();
+    let body_bytes = u64::try_from(response.body.len()).unwrap_or(u64::MAX);
+    let mut route = Map::new();
+    route.insert("name".into(), Value::from(route_name));
+    route.insert("method".into(), Value::from("GET"));
+    route.insert(
+        "path".into(),
+        Value::from(match cycle_id {
+            Some(_) => "/v1/sorafs/transparency/cycles/{cycle_id}",
+            None => "/v1/sorafs/transparency/cycles",
+        }),
+    );
+    route.insert("url".into(), Value::from(url));
+    if let Some(cycle_id) = cycle_id {
+        route.insert("cycle_id_hex".into(), Value::from(cycle_id.to_string()));
+    }
+    route.insert(
+        "status_code".into(),
+        Value::from(u64::from(response.status.as_u16())),
+    );
+    route.insert("http_success".into(), Value::Bool(status_success));
+    route.insert(
+        "content_type".into(),
+        response.content_type.map_or(Value::Null, Value::from),
+    );
+    route.insert("body_blake3_hex".into(), Value::from(body_blake3_hex));
+    route.insert("body_bytes".into(), Value::from(body_bytes));
+    route.insert("payload_bytes_included".into(), Value::Bool(false));
+    route.insert("publication_body_included".into(), Value::Bool(false));
+    route.insert("private_payloads_included".into(), Value::Bool(false));
+    if !status_success {
+        route.insert("passed".into(), Value::Bool(false));
+        return Ok(Value::Object(route));
+    }
+    let value: Value = norito::json::from_slice(&response.body).wrap_err_with(|| {
+        format!("failed to decode SoraFS transparency publication canary `{route_name}` JSON")
+    })?;
+    transparency_explorer_canary_ensure_payload_free(&value)?;
+    let expected_schema = if cycle_id.is_some() {
+        "sorafs.transparency.cycle_publication.v1"
+    } else {
+        "sorafs.transparency.cycles.v1"
+    };
+    let actual_schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let schema_ok = actual_schema == expected_schema;
+    let anchor_metadata_present =
+        transparency_publication_canary_anchor_metadata_present(&value, cycle_id.is_some());
+    let publisher_identity_present =
+        transparency_publication_canary_publisher_identity_present(&value);
+    let verification_valid = if cycle_id.is_some() {
+        value
+            .get("verification")
+            .and_then(|verification| verification.get("valid"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && value
+                .get("verification")
+                .and_then(|verification| verification.get("all_proofs_verified"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    } else {
+        true
+    };
+    let passed =
+        schema_ok && anchor_metadata_present && verification_valid && publisher_identity_present;
+    route.insert("passed".into(), Value::Bool(passed));
+    route.insert("schema".into(), Value::from(actual_schema.to_string()));
+    route.insert("schema_ok".into(), Value::Bool(schema_ok));
+    route.insert(
+        "anchor_metadata_present".into(),
+        Value::Bool(anchor_metadata_present),
+    );
+    route.insert(
+        "publisher_identity_present".into(),
+        Value::Bool(publisher_identity_present),
+    );
+    route.insert("verification_valid".into(), Value::Bool(verification_valid));
+    if cycle_id.is_none() {
+        route.insert(
+            "published_cycle_count".into(),
+            value
+                .get("published_cycle_count")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        route.insert(
+            "returned_cycle_count".into(),
+            value
+                .get("returned_cycle_count")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        route.insert(
+            "truncated".into(),
+            value.get("truncated").cloned().unwrap_or(Value::Null),
+        );
+    } else {
+        route.insert(
+            "proof_count".into(),
+            value.get("proof_count").cloned().unwrap_or(Value::Null),
+        );
+        route.insert(
+            "returned_proof_count".into(),
+            value
+                .get("returned_proof_count")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        route.insert(
+            "truncated_proofs".into(),
+            value
+                .get("truncated_proofs")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+    Ok(Value::Object(route))
+}
+fn transparency_explorer_canary_route_specs() -> Vec<TransparencyExplorerCanaryRouteSpec> {
+    vec![
+        TransparencyExplorerCanaryRouteSpec {
+            name: "explorer_snapshot",
+            path: "/v1/sorafs/transparency/explorer",
+            expected_schema: Some("sorafs.transparency.explorer_snapshot.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+        TransparencyExplorerCanaryRouteSpec {
+            name: "browser_ui",
+            path: "/v1/sorafs/transparency/explorer/ui",
+            expected_schema: None,
+            expect_html_marker: Some("SoraFS Transparency Explorer"),
+            include_limit: false,
+        },
+        TransparencyExplorerCanaryRouteSpec {
+            name: "proof_token_issuance_index",
+            path: "/v1/sorafs/transparency/tokens",
+            expected_schema: Some("sorafs.transparency.proof_token_issuances.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+    ]
+}
+fn transparency_explorer_canary_probe_route<F>(
+    torii_url: &str,
+    spec: &TransparencyExplorerCanaryRouteSpec,
+    limit: Option<u32>,
+    fetch: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<TransparencyExplorerCanaryHttpResponse>,
+{
+    let url = transparency_explorer_canary_route_url(torii_url, spec, limit)?;
+    let response = fetch(&url)?;
+    if response.status != StatusCode::OK {
+        return Err(eyre!(
+            "SoraFS transparency explorer canary route `{}` returned status {}",
+            spec.name,
+            response.status
+        ));
+    }
+    let body_blake3_hex = blake3::hash(&response.body).to_hex().to_string();
+    let schema = if let Some(expected_schema) = spec.expected_schema {
+        let value: Value = norito::json::from_slice(&response.body).wrap_err_with(|| {
+            format!(
+                "failed to decode SoraFS transparency explorer canary `{}` JSON response",
+                spec.name
+            )
+        })?;
+        transparency_explorer_canary_ensure_payload_free(&value)?;
+        let fields = value_object(&value, "transparency explorer canary JSON response")?;
+        let actual_schema = required_string_field(
+            fields,
+            "schema",
+            "transparency explorer canary JSON response",
+        )?;
+        if actual_schema != expected_schema {
+            return Err(eyre!(
+                "SoraFS transparency explorer canary route `{}` returned schema `{actual_schema}` (expected `{expected_schema}`)",
+                spec.name
+            ));
+        }
+        Some(actual_schema.to_string())
+    } else {
+        None
+    };
+    if let Some(marker) = spec.expect_html_marker {
+        let body = std::str::from_utf8(&response.body).wrap_err_with(|| {
+            format!(
+                "SoraFS transparency explorer canary `{}` response is not UTF-8",
+                spec.name
+            )
+        })?;
+        if !body.contains(marker) {
+            return Err(eyre!(
+                "SoraFS transparency explorer canary route `{}` response is missing `{marker}`",
+                spec.name
+            ));
+        }
+        transparency_explorer_canary_ensure_html_payload_free(body, spec.name)?;
+    }
+    let mut route = Map::new();
+    route.insert("name".into(), Value::from(spec.name));
+    route.insert("method".into(), Value::from("GET"));
+    route.insert("path".into(), Value::from(spec.path));
+    route.insert("url".into(), Value::from(url));
+    route.insert(
+        "status_code".into(),
+        Value::from(u64::from(response.status.as_u16())),
+    );
+    route.insert(
+        "content_type".into(),
+        response.content_type.map_or(Value::Null, Value::from),
+    );
+    route.insert("schema".into(), schema.map_or(Value::Null, Value::from));
+    route.insert("body_blake3_hex".into(), Value::from(body_blake3_hex));
+    route.insert(
+        "body_bytes".into(),
+        Value::from(u64::try_from(response.body.len()).unwrap_or(u64::MAX)),
+    );
+    route.insert("payload_bytes_included".into(), Value::Bool(false));
+    route.insert("private_digest_keys_included".into(), Value::Bool(false));
+    Ok(Value::Object(route))
+}
+fn transparency_explorer_canary_route_url(
+    torii_url: &str,
+    spec: &TransparencyExplorerCanaryRouteSpec,
+    limit: Option<u32>,
+) -> Result<String> {
+    let base = format!("{}/", torii_url.trim_end_matches('/'));
+    let mut url = reqwest::Url::parse(&base)
+        .wrap_err_with(|| format!("failed to parse --torii-url `{torii_url}`"))?
+        .join(spec.path.trim_start_matches('/'))
+        .wrap_err_with(|| format!("failed to join transparency explorer route `{}`", spec.path))?;
+    if spec.include_limit
+        && let Some(limit) = limit
+    {
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+    }
+    Ok(url.to_string())
+}
+fn transparency_publication_canary_route_url(
+    torii_url: &str,
+    cycle_id: Option<&str>,
+    limit: Option<u32>,
+) -> Result<String> {
+    let base = format!("{}/", torii_url.trim_end_matches('/'));
+    let mut url = reqwest::Url::parse(&base)
+        .wrap_err_with(|| format!("failed to parse --torii-url `{torii_url}`"))?
+        .join("v1/sorafs/transparency/cycles")
+        .wrap_err("failed to join transparency publication cycles route")?;
+    if let Some(cycle_id) = cycle_id {
+        url.path_segments_mut()
+            .map_err(|()| eyre!("failed to append transparency cycle id to --torii-url"))?
+            .push(cycle_id);
+    }
+    if let Some(limit) = limit {
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+    }
+    Ok(url.to_string())
+}
+fn transparency_publication_canary_anchor_metadata_present(
+    value: &Value,
+    cycle_detail: bool,
+) -> bool {
+    fn has_string_field(fields: &Map, key: &str) -> bool {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty() && !matches!(value, "0" | "0x0"))
+    }
+    if cycle_detail {
+        let Some(fields) = value.as_object() else {
+            return false;
+        };
+        let Some(verification) = fields.get("verification").and_then(Value::as_object) else {
+            return false;
+        };
+        has_string_field(fields, "encoded_blake3")
+            && has_string_field(verification, "block_hash_hex")
+            && has_string_field(verification, "publication_hash_hex")
+            && has_string_field(verification, "entry_root_hex")
+    } else {
+        let Some(first_cycle) = value
+            .get("cycles")
+            .and_then(Value::as_array)
+            .and_then(|cycles| cycles.first())
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        has_string_field(first_cycle, "block_hash_hex")
+            && has_string_field(first_cycle, "publication_hash_hex")
+            && has_string_field(first_cycle, "entry_root_hex")
+            && has_string_field(first_cycle, "encoded_blake3")
+    }
+}
+fn transparency_publication_canary_publisher_identity_present(value: &Value) -> bool {
+    fn visit(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => {
+                for key in [
+                    "publisher_peer_id",
+                    "publisher_peer_id_hex",
+                    "publisher_public_key_hex",
+                ] {
+                    if fields
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| {
+                            !value.trim().is_empty() && !matches!(value, "0" | "0x0")
+                        })
+                    {
+                        return true;
+                    }
+                }
+                fields.values().any(visit)
+            }
+            Value::Array(values) => values.iter().any(visit),
+            _ => false,
+        }
+    }
+    visit(value)
+}
+fn transparency_explorer_canary_ensure_payload_free(value: &Value) -> Result<()> {
+    fn visit(path: &str, value: &Value) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    if matches!(
+                        key.as_str(),
+                        "payload_b64"
+                            | "payload_bytes"
+                            | "payload_body"
+                            | "blinded_digest_key"
+                            | "digest_key"
+                            | "proof_token_digest_key"
+                            | "private_digest_key"
+                    ) {
+                        return Err(eyre!(
+                            "transparency explorer canary response included private payload or digest-key material at `{child_path}`"
+                        ));
+                    }
+                    if matches!(
+                        key.as_str(),
+                        "payload_bytes_included"
+                            | "private_payloads_included"
+                            | "private_payload_included"
+                            | "private_digest_keys_included"
+                    ) && child.as_bool() == Some(true)
+                    {
+                        return Err(eyre!(
+                            "transparency explorer canary response advertised private payload or digest-key material at `{child_path}`"
+                        ));
+                    }
+                    visit(&child_path, child)?;
+                }
+            }
+            Value::Array(values) => {
+                for (index, child) in values.iter().enumerate() {
+                    visit(&format!("{path}[{index}]"), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit("", value)
+}
+fn transparency_explorer_canary_ensure_html_payload_free(
+    body: &str,
+    route_name: &str,
+) -> Result<()> {
+    for marker in [
+        "payload_b64",
+        "payload_bytes",
+        "blinded_digest_key",
+        "digest_key",
+        "proof_token_digest_key",
+        "private_digest_key",
+    ] {
+        if body.contains(marker) {
+            return Err(eyre!(
+                "SoraFS transparency explorer canary route `{route_name}` HTML included private marker `{marker}`"
+            ));
+        }
+    }
+    Ok(())
+}
+fn moderation_operator_canary_evidence_json<F>(
+    operator_url: &str,
+    quarantine_id_hex: &str,
+    limit: Option<u32>,
+    fetch: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<ModerationOperatorCanaryHttpResponse>,
+{
+    let route_specs = moderation_operator_canary_route_specs(quarantine_id_hex);
+    let mut routes = Vec::with_capacity(route_specs.len());
+    for spec in &route_specs {
+        routes.push(moderation_operator_canary_probe_route(
+            operator_url,
+            spec,
+            limit,
+            fetch,
+        )?);
+    }
+    let mut evidence = Map::new();
+    evidence.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.quarantine.operator_canary.v1"),
+    );
+    evidence.insert("status".into(), Value::from("passed"));
+    evidence.insert("source".into(), Value::from("iroha_cli"));
+    evidence.insert("operator_url".into(), Value::from(operator_url.to_string()));
+    evidence.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    evidence.insert("limit".into(), limit.map_or(Value::Null, Value::from));
+    evidence.insert(
+        "generated_at_unix".into(),
+        Value::from(current_unix_timestamp()),
+    );
+    evidence.insert("route_count".into(), Value::from(routes.len() as u64));
+    evidence.insert("payload_bytes_included".into(), Value::Bool(false));
+    evidence.insert("private_payloads_included".into(), Value::Bool(false));
+    evidence.insert("routes".into(), Value::Array(routes));
+    Ok(Value::Object(evidence))
+}
+fn moderation_operator_canary_route_specs(
+    quarantine_id_hex: &str,
+) -> Vec<ModerationOperatorCanaryRouteSpec> {
+    let workflow =
+        |suffix: &str| format!("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/{suffix}");
+    vec![
+        ModerationOperatorCanaryRouteSpec {
+            name: "healthz",
+            path: "/healthz".to_string(),
+            expected_schema: Some("sorafs.moderation.quarantine.operator_service.status.v1"),
+            expect_html_marker: None,
+            include_limit: false,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "status",
+            path: "/v1/sorafs/moderation/operator-panel/status".to_string(),
+            expected_schema: Some("sorafs.moderation.quarantine.operator_service.status.v1"),
+            expect_html_marker: None,
+            include_limit: false,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "browser_ui",
+            path: "/v1/sorafs/moderation/operator-panel/ui".to_string(),
+            expected_schema: None,
+            expect_html_marker: Some("SoraFS Moderation Operator"),
+            include_limit: false,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "operator_panel",
+            path: workflow("operator-panel"),
+            expected_schema: Some("sorafs.moderation.quarantine.operator_panel.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "bridge_plan",
+            path: workflow("bridge-plan"),
+            expected_schema: Some("sorafs.moderation.quarantine.bridge_plan.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "juror_plan",
+            path: workflow("juror-plan"),
+            expected_schema: Some("sorafs.moderation.quarantine.juror_plan.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "juror_notifications",
+            path: workflow("juror-notifications"),
+            expected_schema: Some("sorafs.moderation.quarantine.juror_notifications.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+        ModerationOperatorCanaryRouteSpec {
+            name: "commit_reveal_status",
+            path: workflow("commit-reveal-status"),
+            expected_schema: Some("sorafs.moderation.quarantine.commit_reveal_status.v1"),
+            expect_html_marker: None,
+            include_limit: true,
+        },
+    ]
+}
+fn moderation_operator_canary_probe_route<F>(
+    operator_url: &str,
+    spec: &ModerationOperatorCanaryRouteSpec,
+    limit: Option<u32>,
+    fetch: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<ModerationOperatorCanaryHttpResponse>,
+{
+    let url = moderation_operator_canary_route_url(operator_url, spec, limit)?;
+    let response = fetch(&url)?;
+    if response.status != StatusCode::OK {
+        return Err(eyre!(
+            "SoraFS moderation operator canary route `{}` returned status {}",
+            spec.name,
+            response.status
+        ));
+    }
+    let body_blake3_hex = blake3::hash(&response.body).to_hex().to_string();
+    let schema = if let Some(expected_schema) = spec.expected_schema {
+        let value: Value = norito::json::from_slice(&response.body).wrap_err_with(|| {
+            format!(
+                "failed to decode SoraFS moderation operator canary `{}` JSON response",
+                spec.name
+            )
+        })?;
+        moderation_operator_canary_ensure_payload_free(&value)?;
+        let fields = value_object(&value, "operator canary JSON response")?;
+        let actual_schema =
+            required_string_field(fields, "schema", "operator canary JSON response")?;
+        if actual_schema != expected_schema {
+            return Err(eyre!(
+                "SoraFS moderation operator canary route `{}` returned schema `{actual_schema}` (expected `{expected_schema}`)",
+                spec.name
+            ));
+        }
+        Some(actual_schema.to_string())
+    } else {
+        None
+    };
+    if let Some(marker) = spec.expect_html_marker {
+        let body = std::str::from_utf8(&response.body).wrap_err_with(|| {
+            format!(
+                "SoraFS moderation operator canary `{}` response is not UTF-8",
+                spec.name
+            )
+        })?;
+        if !body.contains(marker) {
+            return Err(eyre!(
+                "SoraFS moderation operator canary route `{}` response is missing `{marker}`",
+                spec.name
+            ));
+        }
+    }
+    let mut route = Map::new();
+    route.insert("name".into(), Value::from(spec.name));
+    route.insert("method".into(), Value::from("GET"));
+    route.insert("path".into(), Value::from(spec.path.clone()));
+    route.insert("url".into(), Value::from(url));
+    route.insert(
+        "status_code".into(),
+        Value::from(u64::from(response.status.as_u16())),
+    );
+    route.insert(
+        "content_type".into(),
+        response.content_type.map_or(Value::Null, Value::from),
+    );
+    route.insert("schema".into(), schema.map_or(Value::Null, Value::from));
+    route.insert("body_blake3_hex".into(), Value::from(body_blake3_hex));
+    route.insert(
+        "body_bytes".into(),
+        Value::from(u64::try_from(response.body.len()).unwrap_or(u64::MAX)),
+    );
+    route.insert("payload_bytes_included".into(), Value::Bool(false));
+    route.insert("private_payloads_included".into(), Value::Bool(false));
+    Ok(Value::Object(route))
+}
+fn moderation_operator_canary_route_url(
+    operator_url: &str,
+    spec: &ModerationOperatorCanaryRouteSpec,
+    limit: Option<u32>,
+) -> Result<String> {
+    let base = format!("{}/", operator_url.trim_end_matches('/'));
+    let mut url = reqwest::Url::parse(&base)
+        .wrap_err_with(|| format!("failed to parse --operator-url `{operator_url}`"))?
+        .join(spec.path.trim_start_matches('/'))
+        .wrap_err_with(|| format!("failed to join operator route `{}`", spec.path))?;
+    if spec.include_limit
+        && let Some(limit) = limit
+    {
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+    }
+    Ok(url.to_string())
+}
+fn moderation_operator_canary_ensure_payload_free(value: &Value) -> Result<()> {
+    fn visit(path: &str, value: &Value) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    if key == "payload_b64" {
+                        return Err(eyre!(
+                            "operator canary response unexpectedly included payload bytes at `{child_path}`"
+                        ));
+                    }
+                    if matches!(
+                        key.as_str(),
+                        "payload_bytes_included"
+                            | "private_payloads_included"
+                            | "private_payload_included"
+                    ) && child.as_bool() == Some(true)
+                    {
+                        return Err(eyre!(
+                            "operator canary response advertised payload bytes at `{child_path}`"
+                        ));
+                    }
+                    visit(&child_path, child)?;
+                }
+            }
+            Value::Array(values) => {
+                for (index, child) in values.iter().enumerate() {
+                    visit(&format!("{path}[{index}]"), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit("", value)
+}
+fn current_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn generate_nonce_hex(bytes: usize) -> Result<String> {
+    generate_nonce_hex_with_rng(bytes, &mut SysRng)
+}
+fn generate_moderation_operator_csrf_token() -> Result<String> {
+    let mut token = [0_u8; 32];
+    SysRng
+        .try_fill_bytes(&mut token)
+        .map_err(|error| eyre!("SoraFS moderation operator CSRF token OS RNG failed: {error}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(token))
+}
+fn generate_nonce_hex_with_rng<R: TryCryptoRng>(bytes: usize, rng: &mut R) -> Result<String> {
     let mut data = vec![0u8; bytes];
-    rng.fill_bytes(&mut data);
-    hex::encode(data)
+    rng.try_fill_bytes(&mut data)
+        .map_err(|error| eyre!("SoraFS CLI nonce OS RNG failed: {error}"))?;
+    Ok(hex::encode(data))
 }
-
 fn render_json_response<C: RunContext>(context: &mut C, response: Response<Vec<u8>>) -> Result<()> {
     let status = response.status();
     let body = response.into_body();
@@ -11744,74 +13630,2167 @@ fn render_json_response<C: RunContext>(context: &mut C, response: Response<Vec<u
         status => Err(make_http_error(status, &body)),
     }
 }
-
+fn render_json_response_ok_or_accepted<C: RunContext>(
+    context: &mut C,
+    response: Response<Vec<u8>>,
+) -> Result<()> {
+    let status = response.status();
+    let body = response.into_body();
+    match status {
+        StatusCode::OK | StatusCode::ACCEPTED => render_json_body(context, &body),
+        status => Err(make_http_error(status, &body)),
+    }
+}
 fn render_json_body<C: RunContext>(context: &mut C, body: &[u8]) -> Result<()> {
     let value: norito::json::Value = norito::json::from_slice(body)?;
     context.print_data(&value)
 }
-
+fn render_moderation_quarantine_bridge_plan_response<C: RunContext>(
+    context: &mut C,
+    response: Response<Vec<u8>>,
+    quarantine_id_hex: &str,
+) -> Result<()> {
+    let status = response.status();
+    let body = response.into_body();
+    match status {
+        StatusCode::OK => {
+            let panel: Value = norito::json::from_slice(&body)
+                .wrap_err("failed to decode moderation operator-panel JSON")?;
+            let plan = moderation_quarantine_bridge_plan_json(quarantine_id_hex, &panel)?;
+            context.print_data(&plan)
+        }
+        status => Err(make_http_error(status, &body)),
+    }
+}
+fn moderation_quarantine_bridge_plan_json(quarantine_id_hex: &str, panel: &Value) -> Result<Value> {
+    ensure_moderation_bridge_plan_has_no_payload(panel)?;
+    let root = value_object(panel, "operator panel response")?;
+    let schema = required_string_field(root, "schema", "operator panel response")?;
+    if schema != "sorafs.moderation.quarantine.operator_panel.v1" {
+        return Err(eyre!(
+            "operator panel response schema `{schema}` is not supported by bridge-plan"
+        ));
+    }
+    let record = root
+        .get("record")
+        .ok_or_else(|| eyre!("operator panel response is missing `record`"))?;
+    let record_obj = value_object(record, "operator panel record")?;
+    let record_state = required_string_field(record_obj, "state", "operator panel record")?;
+    let object_status = required_string_field(root, "object_status", "operator panel response")?;
+    let case_count = root
+        .get("case_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let returned_case_count = root
+        .get("returned_case_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let next_actions = root
+        .get("next_actions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eyre!("operator panel response is missing `next_actions` array"))?;
+    let cases = root
+        .get("cases")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let case_ref = first_moderation_case_reference(cases);
+    let mut actions = Vec::with_capacity(next_actions.len());
+    let mut required_count = 0_u64;
+    for (index, action) in next_actions.iter().enumerate() {
+        let planned =
+            moderation_quarantine_bridge_action_json(index, action, quarantine_id_hex, case_ref)?;
+        if planned
+            .as_object()
+            .and_then(|fields| fields.get("required"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            required_count += 1;
+        }
+        actions.push(planned);
+    }
+    let mut plan = Map::new();
+    plan.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.quarantine.bridge_plan.v1"),
+    );
+    plan.insert("source".into(), Value::from("operator-panel"));
+    plan.insert("status".into(), Value::from("planned"));
+    plan.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    plan.insert("record_state".into(), Value::from(record_state.to_string()));
+    plan.insert(
+        "object_status".into(),
+        Value::from(object_status.to_string()),
+    );
+    plan.insert("case_count".into(), Value::from(case_count));
+    plan.insert(
+        "returned_case_count".into(),
+        Value::from(returned_case_count),
+    );
+    plan.insert("action_count".into(), Value::from(actions.len() as u64));
+    plan.insert("required_action_count".into(), Value::from(required_count));
+    plan.insert("payload_bytes_included".into(), Value::Bool(false));
+    plan.insert("actions".into(), Value::Array(actions));
+    Ok(Value::Object(plan))
+}
+fn moderation_quarantine_bridge_action_json(
+    index: usize,
+    action: &Value,
+    quarantine_id_hex: &str,
+    ballot_ref: Option<(&str, &str)>,
+) -> Result<Value> {
+    let action_obj = value_object(action, "operator panel next action")?;
+    let action_name = required_string_field(action_obj, "action", "operator panel next action")?;
+    let route = required_string_field(action_obj, "route", "operator panel next action")?;
+    let required = action_obj
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut fields = Map::new();
+    fields.insert("order".into(), Value::from((index + 1) as u64));
+    fields.insert("action".into(), Value::from(action_name.to_string()));
+    fields.insert("required".into(), Value::Bool(required));
+    fields.insert("route".into(), Value::from(route.to_string()));
+    fields.insert(
+        "automation_status".into(),
+        Value::from(moderation_quarantine_bridge_action_status(
+            action_name,
+            required,
+        )),
+    );
+    fields.insert(
+        "cli".into(),
+        Value::Array(
+            moderation_quarantine_bridge_action_cli(action_name, quarantine_id_hex, ballot_ref)
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+    );
+    Ok(Value::Object(fields))
+}
+fn moderation_quarantine_bridge_action_status(action: &str, required: bool) -> &'static str {
+    match action {
+        "store_object" => "blocked_until_payload_is_sealed",
+        "read_object" => {
+            if required {
+                "required_payload_review"
+            } else {
+                "available_for_operator_review"
+            }
+        }
+        "review" => "operator_review_required",
+        "appeal_handoff" => "ready_for_appeal_finance_handoff",
+        "submit_native_appeal_intake" => "ready_for_caller_signed_native_appeal",
+        "await_chain_sortition_activation" => "waiting_for_finalized_chain_activation",
+        "submit_native_case_actions" => "waiting_for_native_commit_reveal_finalization",
+        "release_complete" => "complete",
+        _ => "operator_attention_required",
+    }
+}
+fn moderation_quarantine_bridge_action_cli(
+    action: &str,
+    quarantine_id_hex: &str,
+    ballot_ref: Option<(&str, &str)>,
+) -> Vec<String> {
+    let command = |parts: &[&str]| parts.iter().map(|part| (*part).to_string()).collect();
+    match action {
+        "store_object" => command(&[
+            "iroha",
+            "sorafs",
+            "moderation",
+            "quarantine",
+            "object",
+            "store",
+            "--quarantine-id",
+            quarantine_id_hex,
+            "--payload-file",
+            "<payload>",
+        ]),
+        "read_object" => command(&[
+            "iroha",
+            "sorafs",
+            "moderation",
+            "quarantine",
+            "object",
+            "read",
+            "--quarantine-id",
+            quarantine_id_hex,
+        ]),
+        "review" => command(&[
+            "iroha",
+            "sorafs",
+            "moderation",
+            "quarantine",
+            "review",
+            "--quarantine-id",
+            quarantine_id_hex,
+        ]),
+        "appeal_handoff" => command(&[
+            "iroha",
+            "sorafs",
+            "moderation",
+            "quarantine",
+            "appeal-handoff",
+            "--quarantine-id",
+            quarantine_id_hex,
+            "--input",
+            "<appeal-handoff.json>",
+        ]),
+        "submit_native_appeal_intake" => command(&[
+            "iroha",
+            "transaction",
+            "submit",
+            "--file",
+            "<signed-native-moderation-appeal.norito>",
+        ]),
+        "await_chain_sortition_activation" => command(&[
+            "iroha",
+            "sorafs",
+            "moderation",
+            "ballots",
+            "events",
+            "--limit",
+            "25",
+        ]),
+        "submit_native_case_actions" => {
+            if let Some((case_id, round_id)) = ballot_ref {
+                command(&[
+                    "iroha",
+                    "sorafs",
+                    "moderation",
+                    "ballots",
+                    "tally",
+                    "--case-id",
+                    case_id,
+                    "--round-id",
+                    round_id,
+                ])
+            } else {
+                command(&[
+                    "iroha",
+                    "sorafs",
+                    "moderation",
+                    "ballots",
+                    "events",
+                    "--limit",
+                    "25",
+                ])
+            }
+        }
+        _ => command(&[
+            "iroha",
+            "sorafs",
+            "moderation",
+            "quarantine",
+            "operator-panel",
+            "--quarantine-id",
+            quarantine_id_hex,
+        ]),
+    }
+}
+fn moderation_quarantine_juror_plan_json(quarantine_id_hex: &str, panel: &Value) -> Result<Value> {
+    ensure_moderation_bridge_plan_has_no_payload(panel)?;
+    let root = value_object(panel, "operator panel response")?;
+    let schema = required_string_field(root, "schema", "operator panel response")?;
+    if schema != "sorafs.moderation.quarantine.operator_panel.v1" {
+        return Err(eyre!(
+            "operator panel response schema `{schema}` is not supported by juror-plan"
+        ));
+    }
+    let ballot_count = root
+        .get("case_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let returned_ballot_count = root
+        .get("returned_case_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let truncated_ballots = root
+        .get("truncated_cases")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ballots = root
+        .get("cases")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut planned_ballots = Vec::with_capacity(ballots.len());
+    let mut notification_count = 0_u64;
+    let mut pending_commit_count = 0_u64;
+    let mut pending_reveal_count = 0_u64;
+    for ballot in ballots {
+        let (planned, counts) = moderation_quarantine_juror_plan_ballot_json(ballot)?;
+        notification_count = notification_count.saturating_add(counts.notifications);
+        pending_commit_count = pending_commit_count.saturating_add(counts.pending_commits);
+        pending_reveal_count = pending_reveal_count.saturating_add(counts.pending_reveals);
+        planned_ballots.push(planned);
+    }
+    let mut plan = Map::new();
+    plan.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.quarantine.juror_plan.v1"),
+    );
+    plan.insert("source".into(), Value::from("operator-panel"));
+    plan.insert("status".into(), Value::from("planned"));
+    plan.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    plan.insert("ballot_count".into(), Value::from(ballot_count));
+    plan.insert(
+        "returned_ballot_count".into(),
+        Value::from(returned_ballot_count),
+    );
+    plan.insert("truncated_ballots".into(), Value::Bool(truncated_ballots));
+    plan.insert("notification_count".into(), Value::from(notification_count));
+    plan.insert(
+        "pending_commit_count".into(),
+        Value::from(pending_commit_count),
+    );
+    plan.insert(
+        "pending_reveal_count".into(),
+        Value::from(pending_reveal_count),
+    );
+    plan.insert("payload_bytes_included".into(), Value::Bool(false));
+    plan.insert("ballots".into(), Value::Array(planned_ballots));
+    Ok(Value::Object(plan))
+}
+fn moderation_quarantine_juror_notifications_json(
+    quarantine_id_hex: &str,
+    panel: &Value,
+) -> Result<Value> {
+    let plan = moderation_quarantine_juror_plan_json(quarantine_id_hex, panel)?;
+    moderation_quarantine_juror_notifications_from_plan(quarantine_id_hex, &plan)
+}
+fn moderation_quarantine_juror_notifications_from_plan(
+    quarantine_id_hex: &str,
+    plan: &Value,
+) -> Result<Value> {
+    let root = value_object(plan, "juror notification plan")?;
+    let schema = required_string_field(root, "schema", "juror notification plan")?;
+    if schema != "sorafs.moderation.quarantine.juror_plan.v1" {
+        return Err(eyre!(
+            "juror notification plan schema `{schema}` is not supported by notification delivery"
+        ));
+    }
+    let ballots = root
+        .get("ballots")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut notifications = Vec::new();
+    let mut planned_juror_count = 0_u64;
+    let mut skipped_complete_count = 0_u64;
+    let mut pending_commit_count = 0_u64;
+    let mut pending_reveal_count = 0_u64;
+    for ballot in ballots {
+        let ballot_obj = value_object(ballot, "juror notification ballot")?;
+        let case_id = required_string_field(ballot_obj, "case_id", "juror notification ballot")?;
+        let round_id = required_string_field(ballot_obj, "round_id", "juror notification ballot")?;
+        let jurors = ballot_obj
+            .get("jurors")
+            .and_then(Value::as_array)
+            .ok_or_else(|| eyre!("juror notification ballot is missing `jurors` array"))?;
+        for juror in jurors {
+            planned_juror_count = planned_juror_count.saturating_add(1);
+            let juror_obj = value_object(juror, "juror notification entry")?;
+            let needs_commit = juror_obj
+                .get("needs_commit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let needs_reveal = juror_obj
+                .get("needs_reveal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !needs_commit && !needs_reveal {
+                skipped_complete_count = skipped_complete_count.saturating_add(1);
+                continue;
+            }
+            let notification = moderation_quarantine_juror_notification_delivery_json(
+                quarantine_id_hex,
+                case_id,
+                round_id,
+                ballot_obj,
+                juror_obj,
+                needs_commit,
+            )?;
+            if needs_commit {
+                pending_commit_count = pending_commit_count.saturating_add(1);
+            } else if needs_reveal {
+                pending_reveal_count = pending_reveal_count.saturating_add(1);
+            }
+            notifications.push(notification);
+        }
+    }
+    let mut delivery = Map::new();
+    delivery.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.quarantine.juror_notifications.v1"),
+    );
+    delivery.insert("source".into(), Value::from("juror-plan"));
+    delivery.insert("status".into(), Value::from("ready"));
+    delivery.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    delivery.insert(
+        "planned_juror_count".into(),
+        Value::from(planned_juror_count),
+    );
+    delivery.insert(
+        "notification_count".into(),
+        Value::from(notifications.len() as u64),
+    );
+    delivery.insert(
+        "skipped_complete_count".into(),
+        Value::from(skipped_complete_count),
+    );
+    delivery.insert(
+        "pending_commit_count".into(),
+        Value::from(pending_commit_count),
+    );
+    delivery.insert(
+        "pending_reveal_count".into(),
+        Value::from(pending_reveal_count),
+    );
+    delivery.insert("delivery_transport".into(), Value::from("operator-managed"));
+    delivery.insert(
+        "delivery_semantics".into(),
+        Value::from("at-least-once-with-dedup-key"),
+    );
+    delivery.insert("payload_bytes_included".into(), Value::Bool(false));
+    delivery.insert("private_payloads_included".into(), Value::Bool(false));
+    delivery.insert("notifications".into(), Value::Array(notifications));
+    Ok(Value::Object(delivery))
+}
+fn moderation_quarantine_commit_reveal_status_json(
+    quarantine_id_hex: &str,
+    panel: &Value,
+) -> Result<Value> {
+    let plan = moderation_quarantine_juror_plan_json(quarantine_id_hex, panel)?;
+    moderation_quarantine_commit_reveal_status_from_plan(quarantine_id_hex, &plan)
+}
+fn moderation_quarantine_commit_reveal_status_from_plan(
+    quarantine_id_hex: &str,
+    plan: &Value,
+) -> Result<Value> {
+    let root = value_object(plan, "commit/reveal coordination plan")?;
+    let schema = required_string_field(root, "schema", "commit/reveal coordination plan")?;
+    if schema != "sorafs.moderation.quarantine.juror_plan.v1" {
+        return Err(eyre!(
+            "juror notification plan schema `{schema}` is not supported by commit/reveal coordination"
+        ));
+    }
+    let ballots = root
+        .get("ballots")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut ballot_statuses = Vec::with_capacity(ballots.len());
+    let mut pending_commit_count = 0_u64;
+    let mut pending_reveal_count = 0_u64;
+    let mut commit_quorum_count = 0_u64;
+    let mut reveal_quorum_count = 0_u64;
+    let mut tally_ready_count = 0_u64;
+    let mut tallied_count = 0_u64;
+    for ballot in ballots {
+        let (status, counts) =
+            moderation_quarantine_commit_reveal_ballot_status_json(quarantine_id_hex, ballot)?;
+        pending_commit_count = pending_commit_count.saturating_add(counts.pending_commit_count);
+        pending_reveal_count = pending_reveal_count.saturating_add(counts.pending_reveal_count);
+        if counts.commit_quorum_met {
+            commit_quorum_count = commit_quorum_count.saturating_add(1);
+        }
+        if counts.reveal_quorum_met {
+            reveal_quorum_count = reveal_quorum_count.saturating_add(1);
+        }
+        if counts.ready_to_tally {
+            tally_ready_count = tally_ready_count.saturating_add(1);
+        }
+        if counts.tallied {
+            tallied_count = tallied_count.saturating_add(1);
+        }
+        ballot_statuses.push(status);
+    }
+    let mut status = Map::new();
+    status.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.quarantine.commit_reveal_status.v1"),
+    );
+    status.insert("source".into(), Value::from("juror-plan"));
+    status.insert("status".into(), Value::from("coordinated"));
+    status.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    status.insert(
+        "ballot_count".into(),
+        Value::from(ballot_statuses.len() as u64),
+    );
+    status.insert(
+        "pending_commit_count".into(),
+        Value::from(pending_commit_count),
+    );
+    status.insert(
+        "pending_reveal_count".into(),
+        Value::from(pending_reveal_count),
+    );
+    status.insert(
+        "commit_quorum_count".into(),
+        Value::from(commit_quorum_count),
+    );
+    status.insert(
+        "reveal_quorum_count".into(),
+        Value::from(reveal_quorum_count),
+    );
+    status.insert("tally_ready_count".into(), Value::from(tally_ready_count));
+    status.insert("tallied_count".into(), Value::from(tallied_count));
+    status.insert("payload_bytes_included".into(), Value::Bool(false));
+    status.insert("private_payloads_included".into(), Value::Bool(false));
+    status.insert("ballots".into(), Value::Array(ballot_statuses));
+    Ok(Value::Object(status))
+}
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent observed quorum and tally flags describe a read-only status projection"
+)]
+struct ModerationCommitRevealStatusCounts {
+    pending_commit_count: u64,
+    pending_reveal_count: u64,
+    commit_quorum_met: bool,
+    reveal_quorum_met: bool,
+    ready_to_tally: bool,
+    tallied: bool,
+}
+fn moderation_quarantine_commit_reveal_ballot_status_json(
+    quarantine_id_hex: &str,
+    ballot: &Value,
+) -> Result<(Value, ModerationCommitRevealStatusCounts)> {
+    let ballot_obj = value_object(ballot, "commit/reveal ballot status")?;
+    let case_id = required_string_field(ballot_obj, "case_id", "commit/reveal ballot status")?;
+    let round_id = required_string_field(ballot_obj, "round_id", "commit/reveal ballot status")?;
+    let quorum = ballot_obj.get("quorum").and_then(Value::as_u64);
+    let juror_count = ballot_obj
+        .get("juror_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let committed_count = ballot_obj
+        .get("committed_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let revealed_count = ballot_obj
+        .get("revealed_count")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let tally_status =
+        required_string_field(ballot_obj, "tally_status", "commit/reveal ballot status")?;
+    let jurors = ballot_obj
+        .get("jurors")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eyre!("commit/reveal ballot status is missing `jurors` array"))?;
+    let mut missing_commit_jurors = Vec::new();
+    let mut missing_reveal_jurors = Vec::new();
+    for juror in jurors {
+        let juror_obj = value_object(juror, "commit/reveal juror status")?;
+        let juror_id = required_string_field(juror_obj, "juror_id", "commit/reveal juror status")?;
+        if juror_obj
+            .get("needs_commit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            missing_commit_jurors.push(Value::from(juror_id.to_string()));
+        }
+        if juror_obj
+            .get("needs_reveal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            missing_reveal_jurors.push(Value::from(juror_id.to_string()));
+        }
+    }
+    let quorum_known = quorum.is_some();
+    let commit_quorum_met = quorum.is_some_and(|value| committed_count >= value);
+    let reveal_quorum_met = quorum.is_some_and(|value| revealed_count >= value);
+    let pending_commit_count = missing_commit_jurors.len() as u64;
+    let pending_reveal_count = missing_reveal_jurors.len() as u64;
+    let tallied = tally_status == "tallied";
+    let (next_action, automation_status, ready_to_tally) = if tallied {
+        ("complete", "tallied", false)
+    } else if !commit_quorum_met {
+        ("collect_commits", "awaiting_commit_quorum", false)
+    } else if !reveal_quorum_met {
+        ("collect_reveals", "awaiting_reveal_quorum", false)
+    } else {
+        ("submit_tally", "ready_for_tally", true)
+    };
+    let mut status = Map::new();
+    status.insert("case_id".into(), Value::from(case_id.to_string()));
+    status.insert("round_id".into(), Value::from(round_id.to_string()));
+    status.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    status.insert(
+        "quorum".into(),
+        ballot_obj.get("quorum").cloned().unwrap_or(Value::Null),
+    );
+    status.insert("quorum_known".into(), Value::Bool(quorum_known));
+    status.insert("juror_count".into(), Value::from(juror_count));
+    status.insert("committed_count".into(), Value::from(committed_count));
+    status.insert("revealed_count".into(), Value::from(revealed_count));
+    status.insert("commit_quorum_met".into(), Value::Bool(commit_quorum_met));
+    status.insert("reveal_quorum_met".into(), Value::Bool(reveal_quorum_met));
+    status.insert(
+        "pending_commit_count".into(),
+        Value::from(pending_commit_count),
+    );
+    status.insert(
+        "pending_reveal_count".into(),
+        Value::from(pending_reveal_count),
+    );
+    status.insert(
+        "missing_commit_jurors".into(),
+        Value::Array(missing_commit_jurors),
+    );
+    status.insert(
+        "missing_reveal_jurors".into(),
+        Value::Array(missing_reveal_jurors),
+    );
+    status.insert("tally_status".into(), Value::from(tally_status.to_string()));
+    status.insert("next_action".into(), Value::from(next_action));
+    status.insert("automation_status".into(), Value::from(automation_status));
+    status.insert("ready_to_tally".into(), Value::Bool(ready_to_tally));
+    let tally_request = if ready_to_tally {
+        let mut request = Map::new();
+        request.insert(
+            "route".into(),
+            Value::from("/v1/sorafs/moderation/ballots/tally"),
+        );
+        request.insert(
+            "instruction".into(),
+            Value::from("FinalizeSorafsModerationCase"),
+        );
+        request.insert(
+            "submission".into(),
+            Value::from("caller-signed-native-transaction"),
+        );
+        request.insert(
+            "cli".into(),
+            Value::Array(
+                [
+                    "iroha",
+                    "sorafs",
+                    "moderation",
+                    "ballots",
+                    "tally",
+                    "--case-id",
+                    case_id,
+                    "--round-id",
+                    round_id,
+                ]
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+            ),
+        );
+        Value::Object(request)
+    } else {
+        Value::Null
+    };
+    status.insert("tally_request".into(), tally_request);
+    status.insert("payload_bytes_included".into(), Value::Bool(false));
+    status.insert("private_payloads_included".into(), Value::Bool(false));
+    Ok((
+        Value::Object(status),
+        ModerationCommitRevealStatusCounts {
+            pending_commit_count,
+            pending_reveal_count,
+            commit_quorum_met,
+            reveal_quorum_met,
+            ready_to_tally,
+            tallied,
+        },
+    ))
+}
+fn moderation_quarantine_juror_notification_delivery_json(
+    quarantine_id_hex: &str,
+    case_id: &str,
+    round_id: &str,
+    ballot_obj: &Map,
+    juror_obj: &Map,
+    needs_commit: bool,
+) -> Result<Value> {
+    let juror_id = required_string_field(juror_obj, "juror_id", "juror notification entry")?;
+    let notification_status =
+        required_string_field(juror_obj, "notification_status", "juror notification entry")?;
+    let signed_by = required_string_field(juror_obj, "signed_by", "juror notification entry")?;
+    let (action, route_key, cli_key, deadline_field, title_action) = if needs_commit {
+        (
+            "submit_commit",
+            "commit",
+            "commit_cli",
+            "commit_deadline_unix_ms",
+            "commit",
+        )
+    } else {
+        (
+            "submit_reveal",
+            "reveal",
+            "reveal_cli",
+            "reveal_deadline_unix_ms",
+            "reveal",
+        )
+    };
+    let route = juror_obj
+        .get("routes")
+        .and_then(Value::as_object)
+        .and_then(|routes| routes.get(route_key))
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("juror notification entry is missing `{route_key}` route"))?;
+    let cli = juror_obj
+        .get(cli_key)
+        .cloned()
+        .ok_or_else(|| eyre!("juror notification entry is missing `{cli_key}`"))?;
+    let delivery_id = moderation_juror_notification_delivery_id(
+        quarantine_id_hex,
+        case_id,
+        round_id,
+        juror_id,
+        action,
+    );
+    let deadline = ballot_obj
+        .get(deadline_field)
+        .cloned()
+        .unwrap_or(Value::Null);
+    let evidence_uri = ballot_obj
+        .get("evidence_uri")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let subject = format!("SoraFS moderation {title_action} required for {case_id}/{round_id}");
+    let body = format!(
+        "Juror {juror_id} must {title_action} moderation ballot {case_id}/{round_id}. Sign as {signed_by} and submit to {route}. Build any private commit/reveal payload locally; this notification intentionally carries no payload bytes."
+    );
+    let mut notification = Map::new();
+    notification.insert(
+        "schema".into(),
+        Value::from("sorafs.moderation.juror_notification.v1"),
+    );
+    notification.insert("delivery_id".into(), Value::from(delivery_id.clone()));
+    notification.insert(
+        "dedup_key".into(),
+        Value::from(format!("sorafs-moderation-juror:{delivery_id}")),
+    );
+    notification.insert("delivery_status".into(), Value::from("ready_for_delivery"));
+    notification.insert("delivery_transport".into(), Value::from("operator-managed"));
+    notification.insert(
+        "quarantine_id_hex".into(),
+        Value::from(quarantine_id_hex.to_string()),
+    );
+    notification.insert("case_id".into(), Value::from(case_id.to_string()));
+    notification.insert("round_id".into(), Value::from(round_id.to_string()));
+    notification.insert("juror_id".into(), Value::from(juror_id.to_string()));
+    notification.insert("signed_by".into(), Value::from(signed_by.to_string()));
+    notification.insert("action".into(), Value::from(action));
+    notification.insert(
+        "notification_status".into(),
+        Value::from(notification_status.to_string()),
+    );
+    notification.insert("route".into(), Value::from(route.to_string()));
+    notification.insert("cli".into(), cli);
+    notification.insert("subject".into(), Value::from(subject));
+    notification.insert("body".into(), Value::from(body));
+    notification.insert("deadline_unix_ms".into(), deadline);
+    notification.insert("evidence_uri".into(), evidence_uri);
+    notification.insert("payload_bytes_included".into(), Value::Bool(false));
+    notification.insert("private_payload_included".into(), Value::Bool(false));
+    notification.insert("private_payload_source".into(), Value::from("juror-local"));
+    Ok(Value::Object(notification))
+}
+fn moderation_juror_notification_delivery_id(
+    quarantine_id_hex: &str,
+    case_id: &str,
+    round_id: &str,
+    juror_id: &str,
+    action: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in [
+        "sorafs.moderation.juror_notification.v1",
+        quarantine_id_hex,
+        case_id,
+        round_id,
+        juror_id,
+        action,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(&[0]);
+    }
+    encode(hasher.finalize().as_bytes())
+}
+#[derive(Default)]
+struct ModerationJurorPlanCounts {
+    notifications: u64,
+    pending_commits: u64,
+    pending_reveals: u64,
+}
+fn moderation_quarantine_juror_plan_ballot_json(
+    ballot: &Value,
+) -> Result<(Value, ModerationJurorPlanCounts)> {
+    let ballot_obj = value_object(ballot, "operator panel finalized case")?;
+    let case = ballot_obj
+        .get("case")
+        .ok_or_else(|| eyre!("operator panel finalized case is missing `case`"))?;
+    let case_obj = value_object(case, "operator panel finalized case record")?;
+    let spec = case_obj
+        .get("spec")
+        .ok_or_else(|| eyre!("operator panel finalized case record is missing `spec`"))?;
+    let spec_obj = value_object(spec, "operator panel finalized case spec")?;
+    let context = spec_obj
+        .get("context")
+        .ok_or_else(|| eyre!("operator panel finalized case spec is missing `context`"))?;
+    let context_obj = value_object(context, "operator panel finalized case context")?;
+    let case_id = required_string_field(
+        context_obj,
+        "case_id",
+        "operator panel finalized case context",
+    )?;
+    let round_id =
+        required_string_field(spec_obj, "round_id", "operator panel finalized case spec")?;
+    let juror_values = spec_obj
+        .get("jurors")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eyre!("operator panel finalized case spec is missing `jurors` array"))?;
+    let commits = moderation_juror_ids_from_entries(ballot_obj, "commits")?;
+    let reveals = moderation_juror_ids_from_entries(ballot_obj, "reveals")?;
+    let mut jurors = Vec::with_capacity(juror_values.len());
+    let mut counts = ModerationJurorPlanCounts::default();
+    for juror in juror_values {
+        let juror_id = juror
+            .as_str()
+            .ok_or_else(|| eyre!("operator panel ballot juror id must be a string"))?;
+        let planned = moderation_quarantine_juror_plan_entry_json(
+            case_id, round_id, juror_id, &commits, &reveals,
+        );
+        let planned_obj = value_object(&planned, "juror notification plan entry")?;
+        if planned_obj
+            .get("needs_commit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            counts.pending_commits = counts.pending_commits.saturating_add(1);
+        }
+        if planned_obj
+            .get("needs_reveal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            counts.pending_reveals = counts.pending_reveals.saturating_add(1);
+        }
+        counts.notifications = counts.notifications.saturating_add(1);
+        jurors.push(planned);
+    }
+    let mut fields = Map::new();
+    fields.insert("case_id".into(), Value::from(case_id.to_string()));
+    fields.insert("round_id".into(), Value::from(round_id.to_string()));
+    fields.insert(
+        "evidence_uri".into(),
+        context_obj
+            .get("evidence_uri")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    fields.insert(
+        "quorum".into(),
+        spec_obj.get("quorum").cloned().unwrap_or(Value::Null),
+    );
+    fields.insert(
+        "announced_at_unix_ms".into(),
+        case_obj
+            .get("opened_at_unix_ms")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    for field in [
+        "commit_deadline_unix_ms",
+        "challenge_submission_deadline_unix_ms",
+        "challenge_resolution_deadline_unix_ms",
+        "reveal_deadline_unix_ms",
+    ] {
+        fields.insert(
+            field.into(),
+            spec_obj.get(field).cloned().unwrap_or(Value::Null),
+        );
+    }
+    fields.insert("juror_count".into(), Value::from(juror_values.len() as u64));
+    fields.insert("committed_count".into(), Value::from(commits.len() as u64));
+    fields.insert("revealed_count".into(), Value::from(reveals.len() as u64));
+    fields.insert(
+        "tally_status".into(),
+        Value::from(
+            if ballot_obj
+                .get("outcome")
+                .is_some_and(|tally| !tally.is_null())
+            {
+                "tallied"
+            } else {
+                "pending"
+            },
+        ),
+    );
+    fields.insert("jurors".into(), Value::Array(jurors));
+    Ok((Value::Object(fields), counts))
+}
+fn moderation_juror_ids_from_entries(ballot_obj: &Map, field: &str) -> Result<BTreeSet<String>> {
+    let mut jurors = BTreeSet::new();
+    let Some(entries) = ballot_obj.get(field).and_then(Value::as_array) else {
+        return Ok(jurors);
+    };
+    for entry in entries {
+        let entry_obj = value_object(entry, field)?;
+        let juror_id = required_string_field(entry_obj, "juror", field)?;
+        jurors.insert(juror_id.to_string());
+    }
+    Ok(jurors)
+}
+fn moderation_quarantine_juror_plan_entry_json(
+    case_id: &str,
+    round_id: &str,
+    juror_id: &str,
+    commits: &BTreeSet<String>,
+    reveals: &BTreeSet<String>,
+) -> Value {
+    let committed = commits.contains(juror_id);
+    let revealed = reveals.contains(juror_id);
+    let needs_commit = !committed;
+    let needs_reveal = committed && !revealed;
+    let mut entry = Map::new();
+    entry.insert("juror_id".into(), Value::from(juror_id.to_string()));
+    entry.insert("case_id".into(), Value::from(case_id.to_string()));
+    entry.insert("round_id".into(), Value::from(round_id.to_string()));
+    entry.insert(
+        "notification_status".into(),
+        Value::from(if revealed {
+            "complete"
+        } else if committed {
+            "reveal_required"
+        } else {
+            "commit_required"
+        }),
+    );
+    entry.insert(
+        "commit_status".into(),
+        Value::from(if committed { "accepted" } else { "pending" }),
+    );
+    entry.insert(
+        "reveal_status".into(),
+        Value::from(if revealed {
+            "accepted"
+        } else if committed {
+            "pending"
+        } else {
+            "waiting_for_commit"
+        }),
+    );
+    entry.insert("needs_commit".into(), Value::Bool(needs_commit));
+    entry.insert("needs_reveal".into(), Value::Bool(needs_reveal));
+    entry.insert("signed_by".into(), Value::from(juror_id.to_string()));
+    entry.insert(
+        "routes".into(),
+        norito::json!({
+            "commit": "/v1/sorafs/moderation/ballots/commits",
+            "reveal": "/v1/sorafs/moderation/ballots/reveals"
+        }),
+    );
+    entry.insert(
+        "commit_cli".into(),
+        Value::Array(
+            [
+                "iroha",
+                "sorafs",
+                "moderation",
+                "ballots",
+                "commit",
+                "--payload",
+                "<commit-payload.json>",
+            ]
+            .into_iter()
+            .map(Value::from)
+            .collect(),
+        ),
+    );
+    entry.insert(
+        "reveal_cli".into(),
+        Value::Array(
+            [
+                "iroha",
+                "sorafs",
+                "moderation",
+                "ballots",
+                "reveal",
+                "--payload",
+                "<reveal-payload.json>",
+            ]
+            .into_iter()
+            .map(Value::from)
+            .collect(),
+        ),
+    );
+    Value::Object(entry)
+}
+fn first_moderation_case_reference(cases: &[Value]) -> Option<(&str, &str)> {
+    if let Some(case) = cases.first() {
+        let case_obj = case.as_object()?.get("case")?.as_object()?;
+        let spec = case_obj.get("spec")?.as_object()?;
+        let round_id = spec.get("round_id")?.as_str()?;
+        let context = spec.get("context")?.as_object()?;
+        let case_id = context.get("case_id")?.as_str()?;
+        return Some((case_id, round_id));
+    }
+    None
+}
+fn ensure_moderation_bridge_plan_has_no_payload(value: &Value) -> Result<()> {
+    fn visit(path: &str, value: &Value) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    if key == "payload_b64" {
+                        return Err(eyre!(
+                            "operator panel response unexpectedly included payload bytes at `{child_path}`"
+                        ));
+                    }
+                    visit(&child_path, child)?;
+                }
+            }
+            Value::Array(values) => {
+                for (index, child) in values.iter().enumerate() {
+                    visit(&format!("{path}[{index}]"), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit("", value)
+}
+fn value_object<'a>(value: &'a Value, context: &str) -> Result<&'a Map> {
+    value
+        .as_object()
+        .ok_or_else(|| eyre!("{context} must be a JSON object"))
+}
+fn required_string_field<'a>(fields: &'a Map, field: &str, context: &str) -> Result<&'a str> {
+    fields
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("{context} is missing string `{field}`"))
+}
 fn make_http_error(status: StatusCode, body: &[u8]) -> eyre::Report {
     let message = String::from_utf8_lossy(body);
     eyre!("request failed with status {status}: {message}")
 }
-
-fn parse_xor_amount_decimal(input: &str) -> Result<XorAmount> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(eyre!("reserve balance must not be empty"));
+trait ModerationOperatorWorkflowSource: Send + Sync {
+    fn get_operator_panel(
+        &self,
+        quarantine_id_hex: &str,
+        filter: SorafsModerationQuarantineFilter,
+    ) -> Result<Response<Vec<u8>>>;
+    fn post_review(
+        &self,
+        _quarantine_id_hex: &str,
+        _request: &SorafsModerationQuarantineReviewRequest<'_>,
+    ) -> Result<Response<Vec<u8>>> {
+        Err(eyre!(
+            "SoraFS moderation operator service review forwarding is unavailable"
+        ))
     }
-    if trimmed.starts_with('-') {
-        return Err(eyre!("reserve balance must be non-negative"));
+    fn post_release(
+        &self,
+        _quarantine_id_hex: &str,
+        _request: &SorafsModerationQuarantineReleaseRequest<'_>,
+    ) -> Result<Response<Vec<u8>>> {
+        Err(eyre!(
+            "SoraFS moderation operator service release forwarding is unavailable"
+        ))
     }
-    let mut parts = trimmed.split('.');
-    let whole_part = parts.next().unwrap_or("");
-    let fractional_part = parts.next().unwrap_or("");
-    if parts.next().is_some() {
-        return Err(eyre!(
-            "reserve balance may contain at most one decimal separator"
-        ));
+    fn post_appeal_handoff(
+        &self,
+        _quarantine_id_hex: &str,
+        _payload: &[u8],
+    ) -> Result<Response<Vec<u8>>> {
+        Err(eyre!(
+            "SoraFS moderation operator service appeal-handoff forwarding is unavailable"
+        ))
     }
-    if whole_part.is_empty() && fractional_part.is_empty() {
-        return Err(eyre!("reserve balance must contain digits"));
+}
+impl ModerationOperatorWorkflowSource for Client {
+    fn get_operator_panel(
+        &self,
+        quarantine_id_hex: &str,
+        filter: SorafsModerationQuarantineFilter,
+    ) -> Result<Response<Vec<u8>>> {
+        self.get_sorafs_moderation_quarantine_operator_panel(quarantine_id_hex, filter)
     }
-    if !whole_part.chars().all(|c| c.is_ascii_digit()) {
-        return Err(eyre!("reserve balance contains invalid characters"));
+    fn post_review(
+        &self,
+        quarantine_id_hex: &str,
+        request: &SorafsModerationQuarantineReviewRequest<'_>,
+    ) -> Result<Response<Vec<u8>>> {
+        self.post_sorafs_moderation_quarantine_review(quarantine_id_hex, request)
     }
-    if !fractional_part.chars().all(|c| c.is_ascii_digit()) {
-        return Err(eyre!("reserve balance fractional part is invalid"));
+    fn post_release(
+        &self,
+        quarantine_id_hex: &str,
+        request: &SorafsModerationQuarantineReleaseRequest<'_>,
+    ) -> Result<Response<Vec<u8>>> {
+        self.post_sorafs_moderation_quarantine_release(quarantine_id_hex, request)
     }
-    if fractional_part.len() > 6 {
-        return Err(eyre!(
-            "reserve balance supports up to six fractional digits (micro XOR precision)"
-        ));
+    fn post_appeal_handoff(
+        &self,
+        quarantine_id_hex: &str,
+        payload: &[u8],
+    ) -> Result<Response<Vec<u8>>> {
+        self.post_sorafs_moderation_quarantine_appeal_handoff_json(quarantine_id_hex, payload)
     }
-    let whole_value = if whole_part.is_empty() {
-        0
-    } else {
-        whole_part
-            .parse::<u128>()
-            .wrap_err("failed to parse whole-number component")?
-    };
-    let mut fractional_value = 0u128;
-    let mut digits = 0;
-    for ch in fractional_part.chars() {
-        digits += 1;
-        fractional_value = fractional_value * 10 + u128::from(ch as u8 - b'0');
+}
+struct ModerationOperatorService {
+    listen: String,
+    default_limit: Option<u32>,
+    max_body_bytes: usize,
+    upstream: String,
+    default_actor: String,
+    csrf_token: String,
+    workflow_source: Arc<dyn ModerationOperatorWorkflowSource>,
+}
+impl ModerationOperatorService {
+    const HTML_CONTENT_TYPE: &'static str = "text/html; charset=utf-8";
+    const JSON_CONTENT_TYPE: &'static str = "application/json";
+    fn status_json(&self) -> Value {
+        let mut fields = Map::new();
+        fields.insert(
+            "schema".into(),
+            Value::from("sorafs.moderation.quarantine.operator_service.status.v1"),
+        );
+        fields.insert("status".into(), Value::from("listening"));
+        fields.insert("source".into(), Value::from("iroha_cli"));
+        fields.insert("listen".into(), Value::from(self.listen.clone()));
+        fields.insert("upstream".into(), Value::from(self.upstream.clone()));
+        fields.insert(
+            "default_actor".into(),
+            Value::from(self.default_actor.clone()),
+        );
+        fields.insert(
+            "default_limit".into(),
+            self.default_limit.map_or(Value::Null, Value::from),
+        );
+        fields.insert(
+            "max_body_bytes".into(),
+            Value::from(u64::try_from(self.max_body_bytes).unwrap_or(u64::MAX)),
+        );
+        fields.insert(
+            "csrf_header".into(),
+            Value::from(MODERATION_OPERATOR_CSRF_HEADER),
+        );
+        fields.insert("csrf_token".into(), Value::from(self.csrf_token.clone()));
+        fields.insert("payload_bytes_included".into(), Value::Bool(false));
+        fields.insert(
+            "routes".into(),
+            Value::Array(vec![
+                Value::from("/"),
+                Value::from("/healthz"),
+                Value::from("/v1/sorafs/moderation/operator-panel/ui"),
+                Value::from("/v1/sorafs/moderation/operator-panel/status"),
+                Value::from("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/operator-panel"),
+                Value::from("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/bridge-plan"),
+                Value::from("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan"),
+                Value::from(
+                    "/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications",
+                ),
+                Value::from(
+                    "/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status",
+                ),
+                Value::from("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review"),
+                Value::from("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/release"),
+                Value::from("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/appeal-handoff"),
+            ]),
+        );
+        Value::Object(fields)
     }
-    if digits > 0 {
-        for _ in digits..6 {
-            fractional_value *= 10;
+    fn handle_request(
+        &self,
+        request: &ModerationOperatorHttpRequest<'_>,
+    ) -> ModerationOperatorHttpResponse {
+        let route = match moderation_operator_route(request.path) {
+            Ok(route) => route,
+            Err(err) => return err.into_response(),
+        };
+        match route {
+            ModerationOperatorRoute::BrowserUi => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                self.browser_ui_response()
+            }
+            ModerationOperatorRoute::Status => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                moderation_operator_json_response(StatusCode::OK, &self.status_json())
+            }
+            ModerationOperatorRoute::OperatorPanel { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                let limit = match moderation_operator_query_limit(request.query, self.default_limit)
+                {
+                    Ok(limit) => limit,
+                    Err(err) => return err.into_response(),
+                };
+                self.operator_panel_response(&quarantine_id_hex, limit)
+            }
+            ModerationOperatorRoute::BridgePlan { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                let limit = match moderation_operator_query_limit(request.query, self.default_limit)
+                {
+                    Ok(limit) => limit,
+                    Err(err) => return err.into_response(),
+                };
+                self.bridge_plan_response(&quarantine_id_hex, limit)
+            }
+            ModerationOperatorRoute::JurorPlan { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                let limit = match moderation_operator_query_limit(request.query, self.default_limit)
+                {
+                    Ok(limit) => limit,
+                    Err(err) => return err.into_response(),
+                };
+                self.juror_plan_response(&quarantine_id_hex, limit)
+            }
+            ModerationOperatorRoute::JurorNotifications { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                let limit = match moderation_operator_query_limit(request.query, self.default_limit)
+                {
+                    Ok(limit) => limit,
+                    Err(err) => return err.into_response(),
+                };
+                self.juror_notifications_response(&quarantine_id_hex, limit)
+            }
+            ModerationOperatorRoute::CommitRevealStatus { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "GET", false) {
+                    return err.into_response();
+                }
+                let limit = match moderation_operator_query_limit(request.query, self.default_limit)
+                {
+                    Ok(limit) => limit,
+                    Err(err) => return err.into_response(),
+                };
+                self.commit_reveal_status_response(&quarantine_id_hex, limit)
+            }
+            ModerationOperatorRoute::Review { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "POST", true)
+                    .and_then(|()| moderation_operator_reject_query(request.query))
+                    .and_then(|()| self.require_csrf_token(request))
+                {
+                    return err.into_response();
+                }
+                self.review_response(&quarantine_id_hex, request.body)
+            }
+            ModerationOperatorRoute::Release { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "POST", true)
+                    .and_then(|()| moderation_operator_reject_query(request.query))
+                    .and_then(|()| self.require_csrf_token(request))
+                {
+                    return err.into_response();
+                }
+                self.release_response(&quarantine_id_hex, request.body)
+            }
+            ModerationOperatorRoute::AppealHandoff { quarantine_id_hex } => {
+                if let Err(err) = moderation_operator_expect_method(request, "POST", true)
+                    .and_then(|()| moderation_operator_reject_query(request.query))
+                    .and_then(|()| self.require_csrf_token(request))
+                {
+                    return err.into_response();
+                }
+                self.appeal_handoff_response(&quarantine_id_hex, request.body)
+            }
         }
     }
-    let base = whole_value
-        .checked_mul(MICRO_XOR_PER_XOR)
-        .ok_or_else(|| eyre!("reserve balance exceeds supported range"))?;
-    let total = base
-        .checked_add(fractional_value)
-        .ok_or_else(|| eyre!("reserve balance exceeds supported range"))?;
-    Ok(XorAmount::from_micro(total))
+    fn require_csrf_token(
+        &self,
+        request: &ModerationOperatorHttpRequest<'_>,
+    ) -> Result<(), ModerationOperatorRequestError> {
+        let mut values = request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(MODERATION_OPERATOR_CSRF_HEADER))
+            .map(|(_, value)| *value);
+        let Some(value) = values.next() else {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "SoraFS moderation operator service mutation routes require `{MODERATION_OPERATOR_CSRF_HEADER}`"
+                ),
+            ));
+        };
+        if values.next().is_some() {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "SoraFS moderation operator service request must include only one `{MODERATION_OPERATOR_CSRF_HEADER}`"
+                ),
+            ));
+        }
+        if value != self.csrf_token {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::FORBIDDEN,
+                "invalid SoraFS moderation operator service CSRF token",
+            ));
+        }
+        Ok(())
+    }
+    fn operator_panel_body(
+        &self,
+        quarantine_id_hex: &str,
+        limit: Option<u32>,
+    ) -> std::result::Result<Vec<u8>, ModerationOperatorHttpResponse> {
+        let response = match self.workflow_source.get_operator_panel(
+            quarantine_id_hex,
+            SorafsModerationQuarantineFilter { limit },
+        ) {
+            Ok(response) => response,
+            Err(err) => {
+                return Err(moderation_operator_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to fetch operator-panel response from Torii: {err}"),
+                ));
+            }
+        };
+        let status = response.status();
+        let body = response.into_body();
+        if status != StatusCode::OK {
+            return Err(moderation_operator_upstream_response(status, body));
+        }
+        Ok(body)
+    }
+    fn operator_panel_response(
+        &self,
+        quarantine_id_hex: &str,
+        limit: Option<u32>,
+    ) -> ModerationOperatorHttpResponse {
+        let body = match self.operator_panel_body(quarantine_id_hex, limit) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        match moderation_operator_payload_free_panel_json(&body) {
+            Ok(panel) => moderation_operator_json_response(StatusCode::OK, &panel),
+            Err(err) => moderation_operator_json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("unsafe or invalid operator-panel response from Torii: {err}"),
+            ),
+        }
+    }
+    impl_moderation_operator_derived_response!(
+        bridge_plan_response => moderation_quarantine_bridge_plan_json,
+        plan,
+        "failed to build payload-free bridge plan: {err}"
+    );
+    impl_moderation_operator_derived_response!(
+        juror_plan_response => moderation_quarantine_juror_plan_json,
+        plan,
+        "failed to build payload-free juror notification plan: {err}"
+    );
+    impl_moderation_operator_derived_response!(
+        commit_reveal_status_response => moderation_quarantine_commit_reveal_status_json,
+        status,
+        "failed to build payload-free commit/reveal coordination status: {err}"
+    );
+    impl_moderation_operator_derived_response!(
+        juror_notifications_response => moderation_quarantine_juror_notifications_json,
+        notifications,
+        "failed to build payload-free juror notification delivery manifest: {err}"
+    );
+    fn review_response(
+        &self,
+        quarantine_id_hex: &str,
+        body: &[u8],
+    ) -> ModerationOperatorHttpResponse {
+        let payload = match moderation_operator_review_payload_from_body(body, &self.default_actor)
+        {
+            Ok(payload) => payload,
+            Err(err) => return err.into_response(),
+        };
+        let request = payload.as_request();
+        let response = match self
+            .workflow_source
+            .post_review(quarantine_id_hex, &request)
+        {
+            Ok(response) => response,
+            Err(err) => {
+                return moderation_operator_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to forward review request to Torii: {err}"),
+                );
+            }
+        };
+        moderation_operator_success_json_response(response, "review")
+    }
+    fn release_response(
+        &self,
+        quarantine_id_hex: &str,
+        body: &[u8],
+    ) -> ModerationOperatorHttpResponse {
+        let payload = match moderation_operator_release_payload_from_body(body, &self.default_actor)
+        {
+            Ok(payload) => payload,
+            Err(err) => return err.into_response(),
+        };
+        let request = payload.as_request();
+        let response = match self
+            .workflow_source
+            .post_release(quarantine_id_hex, &request)
+        {
+            Ok(response) => response,
+            Err(err) => {
+                return moderation_operator_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to forward release request to Torii: {err}"),
+                );
+            }
+        };
+        moderation_operator_success_json_response(response, "release")
+    }
+    fn appeal_handoff_response(
+        &self,
+        quarantine_id_hex: &str,
+        body: &[u8],
+    ) -> ModerationOperatorHttpResponse {
+        let payload =
+            match moderation_operator_payload_free_json_body(body, "appeal-handoff request") {
+                Ok(payload) => payload,
+                Err(err) => return err.into_response(),
+            };
+        let response = match self
+            .workflow_source
+            .post_appeal_handoff(quarantine_id_hex, &payload)
+        {
+            Ok(response) => response,
+            Err(err) => {
+                return moderation_operator_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to forward appeal-handoff request to Torii: {err}"),
+                );
+            }
+        };
+        moderation_operator_success_json_response(response, "appeal-handoff")
+    }
+    fn browser_ui_response(&self) -> ModerationOperatorHttpResponse {
+        let html = MODERATION_OPERATOR_BROWSER_UI_HTML
+            .replace(
+                "__SORAFS_OPERATOR_CSRF_HEADER__",
+                MODERATION_OPERATOR_CSRF_HEADER,
+            )
+            .replace("__SORAFS_OPERATOR_CSRF_TOKEN__", &self.csrf_token);
+        ModerationOperatorHttpResponse {
+            status: StatusCode::OK,
+            content_type: Self::HTML_CONTENT_TYPE,
+            body: html.into_bytes(),
+        }
+    }
 }
+const MODERATION_OPERATOR_BROWSER_UI_HTML: &str =
+    include_str!("sorafs/moderation_operator_browser_ui.v1.html");
+#[derive(Debug)]
+struct ModerationOperatorHttpRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: Vec<(&'a str, &'a str)>,
+    body: &'a [u8],
+}
+#[derive(Debug)]
+struct ModerationOperatorHttpResponse {
+    status: StatusCode,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+impl ModerationOperatorHttpResponse {
+    fn to_http_bytes(&self) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.status.as_u16(),
+            moderation_operator_status_reason(self.status),
+            self.content_type,
+            self.body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&self.body);
+        response
+    }
+}
+#[derive(Debug)]
+struct ModerationOperatorRequestError {
+    status: StatusCode,
+    message: String,
+}
+impl ModerationOperatorRequestError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+    fn into_response(self) -> ModerationOperatorHttpResponse {
+        moderation_operator_json_error(self.status, self.message)
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum ModerationOperatorRoute {
+    BrowserUi,
+    Status,
+    OperatorPanel { quarantine_id_hex: String },
+    BridgePlan { quarantine_id_hex: String },
+    JurorPlan { quarantine_id_hex: String },
+    JurorNotifications { quarantine_id_hex: String },
+    CommitRevealStatus { quarantine_id_hex: String },
+    Review { quarantine_id_hex: String },
+    Release { quarantine_id_hex: String },
+    AppealHandoff { quarantine_id_hex: String },
+}
+fn moderation_operator_handle_stream(
+    mut stream: TcpStream,
+    service: &ModerationOperatorService,
+) -> Result<()> {
+    let response = match moderation_operator_read_http_request(&mut stream, service.max_body_bytes)
+    {
+        Ok(raw) => match moderation_operator_parse_http_request(&raw, service.max_body_bytes) {
+            Ok(request) => service.handle_request(&request),
+            Err(err) => err.into_response(),
+        },
+        Err(err) => err.into_response(),
+    };
+    stream
+        .write_all(&response.to_http_bytes())
+        .wrap_err("failed to write SoraFS moderation operator service response")?;
+    stream
+        .flush()
+        .wrap_err("failed to flush SoraFS moderation operator service response")
+}
+fn moderation_operator_read_http_request(
+    stream: &mut TcpStream,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, ModerationOperatorRequestError> {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(header_end) = moderation_operator_find_header_end(&buffer) {
+            break header_end;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                "SoraFS moderation operator service request headers are too large",
+            ));
+        }
+        let read = stream.read(&mut chunk).map_err(|err| {
+            ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                format!("failed to read SoraFS moderation operator service request: {err}"),
+            )
+        })?;
+        if read == 0 {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                "connection closed before HTTP request headers were complete",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let header_text = moderation_operator_header_text(&buffer, header_end)?;
+    let content_length = moderation_operator_content_length(header_text)?;
+    if content_length.is_none() && buffer.len() > header_end {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request body requires Content-Length",
+        ));
+    }
+    let content_length = content_length.unwrap_or(0);
+    if content_length > max_body_bytes {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "SoraFS moderation operator service request body exceeds {max_body_bytes} bytes"
+            ),
+        ));
+    }
+    let request_len = header_end.checked_add(content_length).ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "SoraFS moderation operator service request length overflowed",
+        )
+    })?;
+    while buffer.len() < request_len {
+        let read = stream.read(&mut chunk).map_err(|err| {
+            ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                format!("failed to read SoraFS moderation operator service request body: {err}"),
+            )
+        })?;
+        if read == 0 {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                "connection closed before HTTP request body was complete",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    if buffer.len() > request_len {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request has trailing bytes after declared body",
+        ));
+    }
+    buffer.truncate(request_len);
+    Ok(buffer)
+}
+fn moderation_operator_parse_http_request(
+    raw: &[u8],
+    max_body_bytes: usize,
+) -> Result<ModerationOperatorHttpRequest<'_>, ModerationOperatorRequestError> {
+    let header_end = moderation_operator_find_header_end(raw).ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request is missing HTTP header terminator",
+        )
+    })?;
+    let header_text = moderation_operator_header_text(raw, header_end)?;
+    let mut lines = header_text.lines();
+    let request_line = lines.next().ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request line is missing",
+        )
+    })?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request method is missing",
+        )
+    })?;
+    let target = request_parts.next().ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request target is missing",
+        )
+    })?;
+    let version = request_parts.next().ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service HTTP version is missing",
+        )
+    })?;
+    if request_parts.next().is_some() || !version.starts_with("HTTP/") {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request line is malformed",
+        ));
+    }
+    let content_length = moderation_operator_content_length(header_text)?;
+    if method == "POST" && content_length.is_none() {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service POST request requires Content-Length",
+        ));
+    }
+    if content_length.is_none() && raw.len() > header_end {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request body requires Content-Length",
+        ));
+    }
+    let content_length = content_length.unwrap_or(0);
+    if content_length > max_body_bytes {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "SoraFS moderation operator service request body exceeds {max_body_bytes} bytes"
+            ),
+        ));
+    }
+    let body_end = header_end.checked_add(content_length).ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "SoraFS moderation operator service request length overflowed",
+        )
+    })?;
+    if raw.len() < body_end {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request body is incomplete",
+        ));
+    }
+    if raw.len() > body_end {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request has trailing bytes after declared body",
+        ));
+    }
+    let headers = moderation_operator_headers(header_text);
+    let (path, query) = moderation_operator_split_target(target)?;
+    Ok(ModerationOperatorHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body: &raw[header_end..body_end],
+    })
+}
+fn moderation_operator_header_text(
+    raw: &[u8],
+    header_end: usize,
+) -> Result<&str, ModerationOperatorRequestError> {
+    let header_bytes = raw.get(..header_end.saturating_sub(4)).ok_or_else(|| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request headers are malformed",
+        )
+    })?;
+    std::str::from_utf8(header_bytes).map_err(|err| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            format!("SoraFS moderation operator service headers are not UTF-8: {err}"),
+        )
+    })
+}
+fn moderation_operator_content_length(
+    header_text: &str,
+) -> Result<Option<usize>, ModerationOperatorRequestError> {
+    let mut content_length = None;
+    for line in header_text.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(ModerationOperatorRequestError::new(
+                    StatusCode::BAD_REQUEST,
+                    "SoraFS moderation operator service request has duplicate Content-Length",
+                ));
+            }
+            let parsed = value.trim().parse::<usize>().map_err(|err| {
+                ModerationOperatorRequestError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid SoraFS moderation operator service Content-Length: {err}"),
+                )
+            })?;
+            content_length = Some(parsed);
+        }
+    }
+    Ok(content_length)
+}
+fn moderation_operator_headers(header_text: &str) -> Vec<(&str, &str)> {
+    header_text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim(), value.trim()))
+        })
+        .collect()
+}
+fn moderation_operator_split_target(
+    target: &str,
+) -> Result<(&str, Option<&str>), ModerationOperatorRequestError> {
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| (path, Some(query)));
+    if !path.starts_with('/') {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service request path must be absolute",
+        ));
+    }
+    Ok((path, query))
+}
+fn moderation_operator_find_header_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|offset| offset + 4)
+}
+fn moderation_operator_route(
+    path: &str,
+) -> Result<ModerationOperatorRoute, ModerationOperatorRequestError> {
+    const PREFIX: &str = "/v1/sorafs/moderation/quarantine/";
 
+    if path == "/" || path == "/v1/sorafs/moderation/operator-panel/ui" {
+        return Ok(ModerationOperatorRoute::BrowserUi);
+    }
+    if path == "/healthz" || path == "/v1/sorafs/moderation/operator-panel/status" {
+        return Ok(ModerationOperatorRoute::Status);
+    }
+
+    let Some(remainder) = path.strip_prefix(PREFIX) else {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::NOT_FOUND,
+            "unknown SoraFS moderation operator service route",
+        ));
+    };
+    let Some((quarantine_id, suffix)) = remainder.split_once('/') else {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::NOT_FOUND,
+            "SoraFS moderation operator service route is missing a workflow endpoint",
+        ));
+    };
+    if suffix.contains('/') {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::NOT_FOUND,
+            "unknown SoraFS moderation operator service workflow endpoint",
+        ));
+    }
+    let quarantine_id_hex =
+        normalize_hex_digest::<16>(quarantine_id, "quarantine id in request path").map_err(
+            |err| ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string()),
+        )?;
+    match suffix {
+        "operator-panel" => Ok(ModerationOperatorRoute::OperatorPanel { quarantine_id_hex }),
+        "bridge-plan" => Ok(ModerationOperatorRoute::BridgePlan { quarantine_id_hex }),
+        "juror-plan" => Ok(ModerationOperatorRoute::JurorPlan { quarantine_id_hex }),
+        "juror-notifications" => {
+            Ok(ModerationOperatorRoute::JurorNotifications { quarantine_id_hex })
+        }
+        "commit-reveal-status" => {
+            Ok(ModerationOperatorRoute::CommitRevealStatus { quarantine_id_hex })
+        }
+        "review" => Ok(ModerationOperatorRoute::Review { quarantine_id_hex }),
+        "release" => Ok(ModerationOperatorRoute::Release { quarantine_id_hex }),
+        "appeal-handoff" => Ok(ModerationOperatorRoute::AppealHandoff { quarantine_id_hex }),
+        _ => Err(ModerationOperatorRequestError::new(
+            StatusCode::NOT_FOUND,
+            "unknown SoraFS moderation operator service workflow endpoint",
+        )),
+    }
+}
+fn moderation_operator_expect_method(
+    request: &ModerationOperatorHttpRequest<'_>,
+    expected_method: &str,
+    body_required: bool,
+) -> Result<(), ModerationOperatorRequestError> {
+    if request.method != expected_method {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("SoraFS moderation operator service route requires {expected_method}"),
+        ));
+    }
+    if body_required {
+        if request.body.is_empty() {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                "SoraFS moderation operator service POST request body must not be empty",
+            ));
+        }
+    } else if !request.body.is_empty() {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service GET requests must not include a body",
+        ));
+    }
+    Ok(())
+}
+fn moderation_operator_reject_query(
+    query: Option<&str>,
+) -> Result<(), ModerationOperatorRequestError> {
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "SoraFS moderation operator service mutation routes do not accept query parameters",
+        ));
+    }
+    Ok(())
+}
+fn moderation_operator_query_limit(
+    query: Option<&str>,
+    default_limit: Option<u32>,
+) -> Result<Option<u32>, ModerationOperatorRequestError> {
+    let Some(query) = query else {
+        return Ok(default_limit);
+    };
+    let mut limit = default_limit;
+    let mut saw_limit = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "limit" {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported SoraFS moderation operator service query parameter `{key}`"),
+            ));
+        }
+        if saw_limit {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                "SoraFS moderation operator service query parameter `limit` was repeated",
+            ));
+        }
+        if value.is_empty() {
+            return Err(ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                "SoraFS moderation operator service query parameter `limit` must not be empty",
+            ));
+        }
+        let parsed = value.parse::<u32>().map_err(|err| {
+            ModerationOperatorRequestError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid SoraFS moderation operator service `limit`: {err}"),
+            )
+        })?;
+        limit = Some(parsed);
+        saw_limit = true;
+    }
+    Ok(limit)
+}
+fn moderation_operator_payload_free_panel_json(body: &[u8]) -> Result<Value> {
+    let panel: Value =
+        norito::json::from_slice(body).wrap_err("failed to decode operator-panel JSON")?;
+    ensure_moderation_bridge_plan_has_no_payload(&panel)?;
+    Ok(panel)
+}
+struct ModerationOperatorReviewPayload {
+    reviewed_by: String,
+    reviewed_at_unix: Option<u64>,
+    notes: Option<String>,
+}
+impl ModerationOperatorReviewPayload {
+    fn as_request(&self) -> SorafsModerationQuarantineReviewRequest<'_> {
+        SorafsModerationQuarantineReviewRequest {
+            reviewed_by: self.reviewed_by.as_str(),
+            reviewed_at_unix: self.reviewed_at_unix,
+            notes: self.notes.as_deref(),
+        }
+    }
+}
+struct ModerationOperatorReleasePayload {
+    release_authority: String,
+    released_at_unix: Option<u64>,
+    notes: Option<String>,
+}
+impl ModerationOperatorReleasePayload {
+    fn as_request(&self) -> SorafsModerationQuarantineReleaseRequest<'_> {
+        SorafsModerationQuarantineReleaseRequest {
+            release_authority: self.release_authority.as_str(),
+            released_at_unix: self.released_at_unix,
+            notes: self.notes.as_deref(),
+        }
+    }
+}
+fn moderation_operator_review_payload_from_body(
+    body: &[u8],
+    default_actor: &str,
+) -> Result<ModerationOperatorReviewPayload, ModerationOperatorRequestError> {
+    let value = moderation_operator_payload_free_json_value(body, "review request")?;
+    let fields = value_object(&value, "review request").map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    let reviewed_by = optional_json_text(fields, "reviewed_by")
+        .map_err(|err| {
+            ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+        })?
+        .unwrap_or_else(|| default_actor.to_string());
+    let reviewed_at_unix = optional_json_u64(fields, "reviewed_at_unix").map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    if reviewed_at_unix == Some(0) {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "reviewed_at_unix must be non-zero",
+        ));
+    }
+    let notes = optional_json_text(fields, "notes").map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    Ok(ModerationOperatorReviewPayload {
+        reviewed_by,
+        reviewed_at_unix,
+        notes,
+    })
+}
+fn moderation_operator_release_payload_from_body(
+    body: &[u8],
+    default_actor: &str,
+) -> Result<ModerationOperatorReleasePayload, ModerationOperatorRequestError> {
+    let value = moderation_operator_payload_free_json_value(body, "release request")?;
+    let fields = value_object(&value, "release request").map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    let release_authority = optional_json_text(fields, "release_authority")
+        .map_err(|err| {
+            ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+        })?
+        .unwrap_or_else(|| default_actor.to_string());
+    let released_at_unix = optional_json_u64(fields, "released_at_unix").map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    if released_at_unix == Some(0) {
+        return Err(ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "released_at_unix must be non-zero",
+        ));
+    }
+    let notes = optional_json_text(fields, "notes").map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    Ok(ModerationOperatorReleasePayload {
+        release_authority,
+        released_at_unix,
+        notes,
+    })
+}
+fn moderation_operator_payload_free_json_body(
+    body: &[u8],
+    label: &str,
+) -> Result<Vec<u8>, ModerationOperatorRequestError> {
+    let value = moderation_operator_payload_free_json_value(body, label)?;
+    norito::json::to_vec(&value).map_err(|err| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            format!("failed to canonicalize SoraFS moderation operator service {label}: {err}"),
+        )
+    })
+}
+fn moderation_operator_payload_free_json_value(
+    body: &[u8],
+    label: &str,
+) -> Result<Value, ModerationOperatorRequestError> {
+    let value: Value = norito::json::from_slice(body).map_err(|err| {
+        ModerationOperatorRequestError::new(
+            StatusCode::BAD_REQUEST,
+            format!("failed to parse SoraFS moderation operator service {label} JSON: {err}"),
+        )
+    })?;
+    ensure_moderation_bridge_plan_has_no_payload(&value).map_err(|err| {
+        ModerationOperatorRequestError::new(StatusCode::BAD_REQUEST, err.to_string())
+    })?;
+    Ok(value)
+}
+fn moderation_operator_success_json_response(
+    response: Response<Vec<u8>>,
+    operation: &str,
+) -> ModerationOperatorHttpResponse {
+    let status = response.status();
+    let body = response.into_body();
+    if !matches!(status, StatusCode::OK | StatusCode::ACCEPTED) {
+        return moderation_operator_upstream_response(status, body);
+    }
+    match moderation_operator_payload_free_json_value(&body, operation) {
+        Ok(value) => moderation_operator_json_response(status, &value),
+        Err(err) => moderation_operator_json_error(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "unsafe or invalid {operation} response from Torii: {}",
+                err.message
+            ),
+        ),
+    }
+}
+fn moderation_operator_upstream_response(
+    status: StatusCode,
+    body: Vec<u8>,
+) -> ModerationOperatorHttpResponse {
+    if body.is_empty() {
+        moderation_operator_json_error(status, format!("Torii returned status {status}"))
+    } else {
+        ModerationOperatorHttpResponse {
+            status,
+            content_type: ModerationOperatorService::JSON_CONTENT_TYPE,
+            body,
+        }
+    }
+}
+fn moderation_operator_json_response(
+    status: StatusCode,
+    value: &Value,
+) -> ModerationOperatorHttpResponse {
+    let body = norito::json::to_vec(value).unwrap_or_else(|_| {
+        br#"{"schema":"sorafs.moderation.quarantine.operator_service.error.v1","error":"failed to encode SoraFS moderation operator service JSON"}"#.to_vec()
+    });
+    ModerationOperatorHttpResponse {
+        status,
+        content_type: ModerationOperatorService::JSON_CONTENT_TYPE,
+        body,
+    }
+}
+fn moderation_operator_json_error(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> ModerationOperatorHttpResponse {
+    let message = message.into();
+    moderation_operator_json_response(
+        status,
+        &norito::json!({
+            "schema": "sorafs.moderation.quarantine.operator_service.error.v1",
+            "error": (message)
+        }),
+    )
+}
+fn moderation_operator_status_reason(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::OK => "OK",
+        StatusCode::ACCEPTED => "Accepted",
+        StatusCode::BAD_REQUEST => "Bad Request",
+        StatusCode::UNAUTHORIZED => "Unauthorized",
+        StatusCode::FORBIDDEN => "Forbidden",
+        StatusCode::NOT_FOUND => "Not Found",
+        StatusCode::METHOD_NOT_ALLOWED => "Method Not Allowed",
+        StatusCode::PAYLOAD_TOO_LARGE => "Payload Too Large",
+        StatusCode::BAD_GATEWAY => "Bad Gateway",
+        StatusCode::INTERNAL_SERVER_ERROR => "Internal Server Error",
+        _ => "Status",
+    }
+}
+fn normalize_hex_lower(value: &str, flag: &str, byte_len: usize) -> Result<String> {
+    let trimmed = required_trimmed_text(value, flag)?;
+    let hex_value = trimmed.strip_prefix("0x").unwrap_or(&trimmed);
+    let bytes = decode(hex_value)
+        .wrap_err_with(|| format!("{flag} must be a {byte_len}-byte hex string"))?;
+    if bytes.len() != byte_len {
+        return Err(eyre!("{flag} must be a {byte_len}-byte hex string"));
+    }
+    Ok(encode(bytes))
+}
+fn normalize_hex_16_lower(value: &str, flag: &str) -> Result<String> {
+    normalize_hex_lower(value, flag, 16)
+}
+fn parse_xor_quantity(input: &str) -> Result<XorQuantity> {
+    parse_xor_quantity_labeled(input, "reserve balance")
+}
+fn parse_xor_quantity_labeled(input: &str, label: &str) -> Result<XorQuantity> {
+    if input.is_empty() {
+        return Err(eyre!("{label} must not be empty"));
+    }
+    let amount = input
+        .parse::<XorQuantity>()
+        .wrap_err_with(|| format!("failed to parse {label} as a canonical XOR quantity"))?;
+    let canonical = amount.to_string();
+    if canonical != input {
+        return Err(eyre!(
+            "{label} must use the canonical XOR decimal `{canonical}`"
+        ));
+    }
+    Ok(amount)
+}
 fn load_reserve_policy_from_paths(
     json_path: Option<&Path>,
     norito_path: Option<&Path>,
@@ -11842,7 +15821,6 @@ fn load_reserve_policy_from_paths(
         )),
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 fn build_reserve_quote_value(
     policy: &ReservePolicyV1,
@@ -11850,7 +15828,7 @@ fn build_reserve_quote_value(
     tier: ReserveTier,
     duration: ReserveDuration,
     capacity_gib: u64,
-    reserve_balance: XorAmount,
+    reserve_balance: &XorQuantity,
     quote: &ReserveQuote,
     policy_source: &str,
 ) -> Result<Value> {
@@ -11859,7 +15837,6 @@ fn build_reserve_quote_value(
         "policy_source".into(),
         Value::from(policy_source.to_string()),
     );
-
     let mut inputs = Map::new();
     inputs.insert(
         "storage_class".into(),
@@ -11875,22 +15852,22 @@ fn build_reserve_quote_value(
         Value::Number(Number::from(capacity_gib)),
     );
     let reserve_value =
-        norito::json::to_value(&reserve_balance).wrap_err("serialize reserve balance to JSON")?;
+        norito::json::to_value(reserve_balance).wrap_err("serialize reserve balance to JSON")?;
     inputs.insert("reserve_balance".into(), reserve_value);
     root.insert("inputs".into(), Value::Object(inputs));
-
     let policy_value =
         norito::json::to_value(policy).wrap_err("serialize reserve policy to JSON")?;
     root.insert("policy".into(), policy_value);
     let quote_value = norito::json::to_value(quote).wrap_err("serialize reserve quote to JSON")?;
     root.insert("quote".into(), quote_value);
-    let projection_value = norito::json::to_value(&quote.ledger_projection())
+    let projection = quote
+        .ledger_projection()
+        .wrap_err("failed to compute reserve ledger projection")?;
+    let projection_value = norito::json::to_value(&projection)
         .wrap_err("serialize reserve ledger projection to JSON")?;
     root.insert("ledger_projection".into(), projection_value);
-
     Ok(Value::Object(root))
 }
-
 fn write_reserve_quote_artifact(path: &Path, value: &Value) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -11911,14 +15888,12 @@ fn write_reserve_quote_artifact(path: &Path, value: &Value) -> Result<()> {
         )
     })
 }
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LedgerProjectionAmounts {
-    rent_due: XorAmount,
-    reserve_shortfall: XorAmount,
-    top_up_shortfall: XorAmount,
+    rent_due: XorQuantity,
+    reserve_shortfall: XorQuantity,
+    top_up_shortfall: XorQuantity,
 }
-
 fn extract_ledger_projection(value: &Value) -> Result<LedgerProjectionAmounts> {
     let root = value
         .as_object()
@@ -11926,22 +15901,6 @@ fn extract_ledger_projection(value: &Value) -> Result<LedgerProjectionAmounts> {
     let ledger_value = root
         .get("ledger_projection")
         .ok_or_else(|| eyre!("reserve quote missing `ledger_projection` block"))?;
-
-    if let Some(ledger) = ledger_value.as_object() {
-        let rent_due = parse_optional_micro_amount(ledger, "rent_due_micro_xor")?;
-        let reserve_shortfall = parse_optional_micro_amount(ledger, "reserve_shortfall_micro_xor")?;
-        let top_up_shortfall = parse_optional_micro_amount(ledger, "top_up_shortfall_micro_xor")?
-            .unwrap_or_else(XorAmount::zero);
-
-        if let (Some(rent_due), Some(reserve_shortfall)) = (rent_due, reserve_shortfall) {
-            return Ok(LedgerProjectionAmounts {
-                rent_due,
-                reserve_shortfall,
-                top_up_shortfall,
-            });
-        }
-    }
-
     let projection: ReserveLedgerProjection = norito::json::from_value(ledger_value.clone())
         .wrap_err("failed to parse reserve ledger projection from quote")?;
     Ok(LedgerProjectionAmounts {
@@ -11950,36 +15909,19 @@ fn extract_ledger_projection(value: &Value) -> Result<LedgerProjectionAmounts> {
         top_up_shortfall: projection.top_up_shortfall,
     })
 }
-
-fn parse_optional_micro_amount(map: &Map, key: &str) -> Result<Option<XorAmount>> {
-    map.get(key).map_or_else(
-        || Ok(None),
-        |value| {
-            value_to_micro(value, key)
-                .map(XorAmount::from_micro)
-                .map(Some)
-        },
-    )
+fn extract_reserve_quote(value: &Value) -> Result<ReserveQuote> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| eyre!("reserve quote must be a JSON object"))?;
+    let quote_value = root
+        .get("quote")
+        .ok_or_else(|| eyre!("reserve quote missing `quote` block"))?;
+    norito::json::from_value(quote_value.clone())
+        .wrap_err("failed to parse reserve quote from quote artifact")
 }
-
-fn value_to_micro(value: &Value, key: &str) -> Result<u128> {
-    match value {
-        Value::Number(number) => number
-            .as_u64()
-            .map(u128::from)
-            .ok_or_else(|| eyre!("`{key}` must fit into u64 micro XOR range")),
-        Value::String(text) => text
-            .parse::<u128>()
-            .wrap_err_with(|| format!("failed to parse `{key}` as an unsigned integer")),
-        _ => Err(eyre!(
-            "`{key}` must be encoded as a JSON number or string (micro XOR)"
-        )),
-    }
-}
-
 fn build_reserve_ledger_plan(
     quote_path: &Path,
-    projection: LedgerProjectionAmounts,
+    projection: &LedgerProjectionAmounts,
     provider: &AccountId,
     treasury: &AccountId,
     reserve: &AccountId,
@@ -11990,53 +15932,123 @@ fn build_reserve_ledger_plan(
         &mut instructions,
         provider,
         treasury,
-        projection.rent_due,
+        &projection.rent_due,
         asset_definition,
     )?;
     append_transfer_instruction(
         &mut instructions,
         provider,
         reserve,
-        projection.reserve_shortfall,
+        &projection.reserve_shortfall,
         asset_definition,
     )?;
-
+    let mut root = Map::new();
+    root.insert(
+        "quote_path".into(),
+        Value::from(quote_path.display().to_string()),
+    );
+    root.insert("rent_due".into(), xor_quantity_value(&projection.rent_due));
+    root.insert(
+        "reserve_shortfall".into(),
+        xor_quantity_value(&projection.reserve_shortfall),
+    );
+    root.insert(
+        "top_up_shortfall".into(),
+        xor_quantity_value(&projection.top_up_shortfall),
+    );
+    root.insert("instructions".into(), Value::Array(instructions));
+    Ok(Value::Object(root))
+}
+fn build_reserve_lifecycle_value(
+    quote_path: &Path,
+    lifecycle: &ReserveLifecycleProjection,
+) -> Result<Value> {
     let mut root = Map::new();
     root.insert(
         "quote_path".into(),
         Value::from(quote_path.display().to_string()),
     );
     root.insert(
-        "rent_due_micro_xor".into(),
-        ledger_micro_value(projection.rent_due),
+        "stage".into(),
+        Value::from(reserve_lifecycle_stage_label(lifecycle.stage)),
     );
     root.insert(
-        "reserve_shortfall_micro_xor".into(),
-        ledger_micro_value(projection.reserve_shortfall),
+        "days_past_due".into(),
+        Value::Number(Number::from(u64::from(lifecycle.days_past_due))),
     );
     root.insert(
-        "top_up_shortfall_micro_xor".into(),
-        ledger_micro_value(projection.top_up_shortfall),
+        "grace_period_days".into(),
+        Value::Number(Number::from(u64::from(lifecycle.grace_period_days))),
     );
-    root.insert("instructions".into(), Value::Array(instructions));
+    root.insert(
+        "default_after_days".into(),
+        Value::Number(Number::from(u64::from(lifecycle.default_after_days))),
+    );
+    root.insert("rent_due".into(), xor_quantity_value(&lifecycle.rent_due));
+    root.insert(
+        "reserve_shortfall".into(),
+        xor_quantity_value(&lifecycle.reserve_shortfall),
+    );
+    root.insert(
+        "top_up_shortfall".into(),
+        xor_quantity_value(&lifecycle.top_up_shortfall),
+    );
+    root.insert(
+        "credit_draw".into(),
+        xor_quantity_value(&lifecycle.credit_draw),
+    );
+    let available = lifecycle
+        .credit_available_after_draw
+        .as_ref()
+        .map_or(Value::Null, xor_quantity_value);
+    root.insert("credit_available_after_draw".into(), available);
+    root.insert(
+        "credit_shortfall".into(),
+        xor_quantity_value(&lifecycle.credit_shortfall),
+    );
+    root.insert(
+        "accrued_interest".into(),
+        xor_quantity_value(&lifecycle.accrued_interest),
+    );
+    root.insert(
+        "total_due_after_credit".into(),
+        xor_quantity_value(&lifecycle.total_due_after_credit),
+    );
+    root.insert(
+        "restrict_new_manifests".into(),
+        Value::from(lifecycle.restrict_new_manifests),
+    );
+    root.insert(
+        "disable_adverts".into(),
+        Value::from(lifecycle.disable_adverts),
+    );
+    root.insert(
+        "requires_governance_notification".into(),
+        Value::from(lifecycle.requires_governance_notification),
+    );
+    root.insert(
+        "requires_manual_credit_approval".into(),
+        Value::from(lifecycle.requires_manual_credit_approval),
+    );
+    let projection = norito::json::to_value(lifecycle)
+        .wrap_err("failed to serialize reserve lifecycle projection")?;
+    root.insert("lifecycle_projection".into(), projection);
     Ok(Value::Object(root))
 }
-
 fn append_transfer_instruction(
     instructions: &mut Vec<Value>,
     source_account: &AccountId,
     destination_account: &AccountId,
-    amount: XorAmount,
+    amount: &XorQuantity,
     asset_definition: &AssetDefinitionId,
 ) -> Result<()> {
     if amount.is_zero() {
         return Ok(());
     }
-    let numeric_amount = xor_amount_to_numeric(amount)?;
     let asset_id = AssetId::new(asset_definition.clone(), source_account.clone());
-    let transfer = InstructionBox::from(Transfer::asset_numeric(
+    let transfer = InstructionBox::from(Transfer::asset_quantity(
         asset_id,
-        numeric_amount,
+        amount.as_quantity().clone(),
         destination_account.clone(),
     ));
     let value = norito::json::to_value(&transfer)
@@ -12044,20 +16056,9 @@ fn append_transfer_instruction(
     instructions.push(value);
     Ok(())
 }
-
-fn xor_amount_to_numeric(amount: XorAmount) -> Result<Numeric> {
-    Numeric::try_new(amount.as_micro(), 6)
-        .map_err(|err| eyre!("failed to convert XOR amount to Numeric: {err}"))
+fn xor_quantity_value(amount: &XorQuantity) -> Value {
+    Value::String(amount.to_string())
 }
-
-fn ledger_micro_value(amount: XorAmount) -> Value {
-    let micro = amount.as_micro();
-    u64::try_from(micro).map_or_else(
-        |_| Value::String(micro.to_string()),
-        |value| Value::Number(Number::from(value)),
-    )
-}
-
 const fn storage_class_label(class: StorageClass) -> &'static str {
     match class {
         StorageClass::Hot => "hot",
@@ -12065,7 +16066,6 @@ const fn storage_class_label(class: StorageClass) -> &'static str {
         StorageClass::Cold => "cold",
     }
 }
-
 const fn reserve_tier_label(tier: ReserveTier) -> &'static str {
     match tier {
         ReserveTier::TierA => "tier-a",
@@ -12073,7 +16073,6 @@ const fn reserve_tier_label(tier: ReserveTier) -> &'static str {
         ReserveTier::TierC => "tier-c",
     }
 }
-
 const fn reserve_duration_label(duration: ReserveDuration) -> &'static str {
     match duration {
         ReserveDuration::Monthly => "monthly",
@@ -12081,3226 +16080,15 @@ const fn reserve_duration_label(duration: ReserveDuration) -> &'static str {
         ReserveDuration::Annual => "annual",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::CliOutputFormat;
-    use blake3::Hasher as Blake3Hasher;
-    use ed25519_dalek::{SigningKey, VerifyingKey as Ed25519VerifyingKey};
-    use iroha::{
-        config::{self, Config},
-        crypto::KeyPair,
-        data_model::{
-            Metadata,
-            prelude::{AccountId, ChainId},
-        },
-    };
-    use iroha_crypto::{
-        Algorithm, PublicKey,
-        soranet::{
-            certificate::{
-                CapabilityToggle, KemRotationModeV1, KemRotationPolicyV1, RelayCapabilityFlagsV1,
-                RelayCertificateV2, RelayEndpointV2, RelayRolesV2,
-            },
-            directory::{
-                GuardDirectoryIssuerV1, GuardDirectoryRelayEntryV2, GuardDirectorySnapshotV2,
-                compute_issuer_fingerprint,
-            },
-            handshake::HandshakeSuite,
-            token::{self, AdmissionTokenVerifier},
-        },
-    };
-    use iroha_data_model::account::{AccountAddress, address};
-    use iroha_data_model::{
-        asset::{AssetDefinitionId, AssetId},
-        isi::{InstructionBox, TransferBox},
-        soranet::incentives::{
-            RelayBondLedgerEntryV1, RelayBondPolicyV1, RelayComplianceStatusV1,
-            RelayEpochMetricsV1, RelayRewardDisputeV1, RelayRewardInstructionV1,
-        },
-    };
-    use iroha_i18n::{Bundle, Language, Localizer};
-    use iroha_primitives::numeric::Numeric;
-    use norito::json::{Map, Value};
-    use norito::{decode_from_bytes, json::JsonSerialize, to_bytes};
-    use rand::{RngCore, SeedableRng, rngs::StdRng};
-    use sorafs_manifest::{
-        BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, DagCodecId, ManifestBuilder, PinPolicy,
-        ProfileId, StorageClass as ManifestStorageClass,
-    };
-    use sorafs_orchestrator::soranet::EndpointTag;
-    use sorafs_orchestrator::{incentives::RewardConfig, treasury::ExpectedLedgerTransfer};
-    use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
-    use std::{
-        fmt::Display,
-        fs,
-        io::Write,
-        path::Path,
-        str::FromStr,
-        time::{Duration, SystemTime},
-    };
-    use tempfile::{NamedTempFile, TempDir};
-    use url::Url;
-
-    fn sample_account_literals() -> (String, String, String) {
-        let public_key: PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .expect("public key parses");
-        let account = AccountId::new(public_key);
-        let address = AccountAddress::from_account_id(&account).expect("address from account");
-        let canonical = address.canonical_hex().expect("canonical hex");
-        let i105 = address
-            .to_i105_for_discriminant(address::chain_discriminant())
-            .expect("i105 encode");
-        let non_canonical_i105 = address
-            .to_i105_for_discriminant(address::chain_discriminant().wrapping_add(1))
-            .expect("non-canonical I105 encode");
-        (canonical, i105, non_canonical_i105)
-    }
-
-    fn resolve_account_literal(literal: &str) -> Result<AccountId> {
-        AccountId::parse_encoded(literal)
-            .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-            .wrap_err_with(|| format!("invalid test account literal `{literal}`"))
-    }
-
-    #[test]
-    fn parse_xor_amount_decimal_handles_fractional_inputs() {
-        let amount = parse_xor_amount_decimal("12.3456").expect("parse succeeds");
-        assert_eq!(amount.as_micro(), 12_345_600);
-    }
-
-    #[test]
-    fn parse_xor_amount_decimal_rejects_excess_precision() {
-        let err = parse_xor_amount_decimal("0.1234567").expect_err("expected failure");
-        assert!(
-            err.to_string()
-                .contains("supports up to six fractional digits"),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn reserve_quote_builder_renders_inputs() {
-        let policy = ReservePolicyV1::default();
-        let quote = policy
-            .quote(
-                super::StorageClass::Hot,
-                4,
-                ReserveDuration::Monthly,
-                ReserveTier::TierA,
-                XorAmount::zero(),
-            )
-            .expect("quote");
-        let value = build_reserve_quote_value(
-            &policy,
-            super::StorageClass::Hot,
-            ReserveTier::TierA,
-            ReserveDuration::Monthly,
-            4,
-            XorAmount::zero(),
-            &quote,
-            "test policy",
-        )
-        .expect("build");
-        let root = value
-            .as_object()
-            .expect("quote payload should be a JSON object");
-        assert_eq!(
-            root.get("policy_source").and_then(Value::as_str),
-            Some("test policy")
-        );
-        let inputs = root
-            .get("inputs")
-            .and_then(Value::as_object)
-            .expect("inputs object");
-        assert_eq!(
-            inputs.get("storage_class").and_then(Value::as_str),
-            Some("hot")
-        );
-        assert_eq!(inputs.get("capacity_gib").and_then(Value::as_u64), Some(4));
-        let quote_value = root.get("quote").expect("quote field exists");
-        assert!(
-            quote_value.get("monthly_rent").is_some(),
-            "quote field should carry rent breakdown: {quote_value:?}"
-        );
-        let ledger_projection = root
-            .get("ledger_projection")
-            .and_then(Value::as_object)
-            .expect("ledger projection should be serialized");
-        assert!(
-            ledger_projection.contains_key("rent_due"),
-            "ledger projection exposes rent_due amount: {ledger_projection:?}"
-        );
-    }
-
-    fn denylist_record_for_account(value: &str) -> GatewayDenylistRecord {
-        GatewayDenylistRecord {
-            kind: "account_id".to_owned(),
-            provider_id_hex: None,
-            manifest_digest_hex: None,
-            cid_b64: None,
-            cid_hex: None,
-            cid_utf8: None,
-            url: None,
-            account_id: Some(value.to_owned()),
-            account_alias: None,
-            jurisdiction: None,
-            reason: None,
-            alias: None,
-            issued_at: Some("2026-01-01T00:00:00Z".to_owned()),
-            expires_at: Some("2026-04-01T00:00:00Z".to_owned()),
-            family_id_hex: None,
-            variant_id_hex: None,
-            attack_vector: None,
-            perceptual_hash_hex: None,
-            perceptual_hamming_radius: None,
-            policy_tier: Some("standard".to_owned()),
-            emergency_canon: None,
-            governance_reference: None,
-        }
-    }
-
-    fn sample_guard_directory_snapshot_bytes() -> Vec<u8> {
-        let mut rng = StdRng::seed_from_u64(0x5EED);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = Ed25519VerifyingKey::from(&signing_key).to_bytes();
-
-        let mldsa_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mldsa_public = mldsa_keys.public_key().to_vec();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, &mldsa_public);
-
-        let directory_hash = [0xAB; 32];
-        let certificate = RelayCertificateV2 {
-            relay_id: [0x11; 32],
-            identity_ed25519: ed_public,
-            identity_mldsa65: vec![0x44; 1952],
-            descriptor_commit: [0x22; 32],
-            roles: RelayRolesV2 {
-                entry: true,
-                middle: false,
-                exit: false,
-            },
-            guard_weight: 12,
-            bandwidth_bytes_per_sec: 1_500_000,
-            reputation_weight: 80,
-            endpoints: vec![RelayEndpointV2 {
-                url: "soranet://pq.guard".to_string(),
-                priority: 0,
-                tags: vec![EndpointTag::NoritoStream.as_label().to_string()],
-            }],
-            capability_flags: RelayCapabilityFlagsV1::new(
-                CapabilityToggle::Enabled,
-                CapabilityToggle::Disabled,
-                CapabilityToggle::Enabled,
-                CapabilityToggle::Disabled,
-            ),
-            kem_policy: KemRotationPolicyV1 {
-                mode: KemRotationModeV1::Static,
-                preferred_suite: 2,
-                fallback_suite: None,
-                rotation_interval_hours: 0,
-                grace_period_hours: 0,
-            },
-            handshake_suites: vec![
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            published_at: 1_734_000_000,
-            valid_after: 1_734_000_000,
-            valid_until: 1_734_086_400,
-            directory_hash,
-            issuer_fingerprint: fingerprint,
-            pq_kem_public: vec![0x55; ML_KEM_768_PUBLIC_LEN],
-        };
-
-        let published_at = certificate.published_at;
-        let valid_after = certificate.valid_after;
-        let valid_until = certificate.valid_until;
-
-        let bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue certificate");
-
-        let snapshot = GuardDirectorySnapshotV2 {
-            version: 2,
-            directory_hash,
-            published_at_unix: published_at,
-            valid_after_unix: valid_after,
-            valid_until_unix: valid_until,
-            validation_phase: 3,
-            issuers: vec![GuardDirectoryIssuerV1 {
-                fingerprint,
-                ed25519_public: ed_public,
-                mldsa65_public: mldsa_public,
-            }],
-            relays: vec![GuardDirectoryRelayEntryV2 {
-                certificate: bundle.to_cbor(),
-            }],
-        };
-
-        to_bytes(&snapshot).expect("encode snapshot")
-    }
-
-    #[test]
-    fn gateway_denylist_record_accepts_i105_literals() {
-        let (_, i105, _) = sample_account_literals();
-        let record = denylist_record_for_account(&i105);
-        record
-            .validate(&resolve_account_literal)
-            .expect("i105 literal accepted");
-    }
-
-    #[test]
-    fn gateway_denylist_record_rejects_non_canonical_i105_literals() {
-        let (_, _, non_canonical_i105) = sample_account_literals();
-        let record = denylist_record_for_account(&non_canonical_i105);
-        assert!(
-            record.validate(&resolve_account_literal).is_err(),
-            "non-canonical I105 literal should be rejected"
-        );
-    }
-
-    pub(super) struct TestContext {
-        cfg: Config,
-        printed: Vec<String>,
-        i18n: Localizer,
-        output_format: CliOutputFormat,
-    }
-
-    impl TestContext {
-        pub(super) fn new() -> Self {
-            Self::with_output_format(CliOutputFormat::Json)
-        }
-
-        pub(super) fn with_output_format(output_format: CliOutputFormat) -> Self {
-            let kp = KeyPair::random();
-            let account = AccountId::new(kp.public_key().clone());
-            let cfg = Config {
-                chain: ChainId::from("test-chain"),
-                account,
-                account_chain_discriminant:
-                    iroha_config::parameters::defaults::common::chain_discriminant(),
-                key_pair: kp,
-                basic_auth: None,
-                torii_api_url: Url::parse("http://localhost/").unwrap(),
-                torii_api_version: config::default_torii_api_version(),
-                torii_api_min_proof_version: config::DEFAULT_TORII_API_MIN_PROOF_VERSION
-                    .to_string(),
-                torii_request_timeout: config::DEFAULT_TORII_REQUEST_TIMEOUT,
-                transaction_ttl: config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-                transaction_status_timeout: config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
-                transaction_add_nonce: config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
-                sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
-                sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
-                sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
-            };
-            Self {
-                cfg,
-                printed: Vec::new(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-                output_format,
-            }
-        }
-
-        pub(super) fn outputs(&self) -> &[String] {
-            &self.printed
-        }
-    }
-
-    struct OutputModeContext {
-        config: Config,
-        output_format: CliOutputFormat,
-        printed: Vec<String>,
-        i18n: Localizer,
-    }
-
-    impl OutputModeContext {
-        fn new(output_format: CliOutputFormat) -> Self {
-            Self {
-                config: crate::fallback_config(),
-                output_format,
-                printed: Vec::new(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-            }
-        }
-    }
-
-    impl RunContext for OutputModeContext {
-        fn config(&self) -> &Config {
-            &self.config
-        }
-
-        fn transaction_metadata(&self) -> Option<&Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn output_format(&self) -> CliOutputFormat {
-            self.output_format
-        }
-
-        fn print_data<T>(&mut self, _data: &T) -> Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            self.printed.push("json".to_string());
-            Ok(())
-        }
-
-        fn println(&mut self, _data: impl Display) -> Result<()> {
-            self.printed.push("text".to_string());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn output_summary_prefers_json_in_json_mode() {
-        let mut ctx = OutputModeContext::new(CliOutputFormat::Json);
-        let summary = DaemonIterationSummary::default();
-        output_summary(&mut ctx, &summary, false).expect("summary output");
-        assert_eq!(ctx.printed, vec!["json"]);
-    }
-
-    #[test]
-    fn output_summary_uses_text_in_text_mode() {
-        let mut ctx = OutputModeContext::new(CliOutputFormat::Text);
-        let summary = DaemonIterationSummary::default();
-        output_summary(&mut ctx, &summary, false).expect("summary output");
-        assert_eq!(ctx.printed, vec!["text"]);
-    }
-
-    #[test]
-    fn log_daemon_summary_emits_json_in_json_mode() {
-        let mut ctx = OutputModeContext::new(CliOutputFormat::Json);
-        let summary = DaemonIterationSummary::default();
-        log_daemon_summary(&mut ctx, &summary, false).expect("daemon summary");
-        assert_eq!(ctx.printed, vec!["json"]);
-    }
-
-    #[test]
-    fn handshake_update_requires_flags() {
-        let result = HandshakeUpdateArgs::default().into_update();
-        assert!(result.is_err(), "expected at least one override");
-    }
-
-    #[test]
-    fn handshake_update_accepts_pow_overrides() {
-        let args = HandshakeUpdateArgs {
-            descriptor_commit: Some("aa".into()),
-            pow_optional: true,
-            pow_difficulty: Some(7),
-            pow_max_future_skew: Some(120),
-            ..Default::default()
-        };
-        let update = args.into_update().expect("update should succeed");
-        assert_eq!(update.descriptor_commit_hex.as_deref(), Some("aa"));
-        let pow = update.pow.expect("pow overrides present");
-        assert_eq!(pow.required, Some(false));
-        assert_eq!(pow.difficulty, Some(7));
-        assert_eq!(pow.max_future_skew_secs, Some(120));
-        assert!(pow.min_ticket_ttl_secs.is_none());
-        assert!(pow.ticket_ttl_secs.is_none());
-    }
-
-    #[test]
-    fn handshake_update_validates_resume_hash_length() {
-        let args = HandshakeUpdateArgs {
-            descriptor_commit: Some("aa".into()),
-            resume_hash: Some("deadbeef".into()),
-            ..Default::default()
-        };
-        assert!(args.into_update().is_err(), "resume hash must be 32 bytes");
-
-        let ok_args = HandshakeUpdateArgs {
-            descriptor_commit: Some("aa".into()),
-            resume_hash: Some("ab".repeat(32)),
-            ..Default::default()
-        };
-        let update = ok_args.into_update().expect("valid resume hash");
-        match update
-            .resume_hash_hex
-            .expect("resume hash directive present")
-        {
-            ResumeHashDirective::Set(hex) => assert_eq!(hex.len(), 64),
-            ResumeHashDirective::Clear => panic!("expected Set directive"),
-        }
-    }
-
-    fn sample_reward_config_json() -> norito::json::Value {
-        let mut policy = norito::json::Map::new();
-        policy.insert(
-            "minimum_exit_bond".to_string(),
-            norito::json::Value::String("1000".to_string()),
-        );
-        policy.insert(
-            "bond_asset_id".to_string(),
-            norito::json::Value::String(xor_asset_id().to_string()),
-        );
-        policy.insert(
-            "uptime_floor_per_mille".to_string(),
-            norito::json::Value::Number(900u64.into()),
-        );
-        policy.insert(
-            "slash_penalty_basis_points".to_string(),
-            norito::json::Value::Number(250u64.into()),
-        );
-        policy.insert(
-            "activation_grace_epochs".to_string(),
-            norito::json::Value::Number(0u64.into()),
-        );
-
-        let mut root = norito::json::Map::new();
-        root.insert("policy".to_string(), norito::json::Value::Object(policy));
-        root.insert(
-            "base_reward".to_string(),
-            norito::json::Value::String("100".to_string()),
-        );
-        root.insert(
-            "uptime_weight_per_mille".to_string(),
-            norito::json::Value::Number(500u64.into()),
-        );
-        root.insert(
-            "bandwidth_weight_per_mille".to_string(),
-            norito::json::Value::Number(500u64.into()),
-        );
-        root.insert(
-            "compliance_penalty_basis_points".to_string(),
-            norito::json::Value::Number(0u64.into()),
-        );
-        root.insert(
-            "bandwidth_target_bytes".to_string(),
-            norito::json::Value::Number(1_000u64.into()),
-        );
-        root.insert(
-            "budget_approval_id".to_string(),
-            norito::json::Value::String(sample_budget_id_hex()),
-        );
-        root.insert("metrics_log_path".to_string(), norito::json::Value::Null);
-
-        norito::json::Value::Object(root)
-    }
-
-    fn sample_bond_entry(amount: u32) -> RelayBondLedgerEntryV1 {
-        RelayBondLedgerEntryV1 {
-            relay_id: [0xAB; 32],
-            bonded_amount: Numeric::from(amount),
-            bond_asset_id: xor_asset_id(),
-            bonded_since_unix: 1,
-            exit_capable: true,
-        }
-    }
-
-    fn sample_metrics() -> RelayEpochMetricsV1 {
-        RelayEpochMetricsV1 {
-            relay_id: [0xAB; 32],
-            epoch: 7,
-            uptime_seconds: 3_600,
-            scheduled_uptime_seconds: 3_600,
-            verified_bandwidth_bytes: 1_000,
-            compliance: RelayComplianceStatusV1::Clean,
-            reward_score: 0,
-            confidence_floor_per_mille: 1_000,
-            measurement_ids: Vec::new(),
-            metadata: Metadata::default(),
-        }
-    }
-
-    fn sample_reward_instruction() -> RelayRewardInstructionV1 {
-        RelayRewardInstructionV1 {
-            relay_id: [0xCD; 32],
-            epoch: 9,
-            beneficiary: sample_account_id("relay-beneficiary"),
-            payout_asset_id: xor_asset_id(),
-            payout_amount: Numeric::from(42_u32),
-            reward_score: 750,
-            budget_approval_id: Some(sample_budget_id()),
-            metadata: Metadata::default(),
-        }
-    }
-
-    fn sample_transfer_record(kind: TransferKind, amount: u32) -> LedgerTransferRecord {
-        LedgerTransferRecord {
-            relay_id: [0xAA; 32],
-            epoch: 3,
-            kind,
-            dispute_id: None,
-            amount: Numeric::from(amount),
-            source_asset: AssetId::new(xor_asset_id(), sample_account_id("treasury")),
-            destination: sample_account_id("relay"),
-        }
-    }
-
-    #[test]
-    fn ledger_export_schema_mismatch_reports_expected_and_actual() {
-        const SCHEMA_OFFSET: usize = 4 + 1 + 1;
-
-        let export = LedgerExportFile {
-            version: LedgerExportFile::VERSION,
-            transfers: vec![sample_transfer_record(TransferKind::Payout, 5)],
-        };
-        let mut bytes = to_bytes(&export).expect("encode ledger export");
-        bytes[SCHEMA_OFFSET] ^= 0xFF;
-        let file = NamedTempFile::new().expect("temp file");
-        fs::write(file.path(), bytes).expect("write ledger export");
-        let err = read_ledger_export(file.path()).expect_err("schema mismatch should fail");
-        let messages = err.chain().map(ToString::to_string).collect::<Vec<_>>();
-        let combined = messages.join("\n");
-        assert!(
-            combined.contains("schema mismatch"),
-            "expected schema mismatch in error chain: {combined}"
-        );
-        assert!(
-            combined.contains("expected"),
-            "expected schema hash detail in error chain: {combined}"
-        );
-        assert!(
-            combined.contains("got"),
-            "expected actual schema hash detail in error chain: {combined}"
-        );
-    }
-
-    #[test]
-    fn reconciliation_summary_builds_expected_counts() {
-        let missing_record = sample_transfer_record(TransferKind::Payout, 100);
-        let unexpected_record = sample_transfer_record(TransferKind::Credit, 25);
-        let mismatch_expected = sample_transfer_record(TransferKind::Debit, 40);
-        let mut mismatch_actual = sample_transfer_record(TransferKind::Debit, 35);
-        mismatch_actual.destination = sample_account_id("alt-treasury");
-
-        let report = LedgerReconciliationReport {
-            total_expected_transfers: 3,
-            matched_transfers: 1,
-            expected_amount_nanos: 150_000_000_000,
-            exported_amount_nanos: 70_000_000_000,
-            missing_transfers: vec![ExpectedLedgerTransfer {
-                record: missing_record.clone(),
-            }],
-            unexpected_transfers: vec![unexpected_record.clone()],
-            mismatched_transfers: vec![LedgerTransferMismatch {
-                expected: mismatch_expected.clone(),
-                actual: mismatch_actual.clone(),
-                reasons: vec![MismatchReason::Amount, MismatchReason::Destination],
-            }],
-        };
-
-        let summary = ReconciliationReportSummary::from_report(&report);
-        assert!(!summary.clean);
-        assert_eq!(summary.matched_transfers, 1);
-        assert_eq!(summary.total_expected_transfers, 3);
-        assert_eq!(summary.missing_transfers.len(), 1);
-        assert_eq!(summary.unexpected_transfers.len(), 1);
-        assert_eq!(summary.mismatched_transfers.len(), 1);
-        assert_eq!(
-            summary.missing_transfers[0].relay_id,
-            relay_id_to_hex(missing_record.relay_id)
-        );
-        assert_eq!(
-            summary.unexpected_transfers[0].kind,
-            transfer_kind_label(unexpected_record.kind)
-        );
-        assert!(
-            summary.mismatched_transfers[0]
-                .reasons
-                .iter()
-                .any(|reason| reason == "amount")
-        );
-    }
-
-    fn sample_account_id(name: &str) -> AccountId {
-        let mut hasher = Blake3Hasher::new();
-        hasher.update(b"sorafs-sample-account");
-        hasher.update(name.as_bytes());
-        let digest = hasher.finalize();
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(digest.as_bytes());
-        let signing = SigningKey::from_bytes(&seed);
-        let verifying = signing.verifying_key();
-        let public_key =
-            PublicKey::from_bytes(Algorithm::Ed25519, verifying.as_bytes()).expect("public key");
-        AccountId::new(public_key)
-    }
-
-    fn sample_account_literal(name: &str) -> String {
-        let account = sample_account_id(name);
-        account.to_string()
-    }
-
-    fn xor_asset_id() -> AssetDefinitionId {
-        AssetDefinitionId::new(
-            iroha_data_model::domain::DomainId::try_new("sora", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        )
-    }
-
-    fn sample_budget_id_hex() -> String {
-        hex::encode(sample_budget_id())
-    }
-
-    fn sample_budget_id() -> [u8; 32] {
-        [0x11_u8; 32]
-    }
-
-    fn write_reward_config_with_budget(budget_hex: Option<&str>) -> NamedTempFile {
-        let mut config = sample_reward_config_json();
-        let budget_value = budget_hex.map_or(Value::Null, |hex| Value::String(hex.to_string()));
-        config
-            .as_object_mut()
-            .expect("sample reward config should be an object")
-            .insert("budget_approval_id".to_string(), budget_value);
-        let mut file = NamedTempFile::new().expect("config file");
-        let bytes = norito::json::to_vec(&config).expect("encode config");
-        file.write_all(&bytes).expect("write config");
-        file
-    }
-
-    fn write_sample_reward_config_file() -> NamedTempFile {
-        let mut file = NamedTempFile::new().expect("config file");
-        let bytes = norito::json::to_vec(&sample_reward_config_json()).expect("encode config");
-        file.write_all(&bytes).expect("write config");
-        file
-    }
-
-    fn write_metrics_file(metrics: &RelayEpochMetricsV1) -> NamedTempFile {
-        let mut file = NamedTempFile::new().expect("metrics file");
-        let bytes = to_bytes(metrics).expect("encode metrics");
-        file.write_all(&bytes).expect("write metrics");
-        file
-    }
-
-    fn write_bond_file(bond: &RelayBondLedgerEntryV1) -> NamedTempFile {
-        let mut file = NamedTempFile::new().expect("bond file");
-        let bytes = to_bytes(bond).expect("encode bond");
-        file.write_all(&bytes).expect("write bond");
-        file
-    }
-
-    fn write_gc_manifest(
-        root: &Path,
-        manifest_id: &str,
-        retention_epoch: u64,
-        storage_class: ManifestStorageClass,
-        payload_bytes: u64,
-        car_bytes: u64,
-    ) {
-        let manifest = ManifestBuilder::new()
-            .root_cid(vec![0x01, 0x02, 0x03])
-            .dag_codec(DagCodecId(0x71))
-            .chunking_profile(ChunkingProfileV1 {
-                profile_id: ProfileId(7),
-                namespace: "sorafs".into(),
-                name: "sf1".into(),
-                semver: "1.0.0".into(),
-                min_size: 4096,
-                target_size: 262_144,
-                max_size: 524_288,
-                break_mask: 0,
-                multihash_code: BLAKE3_256_MULTIHASH_CODE,
-                aliases: vec!["sf1".into()],
-            })
-            .content_length(payload_bytes)
-            .car_digest([0xAB; 32])
-            .car_size(car_bytes)
-            .pin_policy(PinPolicy {
-                min_replicas: 1,
-                storage_class,
-                retention_epoch,
-            })
-            .build()
-            .expect("build manifest");
-        let bytes = to_bytes(&manifest).expect("encode manifest");
-        let manifest_dir = root.join(SORAFS_MANIFEST_DIR).join(manifest_id);
-        fs::create_dir_all(&manifest_dir).expect("create manifest dir");
-        fs::write(manifest_dir.join(SORAFS_MANIFEST_FILE), bytes).expect("write manifest file");
-    }
-
-    fn read_state(path: &Path) -> IncentivesState {
-        load_incentives_state(path).expect("decode incentives state")
-    }
-
-    #[test]
-    fn handshake_token_issue_generates_verifiable_token() {
-        let mut ctx = TestContext::new();
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keypair");
-        let secret_hex = hex::encode(keypair.secret_key());
-        let public_hex = hex::encode(keypair.public_key());
-
-        let args = HandshakeTokenIssueArgs {
-            suite: MlDsaSuiteArg::MlDsa44,
-            issuer_secret_key: None,
-            issuer_secret_hex: Some(secret_hex),
-            issuer_public_key: None,
-            issuer_public_hex: Some(public_hex.clone()),
-            relay_id: "11".repeat(32),
-            transcript_hash: "22".repeat(32),
-            issued_at: Some("2026-01-01T00:00:00Z".to_string()),
-            expires_at: None,
-            ttl_secs: Some(900),
-            flags: Some(0),
-            output: None,
-            token_encoding: TokenOutputFormat::Base64,
-        };
-
-        let mut rng = StdRng::seed_from_u64(0x5eed);
-        let default_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let artifacts = args
-            .issue_with_rng(&mut ctx, &mut rng, default_now)
-            .expect("issue token");
-
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        );
-        let verify_now = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(artifacts.token.issued_at().saturating_add(1));
-        verifier
-            .verify(
-                &artifacts.token,
-                &artifacts.relay_id,
-                &artifacts.transcript_hash,
-                verify_now,
-            )
-            .expect("token should verify");
-
-        HandshakeTokenIssueArgs::emit(&mut ctx, &artifacts, None, TokenOutputFormat::Base64)
-            .expect("emit output");
-        let output = ctx.outputs().last().expect("json output present");
-        let json: Value = norito::json::from_str(output).expect("valid json");
-        assert_eq!(json["flags"], Value::from(0u64));
-        assert_eq!(
-            json["token_id_hex"],
-            Value::from(hex::encode(artifacts.token.token_id()))
-        );
-    }
-
-    #[test]
-    fn handshake_token_id_reports_expected_digest() {
-        let mut ctx = TestContext::new();
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keypair");
-        let secret_hex = hex::encode(keypair.secret_key());
-        let public_hex = hex::encode(keypair.public_key());
-
-        let args = HandshakeTokenIssueArgs {
-            suite: MlDsaSuiteArg::MlDsa44,
-            issuer_secret_key: None,
-            issuer_secret_hex: Some(secret_hex),
-            issuer_public_key: None,
-            issuer_public_hex: Some(public_hex),
-            relay_id: "33".repeat(32),
-            transcript_hash: "44".repeat(32),
-            issued_at: Some("2026-02-01T00:00:00Z".to_string()),
-            expires_at: None,
-            ttl_secs: Some(600),
-            flags: None,
-            output: None,
-            token_encoding: TokenOutputFormat::Base64,
-        };
-
-        let mut rng = StdRng::seed_from_u64(0xabad_1dea);
-        let artifacts = args
-            .issue_with_rng(
-                &mut ctx,
-                &mut rng,
-                SystemTime::UNIX_EPOCH + Duration::from_secs(10),
-            )
-            .expect("issue token");
-        let token_hex = hex::encode(&artifacts.token_bytes);
-
-        let id_args = HandshakeTokenIdArgs {
-            path: None,
-            hex_input: Some(token_hex),
-            base64_input: None,
-        };
-        id_args.run(&mut ctx).expect("compute id");
-
-        let output = ctx.outputs().last().expect("json output");
-        let json: Value = norito::json::from_str(output).expect("valid json");
-        assert_eq!(
-            json["token_id_hex"],
-            Value::from(hex::encode(artifacts.token.token_id()))
-        );
-    }
-
-    #[test]
-    fn handshake_token_fingerprint_matches_helper() {
-        let mut ctx = TestContext::new();
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa65).expect("keypair");
-        let public_hex = hex::encode(keypair.public_key());
-        let expected = token::compute_issuer_fingerprint(keypair.public_key());
-
-        let args = HandshakeTokenFingerprintArgs {
-            public_key: None,
-            public_key_hex: Some(public_hex),
-        };
-        args.run(&mut ctx).expect("fingerprint");
-
-        let output = ctx.outputs().last().expect("json output");
-        let json: Value = norito::json::from_str(output).expect("valid json");
-        assert_eq!(
-            json["issuer_fingerprint_hex"],
-            Value::from(hex::encode(expected))
-        );
-    }
-
-    impl RunContext for TestContext {
-        fn config(&self) -> &Config {
-            &self.cfg
-        }
-
-        fn transaction_metadata(&self) -> Option<&Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn output_format(&self) -> CliOutputFormat {
-            self.output_format
-        }
-
-        fn print_data<T>(&mut self, data: &T) -> Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            let bytes = norito::json::to_vec(data)?;
-            let out = String::from_utf8(bytes).map_err(|err| eyre!(err.to_string()))?;
-            self.printed.push(out);
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl Display) -> Result<()> {
-            self.printed.push(data.to_string());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn gateway_provider_spec_parses_expected_keys() {
-        let id_hex = "11".repeat(32);
-        let spec = format!(
-            "name=alpha, provider-id={id_hex}, base-url=https://example.com, stream-token=YWJj"
-        );
-        let parsed = parse_gateway_provider_spec(&spec).expect("parse spec");
-        assert_eq!(parsed.name, "alpha");
-        assert_eq!(parsed.provider_id_hex, id_hex);
-        assert_eq!(parsed.base_url, "https://example.com");
-        assert_eq!(parsed.stream_token_b64, "YWJj");
-    }
-
-    #[test]
-    fn gateway_provider_spec_rejects_missing_fields() {
-        let err = parse_gateway_provider_spec("name=alpha, base-url=https://example.com")
-            .expect_err("missing provider-id should fail");
-        assert!(
-            err.to_string().contains("provider-id"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_hex_digest_enforces_format() {
-        let valid = validate_hex_digest(&"ab".repeat(32), "--flag").expect("valid digest");
-        assert_eq!(valid, "ab".repeat(32));
-
-        let err = validate_hex_digest("zz", "--flag").expect_err("invalid digest");
-        assert!(err.to_string().contains("--flag"));
-    }
-
-    #[test]
-    fn parse_transport_policy_flag_accepts_valid_value() {
-        let value = "soranet-strict".to_string();
-        let parsed = parse_transport_policy_flag(Some(&value), "--transport-policy-override")
-            .expect("parse transport policy");
-        assert_eq!(parsed, Some(TransportPolicy::SoranetStrict));
-    }
-
-    #[test]
-    fn parse_transport_policy_flag_rejects_blank_input() {
-        let value = "   ".to_string();
-        let err =
-            parse_transport_policy_flag(Some(&value), "--transport-policy").expect_err("blank");
-        assert!(
-            err.to_string().contains("must not be empty"),
-            "unexpected error message: {err}"
-        );
-    }
-
-    #[test]
-    fn parse_anonymity_policy_flag_accepts_stage_alias() {
-        let value = "stage-b".to_string();
-        let parsed = parse_anonymity_policy_flag(Some(&value), "--anonymity-policy-override")
-            .expect("parse anonymity policy");
-        assert_eq!(parsed, Some(AnonymityPolicy::MajorityPq));
-    }
-
-    #[test]
-    fn parse_anonymity_policy_flag_rejects_unknown() {
-        let value = "anon-unknown".to_string();
-        let err = parse_anonymity_policy_flag(Some(&value), "--anonymity-policy")
-            .expect_err("unsupported anonymity policy must be rejected");
-        assert!(
-            err.to_string().contains("anon-guard-pq"),
-            "error should point to the canonical staged policies: {err}"
-        );
-    }
-
-    #[test]
-    fn anonymity_policy_label_matches_expected_values() {
-        assert_eq!(
-            anonymity_policy_label(AnonymityPolicy::GuardPq),
-            "anon-guard-pq"
-        );
-        assert_eq!(
-            anonymity_policy_label(AnonymityPolicy::MajorityPq),
-            "anon-majority-pq"
-        );
-        assert_eq!(
-            anonymity_policy_label(AnonymityPolicy::StrictPq),
-            "anon-strict-pq"
-        );
-    }
-
-    #[test]
-    fn load_guard_directory_json_rejected() {
-        let mut file = NamedTempFile::new().expect("temp file");
-        let id_primary = "01".repeat(32);
-        let id_secondary = "02".repeat(32);
-        let pq_hex = "aa".repeat(ML_KEM_768_PUBLIC_LEN);
-        let json = format!(
-            r#"{{
-  "relays": [
-    {{
-      "relay_id_hex": "{id_primary}",
-      "guard_weight": 10,
-      "roles": {{ "entry": true, "middle": false, "exit": false }},
-      "endpoints": [{{ "url": "soranet://pq.guard", "priority": 0 }}],
-      "ml_kem_public_hex": "{pq_hex}"
-    }},
-    {{
-      "relay_id_hex": "{id_secondary}",
-      "guard_weight": 5,
-      "roles": {{ "entry": true, "middle": false, "exit": false }},
-      "endpoints": [{{ "url": "soranet://classical.guard", "priority": 0 }}]
-    }}
-  ]
-}}
-"#
-        );
-        write!(file, "{json}").expect("write guard directory");
-        let err = load_guard_directory(file.path()).expect_err("json format must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("failed to parse guard directory"),
-            "unexpected error message: {msg}"
-        );
-        assert!(
-            msg.contains("SRCv2"),
-            "error should mention the canonical SRCv2 Norito format: {msg}"
-        );
-    }
-
-    #[test]
-    fn load_guard_directory_decodes_srcv2_bundle() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let mut file = NamedTempFile::new().expect("temp file");
-        file.write_all(&bytes).expect("write snapshot");
-
-        let directory = load_guard_directory(file.path()).expect("load directory");
-        let entries = directory.entries();
-        assert_eq!(entries.len(), 1);
-        let descriptor = &entries[0];
-        assert_eq!(descriptor.relay_id, [0x11; 32]);
-        assert!(descriptor.is_pq_capable());
-        assert!(descriptor.certificate().is_some());
-        assert_eq!(
-            descriptor.certificate_validity(),
-            directory.valid_after().zip(directory.valid_until())
-        );
-        assert_eq!(directory.valid_after(), Some(1_734_000_000));
-        assert_eq!(directory.valid_until(), Some(1_734_086_400));
-    }
-
-    #[test]
-    fn guard_directory_summary_reports_expected_counts() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let summary = inspect_guard_directory_bytes(&bytes).expect("inspect directory");
-        assert_eq!(summary.version, 2);
-        assert_eq!(summary.issuer_count, 1);
-        assert_eq!(summary.relay_count, 1);
-        assert_eq!(summary.entry_guards, 1);
-        assert_eq!(summary.entry_guards_pq, 1);
-        assert_eq!(summary.exit_relays, 0);
-        assert_eq!(summary.dual_signed_relays, 1);
-        let expected_hash = "ab".repeat(32);
-        assert_eq!(
-            summary.directory_hash_hex.as_deref(),
-            Some(expected_hash.as_str())
-        );
-        assert!(summary.entry_guard_pq_ratio > 0.99);
-    }
-
-    #[test]
-    fn ensure_expected_directory_hash_accepts_matching_hex() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let summary = inspect_guard_directory_bytes(&bytes).expect("inspect directory");
-        let expected = summary.directory_hash_hex.as_deref().unwrap();
-        ensure_expected_directory_hash(&summary, Some(expected)).expect("hash should match");
-    }
-
-    #[test]
-    fn ensure_expected_directory_hash_rejects_mismatch() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let summary = inspect_guard_directory_bytes(&bytes).expect("inspect directory");
-        let result = ensure_expected_directory_hash(&summary, Some("deadbeef"));
-        assert!(result.is_err(), "hash mismatch should fail");
-    }
-
-    #[test]
-    fn write_guard_directory_snapshot_honours_overwrite_flag() {
-        use tempfile::TempDir;
-        let temp_dir = TempDir::new().expect("temp dir");
-        let path = temp_dir.path().join("snapshot.norito");
-        let bytes = sample_guard_directory_snapshot_bytes();
-
-        write_guard_directory_snapshot(&path, &bytes, false).expect("first write should succeed");
-        let second = write_guard_directory_snapshot(&path, &bytes, false);
-        assert!(second.is_err(), "expected overwrite protection");
-        write_guard_directory_snapshot(&path, &bytes, true).expect("overwrite when allowed");
-    }
-
-    #[test]
-    fn pin_list_with_prints_payload() {
-        let args = PinListArgs {
-            status: Some("approved".to_string()),
-            limit: Some(5),
-            offset: Some(10),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.status, Some("approved"));
-            assert_eq!(filter.limit, Some(5));
-            assert_eq!(filter.offset, Some(10));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "manifests": [ { "digest": "aa" } ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"manifests\""));
-    }
-
-    #[test]
-    fn pin_list_with_propagates_error_status() {
-        let args = PinListArgs {
-            status: None,
-            limit: None,
-            offset: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let result = args.run_with(&mut ctx, |_client, _| {
-            Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "error": "bad request" }),
-                )?)
-                .unwrap())
-        });
-
-        assert!(result.is_err());
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn pin_show_with_handles_not_found() {
-        let args = PinShowArgs {
-            digest: "deadbeef".to_string(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, digest| {
-            assert_eq!(digest, "deadbeef");
-            Ok(Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "error": "missing" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed for 404");
-
-        assert_eq!(
-            ctx.printed,
-            vec!["manifest `deadbeef` not found".to_string()]
-        );
-    }
-
-    #[test]
-    fn alias_list_with_prints_payload() {
-        let args = AliasListArgs {
-            limit: Some(3),
-            offset: Some(0),
-            namespace: Some("docs".to_string()),
-            manifest_digest: Some("aa".to_string()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(3));
-            assert_eq!(filter.namespace, Some("docs"));
-            assert_eq!(filter.manifest_digest, Some("aa"));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "aliases": [
-                        { "alias": "docs/latest", "digest": "aa" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"aliases\""));
-    }
-
-    #[test]
-    fn replication_list_with_prints_payload() {
-        let args = ReplicationListArgs {
-            limit: Some(2),
-            offset: None,
-            status: Some("completed".to_string()),
-            manifest_digest: None,
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.status, Some("completed"));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "orders": [
-                        { "id": "order1", "status": "completed" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"orders\""));
-    }
-
-    #[test]
-    fn repair_ticket_id_rejects_lowercase() {
-        let result = parse_repair_ticket_id("rep-1", "--ticket-id");
-        assert!(result.is_err(), "lowercase ticket id should fail");
-    }
-
-    #[test]
-    fn repair_list_scopes_manifest_and_filters() {
-        let args = RepairListArgs {
-            manifest_digest: Some(format!("0x{}", "AB".repeat(32))),
-            status: Some("queued".to_string()),
-            provider_id: Some("FF".repeat(32)),
-        };
-        let mut ctx = TestContext::new();
-        let expected_provider = "ff".repeat(32);
-
-        args.run_with(
-            &mut ctx,
-            |_client, _| unreachable!("list_all should not be called"),
-            |_client, digest, filter| {
-                assert_eq!(digest, &"ab".repeat(32));
-                assert_eq!(filter.status, Some("queued"));
-                assert_eq!(filter.provider_id, Some(expected_provider.as_str()));
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "tasks": [ { "ticket_id": "REP-1" } ]
-                    }))?)
-                    .unwrap())
-            },
-        )
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"tasks\""));
-    }
-
-    #[test]
-    fn repair_claim_builds_signed_request() {
-        let manifest_digest = [0x11_u8; 32];
-        let provider_id = [0x22_u8; 32];
-        let args = RepairClaimArgs {
-            ticket_id: "REP-501".to_string(),
-            manifest_digest: encode(manifest_digest),
-            provider_id: encode(provider_id),
-            claimed_at: Some("@1700000501".to_string()),
-            idempotency_key: Some("claim-501".to_string()),
-        };
-        let mut ctx = TestContext::new();
-        let expected_worker_id = ctx.config().account.to_string();
-        let public_key = ctx.config().key_pair.public_key().clone();
-
-        args.run_with(&mut ctx, |_client, request| {
-            assert_eq!(request.ticket_id.0, "REP-501");
-            assert_eq!(request.manifest_digest_hex, encode(manifest_digest));
-            assert_eq!(request.worker_id, expected_worker_id);
-            assert_eq!(request.idempotency_key, "claim-501");
-            assert_eq!(request.claimed_at_unix, 1_700_000_501);
-            let payload = RepairWorkerSignaturePayloadV1 {
-                version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-                ticket_id: request.ticket_id.clone(),
-                manifest_digest,
-                provider_id,
-                worker_id: request.worker_id.clone(),
-                idempotency_key: request.idempotency_key.clone(),
-                action: RepairWorkerActionV1::Claim {
-                    claimed_at_unix: request.claimed_at_unix,
-                },
-            };
-            request
-                .signature
-                .verify(&public_key, &payload)
-                .expect("signature should verify");
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-    }
-
-    #[test]
-    fn repair_complete_builds_signed_request() {
-        let manifest_digest = [0x33_u8; 32];
-        let provider_id = [0x44_u8; 32];
-        let args = RepairCompleteArgs {
-            ticket_id: "REP-502".to_string(),
-            manifest_digest: encode(manifest_digest),
-            provider_id: encode(provider_id),
-            completed_at: Some("@1700000502".to_string()),
-            resolution_notes: Some("patched".to_string()),
-            idempotency_key: Some("complete-502".to_string()),
-        };
-        let mut ctx = TestContext::new();
-        let expected_worker_id = ctx.config().account.to_string();
-        let public_key = ctx.config().key_pair.public_key().clone();
-
-        args.run_with(&mut ctx, |_client, request| {
-            assert_eq!(request.ticket_id.0, "REP-502");
-            assert_eq!(request.manifest_digest_hex, encode(manifest_digest));
-            assert_eq!(request.worker_id, expected_worker_id);
-            assert_eq!(request.idempotency_key, "complete-502");
-            assert_eq!(request.completed_at_unix, 1_700_000_502);
-            let payload = RepairWorkerSignaturePayloadV1 {
-                version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-                ticket_id: request.ticket_id.clone(),
-                manifest_digest,
-                provider_id,
-                worker_id: request.worker_id.clone(),
-                idempotency_key: request.idempotency_key.clone(),
-                action: RepairWorkerActionV1::Complete {
-                    completed_at_unix: request.completed_at_unix,
-                    resolution_notes: request.resolution_notes.clone(),
-                },
-            };
-            request
-                .signature
-                .verify(&public_key, &payload)
-                .expect("signature should verify");
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-    }
-
-    #[test]
-    fn repair_fail_builds_signed_request() {
-        let manifest_digest = [0x55_u8; 32];
-        let provider_id = [0x66_u8; 32];
-        let args = RepairFailArgs {
-            ticket_id: "REP-503".to_string(),
-            manifest_digest: encode(manifest_digest),
-            provider_id: encode(provider_id),
-            failed_at: Some("@1700000503".to_string()),
-            reason: "checksum_mismatch".to_string(),
-            idempotency_key: Some("fail-503".to_string()),
-        };
-        let mut ctx = TestContext::new();
-        let expected_worker_id = ctx.config().account.to_string();
-        let public_key = ctx.config().key_pair.public_key().clone();
-
-        args.run_with(&mut ctx, |_client, request| {
-            assert_eq!(request.ticket_id.0, "REP-503");
-            assert_eq!(request.manifest_digest_hex, encode(manifest_digest));
-            assert_eq!(request.worker_id, expected_worker_id);
-            assert_eq!(request.idempotency_key, "fail-503");
-            assert_eq!(request.failed_at_unix, 1_700_000_503);
-            let payload = RepairWorkerSignaturePayloadV1 {
-                version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-                ticket_id: request.ticket_id.clone(),
-                manifest_digest,
-                provider_id,
-                worker_id: request.worker_id.clone(),
-                idempotency_key: request.idempotency_key.clone(),
-                action: RepairWorkerActionV1::Fail {
-                    failed_at_unix: request.failed_at_unix,
-                    reason: request.reason.clone(),
-                },
-            };
-            request
-                .signature
-                .verify(&public_key, &payload)
-                .expect("signature should verify");
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-    }
-
-    #[test]
-    fn repair_escalate_builds_slash_proposal() {
-        let manifest_digest = [0x77_u8; 32];
-        let provider_id = [0x88_u8; 32];
-        let args = RepairEscalateArgs {
-            ticket_id: "REP-504".to_string(),
-            manifest_digest: encode(manifest_digest),
-            provider_id: encode(provider_id),
-            penalty_nano: 900,
-            rationale: "sla_missed".to_string(),
-            auditor: None,
-            submitted_at: Some("@1700000504".to_string()),
-            approve_votes: Some(2),
-            reject_votes: Some(1),
-            abstain_votes: Some(0),
-            approved_at: Some("@1700000600".to_string()),
-            finalized_at: Some("@1700000700".to_string()),
-        };
-        let mut ctx = TestContext::new();
-        let expected_auditor = ctx.config().account.to_string();
-
-        args.run_with(&mut ctx, |_client, proposal| {
-            assert_eq!(proposal.ticket_id.0, "REP-504");
-            assert_eq!(proposal.provider_id, provider_id);
-            assert_eq!(proposal.manifest_digest, manifest_digest);
-            assert_eq!(proposal.auditor_account, expected_auditor);
-            assert_eq!(proposal.proposed_penalty_nano, 900);
-            assert_eq!(proposal.submitted_at_unix, 1_700_000_504);
-            let approval = proposal.approval.as_ref().expect("approval");
-            assert_eq!(approval.approve_votes, 2);
-            assert_eq!(approval.reject_votes, 1);
-            assert_eq!(approval.abstain_votes, 0);
-            assert_eq!(approval.approved_at_unix, 1_700_000_600);
-            assert_eq!(approval.finalized_at_unix, 1_700_000_700);
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-    }
-
-    #[test]
-    fn repair_escalate_allows_missing_approval_summary() {
-        let manifest_digest = [0x79_u8; 32];
-        let provider_id = [0x81_u8; 32];
-        let args = RepairEscalateArgs {
-            ticket_id: "REP-505".to_string(),
-            manifest_digest: encode(manifest_digest),
-            provider_id: encode(provider_id),
-            penalty_nano: 1_200,
-            rationale: "missing-approval".to_string(),
-            auditor: None,
-            submitted_at: Some("@1700000605".to_string()),
-            approve_votes: None,
-            reject_votes: None,
-            abstain_votes: None,
-            approved_at: None,
-            finalized_at: None,
-        };
-        let mut ctx = TestContext::new();
-        let expected_auditor = ctx.config().account.to_string();
-
-        args.run_with(&mut ctx, |_client, proposal| {
-            assert_eq!(proposal.ticket_id.0, "REP-505");
-            assert_eq!(proposal.provider_id, provider_id);
-            assert_eq!(proposal.manifest_digest, manifest_digest);
-            assert_eq!(proposal.auditor_account, expected_auditor);
-            assert_eq!(proposal.proposed_penalty_nano, 1_200);
-            assert_eq!(proposal.submitted_at_unix, 1_700_000_605);
-            assert!(proposal.approval.is_none());
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-    }
-
-    #[test]
-    fn gc_inspect_reports_expiry_state() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(
-            dir.path(),
-            "alpha",
-            1_000,
-            ManifestStorageClass::Hot,
-            100,
-            10,
-        );
-        write_gc_manifest(
-            dir.path(),
-            "beta",
-            2_000,
-            ManifestStorageClass::Warm,
-            200,
-            20,
-        );
-        write_gc_manifest(dir.path(), "gamma", 0, ManifestStorageClass::Cold, 300, 30);
-
-        let report = build_gc_report("inspect", Some(dir.path()), Some("@1500"), Some(100), false)
-            .expect("report");
-
-        assert_eq!(report.mode, "inspect");
-        assert_eq!(report.total_manifests, 3);
-        assert_eq!(report.total_payload_bytes, 600);
-        assert_eq!(report.total_car_bytes, 60);
-        assert_eq!(report.expired_count, 1);
-        assert_eq!(report.expired_payload_bytes, 100);
-        assert_eq!(report.expired_car_bytes, 10);
-        assert_eq!(report.entries.len(), 3);
-        assert_eq!(report.now_unix, 1_500);
-        assert_eq!(report.grace_secs, 100);
-
-        let first = &report.entries[0];
-        assert_eq!(first.manifest_id, "alpha");
-        assert_eq!(first.storage_class, "hot");
-        assert_eq!(first.expires_at_unix, Some(1_100));
-        assert!(first.expired);
-        assert_eq!(first.payload_bytes, 100);
-        assert_eq!(first.car_bytes, 10);
-        assert_eq!(first.manifest_digest_hex.len(), 64);
-
-        let last = &report.entries[2];
-        assert_eq!(last.manifest_id, "gamma");
-        assert_eq!(last.storage_class, "cold");
-        assert_eq!(last.expires_at_unix, None);
-        assert!(!last.expired);
-    }
-
-    #[test]
-    fn gc_dry_run_filters_expired() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(
-            dir.path(),
-            "alpha",
-            1_000,
-            ManifestStorageClass::Hot,
-            100,
-            10,
-        );
-        write_gc_manifest(
-            dir.path(),
-            "beta",
-            2_000,
-            ManifestStorageClass::Warm,
-            200,
-            20,
-        );
-
-        let report = build_gc_report("dry_run", Some(dir.path()), Some("@1500"), Some(100), true)
-            .expect("report");
-
-        assert_eq!(report.mode, "dry_run");
-        assert_eq!(report.total_manifests, 2);
-        assert_eq!(report.expired_count, 1);
-        assert_eq!(report.entries.len(), 1);
-        assert_eq!(report.entries[0].manifest_id, "alpha");
-        assert!(report.entries[0].expired);
-    }
-
-    #[test]
-    fn gc_inspect_command_prints_json_report() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(dir.path(), "alpha", 0, ManifestStorageClass::Hot, 50, 5);
-        let args = GcInspectArgs {
-            data_dir: Some(dir.path().to_path_buf()),
-            now: Some("@1500".to_string()),
-            grace_secs: Some(100),
-        };
-        let mut ctx = TestContext::new();
-
-        GcCommand::Inspect(args).run(&mut ctx).expect("inspect run");
-
-        let output = ctx.outputs().last().expect("output");
-        let json: Value = norito::json::from_str(output).expect("json");
-        assert_eq!(json["mode"], Value::from("inspect"));
-        assert_eq!(json["total_manifests"], Value::from(1u64));
-        assert_eq!(json["entries"].as_array().map(Vec::len), Some(1));
-    }
-
-    #[test]
-    fn gc_dry_run_command_filters_json_entries() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(
-            dir.path(),
-            "alpha",
-            1_000,
-            ManifestStorageClass::Warm,
-            10,
-            1,
-        );
-        write_gc_manifest(dir.path(), "beta", 2_000, ManifestStorageClass::Cold, 20, 2);
-        let args = GcDryRunArgs {
-            data_dir: Some(dir.path().to_path_buf()),
-            now: Some("@1500".to_string()),
-            grace_secs: Some(100),
-        };
-        let mut ctx = TestContext::new();
-
-        GcCommand::DryRun(args).run(&mut ctx).expect("dry run");
-
-        let output = ctx.outputs().last().expect("output");
-        let json: Value = norito::json::from_str(output).expect("json");
-        assert_eq!(json["mode"], Value::from("dry_run"));
-        assert_eq!(json["total_manifests"], Value::from(2u64));
-        assert_eq!(json["entries"].as_array().map(Vec::len), Some(1));
-    }
-
-    #[test]
-    fn gc_manifest_entries_require_manifest_dir() {
-        let dir = TempDir::new().expect("temp dir");
-        let err = load_gc_manifest_entries(dir.path()).expect_err("missing manifests");
-        assert!(
-            err.to_string().contains("SoraFS manifests directory"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn gc_retention_deadline_respects_zero_epoch() {
-        assert_eq!(retention_deadline(0, 5), None);
-        assert_eq!(retention_deadline(10, 5), Some(15));
-    }
-
-    #[test]
-    fn gc_storage_class_labels_match_expected_values() {
-        assert_eq!(
-            manifest_storage_class_label(ManifestStorageClass::Hot),
-            "hot"
-        );
-        assert_eq!(
-            manifest_storage_class_label(ManifestStorageClass::Warm),
-            "warm"
-        );
-        assert_eq!(
-            manifest_storage_class_label(ManifestStorageClass::Cold),
-            "cold"
-        );
-    }
-
-    #[test]
-    fn storage_token_issue_passes_arguments_and_prints_nonce() {
-        use std::cell::RefCell;
-
-        let args = StorageTokenIssueArgs {
-            manifest_id: "aa".repeat(32),
-            provider_id: "bb".repeat(32),
-            client_id: "gateway-alpha".into(),
-            nonce: None,
-            ttl_secs: Some(600),
-            max_streams: Some(5),
-            rate_limit_bytes: Some(256_000),
-            requests_per_minute: Some(90),
-        };
-        let mut ctx = TestContext::new();
-        let captured = RefCell::new(None);
-
-        args.run_with(
-            &mut ctx,
-            |_, manifest, provider, client_id, nonce, overrides| {
-                *captured.borrow_mut() = Some((
-                    manifest.to_owned(),
-                    provider.to_owned(),
-                    client_id.to_owned(),
-                    nonce.to_owned(),
-                    *overrides,
-                ));
-                let body = norito::json::to_vec(&norito::json!({ "token": { "body": {} } }))?;
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(body)
-                    .unwrap())
-            },
-        )
-        .expect("token issue succeeds");
-
-        let (manifest, provider, client_id, nonce, overrides) =
-            captured.borrow().clone().expect("captured arguments");
-        assert_eq!(manifest, "aa".repeat(32));
-        assert_eq!(provider, "bb".repeat(32));
-        assert_eq!(client_id, "gateway-alpha");
-        assert_eq!(overrides.ttl_secs, Some(600));
-        assert_eq!(overrides.max_streams, Some(5));
-        assert_eq!(overrides.rate_limit_bytes, Some(256_000));
-        assert_eq!(overrides.requests_per_minute, Some(90));
-        assert_eq!(ctx.printed.len(), 2);
-        assert!(
-            ctx.printed[0].starts_with("nonce: "),
-            "expected nonce println, got {}",
-            ctx.printed[0]
-        );
-        assert_eq!(
-            ctx.printed[1], "{\"token\":{\"body\":{}}}",
-            "expected JSON payload output"
-        );
-        assert_eq!(
-            nonce.len(),
-            24,
-            "nonce should be 12 random bytes hex encoded"
-        );
-    }
-
-    #[test]
-    fn storage_pin_with_reads_files_and_prints_payload() {
-        let manifest = NamedTempFile::new().expect("temp manifest");
-        let payload = NamedTempFile::new().expect("temp payload");
-        std::fs::write(manifest.path(), b"manifest-bytes").unwrap();
-        std::fs::write(payload.path(), b"payload-bytes").unwrap();
-
-        let args = StoragePinArgs {
-            manifest: manifest.path().to_path_buf(),
-            payload: payload.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, manifest_bytes, payload_bytes, files| {
-            assert_eq!(manifest_bytes, b"manifest-bytes");
-            assert_eq!(payload_bytes, b"payload-bytes");
-            assert!(
-                files.is_none(),
-                "single-file payload should not include file table"
-            );
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"ok\":true"));
-    }
-
-    #[test]
-    fn storage_pin_with_directory_payload_emits_file_table() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let manifest = NamedTempFile::new().expect("temp manifest");
-        let payload_dir = temp_dir.path().join("site");
-        fs::create_dir_all(payload_dir.join("assets")).expect("create assets directory");
-        fs::write(payload_dir.join("index.html"), b"<html>SoraFS</html>").expect("write index");
-        fs::write(
-            payload_dir.join("assets").join("app.js"),
-            b"console.log('ok');",
-        )
-        .expect("write asset");
-
-        let manifest_value = ManifestBuilder::new()
-            .root_cid(vec![0xAA; 16])
-            .dag_codec(DagCodecId(0x71))
-            .chunking_from_profile(ChunkProfile::DEFAULT, BLAKE3_256_MULTIHASH_CODE)
-            .content_length(0)
-            .car_digest([0x11; 32])
-            .car_size(0)
-            .pin_policy(PinPolicy::default())
-            .build()
-            .expect("build manifest");
-        fs::write(
-            manifest.path(),
-            to_bytes(&manifest_value).expect("encode manifest"),
-        )
-        .expect("write manifest");
-
-        let args = StoragePinArgs {
-            manifest: manifest.path().to_path_buf(),
-            payload: payload_dir.clone(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(
-            &mut ctx,
-            |_client, _manifest_bytes, payload_bytes, files| {
-                let files = files.expect("directory payload must include file table");
-                assert_eq!(files.len(), 2);
-                assert_eq!(files[0].path, ["assets".to_owned(), "app.js".to_owned()]);
-                assert_eq!(files[1].path, ["index.html".to_owned()]);
-                assert_eq!(
-                    payload_bytes, b"console.log('ok');<html>SoraFS</html>",
-                    "payload must follow the deterministic sorted file order"
-                );
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({ "ok": true }))?)
-                    .unwrap())
-            },
-        )
-        .expect("directory run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"ok\":true"));
-    }
-
-    #[test]
-    fn direct_mode_plan_generates_summary() {
-        let manifest = ManifestBuilder::new()
-            .root_cid(vec![0x01, 0x02, 0x03])
-            .dag_codec(DagCodecId(0x71))
-            .chunking_profile(ChunkingProfileV1 {
-                profile_id: ProfileId(7),
-                namespace: "sorafs".into(),
-                name: "sf1".into(),
-                semver: "1.0.0".into(),
-                min_size: 4096,
-                target_size: 262_144,
-                max_size: 524_288,
-                break_mask: 0,
-                multihash_code: BLAKE3_256_MULTIHASH_CODE,
-                aliases: vec!["sf1".into()],
-            })
-            .content_length(1_048_576)
-            .car_digest([0xAB; 32])
-            .car_size(1_111_111)
-            .pin_policy(PinPolicy {
-                min_replicas: 3,
-                storage_class: ManifestStorageClass::Hot,
-                retention_epoch: 0,
-            })
-            .add_metadata("manifest.requires_envelope", "true")
-            .add_metadata("capability.direct_car", "true")
-            .build()
-            .expect("build manifest");
-        let bytes = to_bytes(&manifest).expect("encode manifest");
-        let mut temp_manifest = NamedTempFile::new().expect("temp manifest");
-        temp_manifest
-            .write_all(&bytes)
-            .expect("write manifest bytes");
-
-        let provider = [0xAA; 32];
-        let args = GatewayDirectModePlanArgs {
-            manifest: temp_manifest.path().to_path_buf(),
-            admission_envelope: None,
-            provider_id: Some(hex::encode(provider)),
-            chain_id: Some("nexus".to_owned()),
-            scheme: "https".to_owned(),
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("plan command runs");
-        assert_eq!(ctx.outputs().len(), 1);
-        let plan: DirectModePlanOutput =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse plan");
-        assert_eq!(plan.provider_id_hex, hex::encode(provider));
-        assert_eq!(plan.chain_id, "nexus");
-        assert!(
-            plan.direct_car.canonical_url.contains("/direct/v1/car/"),
-            "direct car locator should reference the manifest digest"
-        );
-        assert!(plan.capabilities.direct_car_supported);
-    }
-
-    #[test]
-    fn toolkit_pack_emits_manifest_and_report() {
-        let temp = TempDir::new().expect("temp dir");
-        let payload_path = temp.path().join("payload.bin");
-        fs::write(&payload_path, b"payload-bytes").expect("write payload");
-        let manifest_path = temp.path().join("manifest.to");
-        let car_path = temp.path().join("payload.car");
-        let json_path = temp.path().join("report.json");
-
-        let args = ToolkitPackArgs {
-            input: payload_path,
-            manifest_out: Some(manifest_path.clone()),
-            car_out: Some(car_path.clone()),
-            json_out: Some(json_path.clone()),
-            hybrid_envelope_out: None,
-            hybrid_envelope_json_out: None,
-            hybrid_recipient_x25519: None,
-            hybrid_recipient_kyber: None,
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("pack");
-
-        let manifest_bytes = fs::read(&manifest_path).expect("read manifest");
-        let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
-        assert_eq!(manifest.content_length, 13);
-        let car_size = fs::metadata(&car_path).expect("car metadata").len();
-        assert_eq!(manifest.car_size, car_size);
-
-        let report_bytes = fs::read(&json_path).expect("read report");
-        let report: Value = norito::json::from_slice(&report_bytes).expect("decode report");
-        let digest_hex = hex::encode(manifest.digest().expect("manifest digest").as_bytes());
-        assert_eq!(
-            report.get("manifest_digest_hex").and_then(Value::as_str),
-            Some(digest_hex.as_str())
-        );
-    }
-
-    #[test]
-    fn hybrid_manifest_aad_appends_filename() {
-        let digest = blake3::hash(b"manifest");
-        let chunk_digest = [0x11; 32];
-        let aad = build_hybrid_manifest_aad(&digest, chunk_digest, Some("manifest.to"));
-        let name_len_offset = HYBRID_MANIFEST_AAD_DOMAIN.len() + 32 + 32;
-        let length_bytes: [u8; 4] = aad[name_len_offset..name_len_offset + 4]
-            .try_into()
-            .expect("length bytes");
-        let length = u32::from_be_bytes(length_bytes);
-        assert_eq!(length as usize, "manifest.to".len());
-        assert_eq!(&aad[name_len_offset + 4..], b"manifest.to");
-    }
-
-    #[test]
-    fn chunk_digest_sha3_matches_manual_hash() {
-        let payload = b"hello-world".to_vec();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let computed = compute_chunk_digest_sha3(&plan.chunks);
-
-        let mut hasher = Sha3::v256();
-        for chunk in &plan.chunks {
-            hasher.update(&chunk.offset.to_le_bytes());
-            hasher.update(&u64::from(chunk.length).to_le_bytes());
-            hasher.update(&chunk.digest);
-        }
-        let mut expected = [0u8; 32];
-        hasher.finalize(&mut expected);
-        assert_eq!(computed, expected);
-    }
-
-    #[test]
-    fn ensure_metadata_entry_dedupes_case_insensitive() {
-        let mut metadata = vec![("manifest.requires_envelope".to_string(), "true".to_string())];
-        ensure_metadata_entry(&mut metadata, "Manifest.Requires_Envelope", "false");
-        assert_eq!(metadata.len(), 1);
-        ensure_metadata_entry(&mut metadata, "manifest.hybrid_suite", "suite");
-        assert_eq!(metadata.len(), 2);
-    }
-
-    #[test]
-    fn direct_mode_enable_renders_snippet() {
-        let plan = DirectModePlanOutput::from_components(
-            "nexus",
-            [0x33; 32],
-            "feedface".to_owned(),
-            HostMappingSummary {
-                canonical: "33333333.nexus.sorafs".to_owned(),
-                vanity: "3333.nexus.direct.sorafs".to_owned(),
-            },
-            DirectCarLocator {
-                canonical_url: "https://33333333.nexus.sorafs/direct/v1/car/feedface".to_owned(),
-                vanity_url: "https://3333.nexus.direct.sorafs/direct/v1/car/feedface".to_owned(),
-            },
-            ManifestCapabilitySummary::default(),
-        );
-        let mut plan_file = NamedTempFile::new().expect("temp plan");
-        plan_file
-            .write_all(&norito::json::to_vec(&plan).expect("serialize plan"))
-            .expect("write plan");
-
-        let args = GatewayDirectModeEnableArgs {
-            plan: plan_file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("enable command runs");
-        assert_eq!(ctx.outputs().len(), 1);
-        let snippet = &ctx.outputs()[0];
-        assert!(snippet.contains("require_manifest_envelope = false"));
-        assert!(snippet.contains("direct_car_canonical"));
-        assert!(snippet.contains(&plan.provider_id_hex));
-    }
-
-    #[test]
-    fn direct_mode_rollback_snippet_matches_defaults() {
-        let args = GatewayDirectModeRollbackArgs;
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("rollback command runs");
-        assert_eq!(
-            ctx.outputs(),
-            &[render_direct_mode_rollback_snippet().to_owned()]
-        );
-    }
-
-    #[test]
-    fn gateway_route_plan_writes_plan_and_headers() {
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().expect("temp dir");
-        let manifest_path = tmp.path().join("manifest.json");
-        fs::write(&manifest_path, r#"{"root_cid":[1,2,3]}"#).expect("write manifest");
-        let output_path = tmp.path().join("route_plan.json");
-        let headers_path = tmp.path().join("gateway.route.headers.txt");
-
-        let args = GatewayRoutePlanArgs {
-            manifest_json: manifest_path.clone(),
-            hostname: "docs.sora.link".to_owned(),
-            alias: Some("sora:docs".to_owned()),
-            route_label: Some("docs@2026-03-21".to_owned()),
-            proof_status: None,
-            release_tag: Some("v2026.03.21".to_owned()),
-            cutover_window: Some("2026-03-21T15:00Z/2026-03-21T15:30Z".to_owned()),
-            output_path: output_path.clone(),
-            headers_out: Some(headers_path.clone()),
-            rollback_manifest_json: None,
-            rollback_headers_out: None,
-            rollback_route_label: None,
-            rollback_release_tag: None,
-            no_csp: false,
-            no_permissions_policy: false,
-            no_hsts: false,
-            now_override: Some("2026-03-21T10:00:00Z".to_owned()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run(&mut ctx)
-            .expect("route plan command should succeed");
-
-        let plan_bytes = fs::read(&output_path).expect("route plan json");
-        let plan: Value =
-            norito::json::from_slice(&plan_bytes).expect("route plan JSON should parse");
-        assert_eq!(
-            plan["manifest_json"].as_str().expect("manifest string"),
-            manifest_path.display().to_string()
-        );
-        assert_eq!(
-            plan["hostname"].as_str().expect("hostname string"),
-            "docs.sora.link"
-        );
-        let headers = plan["headers"].as_object().expect("headers object missing");
-        assert_eq!(
-            headers["Sora-Name"].as_str().expect("Sora-Name must exist"),
-            "sora:docs"
-        );
-        let proof_json = BASE64
-            .decode(headers["Sora-Proof"].as_str().expect("Sora-Proof base64"))
-            .expect("decode proof payload");
-        let proof_value: Value =
-            norito::json::from_slice(&proof_json).expect("decode proof payload JSON");
-        assert_eq!(
-            proof_value["alias"].as_str().expect("alias string"),
-            "sora:docs"
-        );
-        assert!(
-            plan["headers_template"]
-                .as_str()
-                .expect("headers template string")
-                .contains("Sora-Route-Binding"),
-            "expected rendered header template"
-        );
-        let header_file = fs::read_to_string(&headers_path).expect("header template");
-        assert!(header_file.contains("Sora-Content-CID"));
-        assert!(
-            ctx.outputs()
-                .iter()
-                .any(|line| line.contains(output_path.to_string_lossy().as_ref()))
-        );
-    }
-
-    #[test]
-    fn gateway_route_plan_supports_rollback_and_toggles() {
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().expect("temp dir");
-        let manifest_path = tmp.path().join("manifest.json");
-        let rollback_path = tmp.path().join("rollback.json");
-        fs::write(&manifest_path, r#"{"root_cid_hex":"0102"}"#).expect("write manifest");
-        fs::write(&rollback_path, r#"{"root_cid":[240,5]}"#).expect("write rollback manifest");
-        let output_path = tmp.path().join("route_plan.json");
-        let headers_path = tmp.path().join("gateway.route.headers.txt");
-        let rollback_headers_path = tmp.path().join("gateway.route.rollback.headers.txt");
-
-        let args = GatewayRoutePlanArgs {
-            manifest_json: manifest_path.clone(),
-            hostname: "nexus.sora.link".to_owned(),
-            alias: None,
-            route_label: None,
-            proof_status: None,
-            release_tag: None,
-            cutover_window: None,
-            output_path: output_path.clone(),
-            headers_out: Some(headers_path.clone()),
-            rollback_manifest_json: Some(rollback_path.clone()),
-            rollback_headers_out: Some(rollback_headers_path.clone()),
-            rollback_route_label: Some("docs@previous".to_owned()),
-            rollback_release_tag: Some("previous".to_owned()),
-            no_csp: true,
-            no_permissions_policy: true,
-            no_hsts: true,
-            now_override: Some("2026-03-21T10:00:00Z".to_owned()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run(&mut ctx)
-            .expect("route plan command should succeed");
-
-        let plan_bytes = fs::read(&output_path).expect("route plan json");
-        let plan: Value =
-            norito::json::from_slice(&plan_bytes).expect("route plan JSON should parse");
-        assert!(plan["headers"].get("Content-Security-Policy").is_none());
-        assert!(plan["headers"].get("Permissions-Policy").is_none());
-        assert!(plan["headers"].get("Strict-Transport-Security").is_none());
-        let rollback = plan["rollback"]
-            .as_object()
-            .expect("rollback object missing");
-        assert_eq!(
-            rollback["manifest_json"]
-                .as_str()
-                .expect("rollback manifest"),
-            rollback_path.display().to_string()
-        );
-        assert_eq!(
-            rollback["release_tag"].as_str().expect("release tag"),
-            "previous"
-        );
-        assert!(
-            rollback
-                .get("headers_path")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value.contains("gateway.route.rollback.headers.txt"))
-        );
-        let header_file = fs::read_to_string(&headers_path).expect("header template");
-        assert!(
-            !header_file.contains("Content-Security-Policy"),
-            "CSP header should be omitted when --no-csp is set"
-        );
-        let rollback_headers =
-            fs::read_to_string(&rollback_headers_path).expect("rollback header template");
-        assert!(
-            rollback_headers.contains("Sora-Route-Binding"),
-            "rollback template should include Sora-Route-Binding"
-        );
-        assert!(
-            ctx.outputs()
-                .iter()
-                .any(|line| line.contains("rollback headers written")),
-            "expected rollback output message"
-        );
-    }
-
-    #[test]
-    fn gateway_cache_invalidate_prints_payload_and_curl() {
-        let args = GatewayCacheInvalidateArgs {
-            endpoint: "https://cache.example.com/purge".to_owned(),
-            aliases: vec!["docs:portal".to_owned()],
-            manifest_digest_hex: "AA".repeat(32),
-            car_digest_hex: None,
-            release_tag: Some("portal-2026.04.01".to_owned()),
-            auth_env: "CACHE_TOKEN".to_owned(),
-            output: None,
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("cache invalidate command runs");
-        assert_eq!(ctx.outputs().len(), 2);
-        let payload: Value = norito::json::from_str(&ctx.outputs()[0]).expect("json payload");
-        assert_eq!(
-            payload["aliases"],
-            Value::Array(vec![Value::from("docs:portal")])
-        );
-        assert_eq!(payload["manifest_digest_hex"], Value::from("aa".repeat(32)));
-        assert_eq!(payload["release_tag"], Value::from("portal-2026.04.01"));
-        assert_eq!(payload["car_digest_hex"], Value::Null);
-        let curl = &ctx.outputs()[1];
-        assert!(
-            curl.contains("https://cache.example.com/purge"),
-            "curl snippet should reference endpoint"
-        );
-        assert!(
-            curl.contains("Authorization: Bearer $CACHE_TOKEN"),
-            "curl snippet should reference the auth env var"
-        );
-    }
-
-    #[test]
-    fn gateway_cache_invalidate_writes_payload_file() {
-        let temp_payload = NamedTempFile::new().expect("temp payload file");
-        let path = temp_payload.into_temp_path();
-        let args = GatewayCacheInvalidateArgs {
-            endpoint: "https://cache.example.com/purge".to_owned(),
-            aliases: vec!["docs:portal".to_owned(), "sns:preview".to_owned()],
-            manifest_digest_hex: "bb".repeat(32),
-            car_digest_hex: Some("cc".repeat(32)),
-            release_tag: None,
-            auth_env: String::new(),
-            output: Some(path.to_path_buf()),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("cache invalidate command runs");
-        assert_eq!(ctx.outputs().len(), 2);
-        assert_eq!(
-            ctx.outputs()[0],
-            format!("wrote cache invalidation payload to {}", path.display())
-        );
-        let payload_str = std::fs::read_to_string(&path).expect("read payload");
-        let payload: Value = norito::json::from_str(&payload_str).expect("json payload");
-        assert_eq!(payload["release_tag"], Value::Null);
-        assert_eq!(payload["car_digest_hex"], Value::from("cc".repeat(32)));
-        let curl = &ctx.outputs()[1];
-        assert!(
-            curl.contains("--data '{"),
-            "curl snippet should embed the JSON payload"
-        );
-    }
-
-    #[test]
-    fn gateway_cache_invalidate_rejects_invalid_alias() {
-        let args = GatewayCacheInvalidateArgs {
-            endpoint: "https://cache.example.com/purge".to_owned(),
-            aliases: vec!["invalid-alias".to_owned()],
-            manifest_digest_hex: "aa".repeat(32),
-            car_digest_hex: None,
-            release_tag: None,
-            auth_env: "CACHE_TOKEN".to_owned(),
-            output: None,
-        };
-        let mut ctx = TestContext::new();
-        let result = args.run(&mut ctx);
-        assert!(result.is_err(), "invalid alias should fail");
-    }
-
-    #[test]
-    fn incentives_compute_generates_instruction() {
-        let mut config_file = NamedTempFile::new().expect("config file");
-        config_file
-            .write_all(
-                &norito::json::to_vec(&sample_reward_config_json()).expect("serialize config"),
-            )
-            .expect("write config");
-        let metrics = sample_metrics();
-        let mut metrics_file = NamedTempFile::new().expect("metrics file");
-        metrics_file
-            .write_all(&to_bytes(&metrics).expect("encode metrics"))
-            .expect("write metrics");
-
-        let bond = sample_bond_entry(2_000);
-        let mut bond_file = NamedTempFile::new().expect("bond file");
-        bond_file
-            .write_all(&to_bytes(&bond).expect("encode bond"))
-            .expect("write bond");
-
-        let instruction_file = NamedTempFile::new().expect("instruction file");
-        let instruction_path = instruction_file.path().to_path_buf();
-        let args = IncentivesComputeArgs {
-            config: config_file.path().to_path_buf(),
-            metrics: metrics_file.path().to_path_buf(),
-            bond: bond_file.path().to_path_buf(),
-            beneficiary: sample_account_literal("beneficiary"),
-            norito_out: Some(instruction_path.clone()),
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("compute command runs");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON output");
-
-        let value: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse instruction JSON");
-        assert!(
-            value.get("relay_id").is_some(),
-            "relay id missing in output"
-        );
-
-        let bytes = std::fs::read(&instruction_path).expect("read instruction");
-        let decoded: RelayRewardInstructionV1 =
-            decode_from_bytes(&bytes).expect("decode instruction");
-        assert_eq!(decoded.beneficiary, sample_account_id("beneficiary"));
-        assert!(decoded.payout_amount > Numeric::zero());
-    }
-
-    #[test]
-    fn incentives_open_dispute_produces_payload() {
-        let instruction = sample_reward_instruction();
-        let mut instruction_file = NamedTempFile::new().expect("instruction file");
-        let instruction_bytes = to_bytes(&instruction).expect("encode instruction");
-        instruction_file
-            .write_all(&instruction_bytes)
-            .expect("write instruction");
-
-        let dispute_file = NamedTempFile::new().expect("dispute file");
-        let dispute_path = dispute_file.path().to_path_buf();
-        let args = IncentivesOpenDisputeArgs {
-            instruction: instruction_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            submitted_by: sample_account_literal("operator"),
-            requested_amount: "25".into(),
-            reason: "calibration".into(),
-            submitted_at: Some(1_234),
-            norito_out: Some(dispute_path.clone()),
-            pretty: false,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("open dispute runs");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON output");
-
-        let value: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse dispute JSON");
-        assert_eq!(value["reason"].as_str(), Some("calibration"));
-
-        let bytes = std::fs::read(&dispute_path).expect("read dispute");
-        let dispute: RelayRewardDisputeV1 = decode_from_bytes(&bytes).expect("decode dispute");
-        assert_eq!(dispute.submitted_at_unix, 1_234);
-        assert_eq!(dispute.submitted_by, sample_account_id("operator"));
-    }
-
-    #[test]
-    fn incentives_dashboard_summarises_rewards() {
-        let mut inst1 = sample_reward_instruction();
-        inst1.payout_amount = Numeric::from(40_u32);
-        let mut inst1_file = NamedTempFile::new().expect("inst1");
-        let inst1_bytes = to_bytes(&inst1).expect("encode inst1");
-        inst1_file.write_all(&inst1_bytes).expect("write inst1");
-
-        let mut inst2 = sample_reward_instruction();
-        inst2.epoch = inst1.epoch + 1;
-        inst2.payout_amount = Numeric::from(10_u32);
-        let mut inst2_file = NamedTempFile::new().expect("inst2");
-        let inst2_bytes = to_bytes(&inst2).expect("encode inst2");
-        inst2_file.write_all(&inst2_bytes).expect("write inst2");
-
-        let args = IncentivesDashboardArgs {
-            instructions: vec![
-                inst1_file.path().to_path_buf(),
-                inst2_file.path().to_path_buf(),
-            ],
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("dashboard runs");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON output");
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse summary");
-        assert_eq!(summary["total_relays"].as_u64(), Some(1));
-        assert_eq!(
-            summary["total_payout_nanos"].as_u64(),
-            Some(50_000_000_000),
-            "reward nanos should sum"
-        );
-        let rows = summary["rows"].as_array().expect("rows present");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["payout_count"].as_u64(), Some(2));
-        assert_eq!(rows[0]["payout_nanos"].as_u64(), Some(50_000_000_000));
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn incentives_service_shadow_run_generates_summary() {
-        fn metrics_for(
-            relay_id: RelayId,
-            epoch: u32,
-            uptime: u32,
-            scheduled: u32,
-            bandwidth: u128,
-            compliance: RelayComplianceStatusV1,
-        ) -> RelayEpochMetricsV1 {
-            RelayEpochMetricsV1 {
-                relay_id,
-                epoch,
-                uptime_seconds: u64::from(uptime),
-                scheduled_uptime_seconds: u64::from(scheduled),
-                verified_bandwidth_bytes: bandwidth,
-                compliance,
-                reward_score: 0,
-                confidence_floor_per_mille: 1_000,
-                measurement_ids: Vec::new(),
-                metadata: Metadata::default(),
-            }
-        }
-
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_dir = tmp_dir.path().join("metrics");
-        fs::create_dir_all(&metrics_dir).expect("create metrics dir");
-
-        let relay_a = [0x21_u8; 32];
-        let relay_b = [0x43_u8; 32];
-        let relay_primary_bond = RelayBondLedgerEntryV1 {
-            relay_id: relay_a,
-            bonded_amount: Numeric::from(5_000_u32),
-            bond_asset_id: xor_asset_id(),
-            bonded_since_unix: 1,
-            exit_capable: true,
-        };
-        let relay_secondary_bond = RelayBondLedgerEntryV1 {
-            relay_id: relay_b,
-            bonded_amount: Numeric::from(7_500_u32),
-            bond_asset_id: xor_asset_id(),
-            bonded_since_unix: 1,
-            exit_capable: true,
-        };
-        let relay_primary_bond_file = write_bond_file(&relay_primary_bond);
-        let relay_secondary_bond_file = write_bond_file(&relay_secondary_bond);
-
-        let write_metrics_file = |relay: RelayId, epoch: u32, metrics: RelayEpochMetricsV1| {
-            let relay_hex = relay_id_to_hex(relay);
-            let file_path = metrics_dir.join(format!("relay-{relay_hex}-epoch-{epoch}.to"));
-            fs::write(
-                &file_path,
-                to_bytes(&metrics).expect("encode metrics snapshot"),
-            )
-            .expect("write metrics snapshot");
-        };
-
-        write_metrics_file(
-            relay_a,
-            1,
-            metrics_for(
-                relay_a,
-                1,
-                3_600,
-                3_600,
-                1_000_000,
-                RelayComplianceStatusV1::Clean,
-            ),
-        );
-        write_metrics_file(
-            relay_a,
-            2,
-            metrics_for(
-                relay_a,
-                2,
-                3_500,
-                3_600,
-                950_000,
-                RelayComplianceStatusV1::Warning,
-            ),
-        );
-        write_metrics_file(
-            relay_b,
-            1,
-            metrics_for(
-                relay_b,
-                1,
-                3_400,
-                3_600,
-                1_200_000,
-                RelayComplianceStatusV1::Clean,
-            ),
-        );
-
-        let mut relay_entries = Vec::new();
-        let mut primary_relay_entry = Map::new();
-        primary_relay_entry.insert(
-            "relay_id".to_string(),
-            Value::String(relay_id_to_hex(relay_a)),
-        );
-        primary_relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-a")),
-        );
-        primary_relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(relay_primary_bond_file.path().display().to_string()),
-        );
-        relay_entries.push(Value::Object(primary_relay_entry));
-
-        let mut secondary_relay_entry = Map::new();
-        secondary_relay_entry.insert(
-            "relay_id".to_string(),
-            Value::String(relay_id_to_hex(relay_b)),
-        );
-        secondary_relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-b")),
-        );
-        secondary_relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(relay_secondary_bond_file.path().display().to_string()),
-        );
-        relay_entries.push(Value::Object(secondary_relay_entry));
-
-        let mut root = Map::new();
-        root.insert("relays".to_string(), Value::Array(relay_entries));
-        let config_json = Value::Object(root);
-        let config_path = tmp_dir.path().join("shadow_config.json");
-        fs::write(
-            &config_path,
-            norito::json::to_vec_pretty(&config_json).expect("encode config"),
-        )
-        .expect("write config");
-
-        let args = IncentivesServiceShadowRunArgs {
-            state: state_path.clone(),
-            config: config_path,
-            metrics_dir: metrics_dir.clone(),
-            report_out: None,
-            pretty: true,
-            allow_missing_budget_approval: false,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("shadow run executes");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output");
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse summary json");
-        assert_eq!(summary["processed_payouts"].as_u64(), Some(3));
-        assert_eq!(summary["total_relays"].as_u64(), Some(2));
-        let expected_budget_hex = sample_budget_id_hex();
-        assert_eq!(
-            summary["expected_budget_approval"].as_str(),
-            Some(expected_budget_hex.as_str())
-        );
-        assert_eq!(summary["missing_budget_approval"].as_u64(), Some(0));
-        assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0));
-        let relays = summary["relays"]
-            .as_array()
-            .expect("relay summaries present");
-        assert_eq!(relays.len(), 2);
-        assert!(
-            relays
-                .iter()
-                .any(|relay| relay["warning_epochs"].as_u64() == Some(1))
-        );
-    }
-
-    #[test]
-    fn incentives_state_roundtrip_serializes() {
-        let policy = RelayBondPolicyV1 {
-            minimum_exit_bond: Numeric::from(1_000_u32),
-            bond_asset_id: xor_asset_id(),
-            uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
-        };
-        let reward_config = RewardConfig {
-            policy: policy.clone(),
-            base_reward: Numeric::from(75_u32),
-            uptime_weight_per_mille: 600,
-            bandwidth_weight_per_mille: 400,
-            compliance_penalty_basis_points: 0,
-            bandwidth_target_bytes: 10_000,
-            budget_approval_id: Some(sample_budget_id()),
-            metrics_log_path: None,
-        };
-        let treasury_account = sample_account_id("treasury");
-        let mut state = IncentivesState::new(&reward_config, treasury_account.clone());
-        state.payouts.push(sample_reward_instruction());
-
-        let bytes = to_bytes(&state).expect("encode incentives state");
-        let decoded: IncentivesState = decode_from_bytes(&bytes).expect("decode incentives state");
-        decoded.ensure_current().expect("state version matches");
-        assert_eq!(decoded.treasury_account, treasury_account);
-        assert_eq!(decoded.payouts.len(), state.payouts.len());
-        assert_eq!(
-            decoded.reward_config.base_reward,
-            state.reward_config.base_reward
-        );
-    }
-
-    #[test]
-    fn incentives_service_process_requires_budget_id() {
-        let mut config = sample_reward_config_json();
-        if let Some(object) = config.as_object_mut() {
-            object.insert("budget_approval_id".to_string(), Value::Null);
-        }
-
-        let config_file = NamedTempFile::new().expect("config file");
-        fs::write(
-            config_file.path(),
-            norito::json::to_vec_pretty(&config).expect("encode config"),
-        )
-        .expect("write config");
-
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_file = write_metrics_file(&sample_metrics());
-        let bond_file = write_bond_file(&sample_bond_entry(2_000));
-
-        let args = IncentivesServiceProcessArgs {
-            state: state_path,
-            metrics: vec![metrics_file.path().to_path_buf()],
-            bond: vec![bond_file.path().to_path_buf()],
-            beneficiary: vec![sample_account_literal("beneficiary")],
-            instruction_out: None,
-            transfer_out: None,
-            submit_transfer: false,
-            pretty: false,
-        };
-
-        let mut ctx = TestContext::new();
-        let err = args
-            .run(&mut ctx)
-            .expect_err("budget id should be required");
-        assert!(
-            err.to_string().contains("budget_approval_id"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn incentives_service_audit_flags_underbonded_relay() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let underbonded = sample_bond_entry(500);
-        let bond_file = write_bond_file(&underbonded);
-
-        let mut relay_entry = Map::new();
-        relay_entry.insert(
-            "relay_id".to_string(),
-            Value::String(relay_id_to_hex(underbonded.relay_id)),
-        );
-        relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-audited")),
-        );
-        relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(bond_file.path().display().to_string()),
-        );
-
-        let mut root = Map::new();
-        root.insert(
-            "relays".to_string(),
-            Value::Array(vec![Value::Object(relay_entry)]),
-        );
-        let daemon_config = tmp_dir.path().join("daemon_config.json");
-        fs::write(
-            &daemon_config,
-            norito::json::to_vec_pretty(&root).expect("encode daemon config"),
-        )
-        .expect("write daemon config");
-
-        let args = IncentivesServiceAuditArgs {
-            state: state_path,
-            config: daemon_config,
-            scopes: vec![IncentiveAuditScope::Bond],
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        let err = args
-            .run(&mut ctx)
-            .expect_err("audit should fail when bond minimum is not met");
-        assert!(err.to_string().contains("issue"), "unexpected error: {err}");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output");
-        let summary: Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary");
-        assert_eq!(
-            summary["bond"]["insufficient_bond"].as_u64(),
-            Some(1),
-            "underbonded relay should be reported"
-        );
-    }
-
-    #[test]
-    fn incentives_service_audit_flags_budget_mismatch_and_missing() {
-        let config_file = write_sample_reward_config_file();
-        let reward_config = read_reward_config(config_file.path()).expect("reward config");
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let mut state =
-            IncentivesState::new(&reward_config, sample_account_id("treasury-budget-audit"));
-        let mut mismatched = sample_reward_instruction();
-        mismatched.relay_id = [0xEE; 32];
-        mismatched.budget_approval_id = Some([0xFF; 32]);
-        let mut missing = sample_reward_instruction();
-        missing.relay_id = [0xDD; 32];
-        missing.budget_approval_id = None;
-        state.payouts = vec![mismatched, missing];
-        save_incentives_state(&state_path, &state).expect("write incentives state");
-
-        let daemon_config = tmp_dir.path().join("daemon_config.json");
-        fs::write(&daemon_config, r#"{"relays": []}"#).expect("write daemon config");
-
-        let args = IncentivesServiceAuditArgs {
-            state: state_path,
-            config: daemon_config,
-            scopes: vec![IncentiveAuditScope::Budget],
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        let err = args.run(&mut ctx).expect_err("budget audit should fail");
-        assert!(err.to_string().contains("issue"), "unexpected error: {err}");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output");
-        let summary: Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary");
-        let budget = summary["budget"]
-            .as_object()
-            .expect("budget summary present");
-        let expected_budget = sample_budget_id_hex();
-        assert_eq!(
-            budget
-                .get("configured_budget_approval_id")
-                .and_then(Value::as_str),
-            Some(expected_budget.as_str())
-        );
-        assert_eq!(
-            budget
-                .get("mismatched_budget_approval")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            budget.get("payouts_without_budget").and_then(Value::as_u64),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn incentives_service_init_writes_state() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: false,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("init command runs");
-        assert!(state_path.exists());
-
-        let state = read_state(&state_path);
-        assert_eq!(state.version, IncentivesState::VERSION);
-        assert_eq!(state.treasury_account, sample_account_id("treasury"));
-        assert!(state.payouts.is_empty());
-        assert!(state.disputes.is_empty());
-        assert_eq!(
-            state.reward_config.policy.bond_asset_id,
-            xor_asset_id().to_string()
-        );
-    }
-
-    #[test]
-    fn incentives_service_process_records_reward() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics = sample_metrics();
-        let metrics_file = write_metrics_file(&metrics);
-        let bond_file = write_bond_file(&sample_bond_entry(2_000));
-        let instruction_out = NamedTempFile::new().expect("instruction file");
-
-        let args = IncentivesServiceProcessArgs {
-            state: state_path.clone(),
-            metrics: vec![metrics_file.path().to_path_buf()],
-            bond: vec![bond_file.path().to_path_buf()],
-            beneficiary: vec![sample_account_literal("beneficiary")],
-            instruction_out: Some(instruction_out.path().to_path_buf()),
-            transfer_out: None,
-            submit_transfer: false,
-            pretty: true,
-        };
-
-        let mut process_ctx = TestContext::new();
-        args.run(&mut process_ctx).expect("process command runs");
-        assert_eq!(process_ctx.outputs().len(), 1);
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&process_ctx.outputs()[0]).expect("parse summary");
-        assert_eq!(summary["epoch"].as_u64(), Some(u64::from(metrics.epoch)));
-        assert_eq!(summary["ledger"]["total_paid"].as_str(), Some("100"));
-
-        let state = read_state(&state_path);
-        assert_eq!(state.payouts.len(), 1);
-        assert_eq!(state.payouts[0].epoch, metrics.epoch);
-        assert_eq!(
-            state.payouts[0].beneficiary,
-            sample_account_id("beneficiary")
-        );
-
-        let instruction_bytes = fs::read(instruction_out.path()).expect("read instruction");
-        let instruction: RelayRewardInstructionV1 =
-            decode_from_bytes(&instruction_bytes).expect("decode instruction");
-        assert_eq!(instruction.epoch, metrics.epoch);
-    }
-
-    #[test]
-    fn incentives_daemon_rejects_missing_budget_without_override() {
-        let config_file = write_reward_config_with_budget(None);
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_dir = tmp_dir.path().join("metrics");
-        fs::create_dir_all(&metrics_dir).expect("create metrics dir");
-
-        let bond_entry = sample_bond_entry(2_000);
-        let relay_hex = relay_id_to_hex(bond_entry.relay_id);
-        let bond_file = write_bond_file(&bond_entry);
-
-        let mut relay_entry = Map::new();
-        relay_entry.insert("relay_id".to_string(), Value::String(relay_hex));
-        relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-a")),
-        );
-        relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(bond_file.path().display().to_string()),
-        );
-
-        let mut root = Map::new();
-        root.insert(
-            "relays".to_string(),
-            Value::Array(vec![Value::Object(relay_entry)]),
-        );
-        let config_path = tmp_dir.path().join("daemon_config.json");
-        fs::write(
-            &config_path,
-            norito::json::to_vec_pretty(&root).expect("encode config"),
-        )
-        .expect("write config");
-
-        let daemon_args = IncentivesServiceDaemonArgs {
-            state: state_path,
-            config: config_path,
-            metrics_dir,
-            instruction_out_dir: None,
-            transfer_out_dir: None,
-            archive_dir: None,
-            poll_interval: 1,
-            once: true,
-            pretty: true,
-            allow_missing_budget_approval: false,
-        };
-
-        let mut ctx = TestContext::new();
-        let result = daemon_args.run(&mut ctx);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("budget_approval_id"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn incentives_daemon_allows_missing_budget_with_override() {
-        let config_file = write_reward_config_with_budget(None);
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_dir = tmp_dir.path().join("metrics");
-        fs::create_dir_all(&metrics_dir).expect("create metrics dir");
-
-        let metrics = sample_metrics();
-        let relay_hex = relay_id_to_hex(metrics.relay_id);
-        let metrics_path =
-            metrics_dir.join(format!("relay-{relay_hex}-epoch-{}.to", metrics.epoch));
-        fs::write(
-            &metrics_path,
-            to_bytes(&metrics).expect("encode metrics snapshot"),
-        )
-        .expect("write metrics");
-
-        let bond_entry = sample_bond_entry(2_000);
-        let bond_file = write_bond_file(&bond_entry);
-
-        let mut relay_entry = Map::new();
-        relay_entry.insert("relay_id".to_string(), Value::String(relay_hex));
-        relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-a")),
-        );
-        relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(bond_file.path().display().to_string()),
-        );
-
-        let mut root = Map::new();
-        root.insert(
-            "relays".to_string(),
-            Value::Array(vec![Value::Object(relay_entry)]),
-        );
-        let config_path = tmp_dir.path().join("daemon_config.json");
-        fs::write(
-            &config_path,
-            norito::json::to_vec_pretty(&root).expect("encode config"),
-        )
-        .expect("write config");
-
-        let daemon_args = IncentivesServiceDaemonArgs {
-            state: state_path,
-            config: config_path,
-            metrics_dir,
-            instruction_out_dir: None,
-            transfer_out_dir: None,
-            archive_dir: None,
-            poll_interval: 1,
-            once: true,
-            pretty: true,
-            allow_missing_budget_approval: true,
-        };
-
-        let mut ctx = TestContext::new();
-        daemon_args
-            .run(&mut ctx)
-            .expect("daemon run succeeds when enforcement disabled");
-        assert!(
-            !ctx.outputs().is_empty(),
-            "expected at least one daemon output entry"
-        );
-
-        let summary: norito::json::Value = ctx
-            .outputs()
-            .iter()
-            .find_map(|line| norito::json::from_str(line).ok())
-            .expect("parse daemon summary");
-        let processed_len = summary["processed"].as_array().map_or(0, Vec::len);
-        assert!(
-            processed_len >= 1,
-            "expected at least one processed payout, got {processed_len}"
-        );
-        assert!(
-            summary["missing_budget_approval"]
-                .as_u64()
-                .is_some_and(|count| count >= 1),
-            "expected at least one missing budget approval, got {:?}",
-            summary["missing_budget_approval"]
-        );
-        assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0));
-        assert!(summary["expected_budget_approval"].as_str().is_none());
-        let processed = summary["processed"]
-            .as_array()
-            .expect("processed payouts present");
-        assert!(
-            processed
-                .first()
-                .and_then(|payout| payout.get("budget_approval_id"))
-                .is_some_and(Value::is_null)
-        );
-    }
-
-    #[test]
-    fn incentives_daemon_reports_budget_hash_with_allow_flag() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: true,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_dir = tmp_dir.path().join("metrics");
-        fs::create_dir_all(&metrics_dir).expect("create metrics dir");
-
-        let metrics = sample_metrics();
-        let relay_hex = relay_id_to_hex(metrics.relay_id);
-        let metrics_path =
-            metrics_dir.join(format!("relay-{relay_hex}-epoch-{}.to", metrics.epoch));
-        fs::write(
-            &metrics_path,
-            to_bytes(&metrics).expect("encode metrics snapshot"),
-        )
-        .expect("write metrics");
-
-        let bond_entry = sample_bond_entry(2_000);
-        let bond_file = write_bond_file(&bond_entry);
-
-        let mut relay_entry = Map::new();
-        relay_entry.insert("relay_id".to_string(), Value::String(relay_hex));
-        relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-a")),
-        );
-        relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(bond_file.path().display().to_string()),
-        );
-
-        let mut root = Map::new();
-        root.insert(
-            "relays".to_string(),
-            Value::Array(vec![Value::Object(relay_entry)]),
-        );
-        let config_path = tmp_dir.path().join("daemon_config.json");
-        fs::write(
-            &config_path,
-            norito::json::to_vec_pretty(&root).expect("encode config"),
-        )
-        .expect("write config");
-
-        let daemon_args = IncentivesServiceDaemonArgs {
-            state: state_path,
-            config: config_path,
-            metrics_dir,
-            instruction_out_dir: None,
-            transfer_out_dir: None,
-            archive_dir: None,
-            poll_interval: 1,
-            once: true,
-            pretty: true,
-            allow_missing_budget_approval: true,
-        };
-
-        let mut ctx = TestContext::new();
-        daemon_args.run(&mut ctx).expect("daemon run succeeds");
-        assert_eq!(ctx.outputs().len(), 1);
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse daemon summary");
-        assert_eq!(summary["processed"].as_array().map(Vec::len), Some(1));
-        assert_eq!(summary["missing_budget_approval"].as_u64(), Some(0));
-        assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0));
-        let expected_budget_hex = sample_budget_id_hex();
-        assert_eq!(
-            summary["expected_budget_approval"].as_str(),
-            Some(expected_budget_hex.as_str())
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn incentives_service_dispute_flow_updates_state() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-            allow_missing_budget_approval: false,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_file = write_metrics_file(&sample_metrics());
-        let bond_file = write_bond_file(&sample_bond_entry(2_000));
-        let process_args = IncentivesServiceProcessArgs {
-            state: state_path.clone(),
-            metrics: vec![metrics_file.path().to_path_buf()],
-            bond: vec![bond_file.path().to_path_buf()],
-            beneficiary: vec![sample_account_literal("beneficiary")],
-            instruction_out: None,
-            transfer_out: None,
-            submit_transfer: false,
-            pretty: false,
-        };
-        let mut process_ctx = TestContext::new();
-        process_args
-            .run(&mut process_ctx)
-            .expect("process command runs");
-
-        let state = read_state(&state_path);
-        let instruction = state.payouts[0].clone();
-
-        let file_args = IncentivesServiceDisputeFileArgs {
-            state: state_path.clone(),
-            relay_id: hex::encode(instruction.relay_id),
-            epoch: instruction.epoch,
-            submitted_by: sample_account_literal("operator"),
-            requested_amount: "120".into(),
-            reason: "missing bandwidth".into(),
-            filed_at: Some(9_999),
-            adjust_credit: Some("25".into()),
-            adjust_debit: None,
-            norito_out: None,
-            pretty: true,
-        };
-        let mut dispute_ctx = TestContext::new();
-        file_args.run(&mut dispute_ctx).expect("file dispute runs");
-        assert_eq!(dispute_ctx.outputs().len(), 1);
-
-        let state = read_state(&state_path);
-        assert_eq!(state.disputes.len(), 1);
-        let stored = &state.disputes[0];
-        assert_eq!(
-            stored.requested_amount,
-            Numeric::from_str("120").expect("numeric literal")
-        );
-        assert_eq!(
-            stored
-                .requested_adjustment
-                .as_ref()
-                .expect("adjustment present")
-                .amount,
-            Numeric::from_str("25").expect("numeric literal")
-        );
-
-        let transfer_file = NamedTempFile::new().expect("transfer file");
-        let resolve_args = IncentivesServiceDisputeResolveArgs {
-            state: state_path.clone(),
-            dispute_id: stored.id,
-            resolution: IncentivesDisputeResolutionKind::Credit,
-            amount: Some("25".into()),
-            notes: "approved".into(),
-            resolved_at: Some(10_500),
-            transfer_out: Some(transfer_file.path().to_path_buf()),
-            pretty: true,
-        };
-        let mut resolve_ctx = TestContext::new();
-        resolve_args
-            .run(&mut resolve_ctx)
-            .expect("resolve dispute runs");
-        assert_eq!(resolve_ctx.outputs().len(), 1);
-
-        let state = read_state(&state_path);
-        assert_eq!(state.disputes.len(), 1);
-        match &state.disputes[0].status {
-            StoredDisputeStatus::Resolved { kind, amount, .. } => {
-                assert!(matches!(kind, StoredResolutionKind::Credit));
-                assert_eq!(
-                    amount.clone(),
-                    Some(Numeric::from_str("25").expect("numeric literal"))
-                );
-            }
-            other => panic!("unexpected dispute status: {other:?}"),
-        }
-
-        let transfer_bytes = fs::read(transfer_file.path()).expect("read transfer");
-        let transfer: InstructionBox = decode_from_bytes(&transfer_bytes).expect("decode transfer");
-        let transfer_box = transfer
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let TransferBox::Asset(transfer) = transfer_box else {
-            panic!("expected asset transfer, found {transfer_box:?}");
-        };
-        assert_eq!(transfer.object, Numeric::from(25_u32));
-        assert_eq!(transfer.destination, sample_account_id("beneficiary"));
-        assert_eq!(transfer.source.account, sample_account_id("treasury"));
+const fn reserve_lifecycle_stage_label(stage: ReserveLifecycleStage) -> &'static str {
+    match stage {
+        ReserveLifecycleStage::Active => "active",
+        ReserveLifecycleStage::Warning => "warning",
+        ReserveLifecycleStage::Grace => "grace",
+        ReserveLifecycleStage::Delinquent => "delinquent",
+        ReserveLifecycleStage::Default => "default",
     }
 }
+#[cfg(test)]
+#[path = "sorafs/tests.rs"]
+mod tests;

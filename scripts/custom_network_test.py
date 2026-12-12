@@ -21,8 +21,7 @@ def deploy_network():
         "bash", "scripts/deploy_localnet.sh",
         "--peers", str(PEERS),
         "--out-dir", OUT_DIR,
-        "--block-time-ms", "4000",
-        "--commit-time-ms", "8000",
+        "--block-cadence-ms", "4000",
         "--force"
     ]
     subprocess.check_call(cmd)
@@ -54,14 +53,14 @@ def send_transactions(stop_event):
 
     print(f"Using iroha binary: {iroha_bin}")
 
-    # We use "transaction ping"
+    # We use "tx ping"
     count = 0
     while not stop_event.is_set():
         try:
             cmd = [
                 iroha_bin,
                 "--config", CLIENT_CONFIG,
-                "transaction", "ping",
+                "tx", "ping",
                 "--msg", f"ping-{time.time()}"
             ]
             

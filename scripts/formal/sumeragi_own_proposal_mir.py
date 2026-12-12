@@ -1,0 +1,1179 @@
+#!/usr/bin/env python3
+"""Compile the leader's own-proposal path from the pinned rustc MIR.
+
+A leader votes Prepare for its own proposal without `on_proposal`: `propose`,
+`try_repropose` and `on_payload_authored` call `propose_block(block, justify)`,
+which calls `send_proposal(me, block, justify)`; `resend_recorded_proposal`
+calls `send_proposal` with the recorded justification. `send_proposal` ends
+with `accept_proposal(None, proposal, bh, ad)` when no proposal is held. This
+translator checks the complete normal blocks of
+
+* `leader_eligible` and its three closures;
+* `propose` and its two closures (the TC filter `tc.view + 1 == view` and the
+  `MS10a` lock filter), `try_repropose` and its closure, `request_authoring`
+  (the justification stored with the fresh header template),
+  `on_payload_authored` and its closure;
+* `propose_block` and its closure, `send_proposal` and its eight closures,
+  `resend_recorded_proposal` and its two closures,
+
+against reviewed templates. The comparisons and constants that decide which
+TC and which block reach `send_proposal` are read from the MIR and emitted
+into `CompiledOwnProposalProgram.lean`; every other instruction must match or
+the translator fails with `Unsupported`. `accept_proposal` itself is checked
+by `sumeragi_justify_mir.py` (`CompiledJustifyProgram.accept`).
+
+It also checks, over the whole reducer and failing closed on any change:
+
+* the writer table of `Core.high_tc`: every statement that assigns, drops or
+  mutably borrows it (`on_verified_tc`, `restore_round`, `enter_height`), the
+  `Core` aggregate that constructs it (`Core::blank`), the absence of
+  whole-`Core` assignments, and the callers of `on_verified_tc` with their
+  constant `justify` argument (`on_tc`, `try_form_tc`, `check_justify`);
+* the call sites of `send_proposal`, `propose_block`, `accept_proposal`,
+  `request_authoring`, `request_build`, `resend_recorded_proposal`,
+  `try_repropose` and `propose`;
+* the writers of `Core.fresh_build`, `FreshBuild.authoring`, `Core.build`
+  and `SafetyRecord.proposal` (the stored justification and the recorded
+  proposal the resend path re-sends);
+* the frame between a decision and the `accept_proposal` call: no `Core`
+  method reachable from `propose_block` (other than `send_proposal`) or from
+  `send_proposal` (other than `accept_proposal`), following closures, writes
+  or mutably borrows `Core.view` or `Core.high_tc`, receives a `Core`
+  reference through anything but a `Core` method, or calls a trait object
+  outside the reviewed list.
+
+Debug-scope and storage markers are skipped; cleanup blocks and unwind edges
+are not interpreted: the results concern normal returns.
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import sumeragi_cert_cache_mir as common  # noqa: E402
+from sumeragi_cert_cache_mir import Unsupported, require  # noqa: E402,F401
+import sumeragi_learn_mir as learn  # noqa: E402
+import sumeragi_signing_mir as signing  # noqa: E402
+import sumeragi_signing_trace_mir as trace  # noqa: E402
+
+reader = common.reader
+ROOT = common.ROOT
+OUTPUT = ROOT / "formal/lean/Sumeragi/CompiledOwnProposalProgram.lean"
+MACHINE = common.MACHINE
+PROPOSE = MACHINE + "propose.rs"
+STRUCTS = common.STRUCTS + ("RecordedProposal", "FreshBuild", "Me")
+
+PROGRAMS = {
+    "eligible": "leader_eligible",
+    "eligibleRecord": "leader_eligible::{closure#0}",
+    "eligibleRecorded": "leader_eligible::{closure#1}",
+    "eligibleTimeout": "leader_eligible::{closure#2}",
+    "propose": "propose",
+    "proposeNext": "propose::{closure#0}",
+    "proposeLock": "propose::{closure#1}",
+    "repropose": "try_repropose",
+    "reproposeBody": "try_repropose::{closure#0}",
+    "authoring": "request_authoring",
+    "authored": "on_payload_authored",
+    "authoredAdmission": "on_payload_authored::{closure#0}",
+    "block": "propose_block",
+    "blockRecord": "propose_block::{closure#0}",
+    "send": "send_proposal",
+    "sendParent": "send_proposal::{closure#0}",
+    "sendRetained": "send_proposal::{closure#1}",
+    "sendRetainedMatch": "send_proposal::{closure#1}::{closure#0}",
+    "sendSignature": "send_proposal::{closure#2}",
+    "sendHigh": "send_proposal::{closure#3}",
+    "sendCertified": "send_proposal::{closure#4}",
+    "sendAdmission": "send_proposal::{closure#5}",
+    "sendSigner": "send_proposal::{closure#6}",
+    "sendSign": "send_proposal::{closure#7}",
+    "sendOutcome": "send_proposal::{closure#8}",
+    "resend": "resend_recorded_proposal",
+    "resendRecord": "resend_recorded_proposal::{closure#0}",
+    "resendMatch": "resend_recorded_proposal::{closure#1}",
+}
+
+EQ = ("Eq", "Ne")
+ORDER = ("Gt", "Ge", "Lt", "Le")
+OPERATORS = {
+    # (program, pattern with one group, name, allowed values or None for a decimal literal)
+    "leaderOp": ("eligible", r"_14 = (Eq|Ne)\(move _15, move _17\)", EQ),
+    "recordedBlocks": ("eligible", r"bb15: _13 = const (false|true);", ("false", "true")),
+    "recordedOp": ("eligibleRecorded", r"_0 = (Ge|Gt|Le|Lt)\(move _3, move _4\)", ORDER),
+    "timeoutOp": ("eligibleTimeout", r"_0 = (Lt|Le|Gt|Ge)\(copy _2, move _3\)", ORDER),
+    "proposeZero": ("propose", r"_6 = (Eq|Ne)\(move _7, const 0_u64\)", EQ),
+    "proposeOffset": ("proposeNext", r"checked_add\(move _5, const (\d+)_u64\)", None),
+    "proposeEq": ("proposeNext", r"_0 = <@Option<u64> as PartialEq>::(eq|ne)\(move _3, move _6\)", ("eq", "ne")),
+    "ignoreLock": ("proposeLock", r"_0 = Not\(const (false|true)\)", ("false", "true")),
+    "reproposeOffset": ("repropose", r"checked_add\(move _17, const (\d+)_u64\)", None),
+    "reproposeEq": ("repropose", r"_14 = <@Option<u64> as PartialEq>::(eq|ne)\(move _15, move _18\)", ("eq", "ne")),
+    "authoringZero": ("authoring", r"_11 = (Eq|Ne)\(move _12, const 0_u64\)", EQ),
+    "authoringOffset": ("authoring", r"checked_add\(move _21, const (\d+)_u64\)", None),
+    "authoringEq": ("authoring", r"_18 = <@Option<u64> as PartialEq>::(eq|ne)\(move _19, move _22\)", ("eq", "ne")),
+    "reqOp": ("authored", r"_27 = (Ne|Eq)\(copy _2, copy _25\)", EQ),
+    "templateHeight": ("authored", r"_45 = (Ne|Eq)\(move _46, move _47\)", EQ),
+    "originView": ("authored", r"_48 = (Ne|Eq)\(move _49, move _50\)", EQ),
+    "heldOp": ("send", r"_137 = @Option::<Held>::(is_none|is_some)\(move _138\)", ("is_none", "is_some")),
+    "resendView": ("resendMatch", r"_3 = (Eq|Ne)\(move _4, move _5\)", EQ),
+    "resendHash": ("resendMatch", r"_0 = <Hash32 as PartialEq>::(eq|ne)\(move _6, copy _8\)", ("eq", "ne")),
+}
+
+
+def programs(mir):
+    return {alias: common.program(mir, PROPOSE, name, None, STRUCTS) for alias, name in PROGRAMS.items()}
+
+
+def extract(text, pattern, what, choices):
+    hits = list(re.finditer(pattern, text))
+    require(len(hits) == 1, f"own-proposal site {what}")
+    value = hits[0][1]
+    require(choices is None and value.isdigit() or choices is not None and value in choices,
+            f"own-proposal value {what} = {value}")
+    return text[:hits[0].start(1)] + "@" + what + text[hits[0].end(1):], value
+
+
+# ---------------------------------------------------------------------------
+# Inventories over the whole reducer
+
+def _short(full):
+    return re.sub(r"^[\w:]*<impl at ([\w/.]+):\d+:\d+: \d+:\d+>::",
+                  lambda m: m[1].rsplit("/", 1)[-1] + "::", full)
+
+
+def high_tc_writers(mir):
+    """Every write of `Core.high_tc`: statements, aggregates, whole-`Core` stores, entries."""
+    out = [row for row in learn.writers(mir) if "Core.high_tc" in row]
+    for full, ps, ret, body in common.functions(mir):
+        types, normal, _ = common.parse(ps, body, full)
+        for line in body.splitlines():
+            row = line.strip()
+            if re.search(r"= Core \{", row):
+                field = re.search(r"\bhigh_tc: (move|copy|const) ([^,}]+)", row)
+                require(field, f"Core aggregate without high_tc in {_short(full)}")
+                out.append(f"{_short(full)} | Core {{ high_tc: {field[1]} {re.sub(r'_[0-9]+', '_', field[2])} }}")
+            if m := re.match(r"\(\*(_\d+)\) = ", row):
+                typ = types.get(m[1], "")
+                require(not re.search(r"\b(?:Core|SafetyRecord|FreshBuild)\b", typ),
+                        f"whole store of {typ} in {_short(full)}")
+    out.extend(f"entry | {row}" for row in learn.call_sites(mir) if " | on_verified_tc | " in row)
+    return out
+
+
+CALLEES = ("send_proposal", "propose_block", "accept_proposal", "request_authoring", "request_build",
+           "resend_recorded_proposal", "try_repropose", "propose")
+
+
+def call_sites(mir):
+    """Every call of the path's functions, with the caller and the argument shape."""
+    out = []
+    pattern = re.compile(r"::(" + "|".join(CALLEES) + r")\((.*?)\) -> ")
+    for full, ps, ret, body in common.functions(mir):
+        _, normal, _ = common.parse(ps, body, full)
+        for rows in normal.values():
+            for row in rows:
+                for m in pattern.finditer(row):
+                    args = re.sub(r"_\d+", "_", m[2])
+                    out.append(f"{_short(full)} | {m[1]}({args})")
+    return sorted(out)
+
+
+def _field_writers(mir, typ, aggregate, fields):
+    """Every statement that assigns, drops or mutably borrows the named fields of `typ`."""
+    layout = common.layout(mir, aggregate)
+    require(layout is not None and set(fields) <= layout.keys(), f"{aggregate} layout")
+    index = {str(layout[f]): f for f in fields}
+    head = re.compile(r"\(\(\*(_\d+)\)\.(\d+): |\((_\d+)\.(\d+): ")
+    out = []
+    for full, ps, ret, body in common.functions(mir):
+        types, _, _ = common.parse(ps, body, full)
+        for line in body.splitlines():
+            row = line.strip()
+            if row.startswith(("let ", "debug ", "scope ")):
+                continue
+            for m in head.finditer(row):
+                owner = signing._writer_type(types.get(m[1] or m[3], ""))
+                owner = re.sub(r"^(?:&(?:mut )?)", "", owner)
+                owner = re.sub(r"<.*$", "", owner).rsplit("::", 1)[-1]
+                if owner != typ or (m[2] or m[4]) not in index:
+                    continue
+                start = m.start()
+                place = row[start:common._balanced(row, start)]
+                written = start == 0 and row.startswith(place + " = ")
+                borrowed = row[:start].endswith("&mut ")
+                dropped = row.startswith("drop(" + place + ")")
+                if written or borrowed or dropped:
+                    shown = row.replace(place, f"{typ}.{index[m[2] or m[4]]}")
+                    shown = re.sub(r"_\d+", "_", shown)
+                    shown = re.sub(r" -> \[return: bb\d+, unwind(?: continue|: bb\d+)\];", ";", shown)
+                    out.append(f"{_short(full)} | {shown}")
+    return out
+
+
+def state_writers(mir):
+    rows = (_field_writers(mir, "Core", "Core", ("fresh_build", "build", "safety"))
+            + _field_writers(mir, "FreshBuild", "FreshBuild", ("authoring",))
+            + _field_writers(mir, "SafetyRecord", "SafetyRecord", ("proposal",)))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Frame between the decision and `accept_proposal`
+
+FRAME_SKIP = {"propose_block": {"send_proposal"}, "send_proposal": {"accept_proposal"}}
+FRAME_FIELDS = {"view", "high_tc"}
+FRAME_DYNAMIC = {("sign", "<dyn Signer as Signer>::sign"),
+                 ("send_proposal::{closure#7}", "<dyn Signer as Signer>::sign_proposal")}
+FRAME_FORBIDDEN = ("on_verified_tc", "advance_to", "enter_height", "restore_round", "reset_view")
+
+
+def frame(mir):
+    """The `Core` methods reached between a decision and `accept_proposal`; none writes the frame."""
+    funcs = [f for f in trace._functions(mir) if MACHINE in f[0] and "<impl at" in f[0]]
+    core, closures, info = {}, {}, {}
+    for name, params, ret, body in funcs:
+        tail = trace._short(name)
+        if "::{closure#" not in tail and re.match(r"_1: &(?:mut )?Core(?:,|$)", params):
+            require(tail not in core, f"duplicate Core method {tail}")
+            core[tail] = name
+    for name, params, ret, body in funcs:
+        tail = trace._short(name)
+        if "::{closure#" in tail:
+            if core.get(tail.split("::{closure#", 1)[0]) != name.split("::{closure#", 1)[0]:
+                continue
+            cid = re.match(r"_1: (?:&(?:mut )?)?(\{closure@[^}]+\})", params)
+            require(cid and cid[1] not in closures, f"closure identity {tail}")
+            closures[cid[1]] = tail
+        elif core.get(tail) != name:
+            continue
+        locals_ = {"_0": signing._writer_type(ret)}
+        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", params):
+            locals_[m[1]] = signing._writer_type(m[2])
+        info[tail] = (locals_, body)
+    layout = signing.fields(mir, "Core")
+    require(FRAME_FIELDS <= layout.keys(), "frame fields")
+    layouts = {"Core": {i: f for f, i in layout.items() if f in FRAME_FIELDS}}
+
+    def edges(f):
+        require(f in info, f"unresolved frame function {f}")
+        params_locals, body = info[f]
+        declared, blocks = trace._graph(f, body)
+        locals_ = {**params_locals, **declared}
+        out, dynamic, touched = set(), set(), set()
+        for cid, closure in closures.items():
+            if cid in body and closure != f:
+                out.add(closure)
+        for clean, rows in blocks.values():
+            for row in rows:
+                if " = " in row:
+                    dst, rhs = row.removesuffix(";").split(" = ", 1)
+                    rhs = rhs.split(" -> ", 1)[0]
+                    if not re.fullmatch(r"_\d+", dst):
+                        _, written = signing._writer_place(dst, locals_, layouts)
+                        touched |= {x for x in written if x != "Core.*"}
+                    if borrow := re.fullmatch(r"&(?:raw )?mut (.+)", rhs):
+                        _, loaned = signing._writer_place(borrow[1], locals_, layouts)
+                        touched |= {x for x in loaned if x != "Core.*"}
+                    require(not re.search(r"\bas \*mut\b|&raw mut \(\*_1\)", rhs), f"raw Core pointer in {f}")
+                if clean:
+                    continue
+                call = trace._call(row)
+                if call is None:
+                    continue
+                callee, args = call
+                if m := trace.CORE_METHOD.fullmatch(callee):
+                    require(m[1] in core, f"unresolved Core method {callee} in {f}")
+                    if m[1] not in FRAME_SKIP.get(f, ()):
+                        out.add(m[1])
+                    continue
+                if trace.DYNAMIC.fullmatch(callee):
+                    dynamic.add((f, callee))
+                for token in re.findall(r"_\d+", args):
+                    require(not re.search(r"\bCore\b", locals_.get(token, "")),
+                            f"Core reference passed to {callee} in {f}")
+        return out, dynamic, touched
+
+    roots = set()
+    for f in FRAME_SKIP:
+        out, dynamic, touched = edges(f)
+        roots |= out
+    reached, todo, dynamic_all = set(), sorted(roots), set()
+    while todo:
+        f = todo.pop()
+        if f in reached:
+            continue
+        reached.add(f)
+        out, dynamic, touched = edges(f)
+        require(not touched, f"{f} writes the frame: {sorted(touched)}")
+        dynamic_all |= dynamic
+        todo.extend(sorted(out - reached))
+    require(dynamic_all == FRAME_DYNAMIC, f"frame dynamic callees {sorted(dynamic_all ^ FRAME_DYNAMIC)}")
+    for f in FRAME_FORBIDDEN:
+        require(f in core and f not in reached, f"frame reaches {f}")
+    return sorted(reached)
+
+
+def extracted(mir):
+    actual = programs(mir)
+    ops = {}
+    for name, (owner, pattern, choices) in OPERATORS.items():
+        actual[owner], ops[name] = extract(actual[owner], pattern, name, choices)
+    actual["highTcWriters"] = "\n".join(high_tc_writers(mir))
+    actual["calls"] = "\n".join(call_sites(mir))
+    actual["stateWriters"] = "\n".join(state_writers(mir))
+    actual["frame"] = "\n".join(frame(mir))
+    return actual, ops
+
+
+# Reviewed normal blocks and inventories. `@name` marks a value read from the MIR (OPERATORS).
+OWN_EXPECTED = {
+    'eligible': """@Option<Me>
+bb0: _3 = Core::signer(copy _1) => bb1;
+bb1: _2 = <@Option<Me> as Try>::branch(move _3) => bb2;
+bb2: _4 = discriminant(_2); switchInt(move _4) -> [0: bb4, 1: bb5, otherwise: bb3];
+bb3: unreachable;
+bb4: _5 = copy ((_2 as Continue).0: machine::Me); _6 = copy Core.view; _10 = &Core.safety; _9 = @Option::<SafetyRecord>::as_ref(move _10) => bb6;
+bb5: _0 = <@Option<Me> as FromResidual<@Option<Infallible>>>::from_residual(const @Option::<Infallible>::None) => bb17;
+bb6: _8 = @Option::<&SafetyRecord>::and_then::<&RecordedProposal, {closure leader_eligible::{closure#0}}>(move _9, const ZeroSized: {closure leader_eligible::{closure#0}}) => bb7;
+bb7: _12 = &_6; _11 = {closure leader_eligible::{closure#1}} { view: move _12 }; _7 = @Option::<&RecordedProposal>::is_some_and::<{closure leader_eligible::{closure#1}}>(move _8, move _11) => bb8;
+bb8: _16 = &Core.rnd; _15 = Round::leader(move _16) => bb9;
+bb9: _17 = copy Me.index; _14 = @leaderOp(move _15, move _17); switchInt(move _14) -> [0: bb13, otherwise: bb10];
+bb10: _19 = copy Core.timeout_view; _21 = &_6; _20 = {closure leader_eligible::{closure#2}} { view: move _21 }; _18 = @Option::<u64>::is_none_or::<{closure leader_eligible::{closure#2}}>(move _19, move _20) => bb11;
+bb11: switchInt(move _18) -> [0: bb13, otherwise: bb12];
+bb12: switchInt(copy _7) -> [0: bb14, otherwise: bb15];
+bb13: _13 = const false; goto -> bb16;
+bb14: _13 = const true; goto -> bb16;
+bb15: _13 = const @recordedBlocks; goto -> bb16;
+bb16: _0 = core::bool::<impl bool>::then_some::<Me>(move _13, copy _5) => bb17;
+bb17: return;""",
+    'eligibleRecord': """@Option<&RecordedProposal>
+bb0: _3 = &SafetyRecord.proposal; _0 = @Option::<RecordedProposal>::as_ref(move _3) => bb1;
+bb1: return;""",
+    'eligibleRecorded': """bool
+bb0: _3 = copy RecordedProposal.view; _5 = no_retag copy (_1.0: &u64); _4 = copy (*_5); _0 = @recordedOp(move _3, move _4); return;""",
+    'eligibleTimeout': """bool
+bb0: _4 = no_retag copy (_1.0: &u64); _3 = copy (*_4); _0 = @timeoutOp(copy _2, move _3); return;""",
+    'propose': """()
+bb0: _39 = const false; _5 = &(*_1); _4 = propose::<impl Core>::leader_eligible(move _5) => bb1;
+bb1: _3 = &_4; _2 = @Option::<Me>::is_none(move _3) => bb2;
+bb2: switchInt(move _2) -> [0: bb3, otherwise: bb22];
+bb3: _7 = copy Core.view; _6 = @proposeZero(move _7, const 0_u64); switchInt(move _6) -> [0: bb5, otherwise: bb4];
+bb4: _9 = &Core.pm; _10 = copy Core.t_enter; _11 = copy ((Core.cfg.2: types::ChainParams).0: u64); _8 = Pacemaker::propose_time(move _9, move _10, move _11) => bb6;
+bb5: _16 = &Core.high_tc; _15 = <@Option<TimeoutCert> as Clone>::clone(move _16) => bb7;
+bb6: _12 = Build::Scheduled(copy _8); Core.build = move _12; goto -> bb22;
+bb7: _18 = &Core.view; _17 = {closure propose::{closure#0}} { self: move _18 }; _14 = @Option::<TimeoutCert>::filter::<{closure propose::{closure#0}}>(move _15, move _17) => bb8;
+bb8: _19 = discriminant(_14); switchInt(move _19) -> [1: bb9, 0: bb22, otherwise: bb12];
+bb9: _39 = const true; _13 = move ((_14 as Some).0: message::TimeoutCert); _22 = &TimeoutCert.high_pqc; _21 = @Option::<Qc>::as_ref(move _22) => bb10;
+bb10: _20 = @Option::<&Qc>::filter::<{closure propose::{closure#1}}>(move _21, const ZeroSized: {closure propose::{closure#1}}) => bb11;
+bb11: _23 = discriminant(_20); switchInt(move _23) -> [0: bb13, 1: bb14, otherwise: bb12];
+bb12: unreachable;
+bb13: _0 = propose::<impl Core>::request_build(copy _1) => bb27;
+bb14: _24 = copy ((_20 as Some).0: &message::Qc); _27 = &Core.blocks; _28 = &Qc.block_hash; _26 = BTreeMap::<Hash32, AvailableBody>::get::<Hash32>(move _27, copy _28) => bb15;
+bb15: _25 = @Option::<&AvailableBody>::cloned(move _26) => bb16;
+bb16: _29 = discriminant(_25); switchInt(move _29) -> [1: bb17, 0: bb18, otherwise: bb12];
+bb17: _30 = move ((_25 as Some).0: availability::artifact::custody::AvailableBody); _39 = const false; _33 = move _13; _32 = @Option::<TimeoutCert>::Some(move _33); _31 = propose::<impl Core>::propose_block(copy _1, copy _30, move _32) => bb28;
+bb18: Core.repropose = const true; _35 = &(*_1); _34 = Core::signer_keys(move _35, copy _24) => bb19;
+bb19: _37 = copy Qc.block_hash; _38 = copy Core.height; _36 = machine::sync::<impl Core>::want(copy _1, move _37, move _38, copy _34) => bb29;
+bb20: switchInt(copy _39) -> [0: bb21, otherwise: bb24];
+bb21: _39 = const false; goto -> bb22;
+bb22: return;
+bb24: drop(_13) => bb21;
+bb27: goto -> bb20;
+bb28: goto -> bb20;
+bb29: goto -> bb20;""",
+    'proposeNext': """bool
+bb0: _5 = copy TimeoutCert.view; _4 = core::num::<impl u64>::checked_add(move _5, const @proposeOffset_u64) => bb1;
+bb1: _3 = &_4; _9 = no_retag copy (_1.0: &u64); _8 = copy (*_9); _7 = @Option::<u64>::Some(move _8); _6 = &_7; _0 = <@Option<u64> as PartialEq>::@proposeEq(move _3, move _6) => bb2;
+bb2: return;""",
+    'proposeLock': """bool
+bb0: _0 = Not(const @ignoreLock); return;""",
+    'repropose': """()
+bb0: _26 = const false; _25 = const false; _4 = &Core.high_tc; _3 = <@Option<TimeoutCert> as Clone>::clone(move _4) => bb1;
+bb1: _5 = discriminant(_3); switchInt(move _5) -> [1: bb2, 0: bb15, otherwise: bb23];
+bb2: _26 = const true; _2 = move ((_3 as Some).0: message::TimeoutCert); _10 = &TimeoutCert.high_pqc; _9 = @Option::<Qc>::as_ref(move _10) => bb3;
+bb3: _12 = &Core.blocks; _11 = {closure try_repropose::{closure#0}} { self: move _12 }; _8 = @Option::<&Qc>::and_then::<&AvailableBody, {closure try_repropose::{closure#0}}>(move _9, move _11) => bb4;
+bb4: _7 = @Option::<&AvailableBody>::cloned(move _8) => bb5;
+bb5: _13 = discriminant(_7); switchInt(move _13) -> [1: bb6, 0: bb7, otherwise: bb23];
+bb6: _25 = const true; _6 = move ((_7 as Some).0: availability::artifact::custody::AvailableBody); _17 = copy TimeoutCert.view; _16 = core::num::<impl u64>::checked_add(move _17, const @reproposeOffset_u64) => bb8;
+bb7: drop(_2) => bb14;
+bb8: _15 = &_16; _20 = copy Core.view; _19 = @Option::<u64>::Some(move _20); _18 = &_19; _14 = <@Option<u64> as PartialEq>::@reproposeEq(move _15, move _18) => bb9;
+bb9: switchInt(move _14) -> [0: bb11, otherwise: bb10];
+bb10: _25 = const false; _22 = move _6; _26 = const false; _24 = move _2; _23 = @Option::<TimeoutCert>::Some(move _24); _21 = propose::<impl Core>::propose_block(copy _1, move _22, move _23) => bb24;
+bb11: switchInt(copy _25) -> [0: bb12, otherwise: bb17];
+bb12: _25 = const false; switchInt(copy _26) -> [0: bb13, otherwise: bb18];
+bb13: _26 = const false; goto -> bb15;
+bb14: _26 = const false; goto -> bb15;
+bb15: return;
+bb17: drop(_6) => bb12;
+bb18: drop(_2) => bb13;
+bb23: unreachable;
+bb24: goto -> bb11;""",
+    'reproposeBody': """@Option<&AvailableBody>
+bb0: _4 = no_retag copy (_1.0: &std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>); _3 = &Qc.block_hash; _0 = BTreeMap::<Hash32, AvailableBody>::get::<Hash32>(copy _4, copy _3) => bb1;
+bb1: return;""",
+    'authoring': """()
+bb0: _69 = const false; _68 = const false; _67 = const false; _66 = const false; _65 = const false; _69 = const true; _8 = &(*_1); _7 = propose::<impl Core>::leader_eligible(move _8) => bb1;
+bb1: _9 = discriminant(_7); switchInt(move _9) -> [1: bb2, 0: bb3, otherwise: bb43];
+bb2: _6 = copy ((_7 as Some).0: machine::Me); _12 = copy Core.view; _11 = @authoringZero(move _12, const 0_u64); switchInt(move _11) -> [0: bb5, otherwise: bb4];
+bb3: _5 = Build::Idle; Core.build = move _5; goto -> bb27;
+bb4: _68 = const true; _10 = @Option::<TimeoutCert>::None; goto -> bb12;
+bb5: _14 = &Core.high_tc; _13 = <@Option<TimeoutCert> as Clone>::clone(move _14) => bb6;
+bb6: _65 = const true; _15 = discriminant(_13); switchInt(move _15) -> [1: bb8, 0: bb7, otherwise: bb43];
+bb7: _70 = discriminant(_13); switchInt(move _70) -> [1: bb31, 0: bb26, otherwise: bb43];
+bb8: _17 = &((_13 as Some).0: message::TimeoutCert); _21 = copy TimeoutCert.view; _20 = core::num::<impl u64>::checked_add(move _21, const @authoringOffset_u64) => bb9;
+bb9: _19 = &_20; _24 = copy Core.view; _23 = @Option::<u64>::Some(move _24); _22 = &_23; _18 = <@Option<u64> as PartialEq>::@authoringEq(move _19, move _22) => bb10;
+bb10: switchInt(move _18) -> [0: bb7, otherwise: bb11];
+bb11: _65 = const false; _16 = move ((_13 as Some).0: message::TimeoutCert); _68 = const true; _10 = @Option::<TimeoutCert>::Some(copy _16); _65 = const false; goto -> bb12;
+bb12: _26 = copy Core.instance; _63 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _71 = copy (_63.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _73 = copy _71 as *const () (PtrToPtr); _74 = copy _73 as usize (Transmute); _75 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _76 = BitAnd(copy _74, copy _75); _77 = Eq(copy _76, const 0_usize); assert(copy _77, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _74) success bb41;
+bb13: _32 = payload_hash(copy _33, copy _34) => bb14;
+bb14: _40 = &_3; _39 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _40) => bb15;
+bb15: _38 = PtrMetadata(copy _39); _37 = <u32 as TryFrom<usize>>::try_from(move _38) => bb16;
+bb16: _36 = std::result::Result::<u32, TryFromIntError>::unwrap_or(move _37, const core::num::<impl u32>::MAX) => bb17;
+bb17: _41 = copy Me.index; _43 = &Core.topo; _44 = &(Core.cfg.1: types::Committee); _45 = copy Core.view; _42 = Topology::skipped_leader_keys(move _43, copy _44, move _45) => bb18;
+bb18: _46 = copy (*_4); _67 = const true; _25 = BlockHeader { instance: move _26, epoch: move _27, height: move _28, origin_view: move _29, parent_hash: move _30, parent_result: move _31, payload_hash: move _32, availability_digest: const types::Hash32::ZERO, payload_len: move _36, proposer: move _41, skipped_leaders: move _42, control_witness: move _46 }; _50 = &_25; _49 = <BlockHeader as Clone>::clone(move _50) => bb19;
+bb19: _68 = const false; _51 = move _10; _48 = (move _49, move _51); _66 = const true; _47 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::Some(move _48); _54 = &mut Core.fresh_build; _53 = @Option::<FreshBuild>::as_mut(move _54) => bb20;
+bb20: _55 = const "original source retained"; _52 = @Option::<&mut FreshBuild>::expect(move _53, move _55) => bb21;
+bb21: drop(FreshBuild.authoring) => bb22;
+bb22: _66 = const false; FreshBuild.authoring = move _47; _66 = const false; _57 = &mut Core.out; _60 = &Core.cfg; _59 = <HeightConfig as Clone>::clone(move _60) => bb24;
+bb24: _67 = const false; _61 = move _25; _69 = const false; _62 = move _3; _58 = Action::AuthorPayload { req: copy _2, config: move _59, header: move _61, payload: move _62 }; _56 = @Vec::<Action>::push(move _57, move _58) => bb25;
+bb25: _67 = const false; _68 = const false; goto -> bb28;
+bb26: _65 = const false; _68 = const false; goto -> bb27;
+bb27: drop(_3) => bb28;
+bb28: return;
+bb31: switchInt(copy _65) -> [0: bb26, otherwise: bb32];
+bb32: drop(((_13 as Some).0: message::TimeoutCert)) => bb26;
+bb41: _78 = copy _71 as *const () (PtrToPtr); _79 = copy _78 as usize (Transmute); _80 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _81 = Eq(copy _79, const 0_usize); _82 = BitAnd(copy _81, copy _80); _83 = Not(copy _82); assert(copy _83, "null pointer dereference occurred") success bb42;
+bb42: _27 = copy ((*_71).1: types::EpochId); _28 = copy Core.height; _29 = copy Core.view; _30 = copy (Core.tip.1: types::Hash32); _31 = copy (Core.tip.2: types::Hash32); _64 = no_retag copy Core.crypto; _72 = copy (_64.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _33 = &(*_72); _35 = &_3; _34 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _35) => bb13;
+bb43: unreachable;""",
+    'authored': """()
+bb0: _87 = const false; _86 = const false; _85 = const false; _87 = const true; _4 = copy Core.awaiting; switchInt(move _4) -> [0: bb1, otherwise: bb48];
+bb1: _8 = &(*_1); _7 = propose::<impl Core>::leader_eligible(move _8) => bb2;
+bb2: _6 = &_7; _5 = @Option::<Me>::is_none(move _6) => bb3;
+bb3: switchInt(move _5) -> [0: bb4, otherwise: bb48];
+bb4: _10 = &_3; _11 = &Core.body_budget; _9 = AvailableBody::admitted_to(move _10, copy _11) => bb5;
+bb5: switchInt(move _9) -> [0: bb48, otherwise: bb6];
+bb6: _16 = &_3; _15 = AvailableBody::source(move _16) => bb7;
+bb7: _14 = AvailabilitySource::instance(copy _15) => bb8;
+bb8: _13 = &_14; _17 = &Core.instance; _12 = <Hash32 as PartialEq>::ne(move _13, move _17) => bb9;
+bb9: switchInt(move _12) -> [0: bb10, otherwise: bb48];
+bb10: _22 = &_3; _21 = AvailableBody::source(move _22) => bb11;
+bb11: _20 = AvailabilitySource::config(copy _21) => bb12;
+bb12: _19 = &_20; _24 = &Core.cfg; _23 = &_24; _18 = <&HeightConfig as PartialEq>::ne(move _19, move _23) => bb13;
+bb13: switchInt(move _18) -> [0: bb14, otherwise: bb48];
+bb14: _26 = discriminant(Core.build); switchInt(move _26) -> [2: bb15, otherwise: bb48];
+bb15: _25 = copy ((Core.build as Requested).0: u64); _27 = @reqOp(copy _2, copy _25); switchInt(move _27) -> [0: bb16, otherwise: bb48];
+bb16: _30 = &Core.fresh_build; _29 = @Option::<FreshBuild>::as_ref(move _30) => bb17;
+bb17: _31 = discriminant(_29); switchInt(move _31) -> [1: bb18, 0: bb48, otherwise: bb60];
+bb18: _28 = copy ((_29 as Some).0: &machine::FreshBuild); _33 = &FreshBuild.authoring; _34 = discriminant((*_33)); switchInt(move _34) -> [1: bb19, 0: bb48, otherwise: bb60];
+bb19: _32 = &((((*_33) as Some).0: (message::BlockHeader, @Option<message::TimeoutCert>)).0: message::BlockHeader); _35 = <BlockHeader as Clone>::clone(copy _32) => bb20;
+bb20: _38 = &_3; _37 = AvailableBody::header(move _38) => bb21;
+bb21: _36 = copy ((*_37).7: types::Hash32); (_35.7: types::Hash32) = move _36; _41 = &_35; _40 = &_41; _44 = &_3; _43 = AvailableBody::header(move _44) => bb22;
+bb22: _42 = &_43; _39 = <&BlockHeader as PartialEq>::ne(move _40, move _42) => bb23;
+bb23: switchInt(move _39) -> [0: bb24, otherwise: bb47];
+bb24: _46 = copy (_35.2: u64); _47 = copy Core.height; _45 = @templateHeight(move _46, move _47); switchInt(move _45) -> [0: bb25, otherwise: bb47];
+bb25: _49 = copy (_35.3: u64); _50 = copy Core.view; _48 = @originView(move _49, move _50); switchInt(move _48) -> [0: bb26, otherwise: bb47];
+bb26: _52 = &(_35.1: types::EpochId); _83 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _88 = copy (_83.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _90 = copy _88 as *const () (PtrToPtr); _91 = copy _90 as usize (Transmute); _92 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _93 = BitAnd(copy _91, copy _92); _94 = Eq(copy _93, const 0_usize); assert(copy _94, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _91) success bb58;
+bb27: switchInt(move _51) -> [0: bb28, otherwise: bb47];
+bb28: _55 = &(_35.4: types::Hash32); _56 = &(Core.tip.1: types::Hash32); _54 = <Hash32 as PartialEq>::ne(move _55, move _56) => bb29;
+bb29: switchInt(move _54) -> [0: bb30, otherwise: bb47];
+bb30: _58 = &(_35.5: types::Hash32); _59 = &(Core.tip.2: types::Hash32); _57 = <Hash32 as PartialEq>::ne(move _58, move _59) => bb31;
+bb31: switchInt(move _57) -> [0: bb32, otherwise: bb47];
+bb32: _66 = &mut Core.fresh_build; _65 = @Option::<FreshBuild>::as_mut(move _66) => bb33;
+bb33: _67 = const "exact source retained"; _64 = @Option::<&mut FreshBuild>::expect(move _65, move _67) => bb34;
+bb34: _63 = &mut FreshBuild.authoring; _62 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::take(move _63) => bb35;
+bb35: _68 = const "exact template retained"; _61 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::expect(move _62, move _68) => bb36;
+bb36: _86 = const true; _60 = move (_61.1: @Option<message::TimeoutCert>); drop((_61.0: message::BlockHeader)) => bb37;
+bb37: _72 = &mut Core.fresh_build; _71 = @Option::<FreshBuild>::as_mut(move _72) => bb38;
+bb38: _70 = @Option::<&mut FreshBuild>::and_then::<ProposalAdmission, {closure on_payload_authored::{closure#0}}>(move _71, const ZeroSized: {closure on_payload_authored::{closure#0}}) => bb39;
+bb39: _73 = discriminant(_70); switchInt(move _73) -> [1: bb40, 0: bb41, otherwise: bb60];
+bb40: _85 = const true; _69 = move ((_70 as Some).0: proposal_admission::ProposalAdmission); _77 = &_3; _84 = no_retag copy Core.crypto; _89 = copy (_84.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _78 = &(*_89); _76 = AvailableBody::hash(move _77, copy _78) => bb42;
+bb41: drop(_60) => bb46;
+bb42: _85 = const false; _79 = move _69; _75 = (move _76, move _79); _74 = @Option::<(Hash32, ProposalAdmission)>::Some(move _75); drop(Core.proposal_admission) => bb43;
+bb43: Core.proposal_admission = move _74; _87 = const false; _81 = move _3; _86 = const false; _82 = move _60; _80 = propose::<impl Core>::propose_block(copy _1, move _81, move _82) => bb45;
+bb45: _85 = const false; _86 = const false; drop(_35) => bb49;
+bb46: _86 = const false; goto -> bb47;
+bb47: drop(_35) => bb48;
+bb48: drop(_3) => bb49;
+bb49: return;
+bb58: _95 = copy _88 as *const () (PtrToPtr); _96 = copy _95 as usize (Transmute); _97 = Eq(copy _96, const 0_usize); _98 = BitAnd(copy _97, const true); _99 = Not(copy _98); assert(copy _99, "null reference produced") success bb59;
+bb59: _53 = &((*_88).1: types::EpochId); _51 = <EpochId as PartialEq>::ne(move _52, move _53) => bb27;
+bb60: unreachable;""",
+    'authoredAdmission': """@Option<ProposalAdmission>
+bb0: _3 = &mut FreshBuild.admission; _0 = @Option::<ProposalAdmission>::take(move _3) => bb1;
+bb1: return;""",
+    'block': """()
+bb0: _39 = const false; _38 = const false; _39 = const true; _38 = const true; _6 = &(*_1); _5 = propose::<impl Core>::leader_eligible(move _6) => bb1;
+bb1: _7 = discriminant(_5); switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb27];
+bb2: _4 = copy ((_5 as Some).0: machine::Me); _8 = Build::Idle; Core.build = move _8; _9 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb4;
+bb3: drop(_3) => bb20;
+bb4: Core.fresh_build = move _9; Core.repropose = const false; _11 = &_2; _37 = no_retag copy Core.crypto; _40 = copy (_37.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _12 = &(*_40); _10 = AvailableBody::hash(move _11, copy _12) => bb6;
+bb6: _15 = &_2; _14 = <AvailableBody as Clone>::clone(move _15) => bb7;
+bb7: _13 = proposal::<impl Core>::put_body(copy _1, copy _10, move _14) => bb8;
+bb8: _17 = &mut Core.safety; _16 = @Option::<SafetyRecord>::as_mut(move _17) => bb9;
+bb9: _18 = discriminant(_16); switchInt(move _18) -> [1: bb10, 0: bb18, otherwise: bb27];
+bb10: _19 = move ((_16 as Some).0: &mut safety::SafetyRecord); _22 = &SafetyRecord.proposal; _21 = @Option::<RecordedProposal>::as_ref(move _22) => bb11;
+bb11: _24 = &Core.view; _25 = &_10; _26 = &_3; _23 = {closure propose_block::{closure#0}} { self: move _24, bh: move _25, justify: move _26 }; _20 = @Option::<&RecordedProposal>::is_none_or::<{closure propose_block::{closure#0}}>(move _21, move _23) => bb12;
+bb12: switchInt(move _20) -> [0: bb14, otherwise: bb13];
+bb13: _27 = @Option::<Signature>::None; SafetyRecord.proposal_signature = move _27; goto -> bb14;
+bb14: _30 = copy Core.view; _32 = &_3; _31 = <@Option<TimeoutCert> as Clone>::clone(move _32) => bb15;
+bb15: _29 = RecordedProposal { view: move _30, block_hash: copy _10, justify: move _31 }; _28 = @Option::<RecordedProposal>::Some(move _29); drop(SafetyRecord.proposal) => bb16;
+bb16: SafetyRecord.proposal = move _28; goto -> bb18;
+bb18: _33 = Core::persist(copy _1) => bb19;
+bb19: _39 = const false; _35 = move _2; _38 = const false; _36 = move _3; _34 = propose::<impl Core>::send_proposal(copy _1, copy _4, move _35, move _36) => bb28;
+bb20: drop(_2) => bb21;
+bb21: return;
+bb27: unreachable;
+bb28: goto -> bb21;""",
+    'blockRecord': """bool
+bb0: _4 = copy RecordedProposal.view; _9 = no_retag copy (_1.0: &u64); _5 = copy (*_9); _3 = Ne(move _4, move _5); switchInt(move _3) -> [0: bb1, otherwise: bb3];
+bb1: _7 = &RecordedProposal.block_hash; _10 = no_retag copy (_1.1: &types::Hash32); _6 = <Hash32 as PartialEq>::ne(move _7, copy _10) => bb2;
+bb2: switchInt(move _6) -> [0: bb4, otherwise: bb3];
+bb3: _0 = const true; goto -> bb5;
+bb4: _8 = &RecordedProposal.justify; _11 = no_retag copy (_1.2: &@Option<message::TimeoutCert>); _0 = <@Option<TimeoutCert> as PartialEq>::ne(move _8, copy _11) => bb5;
+bb5: return;""",
+    'send': """()
+bb0: _153 = const false; _152 = const false; _151 = const false; _148 = const false; _150 = const false; _149 = const false; _153 = const true; _152 = const true; _7 = &Core.safety; _6 = @Option::<SafetyRecord>::as_ref(move _7) => bb1;
+bb1: _5 = @Option::<&SafetyRecord>::and_then::<Qc, {closure send_proposal::{closure#0}}>(move _6, const ZeroSized: {closure send_proposal::{closure#0}}) => bb2;
+bb2: _151 = const true; _9 = &_3; _142 = no_retag copy Core.crypto; _154 = copy (_142.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _10 = &(*_154); _8 = AvailableBody::hash(move _9, copy _10) => bb3;
+bb3: _143 = no_retag copy Core.crypto; _155 = copy (_143.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _12 = &(*_155); _14 = &_4; _13 = @Option::<TimeoutCert>::as_ref(move _14) => bb4;
+bb4: _16 = &_5; _15 = @Option::<Qc>::as_ref(move _16) => bb5;
+bb5: _11 = att_digest(copy _12, move _13, move _15) => bb6;
+bb6: _18 = &Core.instance; _144 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _156 = copy (_144.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _169 = copy _156 as *const () (PtrToPtr); _170 = copy _169 as usize (Transmute); _171 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _172 = BitAnd(copy _170, copy _171); _173 = Eq(copy _172, const 0_usize); assert(copy _173, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _170) success bb93;
+bb7: _27 = &Core.safety; _26 = @Option::<SafetyRecord>::as_ref(move _27) => bb8;
+bb8: _29 = &Core.view; _30 = &_8; _31 = &_4; _28 = {closure send_proposal::{closure#1}} { self: move _29, bh: move _30, justify: move _31 }; _25 = @Option::<&SafetyRecord>::filter::<{closure send_proposal::{closure#1}}>(move _26, move _28) => bb9;
+bb9: _24 = @Option::<&SafetyRecord>::and_then::<Signature, {closure send_proposal::{closure#2}}>(move _25, const ZeroSized: {closure send_proposal::{closure#2}}) => bb10;
+bb10: _33 = discriminant(_24); switchInt(move _33) -> [1: bb11, 0: bb12, otherwise: bb97];
+bb11: _34 = copy ((_24 as Some).0: types::Signature); _32 = copy _34; goto -> bb48;
+bb12: _39 = &(*_1); _38 = proposal::<impl Core>::certified_results(move _39, copy _8) => bb13;
+bb13: _37 = &_38; _36 = @Vec::<Hash32>::is_empty(move _37) => bb14;
+bb14: switchInt(move _36) -> [0: bb16, otherwise: bb15];
+bb15: drop(_38) => bb18;
+bb16: drop(_38) => bb17;
+bb17: _35 = const true; goto -> bb21;
+bb18: _42 = &_4; _41 = @Option::<TimeoutCert>::as_ref(move _42) => bb19;
+bb19: _40 = @Option::<&TimeoutCert>::and_then::<&Qc, {closure send_proposal::{closure#3}}>(move _41, const ZeroSized: {closure send_proposal::{closure#3}}) => bb20;
+bb20: _44 = &Core.instance; _45 = &Core.height; _145 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _157 = copy (_145.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _164 = copy _157 as *const () (PtrToPtr); _165 = copy _164 as usize (Transmute); _166 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _167 = BitAnd(copy _165, copy _166); _168 = Eq(copy _167, const 0_usize); assert(copy _168, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _165) success bb92;
+bb21: _49 = copy _35; switchInt(move _49) -> [0: bb24, otherwise: bb22];
+bb22: _50 = copy Me.slot; _51 = SigningKind::Proposal; _52 = copy Core.height; _53 = copy Core.view; _55 = &_17; _54 = <@Vec<u8> as Deref>::deref(copy _55) => bb23;
+bb23: _48 = Core::sign(copy _1, move _50, move _51, move _52, move _53, copy _54) => bb98;
+bb24: _58 = &Core.proposal_admission; _57 = @Option::<(Hash32, ProposalAdmission)>::as_ref(move _58) => bb25;
+bb25: _60 = &_8; _59 = {closure send_proposal::{closure#5}} { bh: move _60 }; _56 = @Option::<&(Hash32, ProposalAdmission)>::filter::<{closure send_proposal::{closure#5}}>(move _57, move _59) => bb26;
+bb26: _61 = discriminant(_56); switchInt(move _61) -> [1: bb27, 0: bb38, otherwise: bb97];
+bb27: _146 = no_retag copy ((_56 as Some).0: &(types::Hash32, proposal_admission::ProposalAdmission)); _62 = &((*_146).1: proposal_admission::ProposalAdmission); _64 = copy Core.instance; _147 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _158 = copy (_147.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _159 = copy _158 as *const () (PtrToPtr); _160 = copy _159 as usize (Transmute); _161 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _162 = BitAnd(copy _160, copy _161); _163 = Eq(copy _162, const 0_usize); assert(copy _163, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _160) success bb91;
+bb28: _68 = copy ((*_69).6: types::Hash32); _73 = &_3; _72 = AvailableBody::header(move _73) => bb29;
+bb29: _71 = copy ((*_72).4: types::Hash32); _76 = &_3; _75 = AvailableBody::header(move _76) => bb30;
+bb30: _74 = copy ((*_75).5: types::Hash32); _79 = &_3; _78 = AvailableBody::payload(move _79) => bb31;
+bb31: _77 = <ByteSequence<SharedBytes<PayloadDomain>> as Clone>::clone(copy _78) => bb32;
+bb32: _63 = ProposalSigningRequest { instance: move _64, epoch: move _65, height: move _66, view: move _67, block_hash: copy _8, payload_hash: move _68, parent_hash: move _71, parent_result: move _74, attachments_digest: copy _11, certified: const false, payload: move _77 }; _84 = &Core.keys; _83 = <@Vec<machine::LocalKey> as Deref>::deref(move _84) => bb33;
+bb33: _85 = copy Me.slot; _82 = core::slice::<impl [machine::LocalKey]>::get::<usize>(copy _83, move _85) => bb34;
+bb34: _81 = @Option::<&machine::LocalKey>::and_then::<&Arc<dyn Signer>, {closure send_proposal::{closure#6}}>(move _82, const ZeroSized: {closure send_proposal::{closure#6}}) => bb35;
+bb35: _87 = &_63; _86 = {closure send_proposal::{closure#7}} { request: move _87, admission: copy _62 }; _80 = @Option::<&Arc<dyn Signer>>::map::<std::result::Result<Signature, SigningError>, {closure send_proposal::{closure#7}}>(move _81, move _86) => bb36;
+bb36: _88 = {closure send_proposal::{closure#8}} { self: copy _1 }; _48 = @Option::<std::result::Result<Signature, SigningError>>::and_then::<Signature, {closure send_proposal::{closure#8}}>(copy _80, move _88) => bb37;
+bb37: drop(_63) => bb41;
+bb38: _91 = &_3; _90 = <AvailableBody as Clone>::clone(move _91) => bb39;
+bb39: _89 = propose::<impl Core>::request_proposal_admission(copy _1, copy _8, move _90) => bb40;
+bb40: _48 = @Option::<Signature>::None; goto -> bb41;
+bb41: _94 = discriminant(_48); switchInt(move _94) -> [1: bb43, 0: bb42, otherwise: bb97];
+bb42: _92 = @Option::<Hash32>::Some(copy _8); Core.resend_recorded = move _92; drop(_17) => bb69;
+bb43: _93 = copy ((_48 as Some).0: types::Signature); _96 = &mut Core.safety; _95 = @Option::<SafetyRecord>::as_mut(move _96) => bb44;
+bb44: _97 = discriminant(_95); switchInt(move _97) -> [1: bb45, 0: bb46, otherwise: bb97];
+bb45: _98 = move ((_95 as Some).0: &mut safety::SafetyRecord); _99 = @Option::<Signature>::Some(copy _93); SafetyRecord.proposal_signature = move _99; goto -> bb46;
+bb46: _100 = Core::persist(copy _1) => bb47;
+bb47: _32 = copy _93; goto -> bb48;
+bb48: _101 = @Option::<ProposalRecovery>::None; Core.proposal_recovery = move _101; _102 = @Option::<(Hash32, ProposalAdmission)>::None; drop(Core.proposal_admission) => bb49;
+bb49: Core.proposal_admission = move _102; _103 = @Option::<Hash32>::None; Core.resend_recorded = move _103; _105 = copy Core.instance; _106 = copy Core.height; _107 = copy Core.view; _110 = &_3; _109 = AvailableBody::header(move _110) => bb51;
+bb51: _108 = <BlockHeader as Clone>::clone(copy _109) => bb52;
+bb52: _152 = const false; _111 = move _4; _151 = const false; _112 = move _5; _113 = copy _32; _148 = const true; _104 = Proposal { instance: move _105, height: move _106, view: move _107, header: move _108, justify: move _111, parent_qc: move _112, sig: move _113 }; _115 = &(*_1); _114 = Core::recipients(move _115, const true) => bb53;
+bb53: _150 = const true; _118 = &_114; _117 = <@Vec<PublicKey> as Clone>::clone(move _118) => bb54;
+bb54: _149 = const true; _123 = &_104; _122 = <Proposal as Clone>::clone(move _123) => bb55;
+bb55: _126 = &_3; _125 = AvailableBody::availability(move _126) => bb56;
+bb56: _124 = <ByteSequence<SharedBytes<AvailabilityDomain>> as Clone>::clone(copy _125) => bb57;
+bb57: _121 = ProposalMessage { proposal: move _122, availability: move _124 }; _120 = Box::<ProposalMessage>::new(move _121) => bb58;
+bb58: _119 = WireMessage::Proposal(move _120); _149 = const false; _116 = Core::broadcast(copy _1, move _117, move _119) => bb59;
+bb59: _149 = const false; _128 = &mut Core.out; _150 = const false; _130 = move _114; _153 = const false; _131 = move _3; _129 = Action::DisseminatePayload { peers: move _130, body: move _131 }; _127 = @Vec::<Action>::push(move _128, move _129) => bb60;
+bb60: _134 = &_104; _133 = <Proposal as Clone>::clone(move _134) => bb61;
+bb61: _132 = @Option::<Proposal>::Some(move _133); drop((Core.mine.0: @Option<message::Proposal>)) => bb62;
+bb62: (Core.mine.0: @Option<message::Proposal>) = move _132; _136 = copy Core.now; _135 = @Option::<u64>::Some(move _136); Core.proposal_sent_at = move _135; _138 = &Core.proposal; _137 = @Option::<Held>::@heldOp(move _138) => bb64;
+bb64: switchInt(move _137) -> [0: bb66, otherwise: bb65];
+bb65: _140 = @Option::<&PublicKey>::None; _148 = const false; _141 = move _104; _139 = proposal::<impl Core>::accept_proposal(copy _1, move _140, move _141, copy _8, copy _11) => bb99;
+bb66: _150 = const false; switchInt(copy _148) -> [0: bb67, otherwise: bb79];
+bb67: _148 = const false; drop(_17) => bb68;
+bb68: _151 = const false; goto -> bb72;
+bb69: drop(_5) => bb70;
+bb70: _151 = const false; drop(_4) => bb71;
+bb71: drop(_3) => bb72;
+bb72: return;
+bb79: drop(_104) => bb67;
+bb91: _184 = copy _158 as *const () (PtrToPtr); _185 = copy _184 as usize (Transmute); _186 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _187 = Eq(copy _185, const 0_usize); _188 = BitAnd(copy _187, copy _186); _189 = Not(copy _188); assert(copy _189, "null pointer dereference occurred") success bb96;
+bb92: _179 = copy _157 as *const () (PtrToPtr); _180 = copy _179 as usize (Transmute); _181 = Eq(copy _180, const 0_usize); _182 = BitAnd(copy _181, const true); _183 = Not(copy _182); assert(copy _183, "null reference produced") success bb95;
+bb93: _174 = copy _156 as *const () (PtrToPtr); _175 = copy _174 as usize (Transmute); _176 = Eq(copy _175, const 0_usize); _177 = BitAnd(copy _176, const true); _178 = Not(copy _177); assert(copy _178, "null reference produced") success bb94;
+bb94: _19 = &((*_156).1: types::EpochId); _20 = copy Core.height; _21 = copy Core.view; _22 = &_8; _23 = &_11; _17 = prop_preimage(copy _18, copy _19, move _20, move _21, copy _22, copy _23) => bb7;
+bb95: _46 = &((*_157).1: types::EpochId); _47 = &_8; _43 = {closure send_proposal::{closure#4}} { self: move _44, bh: move _45 }; _35 = @Option::<&Qc>::is_some_and::<{closure send_proposal::{closure#4}}>(move _40, move _43) => bb100;
+bb96: _65 = copy ((*_158).1: types::EpochId); _66 = copy Core.height; _67 = copy Core.view; _70 = &_3; _69 = AvailableBody::header(move _70) => bb28;
+bb97: unreachable;
+bb98: goto -> bb41;
+bb99: goto -> bb66;
+bb100: goto -> bb21;""",
+    'sendParent': """@Option<Qc>
+bb0: _3 = &SafetyRecord.parent_commit_qc; _0 = <@Option<Qc> as Clone>::clone(move _3) => bb1;
+bb1: return;""",
+    'sendRetained': """bool
+bb0: _6 = no_retag copy (*_2); _4 = &SafetyRecord.proposal; _3 = @Option::<RecordedProposal>::as_ref(move _4) => bb1;
+bb1: _7 = no_retag copy (_1.0: &u64); _8 = no_retag copy (_1.1: &types::Hash32); _9 = no_retag copy (_1.2: &@Option<message::TimeoutCert>); _5 = {closure send_proposal::{closure#1}::{closure#0}} { self: copy _7, bh: copy _8, justify: copy _9 }; _0 = @Option::<&RecordedProposal>::is_some_and::<{closure send_proposal::{closure#1}::{closure#0}}>(move _3, move _5) => bb2;
+bb2: return;""",
+    'sendRetainedMatch': """bool
+bb0: _4 = copy RecordedProposal.view; _9 = no_retag copy (_1.0: &u64); _5 = copy (*_9); _3 = Eq(move _4, move _5); switchInt(move _3) -> [0: bb4, otherwise: bb1];
+bb1: _7 = &RecordedProposal.block_hash; _10 = no_retag copy (_1.1: &types::Hash32); _6 = <Hash32 as PartialEq>::eq(move _7, copy _10) => bb2;
+bb2: switchInt(move _6) -> [0: bb4, otherwise: bb3];
+bb3: _8 = &RecordedProposal.justify; _11 = no_retag copy (_1.2: &@Option<message::TimeoutCert>); _0 = <@Option<TimeoutCert> as PartialEq>::eq(move _8, copy _11) => bb5;
+bb4: _0 = const false; goto -> bb5;
+bb5: return;""",
+    'sendSignature': """@Option<Signature>
+bb0: _0 = copy SafetyRecord.proposal_signature; return;""",
+    'sendHigh': """@Option<&Qc>
+bb0: _3 = &TimeoutCert.high_pqc; _0 = @Option::<Qc>::as_ref(move _3) => bb1;
+bb1: return;""",
+    'sendCertified': """bool
+bb0: _4 = &Qc.kind; _5 = const machine::propose::<impl machine::Core>::send_proposal::{closure#4}::promoted[0]; _3 = <VoteKind as PartialEq>::eq(move _4, move _5) => bb1;
+bb1: switchInt(move _3) -> [0: bb8, otherwise: bb2];
+bb2: _7 = &Qc.instance; _14 = no_retag copy (_1.0: &types::Hash32); _6 = <Hash32 as PartialEq>::eq(move _7, copy _14) => bb3;
+bb3: switchInt(move _6) -> [0: bb8, otherwise: bb4];
+bb4: _9 = &Qc.epoch; _15 = no_retag copy (_1.2: &types::EpochId); _8 = <EpochId as PartialEq>::eq(move _9, copy _15) => bb5;
+bb5: switchInt(move _8) -> [0: bb8, otherwise: bb6];
+bb6: _11 = copy Qc.height; _16 = no_retag copy (_1.1: &u64); _12 = copy (*_16); _10 = Eq(move _11, move _12); switchInt(move _10) -> [0: bb8, otherwise: bb7];
+bb7: _13 = &Qc.block_hash; _17 = no_retag copy (_1.3: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _13, copy _17) => bb9;
+bb8: _0 = const false; goto -> bb9;
+bb9: return;""",
+    'sendAdmission': """bool
+bb0: _4 = no_retag copy (*_2); _3 = &((*_4).0: types::Hash32); _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(copy _3, copy _5) => bb1;
+bb1: return;""",
+    'sendSigner': """@Option<&Arc<dyn Signer>>
+bb0: _3 = &((*_2).1: @Option<std::sync::Arc<dyn crypto::Signer>>); _0 = @Option::<Arc<dyn Signer>>::as_ref(move _3) => bb1;
+bb1: return;""",
+    'sendSign': """std::result::Result<Signature, SigningError>
+bb0: _3 = <Arc<dyn Signer> as Deref>::deref(copy _2) => bb1;
+bb1: _4 = no_retag copy (_1.0: &proposal_admission::ProposalSigningRequest); _5 = no_retag copy (_1.1: &proposal_admission::ProposalAdmission); _0 = <dyn Signer as Signer>::sign_proposal(copy _3, copy _4, copy _5) => bb2;
+bb2: return;""",
+    'sendOutcome': """@Option<Signature>
+bb0: _6 = no_retag copy (_1.0: &mut machine::Core); _3 = SigningKind::Proposal; _7 = no_retag copy (_1.0: &mut machine::Core); _4 = copy Core.height; _8 = no_retag copy (_1.0: &mut machine::Core); _5 = copy Core.view; _0 = Core::signing_outcome(copy _6, move _3, move _4, move _5, copy _2) => bb1;
+bb1: return;""",
+    'resend': """()
+bb0: _27 = const false; _28 = const false; _2 = copy Core.resend_recorded; _4 = discriminant(_2); switchInt(move _4) -> [1: bb1, 0: bb14, otherwise: bb20];
+bb1: _3 = copy ((_2 as Some).0: types::Hash32); _7 = &(*_1); _6 = Core::signer(move _7) => bb2;
+bb2: _8 = discriminant(_6); switchInt(move _8) -> [1: bb3, 0: bb14, otherwise: bb20];
+bb3: _5 = copy ((_6 as Some).0: machine::Me); _13 = &Core.safety; _12 = @Option::<SafetyRecord>::as_ref(move _13) => bb4;
+bb4: _11 = @Option::<&SafetyRecord>::and_then::<RecordedProposal, {closure resend_recorded_proposal::{closure#0}}>(move _12, const ZeroSized: {closure resend_recorded_proposal::{closure#0}}) => bb5;
+bb5: _15 = &Core.view; _16 = &_3; _14 = {closure resend_recorded_proposal::{closure#1}} { self: move _15, bh: move _16 }; _10 = @Option::<RecordedProposal>::filter::<{closure resend_recorded_proposal::{closure#1}}>(move _11, move _14) => bb6;
+bb6: _17 = discriminant(_10); switchInt(move _17) -> [1: bb7, 0: bb14, otherwise: bb20];
+bb7: _28 = const true; _9 = move ((_10 as Some).0: safety::RecordedProposal); _21 = &Core.blocks; _22 = &_3; _20 = BTreeMap::<Hash32, AvailableBody>::get::<Hash32>(move _21, copy _22) => bb8;
+bb8: _19 = @Option::<&AvailableBody>::cloned(move _20) => bb9;
+bb9: _23 = discriminant(_19); switchInt(move _23) -> [1: bb10, 0: bb11, otherwise: bb20];
+bb10: _27 = const true; _18 = move ((_19 as Some).0: availability::artifact::custody::AvailableBody); _27 = const false; _25 = move _18; _28 = const false; _26 = move RecordedProposal.justify; _24 = propose::<impl Core>::send_proposal(copy _1, copy _5, move _25, move _26) => bb12;
+bb11: drop(_9) => bb13;
+bb12: _27 = const false; _28 = const false; goto -> bb14;
+bb13: _28 = const false; goto -> bb14;
+bb14: return;
+bb20: unreachable;""",
+    'resendRecord': """@Option<RecordedProposal>
+bb0: _3 = &SafetyRecord.proposal; _0 = <@Option<RecordedProposal> as Clone>::clone(move _3) => bb1;
+bb1: return;""",
+    'resendMatch': """bool
+bb0: _4 = copy RecordedProposal.view; _7 = no_retag copy (_1.0: &u64); _5 = copy (*_7); _3 = @resendView(move _4, move _5); switchInt(move _3) -> [0: bb2, otherwise: bb1];
+bb1: _6 = &RecordedProposal.block_hash; _8 = no_retag copy (_1.1: &types::Hash32); _0 = <Hash32 as PartialEq>::@resendHash(move _6, copy _8) => bb3;
+bb2: _0 = const false; goto -> bb3;
+bb3: return;""",
+    'highTcWriters': """restart.rs::restore_round | _ = &mut Core.high_tc;
+round.rs::enter_height | drop(Core.high_tc);
+round.rs::enter_height | Core.high_tc = move _;
+round.rs::enter_height | Core.high_tc = move _;
+timeout.rs::on_verified_tc | drop(Core.high_tc);
+timeout.rs::on_verified_tc | Core.high_tc = move _;
+timeout.rs::on_verified_tc | Core.high_tc = move _;
+restart.rs::blank | Core { high_tc: move _ }
+entry | proposal.rs::check_justify | on_verified_tc | const true
+entry | timeout.rs::try_form_tc | on_verified_tc | const false
+entry | timeout.rs::on_tc | on_verified_tc | const false""",
+    'calls': """proposal.rs::on_proposal | accept_proposal(copy _, move _, move _, copy _, copy _)
+propose.rs::build_tick | request_build(copy _)
+propose.rs::build_tick | request_build(copy _)
+propose.rs::on_control_witness_built | request_authoring(copy _, copy _, copy _, copy _)
+propose.rs::on_payload_authored | propose_block(copy _, move _, move _)
+propose.rs::on_payload_ready | request_build(copy _)
+propose.rs::on_proposal_admission_recovered | resend_recorded_proposal(copy _)
+propose.rs::propose | propose_block(copy _, copy _, move _)
+propose.rs::propose | request_build(copy _)
+propose.rs::propose_block | send_proposal(copy _, copy _, move _, move _)
+propose.rs::resend_recorded_proposal | send_proposal(copy _, copy _, move _, move _)
+propose.rs::send_proposal | accept_proposal(copy _, move _, move _, copy _, copy _)
+propose.rs::try_repropose | propose_block(copy _, move _, move _)
+propose.rs::wait_for_work | request_build(copy _)
+restart.rs::restore_round | propose(copy _)
+round.rs::enter_height | propose(copy _)
+sync.rs::after_body | resend_recorded_proposal(copy _)
+sync.rs::after_body | try_repropose(copy _)
+timeout.rs::advance_to | propose(copy _)
+timers.rs::rebroadcast | resend_recorded_proposal(copy _)""",
+    'stateWriters': """proposal.rs::try_prepare | _ = &mut Core.safety;
+propose.rs::propose | Core.build = move _;
+propose.rs::request_build | Core.build = move _;
+propose.rs::request_build | Core.fresh_build = move _;
+propose.rs::request_build | Core.fresh_build = move _;
+propose.rs::request_build | Core.build = move _;
+propose.rs::request_build | drop(Core.fresh_build);
+propose.rs::on_payload_built | _ = &mut Core.fresh_build;
+propose.rs::on_payload_built | Core.build = move _;
+propose.rs::wait_for_work | drop(Core.fresh_build);
+propose.rs::wait_for_work | Core.fresh_build = move _;
+propose.rs::wait_for_work | Core.fresh_build = move _;
+propose.rs::wait_for_work | Core.build = move _;
+propose.rs::on_control_witness_built | _ = &mut Core.fresh_build;
+propose.rs::on_control_witness_built | _ = &mut Core.fresh_build;
+propose.rs::on_payload_ready | _ = &mut Core.build;
+propose.rs::request_authoring | Core.build = move _;
+propose.rs::request_authoring | _ = &mut Core.fresh_build;
+propose.rs::on_payload_authored | _ = &mut Core.fresh_build;
+propose.rs::on_payload_authored | _ = &mut Core.fresh_build;
+propose.rs::propose_block | Core.build = move _;
+propose.rs::propose_block | drop(Core.fresh_build);
+propose.rs::propose_block | Core.fresh_build = move _;
+propose.rs::propose_block | Core.fresh_build = move _;
+propose.rs::propose_block | _ = &mut Core.safety;
+propose.rs::send_proposal | _ = &mut Core.safety;
+restart.rs::restore_round | drop(Core.safety);
+restart.rs::restore_round | Core.safety = move _;
+restart.rs::restore_round | Core.safety = move _;
+round.rs::commit_height | Core.build = move _;
+round.rs::commit_height | drop(Core.fresh_build);
+round.rs::commit_height | Core.fresh_build = move _;
+round.rs::commit_height | Core.fresh_build = move _;
+round.rs::reset_view | Core.build = move _;
+round.rs::reset_view | drop(Core.fresh_build);
+round.rs::reset_view | Core.fresh_build = move _;
+round.rs::reset_view | Core.fresh_build = move _;
+round.rs::select_keys | drop(Core.safety);
+round.rs::select_keys | Core.safety = move _;
+round.rs::select_keys | Core.safety = move _;
+round.rs::select_keys | drop(Core.safety);
+round.rs::select_keys | Core.safety = move _;
+round.rs::select_keys | Core.safety = move _;
+timeout.rs::sign_timeout | _ = &mut Core.safety;
+votes.rs::record_vote | _ = &mut Core.safety;
+mod.rs::persist | _ = &mut Core.safety;
+propose.rs::request_authoring | drop(FreshBuild.authoring);
+propose.rs::request_authoring | FreshBuild.authoring = move _;
+propose.rs::request_authoring | FreshBuild.authoring = move _;
+propose.rs::on_payload_authored | _ = &mut FreshBuild.authoring;
+propose.rs::propose_block | drop(SafetyRecord.proposal);
+propose.rs::propose_block | SafetyRecord.proposal = move _;
+propose.rs::propose_block | SafetyRecord.proposal = move _;""",
+    'frame': """broadcast
+certified_results
+certified_results::{closure#0}
+certified_results::{closure#1}
+config
+is_local_key
+is_local_key::{closure#0}
+leader_eligible
+leader_eligible::{closure#0}
+leader_eligible::{closure#1}
+leader_eligible::{closure#2}
+local_fault
+member_key
+persist
+propose_block::{closure#0}
+put_body
+recipients
+recipients_of
+recipients_of::{closure#0}
+recipients_of::{closure#1}
+recipients_of::{closure#2}
+request_proposal_admission
+request_proposal_admission::{closure#0}
+send_proposal::{closure#0}
+send_proposal::{closure#1}
+send_proposal::{closure#1}::{closure#0}
+send_proposal::{closure#2}
+send_proposal::{closure#3}
+send_proposal::{closure#4}
+send_proposal::{closure#5}
+send_proposal::{closure#6}
+send_proposal::{closure#7}
+send_proposal::{closure#8}
+sign
+signer
+signer::{closure#0}
+signing_outcome""",
+}
+
+
+LEAN_OPS = common.LEAN_OPS
+BOOL_TESTS = {"is_none": "Option.isNone", "is_some": "Option.isSome"}
+
+
+def _lean_strings(rows):
+    return "[\n  " + ",\n  ".join('"' + row.replace("\\", "\\\\").replace('"', '\\"') + '"' for row in rows) + "]"
+
+
+def render(ops, actual):
+    o = {}
+    for name, value in ops.items():
+        if name in ("recordedBlocks", "ignoreLock", "proposeOffset", "reproposeOffset", "authoringOffset"):
+            o[name] = value
+        elif name == "heldOp":
+            o[name] = BOOL_TESTS[value]
+        else:
+            o[name] = LEAN_OPS[value]
+    o["highTcWriters"] = _lean_strings(actual["highTcWriters"].splitlines())
+    o["callSites"] = _lean_strings(actual["calls"].splitlines())
+    o["stateWriters"] = _lean_strings(actual["stateWriters"].splitlines())
+    o["frame"] = _lean_strings(actual["frame"].splitlines())
+    return LEAN_TEMPLATE.format(**o)
+
+
+LEAN_TEMPLATE = """-- Generated by scripts/formal/sumeragi_own_proposal_mir.py from the pinned reducer MIR. Do not edit.
+import Sumeragi.CompiledJustifyProgram
+
+/-! # Compiled own-proposal path
+
+The normal-return projection of the reviewed MIR of `leader_eligible`, `propose`,
+`try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`,
+`send_proposal` and `resend_recorded_proposal` (`machine/propose.rs`) with their
+closures: which block and which justification reach `send_proposal(me, block,
+justify)`, and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
+`accept_proposal` itself is `CompiledJustifyProgram.accept`.
+
+Bodies are identities; `AvailableBody::hash(&block, crypto)` is the observed
+function `hash`, and `blocks.get(&k).cloned()` the observed function `blocks`.
+Results of other calls are observations: `Core::signer`, `rnd.leader()`, the
+retained proposal signature, the fresh signature (`sign`, `sign_proposal`, or none
+after `request_proposal_admission`), and the body and template checks of
+`on_payload_authored`.
+
+Read from the MIR: the leader test `{leaderOp}`, the recorded-proposal test
+`{recordedOp}` and its `MS1` constant `{recordedBlocks}`, the timeout test `{timeoutOp}`,
+the view-zero tests `{proposeZero}` (`propose`) and `{authoringZero}`
+(`request_authoring`), the TC filters `checked_add({proposeOffset}) {proposeEq}`,
+`checked_add({reproposeOffset}) {reproposeEq}` and `checked_add({authoringOffset}) {authoringEq}`,
+the `MS10a` lock constant `{ignoreLock}`, the request test `{reqOp}`, the template
+height and origin-view tests `{templateHeight}` and `{originView}`, the held-proposal
+test `{heldOp}`, and the resend filter `{resendView}` / `{resendHash}`. -/
+namespace Sumeragi.CompiledOwnProposalProgram
+
+open CompiledJustifyProgram
+open VotePool (QC)
+
+/-- `Me`: the signing slot and the committee index. -/
+structure Me where
+  slot : Nat
+  index : Nat
+  deriving DecidableEq, Repr
+
+/-- `cfg!(sumeragi_mutation = "MS1")` in `leader_eligible`: a proposal recorded at the
+view does not block a new one. -/
+def recordedAllowed : Bool := {recordedBlocks}
+
+/-- `cfg!(sumeragi_mutation = "MS10a")` in `propose`: the TC's PrepareQC is ignored. -/
+def ignoreLock : Bool := {ignoreLock}
+
+/-- `u64::checked_add`. -/
+def checkedAdd (a b : UInt64) : Option UInt64 :=
+  if a.toNat + b.toNat < UInt64.size then some (a + b) else none
+
+/-- Observations of `leader_eligible()`. -/
+structure EligibleIn where
+  /-- `Core::signer()`. -/
+  signer : Option Me
+  /-- `Core.view`. -/
+  view : UInt64
+  /-- The view of the record's `proposal`, if a record and a proposal exist. -/
+  recorded : Option UInt64
+  /-- `rnd.leader()`. -/
+  leader : Nat
+  /-- `Core.timeout_view`. -/
+  timeoutView : Option UInt64
+  deriving DecidableEq, Repr
+
+/-- `leader_eligible`: the signer if it leads the view, has not timed out of it and
+has recorded no proposal at it. -/
+def leaderEligible (i : EligibleIn) : Option Me :=
+  match i.signer with
+  | none => none
+  | some me =>
+    if (i.leader {leaderOp} me.index) && i.timeoutView.all (fun t => decide (t {timeoutOp} i.view)) then
+      if i.recorded.any (fun w => decide (w {recordedOp} i.view)) then
+        (if recordedAllowed then some me else none)
+      else some me
+    else none
+
+/-- `propose`'s TC filter `tc.view.checked_add(1) == Some(view)`. -/
+def proposeNext (tc : TcHead) (view : UInt64) : Bool := checkedAdd tc.view {proposeOffset} {proposeEq} some view
+
+/-- What `propose` does. -/
+inductive ProposeOut where
+  /-- Return: not eligible, or above view zero without `TC(view − 1)` in `high_tc`. -/
+  | idle
+  /-- View zero: `Build::Scheduled`. -/
+  | schedule
+  /-- `propose_block(body, justify)`. -/
+  | block (body : Nat) (justify : Option TcHead)
+  /-- `repropose = true; want(q.block_hash)`: the re-proposal's body is missing. -/
+  | fetch (q : QC)
+  /-- `request_build()`: a fresh build. -/
+  | build
+  deriving DecidableEq, Repr
+
+/-- Observations of one `propose()` call. -/
+structure ProposeIn where
+  /-- `leader_eligible()`. -/
+  eligible : Option Me
+  /-- `Core.view`. -/
+  view : UInt64
+  /-- `Core.high_tc`. -/
+  highTc : Option TcHead
+  /-- `blocks.get(&k).cloned()`. -/
+  blocks : Nat → Option Nat
+
+/-- `propose` (§6.10). -/
+def propose (i : ProposeIn) : ProposeOut :=
+  match i.eligible with
+  | none => .idle
+  | some _ =>
+    if i.view {proposeZero} 0 then .schedule else
+    match i.highTc.filter (fun tc => proposeNext tc i.view) with
+    | none => .idle
+    | some tc =>
+      match tc.high.filter (fun _ => !ignoreLock) with
+      | some q =>
+        match i.blocks q.fields.value.blockHash with
+        | some body => .block body (some tc)
+        | none => .fetch q
+      | none => .build
+
+/-- `try_repropose`'s view test `tc.view.checked_add(1) == Some(view)`. -/
+def reproposeNext (tc : TcHead) (view : UInt64) : Bool := checkedAdd tc.view {reproposeOffset} {reproposeEq} some view
+
+/-- Observations of one `try_repropose()` call. -/
+structure ReproposeIn where
+  /-- `Core.high_tc`. -/
+  highTc : Option TcHead
+  /-- `blocks.get(&k).cloned()`. -/
+  blocks : Nat → Option Nat
+  /-- `Core.view`, read after the body lookup. -/
+  view : UInt64
+
+/-- `try_repropose`: `propose_block(body, Some(tc))` for the body of `tc`'s PrepareQC. -/
+def tryRepropose (i : ReproposeIn) : Option (Nat × Option TcHead) :=
+  match i.highTc with
+  | none => none
+  | some tc =>
+    match tc.high.bind (fun q => i.blocks q.fields.value.blockHash) with
+    | none => none
+    | some body => if reproposeNext tc i.view then some (body, some tc) else none
+
+/-- `request_authoring`'s TC filter. -/
+def authoringNext (tc : TcHead) (view : UInt64) : Bool := checkedAdd tc.view {authoringOffset} {authoringEq} some view
+
+/-- Observations of one `request_authoring` call. -/
+structure AuthoringIn where
+  /-- `leader_eligible()`. -/
+  eligible : Option Me
+  /-- `Core.view`, also stored as the template's `origin_view`. -/
+  view : UInt64
+  /-- `Core.high_tc`. -/
+  highTc : Option TcHead
+
+/-- `request_authoring`: the justification stored with the header template in
+`fresh_build.authoring`, or `none` when it returns first. It does not read the TC's
+PrepareQC. -/
+def requestAuthoring (i : AuthoringIn) : Option (Option TcHead) :=
+  match i.eligible with
+  | none => none
+  | some _ =>
+    if i.view {authoringZero} 0 then some none else
+    match i.highTc with
+    | none => none
+    | some tc => if authoringNext tc i.view then some (some tc) else none
+
+/-- Observations of one `on_payload_authored(req, body)` call. -/
+structure AuthoredIn where
+  awaiting : Bool
+  /-- `leader_eligible()`. -/
+  eligible : Option Me
+  /-- `body.admitted_to(&body_budget)`. -/
+  admitted : Bool
+  /-- `body.source().instance() != self.instance`. -/
+  otherInstance : Bool
+  /-- `body.source().config() != &self.cfg`. -/
+  otherConfig : Bool
+  /-- `Build::Requested {{ req, .. }}`. -/
+  requested : Option Nat
+  req : Nat
+  /-- `fresh_build.authoring`: the stored justification, when a fresh build holds a template. -/
+  authoring : Option (Option TcHead)
+  /-- The template with the body's availability digest differs from the body's header. -/
+  otherHeader : Bool
+  /-- `template.height`. -/
+  templateHeight : UInt64
+  /-- `Core.height`. -/
+  height : UInt64
+  /-- `template.origin_view`. -/
+  originView : UInt64
+  /-- `Core.view`. -/
+  view : UInt64
+  /-- The template's epoch, parent hash and parent result differ from the Core's. -/
+  otherEpoch : Bool
+  otherParent : Bool
+  otherResult : Bool
+  /-- `fresh_build.admission.take()` is `Some`. -/
+  admission : Bool
+  /-- The authored body. -/
+  body : Nat
+
+/-- `on_payload_authored`: `propose_block(body, justify)` with the stored justification. -/
+def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
+  if i.awaiting || i.eligible.isNone || !i.admitted || i.otherInstance || i.otherConfig then none else
+  match i.requested with
+  | none => none
+  | some r =>
+    if i.req {reqOp} r then none else
+    match i.authoring with
+    | none => none
+    | some justify =>
+      if i.otherHeader || (i.templateHeight {templateHeight} i.height) || (i.originView {originView} i.view) ||
+          i.otherEpoch || i.otherParent || i.otherResult then none else
+      if !i.admission then none else some (i.body, justify)
+
+/-- `RecordedProposal`. -/
+structure Recorded where
+  view : UInt64
+  blockHash : Nat
+  justify : Option TcHead
+  deriving DecidableEq, Repr
+
+/-- Observations of one `propose_block(block, justify)` call. -/
+structure BlockIn where
+  /-- `leader_eligible()`. -/
+  eligible : Option Me
+  body : Nat
+  justify : Option TcHead
+  /-- `AvailableBody::hash(&block, crypto)`. -/
+  hash : Nat → Nat
+  /-- `Core.view`, read after `put_body`. -/
+  view : UInt64
+  /-- `Core.safety` is `Some`. -/
+  hasRecord : Bool
+
+/-- What `propose_block` passes to `send_proposal`, and the record's new `proposal`. -/
+structure BlockOut where
+  me : Me
+  body : Nat
+  justify : Option TcHead
+  recorded : Option Recorded
+  deriving DecidableEq, Repr
+
+/-- `propose_block`: record the proposal, persist, then `send_proposal(me, block, justify)`. -/
+def proposeBlock (i : BlockIn) : Option BlockOut :=
+  match i.eligible with
+  | none => none
+  | some me => some ⟨me, i.body, i.justify, if i.hasRecord then some ⟨i.view, i.hash i.body, i.justify⟩ else none⟩
+
+/-- Observations of one `send_proposal(me, block, justify)` call. -/
+structure SendIn where
+  body : Nat
+  justify : Option TcHead
+  /-- `AvailableBody::hash(&block, crypto)`. -/
+  hash : Nat → Nat
+  /-- The record's signature of an identical recorded proposal (closures 1 and 2). -/
+  retained : Option Nat
+  /-- The signing route's result: `sign`, `sign_proposal` through `signing_outcome`, or
+  none after `request_proposal_admission`. Read only without a retained signature. -/
+  fresh : Option Nat
+  /-- `Core.view` (the retained filter and the `Proposal`). -/
+  view : UInt64
+  /-- `Core.proposal` after the broadcast. -/
+  held : Option Held
+
+/-- What `send_proposal` sends and accepts. -/
+structure SendOut where
+  /-- The broadcast `Proposal`'s `(view, justify)` and the block hash. -/
+  sent : Option (UInt64 × Option TcHead × Nat)
+  /-- `accept_proposal(None, proposal, bh, ad)`: `(proposal.view, proposal.justify, bh)`. -/
+  accepts : Option (UInt64 × Option TcHead × Nat)
+  deriving DecidableEq, Repr
+
+/-- `send_proposal`: without a signature it returns (`resend_recorded = Some(bh)`);
+otherwise it broadcasts the proposal and accepts it when no proposal is held. -/
+def sendProposal (i : SendIn) : SendOut :=
+  match (match i.retained with | some s => some s | none => i.fresh) with
+  | none => ⟨none, none⟩
+  | some _ =>
+    let p := (i.view, i.justify, i.hash i.body)
+    ⟨some p, if {heldOp} i.held then some p else none⟩
+
+/-- Observations of one `resend_recorded_proposal()` call. -/
+structure ResendIn where
+  /-- `Core.resend_recorded`. -/
+  pending : Option Nat
+  /-- `Core::signer()`. -/
+  signer : Option Me
+  /-- The record's `proposal`, if a record exists. -/
+  recorded : Option Recorded
+  /-- `Core.view`. -/
+  view : UInt64
+  /-- `blocks.get(&k).cloned()`. -/
+  blocks : Nat → Option Nat
+
+/-- `resend_recorded_proposal`: `send_proposal(me, block, recorded.justify)`. -/
+def resendRecorded (i : ResendIn) : Option (Me × Nat × Option TcHead) :=
+  match i.pending with
+  | none => none
+  | some bh =>
+    match i.signer with
+    | none => none
+    | some me =>
+      match i.recorded.filter (fun r => (r.view {resendView} i.view) && (r.blockHash {resendHash} bh)) with
+      | none => none
+      | some r =>
+        match i.blocks bh with
+        | none => none
+        | some body => some (me, body, r.justify)
+
+/-! ## Inventories checked against the whole reducer -/
+
+/-- Every write of `Core.high_tc` (statement, aggregate), then each entry of
+`on_verified_tc` with its `justify` argument. -/
+def highTcWriters : List String := {highTcWriters}
+
+/-- Every call of `send_proposal`, `propose_block`, `accept_proposal`,
+`request_authoring`, `request_build`, `resend_recorded_proposal`, `try_repropose` and
+`propose`. -/
+def callSites : List String := {callSites}
+
+/-- Every write or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
+`FreshBuild.authoring` and `SafetyRecord.proposal`. -/
+def stateWriters : List String := {stateWriters}
+
+/-- The `Core` methods and closures run between a decision and `accept_proposal`; none
+writes or mutably borrows `Core.view` or `Core.high_tc`. -/
+def frame : List String := {frame}
+
+end Sumeragi.CompiledOwnProposalProgram
+"""
+
+
+def generate(mir):
+    actual, ops = extracted(mir)
+    common.check_templates(actual, OWN_EXPECTED, "own-proposal path")
+    return render(ops, actual)
+
+
+def main(argv=None):
+    return common.cli(__doc__, generate, OUTPUT, "compiled own-proposal path matches reducer MIR", argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

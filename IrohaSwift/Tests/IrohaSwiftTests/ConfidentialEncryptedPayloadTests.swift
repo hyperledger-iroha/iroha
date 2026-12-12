@@ -34,6 +34,19 @@ final class ConfidentialEncryptedPayloadTests: XCTestCase {
         XCTAssertEqual(decoded, original)
     }
 
+    func testSerializedPayloadEncodesMultibyteCiphertextLength() throws {
+        let ciphertext = Data((0..<300).map { UInt8($0 & 0xFF) })
+        let payload = try ConfidentialEncryptedPayload(ephemeralPublicKey: Data(repeating: 0x33, count: 32),
+                                                       nonce: Data(repeating: 0x44, count: 24),
+                                                       ciphertext: ciphertext)
+
+        let encoded = try payload.serializedPayload()
+        XCTAssertEqual(encoded[57], 0xAC)
+        XCTAssertEqual(encoded[58], 0x02)
+        XCTAssertEqual(Data(encoded.dropFirst(59)), ciphertext)
+        XCTAssertEqual(try ConfidentialEncryptedPayload.deserialize(from: encoded), payload)
+    }
+
     func testDeserializeRejectsTrailingBytes() throws {
         let payload = try ConfidentialEncryptedPayload(ephemeralPublicKey: Data(repeating: 0x01, count: 32),
                                                        nonce: Data(repeating: 0x02, count: 24),
@@ -52,7 +65,7 @@ final class ConfidentialEncryptedPayloadTests: XCTestCase {
         XCTAssertThrowsError(
             try ConfidentialEncryptedPayload(ephemeralPublicKey: Data([0x00]),
                                              nonce: Data(repeating: 0x00, count: 24),
-                                             ciphertext: Data())
+                                             ciphertext: Data([0x01]))
         ) { error in
             guard case ConfidentialEncryptedPayloadError.invalidEphemeralKeyLength(1) = error else {
                 return XCTFail("Unexpected error: \(error)")
@@ -62,9 +75,48 @@ final class ConfidentialEncryptedPayloadTests: XCTestCase {
         XCTAssertThrowsError(
             try ConfidentialEncryptedPayload(ephemeralPublicKey: Data(repeating: 0x00, count: 32),
                                              nonce: Data([0x00]),
-                                             ciphertext: Data())
+                                             ciphertext: Data([0x01]))
         ) { error in
             guard case ConfidentialEncryptedPayloadError.invalidNonceLength(1) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testInitializerRejectsEmptyCiphertext() {
+        XCTAssertThrowsError(
+            try ConfidentialEncryptedPayload(ephemeralPublicKey: Data(repeating: 0x07, count: 32),
+                                             nonce: Data(repeating: 0x22, count: 24),
+                                             ciphertext: Data())
+        ) { error in
+            guard case ConfidentialEncryptedPayloadError.emptyCiphertext = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testInitializerRejectsLowOrderEphemeralPublicKey() {
+        XCTAssertThrowsError(
+            try ConfidentialEncryptedPayload(ephemeralPublicKey: Data(repeating: 0x00, count: 32),
+                                             nonce: Data(repeating: 0x22, count: 24),
+                                             ciphertext: Data([0x01]))
+        ) { error in
+            guard case ConfidentialEncryptedPayloadError.invalidEphemeralPublicKey = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testDeserializeRejectsLowOrderEphemeralPublicKey() {
+        var encoded = Data()
+        encoded.append(ConfidentialEncryptedPayload.v1)
+        encoded.append(Data(repeating: 0x00, count: 32))
+        encoded.append(Data(repeating: 0x22, count: 24))
+        encoded.append(0x01)
+        encoded.append(0xAA)
+
+        XCTAssertThrowsError(try ConfidentialEncryptedPayload.deserialize(from: encoded)) { error in
+            guard case ConfidentialEncryptedPayloadError.invalidEphemeralPublicKey = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
         }

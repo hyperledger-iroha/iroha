@@ -5,23 +5,35 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.hyperledger.iroha.android.client.CanonicalRequestSigner;
 import org.hyperledger.iroha.android.client.ClientObserver;
 import org.hyperledger.iroha.android.client.ClientResponse;
+import org.hyperledger.iroha.android.client.LocalSigningContext;
+import org.hyperledger.iroha.android.client.ToriiCanonicalRequestAuth;
 import org.hyperledger.iroha.android.client.transport.UrlConnectionTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
+import org.hyperledger.iroha.android.model.NetworkId;
+import org.hyperledger.iroha.android.testing.TestNetworkIds;
 
 /** Smoke tests for {@link ToriiEventStreamClient}. */
 public final class ToriiEventStreamClientTests {
@@ -29,11 +41,9 @@ public final class ToriiEventStreamClientTests {
   private ToriiEventStreamClientTests() {}
 
   public static void main(final String[] args) throws Exception {
-    if (!SseServer.isSupported()) {
-      System.out.println(
-          "[IrohaAndroid] Torii SSE client tests skipped (loopback sockets disabled).");
-      return;
-    }
+    sseCanonicalSigningBindsTheExactFinalUri();
+    contractSseRemainsAnonymousWithoutSigningConfiguration();
+    sseRejectsPrecomputedOrPartialCanonicalHeadersBeforeDispatch();
     sseStreamDeliversEvents();
     sseStreamEmitsRetryHints();
     sseStreamStopsAfterClose();
@@ -42,7 +52,162 @@ public final class ToriiEventStreamClientTests {
     observersReceiveLifecycleCallbacks();
     sseRejectsInsecureAuthorizationHeader();
     sseRequestPropagatesTimeout();
+    sseRejectsCaseVariantAndRepeatedLastEventIdBeforeCanonicalDispatch();
+    ssePreservesLastEventIdForReplayCapableCustomStreams();
+    sseInsertsOptionQueryBeforeUriFragment();
+    terminalStreamErrorIsStrictlyTyped();
+    listenerProjectionPropagatesUnwrappedTypedTerminalFailure();
+    malformedTerminalStreamErrorsFailClosed();
+    sseRejectsLabelsOutsideVerifierRegistryBeforeRequest();
+    sseRejectsMalformedVerifyingKeyEventNamesBeforeRequest();
+    sseRejectsMalformedProofEventHashesBeforeRequest();
+    sseRejectsPathQueryEventFiltersBeforeRequest();
+    sseCanonicalizesVerifyingKeyNameFiltersBeforeRequest();
+    sseCanonicalizesProofHashFiltersBeforeRequest();
     System.out.println("[IrohaAndroid] Torii SSE client tests passed.");
+  }
+
+  private static void sseCanonicalSigningBindsTheExactFinalUri() throws Exception {
+    final TransportRequest[] recorded = new TransportRequest[1];
+    final AtomicReference<byte[]> signedMessage = new AtomicReference<>();
+    final NetworkId networkId = TestNetworkIds.canonical();
+    final long timestampMs = 1_700_000_000_000L;
+    final String nonce = "contract-stream-1";
+    final ToriiCanonicalRequestAuth canonicalAuth =
+        new ToriiCanonicalRequestAuth(
+            "alice@universal",
+            message -> {
+              signedMessage.set(message.clone());
+              return new byte[] {1, 2, 3};
+            },
+            Long.valueOf(timestampMs),
+            nonce);
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("https://example.com/api"))
+            .setTransportExecutor(
+                request -> {
+                  recorded[0] = request;
+                  return okSseResponse();
+                })
+            .canonicalRequestAuth(new LocalSigningContext(networkId), canonicalAuth)
+            .build();
+    final ToriiEventStreamOptions options =
+        ToriiEventStreamOptions.builder()
+            .putQueryParameter("kind", "applied")
+            .putQueryParameter("cursor", "opaque cursor")
+            .build();
+
+    client
+        .openSseStream("/v1/contracts/events/sse?z=last", options, event -> {})
+        .completion()
+        .get(1, TimeUnit.SECONDS);
+
+    if (recorded[0] == null) {
+      throw new AssertionError("expected signed contract stream request");
+    }
+    assertEquals(
+        "https://example.com/api/v1/contracts/events/sse?z=last&kind=applied&cursor=opaque+cursor",
+        recorded[0].uri().toString(),
+        "signed stream URI mismatch");
+    assertEquals(
+        Collections.singletonList("alice@universal"),
+        recorded[0].headers().get(CanonicalRequestSigner.HEADER_ACCOUNT),
+        "canonical account header mismatch");
+    assertEquals(
+        Collections.singletonList(Long.toString(timestampMs)),
+        recorded[0].headers().get(CanonicalRequestSigner.HEADER_TIMESTAMP_MS),
+        "canonical timestamp header mismatch");
+    assertEquals(
+        Collections.singletonList(nonce),
+        recorded[0].headers().get(CanonicalRequestSigner.HEADER_NONCE),
+        "canonical nonce header mismatch");
+    assertEquals(
+        Collections.singletonList("AQID"),
+        recorded[0].headers().get(CanonicalRequestSigner.HEADER_SIGNATURE),
+        "canonical signature header mismatch");
+    final byte[] expectedMessage =
+        CanonicalRequestSigner.canonicalRequestSignatureMessage(
+            networkId, "GET", recorded[0].uri(), null, timestampMs, nonce);
+    if (!Arrays.equals(expectedMessage, signedMessage.get())) {
+      throw new AssertionError("canonical signature did not bind the exact final stream URI");
+    }
+  }
+
+  private static void contractSseRemainsAnonymousWithoutSigningConfiguration()
+      throws Exception {
+    final TransportRequest[] recorded = new TransportRequest[1];
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("https://example.com"))
+            .setTransportExecutor(
+                request -> {
+                  recorded[0] = request;
+                  return okSseResponse();
+                })
+            .build();
+
+    client
+        .openSseStream(
+            "/v1/contracts/events/sse", ToriiEventStreamOptions.defaultOptions(), event -> {})
+        .completion()
+        .get(1, TimeUnit.SECONDS);
+
+    if (recorded[0] == null) {
+      throw new AssertionError("expected anonymous contract stream request");
+    }
+    for (final String header :
+        Arrays.asList(
+            CanonicalRequestSigner.HEADER_ACCOUNT,
+            CanonicalRequestSigner.HEADER_SIGNATURE,
+            CanonicalRequestSigner.HEADER_TIMESTAMP_MS,
+            CanonicalRequestSigner.HEADER_NONCE)) {
+      if (recorded[0].headers().containsKey(header)) {
+        throw new AssertionError("anonymous stream emitted canonical header " + header);
+      }
+    }
+  }
+
+  private static void sseRejectsPrecomputedOrPartialCanonicalHeadersBeforeDispatch() {
+    final int[] dispatches = new int[1];
+    final TransportExecutor executor =
+        request -> {
+          dispatches[0]++;
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient defaultHeaderClient =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("https://example.com"))
+            .setTransportExecutor(executor)
+            .putDefaultHeader("x-iroha-signature", "precomputed")
+            .build();
+    final ToriiEventStreamClient optionHeaderClient =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("https://example.com"))
+            .setTransportExecutor(executor)
+            .build();
+
+    assertCanonicalHeaderRejected(
+        defaultHeaderClient, ToriiEventStreamOptions.defaultOptions());
+    assertCanonicalHeaderRejected(
+        optionHeaderClient,
+        ToriiEventStreamOptions.builder()
+            .putHeader("X-IROHA-ACCOUNT", "alice@universal")
+            .build());
+    assertEquals(0, dispatches[0], "canonical header rejection must precede dispatch");
+  }
+
+  private static void assertCanonicalHeaderRejected(
+      final ToriiEventStreamClient client, final ToriiEventStreamOptions options) {
+    try {
+      client.openSseStream("/v1/contracts/events/sse", options, event -> {});
+    } catch (final IllegalArgumentException expected) {
+      if (!expected.getMessage().contains("canonicalRequestAuth")) {
+        throw new AssertionError("unexpected canonical header rejection", expected);
+      }
+      return;
+    }
+    throw new AssertionError("expected precomputed canonical header rejection");
   }
 
   private static void sseStreamDeliversEvents() throws Exception {
@@ -60,7 +225,7 @@ public final class ToriiEventStreamClientTests {
               .setTransportExecutor(new UrlConnectionTransportExecutor())
               .build();
       final ToriiEventStream stream =
-          client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener);
+          client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener);
       if (!listener.await(2, TimeUnit.SECONDS)) {
         throw new AssertionError("did not receive expected events");
       }
@@ -90,7 +255,7 @@ public final class ToriiEventStreamClientTests {
               .setTransportExecutor(new UrlConnectionTransportExecutor())
               .build();
       final ToriiEventStream stream =
-          client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener);
+          client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener);
       if (!listener.await(2, TimeUnit.SECONDS)) {
         throw new AssertionError("retry test did not receive events");
       }
@@ -117,7 +282,7 @@ public final class ToriiEventStreamClientTests {
               .setTransportExecutor(new UrlConnectionTransportExecutor())
               .build();
       final ToriiEventStream stream =
-          client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener);
+          client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener);
       if (!listener.await(2, TimeUnit.SECONDS)) {
         throw new AssertionError("close test did not receive initial event");
       }
@@ -141,7 +306,7 @@ public final class ToriiEventStreamClientTests {
             .addObserver(observer)
             .build();
     final ToriiEventStream stream =
-        client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener);
+        client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener);
     stream.close();
     stream.completion().get(1, TimeUnit.SECONDS);
     if (!pending.isCancelled()) {
@@ -169,7 +334,7 @@ public final class ToriiEventStreamClientTests {
             .addObserver(observer)
             .build();
     final ToriiEventStream stream =
-        client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener);
+        client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener);
     try {
       stream.completion().get(1, TimeUnit.SECONDS);
     } catch (Exception ignored) {
@@ -207,7 +372,7 @@ public final class ToriiEventStreamClientTests {
             .build();
     final ToriiEventStream stream =
         client.openSseStream(
-            "/events?kind=blocks", ToriiEventStreamOptions.defaultOptions(), listener);
+            "/v1/events/sse?kind=blocks", ToriiEventStreamOptions.defaultOptions(), listener);
     stream.completion().get(1, TimeUnit.SECONDS);
 
     if (observer.requestCount != 1 || observer.responseCount != 1 || observer.failureCount != 0) {
@@ -223,7 +388,7 @@ public final class ToriiEventStreamClientTests {
     if (customHeader == null || !customHeader.contains("true")) {
       throw new AssertionError("default headers not propagated to request");
     }
-    if (!recorded.uri().toString().equals("http://example.com/base/events?kind=blocks")) {
+    if (!recorded.uri().toString().equals("http://example.com/base/v1/events/sse?kind=blocks")) {
       throw new AssertionError("unexpected SSE target URI: " + recorded.uri());
     }
     if (listener.events.isEmpty() || !"ok".equals(listener.events.get(0).data())) {
@@ -243,7 +408,7 @@ public final class ToriiEventStreamClientTests {
             .putDefaultHeader("Authorization", "Bearer token")
             .build();
     try {
-      client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), event -> {});
+      client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), event -> {});
     } catch (final IllegalArgumentException expected) {
       assert expected.getMessage().contains("refuses insecure transport")
           : "expected insecure transport rejection";
@@ -276,7 +441,7 @@ public final class ToriiEventStreamClientTests {
     final Duration timeout = Duration.ofSeconds(5);
     final ToriiEventStreamOptions options =
         ToriiEventStreamOptions.builder().setTimeout(timeout).build();
-    final ToriiEventStream stream = client.openSseStream("/events", options, listener);
+    final ToriiEventStream stream = client.openSseStream("/v1/events/sse", options, listener);
     stream.completion().get(1, TimeUnit.SECONDS);
 
     final TransportRequest recorded =
@@ -284,11 +449,460 @@ public final class ToriiEventStreamClientTests {
     assertEquals(timeout, recorded.timeout(), "timeout should propagate to request");
   }
 
+  private static void sseRejectsCaseVariantAndRepeatedLastEventIdBeforeCanonicalDispatch() {
+    final java.util.concurrent.atomic.AtomicInteger dispatches =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final TransportExecutor executor =
+        request -> {
+          dispatches.incrementAndGet();
+          return okSseResponse();
+        };
+
+    for (final String path :
+        List.of("/v1/events/sse", "/v1/contracts/events/sse?kind=applied")) {
+      final ToriiEventStreamClient client =
+          ToriiEventStreamClient.builder()
+              .setBaseUri(URI.create("http://example.com/base"))
+              .setTransportExecutor(executor)
+              .putDefaultHeader("Last-Event-ID", "first")
+              .build();
+      final ToriiEventStreamOptions options =
+          ToriiEventStreamOptions.builder()
+              .headers(
+                  new java.util.LinkedHashMap<>(
+                      Map.of("lAsT-eVeNt-Id", "second", "last-event-id", "third")))
+              .build();
+
+      try {
+        client.openSseStream(path, options, event -> {});
+      } catch (final IllegalArgumentException expected) {
+        if (!expected.getMessage().contains("no replay log")) {
+          throw new AssertionError("unexpected resume rejection: " + expected.getMessage());
+        }
+        continue;
+      }
+      throw new AssertionError("Expected Last-Event-ID to be rejected for " + path);
+    }
+    assertEquals(0, dispatches.get(), "resume headers must be rejected before HTTP dispatch");
+  }
+
+  private static void ssePreservesLastEventIdForReplayCapableCustomStreams() throws Exception {
+    final TransportRequest[] recorded = new TransportRequest[1];
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com"))
+            .setTransportExecutor(
+                request -> {
+                  recorded[0] = request;
+                  return okSseResponse();
+                })
+            .build();
+    final ToriiEventStreamOptions options =
+        ToriiEventStreamOptions.builder()
+            .putHeader("Last-Event-ID", "registry-42")
+            .build();
+
+    client
+        .openSseStream(
+            "/v1/sorafs/reputation/events/stream", options, event -> {})
+        .completion()
+        .get(1, TimeUnit.SECONDS);
+
+    if (recorded[0] == null) {
+      throw new AssertionError("expected replay-capable request to be dispatched");
+    }
+    assertEquals(
+        List.of("registry-42"),
+        recorded[0].headers().get("Last-Event-ID"),
+        "custom stream resume header must be preserved");
+  }
+
+  private static void sseInsertsOptionQueryBeforeUriFragment() throws Exception {
+    final TransportRequest[] recorded = new TransportRequest[1];
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com"))
+            .setTransportExecutor(
+                request -> {
+                  recorded[0] = request;
+                  return okSseResponse();
+                })
+            .build();
+    final ToriiEventStreamOptions options =
+        ToriiEventStreamOptions.builder().putQueryParameter("kind", "blocks").build();
+    final String[][] cases =
+        new String[][] {
+          {"/v1/events/sse#client-state", "kind=blocks"},
+          {"/v1/events/sse?existing=1#client-state", "existing=1&kind=blocks"}
+        };
+
+    for (final String[] testCase : cases) {
+      recorded[0] = null;
+      client
+          .openSseStream(testCase[0], options, event -> {})
+          .completion()
+          .get(1, TimeUnit.SECONDS);
+
+      if (recorded[0] == null) {
+        throw new AssertionError("expected fragment-bearing request to be dispatched");
+      }
+      assertEquals(
+          testCase[1], recorded[0].uri().getRawQuery(), "query must precede URI fragment");
+      assertEquals(
+          "client-state",
+          recorded[0].uri().getRawFragment(),
+          "URI fragment must be preserved");
+    }
+  }
+
+  private static void terminalStreamErrorIsStrictlyTyped() {
+    final String payload =
+        "{\"code\":\"stream_lagged\",\"message\":\"receiver lagged\","
+            + "\"dropped_messages\":18446744073709551615,\"replay_available\":false}";
+    final ServerSentEvent event = new ServerSentEvent("stream_error", payload, null);
+    final ToriiStreamException terminal =
+        event
+            .terminalStreamError()
+            .orElseThrow(() -> new AssertionError("missing typed terminal error"));
+
+    assertEquals("stream_lagged", terminal.code(), "terminal error code mismatch");
+    assertEquals("receiver lagged", terminal.serverMessage(), "terminal message mismatch");
+    assertEquals(
+        BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE),
+        terminal.droppedMessages(),
+        "terminal dropped-message count mismatch");
+    assertEquals(false, terminal.replayAvailable(), "terminal replay flag mismatch");
+    assertEquals(payload, terminal.rawData(), "terminal raw payload mismatch");
+    if (new ServerSentEvent("message", "{}", null).terminalStreamError().isPresent()) {
+      throw new AssertionError("ordinary event must not project to a terminal error");
+    }
+  }
+
+  private static void listenerProjectionPropagatesUnwrappedTypedTerminalFailure()
+      throws Exception {
+    final String body =
+        "event: stream_error\n"
+            + "data: {\"code\":\"stream_source_closed\",\"message\":\"source closed\","
+            + "\"dropped_messages\":null,\"replay_available\":false}\n\n";
+    final AtomicReference<Throwable> observedError = new AtomicReference<>();
+    final CountDownLatch errorLatch = new CountDownLatch(1);
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com"))
+            .setTransportExecutor(
+                request ->
+                    CompletableFuture.completedFuture(
+                        TransportResponse.builder()
+                            .setStatusCode(200)
+                            .setBody(body.getBytes(StandardCharsets.UTF_8))
+                            .build()))
+            .build();
+    final ToriiEventStream stream =
+        client.openSseStream(
+            "/v1/events/sse",
+            ToriiEventStreamOptions.defaultOptions(),
+            new ToriiEventStreamListener() {
+              @Override
+              public void onEvent(final ServerSentEvent event) {
+                event.terminalStreamError().ifPresent(error -> {
+                  throw error;
+                });
+              }
+
+              @Override
+              public void onError(final Throwable error) {
+                observedError.set(error);
+                errorLatch.countDown();
+              }
+            });
+
+    try {
+      stream.completion().get(1, TimeUnit.SECONDS);
+      throw new AssertionError("terminal stream error must fail completion");
+    } catch (final ExecutionException expected) {
+      if (!(expected.getCause() instanceof ToriiStreamException)) {
+        throw new AssertionError("completion must preserve typed terminal failure", expected);
+      }
+    }
+    if (!errorLatch.await(1, TimeUnit.SECONDS)) {
+      throw new AssertionError("listener did not receive terminal failure");
+    }
+    if (!(observedError.get() instanceof ToriiStreamException terminal)) {
+      throw new AssertionError("listener must receive typed terminal failure");
+    }
+    assertEquals(
+        "stream_source_closed", terminal.code(), "listener terminal error code mismatch");
+  }
+
+  private static void malformedTerminalStreamErrorsFailClosed() {
+    final List<String> malformedPayloads =
+        List.of(
+            "not-json",
+            "[]",
+            "{}",
+            "{\"code\":\"stream_lagged\",\"code\":\"other\",\"message\":\"lagged\",\"dropped_messages\":1,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\"lagged\",\"dropped_messages\":1,\"replay_available\":false,\"extra\":true}",
+            "{\"code\":\" stream_lagged\",\"message\":\"lagged\",\"dropped_messages\":1,\"replay_available\":false}",
+            "{\"code\":\"stream lagged\",\"message\":\"lagged\",\"dropped_messages\":1,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\" lagged\",\"dropped_messages\":1,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\"\\uD800\",\"dropped_messages\":1,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\"lagged\",\"dropped_messages\":-1,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\"lagged\",\"dropped_messages\":1.0,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\"lagged\",\"dropped_messages\":18446744073709551616,\"replay_available\":false}",
+            "{\"code\":\"stream_lagged\",\"message\":\"lagged\",\"dropped_messages\":1,\"replay_available\":null}");
+
+    for (final String payload : malformedPayloads) {
+      final ServerSentEvent event = new ServerSentEvent("stream_error", payload, null);
+      try {
+        event.terminalStreamError();
+      } catch (final ToriiStreamProtocolException expected) {
+        assertEquals(payload, expected.rawData(), "malformed raw payload mismatch");
+        if (expected.reason().isEmpty()) {
+          throw new AssertionError("malformed terminal reason must not be empty");
+        }
+        continue;
+      }
+      throw new AssertionError("Expected malformed terminal stream error rejection: " + payload);
+    }
+  }
+
+  private static void sseRejectsLabelsOutsideVerifierRegistryBeforeRequest() {
+    final AtomicBoolean requestSent = new AtomicBoolean(false);
+    final TransportExecutor executor =
+        request -> {
+          requestSent.set(true);
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com/base"))
+            .setTransportExecutor(executor)
+            .build();
+
+    for (final String filter :
+        List.of(
+            "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"halo2/ipa/orchard\",\"name\":\"vk\"},\"event_set\":{\"Registered\":true}}}",
+            "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\" halo2/ipa\",\"name\":\"vk\"},\"event_set\":{\"Registered\":true}}}",
+            "{\"Proof\":{\"id_matcher\":{\"backend\":\"mock/dev\",\"hash_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"event_set\":{\"Verified\":true}}}",
+            "{\"Proof\":{\"id_matcher\":{\"backend\":\"groth16/bls12-377\",\"hash_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"event_set\":{\"Verified\":true}}}")) {
+      try {
+        client.openSseStream("/v1/events/sse", eventFilterOptions(filter), event -> {});
+      } catch (final IllegalArgumentException expected) {
+        if (!expected.getMessage().contains("unsupported verifier-registry label")) {
+          throw new AssertionError("unexpected backend rejection message: " + expected.getMessage());
+        }
+        assertEquals(false, requestSent.get(), "request must not be sent for rejected filters");
+        continue;
+      }
+      throw new AssertionError("Expected out-of-registry backend filter rejection");
+    }
+  }
+
+  private static void sseRejectsMalformedVerifyingKeyEventNamesBeforeRequest() {
+    final AtomicBoolean requestSent = new AtomicBoolean(false);
+    final TransportExecutor executor =
+        request -> {
+          requestSent.set(true);
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com/base"))
+            .setTransportExecutor(executor)
+            .build();
+
+    for (final String nameJson :
+        List.of(
+            "\"\"",
+            "\"   \"",
+            "\"\\t\"",
+            "\"\\n\"",
+            "\"vk:main\"",
+            "42")) {
+      final String filter =
+          "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"name\":"
+              + nameJson
+              + "},\"event_set\":{\"Registered\":true}}}";
+      try {
+        client.openSseStream("/v1/events/sse", eventFilterOptions(filter), event -> {});
+      } catch (final IllegalArgumentException expected) {
+        final String message = expected.getMessage();
+        if (!message.contains("non-empty string")
+            && !message.contains("must be a string")
+            && !message.contains("must not contain ':'")) {
+          throw new AssertionError("unexpected name rejection message: " + message);
+        }
+        assertEquals(false, requestSent.get(), "request must not be sent for rejected filters");
+        continue;
+      }
+      throw new AssertionError("Expected malformed verifying key name filter rejection");
+    }
+  }
+
+  private static void sseRejectsMalformedProofEventHashesBeforeRequest() {
+    final AtomicBoolean requestSent = new AtomicBoolean(false);
+    final TransportExecutor executor =
+        request -> {
+          requestSent.set(true);
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com/base"))
+            .setTransportExecutor(executor)
+            .build();
+
+    for (final String hashJson :
+        List.of(
+            "\"\"",
+            "\"abc\"",
+            "\"" + "z".repeat(64) + "\"",
+            "\"0x0x" + "a".repeat(64) + "\"",
+            "42")) {
+      final String filter =
+          "{\"Proof\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"hash_hex\":"
+              + hashJson
+              + "},\"event_set\":{\"Verified\":true}}}";
+      try {
+        client.openSseStream("/v1/events/sse", eventFilterOptions(filter), event -> {});
+      } catch (final IllegalArgumentException expected) {
+        final String message = expected.getMessage();
+        if (!message.contains("32-byte hex string") && !message.contains("must be a string")) {
+          throw new AssertionError("unexpected hash rejection message: " + message);
+        }
+        assertEquals(false, requestSent.get(), "request must not be sent for rejected filters");
+        continue;
+      }
+      throw new AssertionError("Expected malformed proof hash filter rejection");
+    }
+  }
+
+  private static void sseRejectsPathQueryEventFiltersBeforeRequest() {
+    final AtomicBoolean requestSent = new AtomicBoolean(false);
+    final TransportExecutor executor =
+        request -> {
+          requestSent.set(true);
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com/base"))
+            .setTransportExecutor(executor)
+            .build();
+    final String filter =
+        "{\"Proof\":{\"id_matcher\":{\"backend\":\"halo2/ipa/orchard\",\"hash_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"event_set\":{\"Verified\":true}}}";
+    final String path =
+        "/v1/events/sse?filter=" + URLEncoder.encode(filter, StandardCharsets.UTF_8);
+
+    try {
+      client.openSseStream(path, ToriiEventStreamOptions.defaultOptions(), event -> {});
+    } catch (final IllegalArgumentException expected) {
+      if (!expected.getMessage().contains("unsupported verifier-registry label")) {
+        throw new AssertionError("unexpected path-query rejection message: " + expected.getMessage());
+      }
+      assertEquals(false, requestSent.get(), "request must not be sent for rejected path filters");
+      return;
+    }
+    throw new AssertionError("Expected path-query event filter rejection");
+  }
+
+  private static void sseCanonicalizesVerifyingKeyNameFiltersBeforeRequest() throws Exception {
+    final TransportRequest[] recorded = new TransportRequest[1];
+    final TransportExecutor executor =
+        request -> {
+          recorded[0] = request;
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com/base"))
+            .setTransportExecutor(executor)
+            .build();
+    final String filter =
+        "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"name\":\" vk_main \"},\"event_set\":{\"Registered\":true}}}";
+
+    client
+        .openSseStream("/v1/events/sse", eventFilterOptions(filter), event -> {})
+        .completion()
+        .get(1, TimeUnit.SECONDS);
+
+    if (recorded[0] == null) {
+      throw new AssertionError("expected canonicalized request to be sent");
+    }
+    final String normalizedFilter = queryParameter(recorded[0].uri().getRawQuery(), "filter");
+    if (!normalizedFilter.contains("\"name\":\"vk_main\"")) {
+      throw new AssertionError("verifying key name filter was not canonicalized: " + normalizedFilter);
+    }
+  }
+
+  private static void sseCanonicalizesProofHashFiltersBeforeRequest() throws Exception {
+    final TransportRequest[] recorded = new TransportRequest[1];
+    final TransportExecutor executor =
+        request -> {
+          recorded[0] = request;
+          return okSseResponse();
+        };
+    final ToriiEventStreamClient client =
+        ToriiEventStreamClient.builder()
+            .setBaseUri(URI.create("http://example.com/base"))
+            .setTransportExecutor(executor)
+            .build();
+    final String hash = "A".repeat(64);
+    final String proofHash = "B".repeat(64);
+    final String filter =
+        "{\"Proof\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"hash_hex\":\"0x"
+            + hash
+            + "\",\"proof_hash_hex\":\""
+            + proofHash
+            + "\"},\"event_set\":{\"Verified\":true}}}";
+
+    client
+        .openSseStream("/v1/events/sse", eventFilterOptions(filter), event -> {})
+        .completion()
+        .get(1, TimeUnit.SECONDS);
+
+    if (recorded[0] == null) {
+      throw new AssertionError("expected canonicalized request to be sent");
+    }
+    final String normalizedFilter = queryParameter(recorded[0].uri().getRawQuery(), "filter");
+    if (!normalizedFilter.contains("\"hash_hex\":\"" + "a".repeat(64) + "\"")
+        || !normalizedFilter.contains("\"proof_hash_hex\":\"" + "b".repeat(64) + "\"")) {
+      throw new AssertionError("proof hash filters were not canonicalized: " + normalizedFilter);
+    }
+  }
+
   private static void assertEquals(
       final Object expected, final Object actual, final String message) {
     if (expected == null ? actual != null : !expected.equals(actual)) {
       throw new AssertionError(message + " (expected=" + expected + ", actual=" + actual + ")");
     }
+  }
+
+  private static ToriiEventStreamOptions eventFilterOptions(final String filter) {
+    return ToriiEventStreamOptions.builder().putQueryParameter("filter", filter).build();
+  }
+
+  private static CompletableFuture<TransportResponse> okSseResponse() {
+    return CompletableFuture.completedFuture(
+        TransportResponse.builder()
+            .setStatusCode(200)
+            .setBody(": keepalive\n\n".getBytes(StandardCharsets.UTF_8))
+            .setMessage("OK")
+            .addHeader("Content-Type", "text/event-stream")
+            .build());
+  }
+
+  private static String queryParameter(final String rawQuery, final String name) {
+    for (final String segment : rawQuery.split("&")) {
+      final int equals = segment.indexOf('=');
+      final String rawName = equals >= 0 ? segment.substring(0, equals) : segment;
+      if (!URLDecoder.decode(rawName, StandardCharsets.UTF_8).equals(name)) {
+        continue;
+      }
+      final String rawValue = equals >= 0 ? segment.substring(equals + 1) : "";
+      return URLDecoder.decode(rawValue.replace("+", " "), StandardCharsets.UTF_8);
+    }
+    throw new AssertionError("missing query parameter " + name);
   }
 
   private interface SseHandler {
@@ -313,19 +927,9 @@ public final class ToriiEventStreamClientTests {
           URI.create(
               "http://" + address.getHostString() + ":" + Integer.toUnsignedString(address.getPort()));
       final SseServer wrapper = new SseServer(server, baseUri, handler);
-      server.createContext("/events", wrapper::handleExchange);
+      server.createContext("/v1/events/sse", wrapper::handleExchange);
       server.start();
       return wrapper;
-    }
-
-    static boolean isSupported() {
-      try {
-        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.stop(0);
-        return true;
-      } catch (final IOException | SecurityException ex) {
-        return false;
-      }
     }
 
     URI baseUri() {

@@ -5,6 +5,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
+import org.hyperledger.iroha.sdk.norito.WireLayout
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 
 /** Norito codec for encrypted Connect envelopes used by wallet-role flows. */
@@ -160,7 +161,7 @@ object ConnectEnvelopeCodec {
 
                 val algorithmLength = decoder.readLength(compactLen)
                 val algorithmBytes = decoder.readBytes(algorithmLength.toInt())
-                val algorithmDecoder = NoritoDecoder(algorithmBytes, decoder.flags, decoder.flagsHint)
+                val algorithmDecoder = NoritoDecoder(algorithmBytes, decoder.flags)
                 val algorithm = UINT32.decode(algorithmDecoder).toInt()
                 if (algorithmDecoder.remaining() != 0) {
                     throw IllegalArgumentException(
@@ -170,7 +171,7 @@ object ConnectEnvelopeCodec {
 
                 val signatureLength = decoder.readLength(compactLen)
                 val signatureBytes = decoder.readBytes(signatureLength.toInt())
-                val signatureDecoder = NoritoDecoder(signatureBytes, decoder.flags, decoder.flagsHint)
+                val signatureDecoder = NoritoDecoder(signatureBytes, decoder.flags)
                 val signature = BYTE_VECTOR.decode(signatureDecoder)
                 if (signatureDecoder.remaining() != 0) {
                     throw IllegalArgumentException(
@@ -311,6 +312,7 @@ object ConnectEnvelopeCodec {
 
             override fun decode(decoder: NoritoDecoder): EnvelopeValue {
                 val sequence = decodeField(decoder, UINT64, "envelope.seq")
+                requireNonNegativeSequence(sequence)
                 val payload = decodeField(decoder, PAYLOAD_ADAPTER, "envelope.payload")
                 return EnvelopeValue(sequence, payload)
             }
@@ -320,7 +322,7 @@ object ConnectEnvelopeCodec {
     @Throws(ConnectProtocolException::class)
     fun decodeEnvelope(framedEnvelope: ByteArray): DecodedEnvelope {
         try {
-            val decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, null)
+            val decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, ENVELOPE_SCHEMA_PATH, WireLayout.FIXED)
             return DecodedEnvelope(decoded.sequence, decoded.payload)
         } catch (ex: RuntimeException) {
             throw ConnectProtocolException("Failed to decode Connect envelope", ex)
@@ -383,6 +385,7 @@ object ConnectEnvelopeCodec {
     @Throws(ConnectProtocolException::class)
     private fun encodeEnvelope(value: EnvelopeValue): ByteArray {
         try {
+            requireNonNegativeSequence(value.sequence)
             return NoritoCodec.encode(
                 value,
                 ENVELOPE_SCHEMA_PATH,
@@ -391,6 +394,12 @@ object ConnectEnvelopeCodec {
             )
         } catch (ex: RuntimeException) {
             throw ConnectProtocolException("Failed to encode Connect envelope", ex)
+        }
+    }
+
+    private fun requireNonNegativeSequence(sequence: Long) {
+        if (sequence < 0L) {
+            throw IllegalArgumentException("sequence must be non-negative")
         }
     }
 
@@ -414,7 +423,7 @@ object ConnectEnvelopeCodec {
             throw IllegalArgumentException("$fieldName field too large: $fieldLength")
         }
         val fieldBytes = decoder.readBytes(fieldLength.toInt())
-        val child = NoritoDecoder(fieldBytes, decoder.flags, decoder.flagsHint)
+        val child = NoritoDecoder(fieldBytes, decoder.flags)
         val value = adapter.decode(child)
         if (child.remaining() != 0) {
             throw IllegalArgumentException("$fieldName trailing bytes: ${child.remaining()}")
@@ -423,11 +432,14 @@ object ConnectEnvelopeCodec {
     }
 
     private fun algorithmTag(algorithm: String?): Int {
-        if (algorithm.isNullOrBlank()) return 0
-        if ("ed25519".equals(algorithm.trim(), ignoreCase = true)) return 0
+        if (algorithm == null) throw IllegalArgumentException("Wallet signature algorithm is required")
+        if (!algorithm.all { it.code in 0x20..0x7e }) {
+            throw IllegalArgumentException("Unsupported wallet signature algorithm: $algorithm")
+        }
+        org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm }?.let { return it.bridgeCode }
         throw IllegalArgumentException("Unsupported wallet signature algorithm: $algorithm")
     }
 
     private fun algorithmName(tag: Int): String =
-        if (tag == 0) "ed25519" else "unknown($tag)"
+        org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.fromBridgeCode(tag).wireName
 }

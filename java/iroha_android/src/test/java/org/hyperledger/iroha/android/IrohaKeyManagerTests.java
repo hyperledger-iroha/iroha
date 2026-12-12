@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.android;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
@@ -24,6 +26,8 @@ import org.hyperledger.iroha.android.crypto.keystore.KeyGenParameters;
 import org.hyperledger.iroha.android.crypto.keystore.KeystoreBackend;
 import org.hyperledger.iroha.android.crypto.keystore.KeyGenerationResult;
 import org.hyperledger.iroha.android.crypto.keystore.KeystoreKeyProvider;
+import org.hyperledger.iroha.android.crypto.keystore.attestation.AndroidAttestationRevocationPolicyV1;
+import org.hyperledger.iroha.android.crypto.keystore.attestation.AndroidAttestationRevocationTestFixtures;
 import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationResult;
 import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationVerificationException;
 import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationVerifier;
@@ -66,6 +70,7 @@ public final class IrohaKeyManagerTests {
           + "FxdGTgtauVtYo24deQ==");
 
   private static final byte[] STRONGBOX_CHALLENGE = hex("4145454245");
+  private static final long EVALUATION_TIME_EPOCH_MILLIS = 1761408000000L;
   private static final byte[] ED25519_SPKI_PREFIX =
       new byte[] {
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
@@ -82,9 +87,11 @@ public final class IrohaKeyManagerTests {
     shouldFailWhenStrongBoxUnavailable();
     shouldRejectProviderReturnsNonEd25519Key();
     shouldVerifyAttestationViaManager();
+    shouldRejectAliasCollisionAcrossProviders();
     shouldGenerateAttestationViaManager();
     shouldSignPayloadViaAlias();
     shouldGenerateMlDsaKeysWhenConfigured();
+    shouldRejectMalformedMlDsaSignatures();
     shouldRejectMlDsaHardwarePreferences();
     System.out.println("[IrohaAndroid] Key manager smoke tests passed.");
   }
@@ -246,16 +253,14 @@ public final class IrohaKeyManagerTests {
             .addCertificate(STRONGBOX_CERT)
             .addCertificate(ROOT_CERT)
             .build());
+    backend.setAttestedKey("attested-alias");
 
     final IrohaKeyManager manager =
         IrohaKeyManager.fromProviders(
             List.of(keystoreProvider, new SoftwareKeyProvider()));
 
-    manager.generateOrLoad(
-        "attested-alias", IrohaKeyManager.KeySecurityPreference.STRONGBOX_PREFERRED);
-
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
 
     final Optional<AttestationResult> result =
         manager.verifyAttestation("attested-alias", verifier, STRONGBOX_CHALLENGE);
@@ -282,18 +287,56 @@ public final class IrohaKeyManagerTests {
         IrohaKeyManager.fromProviders(
             List.of(keystoreProvider, new SoftwareKeyProvider()));
 
-    manager.generateOrLoad(
-        "attest-on-demand", IrohaKeyManager.KeySecurityPreference.STRONGBOX_PREFERRED);
+    backend.setAttestedKey("attest-on-demand");
 
     final Optional<KeyAttestation> generated =
         manager.generateAttestation("attest-on-demand", STRONGBOX_CHALLENGE);
     assert generated.isPresent() : "Expected generated attestation bundle";
 
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
     final Optional<AttestationResult> verified =
         manager.verifyAttestation("attest-on-demand", verifier, STRONGBOX_CHALLENGE);
     assert verified.isPresent() : "Generated attestation should verify";
+  }
+
+  private static void shouldRejectAliasCollisionAcrossProviders() throws Exception {
+    final KeyProviderMetadata metadata =
+        KeyProviderMetadata.builder("attesting-strongbox")
+            .setStrongBoxBacked(true)
+            .setSupportsAttestationCertificates(true)
+            .build();
+    final AttestingBackend attesting =
+        new AttestingBackend(metadata, STRONGBOX_CERT, ROOT_CERT);
+    final AttestingBackend conflicting =
+        new AttestingBackend(metadata, STRONGBOX_CERT, ROOT_CERT);
+    attesting.setAttestation(
+        "colliding-alias",
+        KeyAttestation.builder()
+            .setAlias("colliding-alias")
+            .addCertificate(STRONGBOX_CERT)
+            .addCertificate(ROOT_CERT)
+            .build());
+    attesting.setAttestedKey("colliding-alias");
+    conflicting.setKeyFromCertificate("colliding-alias", ROOT_CERT);
+
+    final IrohaKeyManager manager =
+        IrohaKeyManager.fromProviders(
+            List.of(
+                new KeystoreKeyProvider(attesting, KeyGenParameters.builder().build()),
+                new KeystoreKeyProvider(conflicting, KeyGenParameters.builder().build())));
+    final AttestationVerifier verifier =
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+
+    boolean threw = false;
+    try {
+      manager.verifyAttestation("colliding-alias", verifier, STRONGBOX_CHALLENGE);
+    } catch (final AttestationVerificationException expected) {
+      threw = true;
+      assert expected.getMessage().contains("different public keys")
+          : "Expected a provider-collision failure";
+    }
+    assert threw : "Conflicting keys for one alias across providers must fail closed";
   }
 
   private static void shouldSignPayloadViaAlias() throws Exception {
@@ -314,9 +357,7 @@ public final class IrohaKeyManagerTests {
 
   private static void shouldGenerateMlDsaKeysWhenConfigured() throws Exception {
     if (!NativeSignerBridge.isNativeAvailable()) {
-      System.out.println(
-          "[IrohaAndroid] Skipping ML-DSA key manager test (native bridge unavailable).");
-      return;
+      throw new AssertionError("connect_norito_bridge ABI 33 is required for ML-DSA keys");
     }
     final IrohaKeyManager manager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.ML_DSA);
     final KeyPair keyPair =
@@ -341,11 +382,45 @@ public final class IrohaKeyManagerTests {
     assert verified : "Generated ML-DSA signature must verify via the native bridge";
   }
 
+  private static void shouldRejectMalformedMlDsaSignatures() throws Exception {
+    if (!NativeSignerBridge.isNativeAvailable()) {
+      throw new AssertionError(
+          "connect_norito_bridge ABI 33 is required for ML-DSA signature admission");
+    }
+    final byte[] seed = new byte[32];
+    Arrays.fill(seed, (byte) 0x44);
+    final NativeSignerBridge.KeypairBytes pair =
+        NativeSignerBridge.keypairFromSeed(SigningAlgorithm.ML_DSA, seed);
+    final byte[] message =
+        IrohaHash.prehash(
+            "java-android-ml-dsa-signature-admission".getBytes(StandardCharsets.UTF_8));
+    final byte[] signature =
+        NativeSignerBridge.signDetached(SigningAlgorithm.ML_DSA, pair.privateKey(), message);
+
+    assert NativeSignerBridge.verifyDetached(
+            SigningAlgorithm.ML_DSA, pair.publicKey(), message, signature)
+        : "Valid ML-DSA signature must verify via the native bridge";
+
+    final byte[] shortSignature = Arrays.copyOf(signature, signature.length - 1);
+    final byte[] overlongSignature = Arrays.copyOf(signature, signature.length + 1);
+    overlongSignature[overlongSignature.length - 1] = 0x42;
+    final byte[] allZeroSignature = new byte[signature.length];
+
+    assert !NativeSignerBridge.verifyDetached(
+            SigningAlgorithm.ML_DSA, pair.publicKey(), message, shortSignature)
+        : "Short ML-DSA signature must not verify";
+    assert !NativeSignerBridge.verifyDetached(
+            SigningAlgorithm.ML_DSA, pair.publicKey(), message, overlongSignature)
+        : "Overlong ML-DSA signature must not verify";
+    assert !NativeSignerBridge.verifyDetached(
+            SigningAlgorithm.ML_DSA, pair.publicKey(), message, allZeroSignature)
+        : "All-zero ML-DSA signature must not verify";
+  }
+
   private static void shouldRejectMlDsaHardwarePreferences() throws Exception {
     if (!NativeSignerBridge.isNativeAvailable()) {
-      System.out.println(
-          "[IrohaAndroid] Skipping ML-DSA hardware preference test (native bridge unavailable).");
-      return;
+      throw new AssertionError(
+          "connect_norito_bridge ABI 33 is required for ML-DSA hardware preference checks");
     }
     final IrohaKeyManager manager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.ML_DSA);
     boolean threw = false;
@@ -360,6 +435,16 @@ public final class IrohaKeyManagerTests {
 
   private static byte[] decodeBase64(final String value) {
     return Base64.getDecoder().decode(value);
+  }
+
+  private static AttestationVerifier.Builder verifierBuilder() {
+    final AndroidAttestationRevocationPolicyV1 policy =
+        AndroidAttestationRevocationTestFixtures.policy(
+            EVALUATION_TIME_EPOCH_MILLIS,
+            86_400L,
+            java.util.Collections.emptyList(),
+            java.util.Collections.emptyList());
+    return AttestationVerifier.builder(policy, EVALUATION_TIME_EPOCH_MILLIS);
   }
 
   private static byte[] hex(final String value) {
@@ -433,6 +518,20 @@ public final class IrohaKeyManagerTests {
     @Override
     public KeyProviderMetadata metadata() {
       return metadata;
+    }
+
+    @Override
+    public org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcomeFor(
+        final String alias, final KeyPair keyPair) {
+      final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route route;
+      if (metadata.strongBoxBacked()) {
+        route = org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.STRONGBOX;
+      } else if (metadata.hardwareBacked()) {
+        route = org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.HARDWARE;
+      } else {
+        route = org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE;
+      }
+      return new org.hyperledger.iroha.android.crypto.KeyGenerationOutcome(keyPair, route);
     }
 
     @Override
@@ -561,6 +660,18 @@ public final class IrohaKeyManagerTests {
 
     void setAttestation(final String alias, final KeyAttestation attestation) {
       attestations.put(alias, attestation);
+    }
+
+    void setAttestedKey(final String alias) throws Exception {
+      setKeyFromCertificate(alias, leafCertificate);
+    }
+
+    void setKeyFromCertificate(final String alias, final byte[] certificateDer) throws Exception {
+      final java.security.cert.X509Certificate certificate =
+          (java.security.cert.X509Certificate)
+              java.security.cert.CertificateFactory.getInstance("X.509")
+                  .generateCertificate(new ByteArrayInputStream(certificateDer));
+      keys.put(alias, new KeyPair(certificate.getPublicKey(), null));
     }
   }
 }

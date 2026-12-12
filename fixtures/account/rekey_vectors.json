@@ -1,0 +1,1162 @@
+{
+  "burn_page_curves": [
+    1,
+    2,
+    4,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "conventions": {
+    "burn_page": "polkaswap-exchange-web src/utils/soraNexusAccount.ts at eb6722dc",
+    "derived": "retired_id = AccountId::new(derive_non_signing_ed25519_public_key(domain, fields)); new_id = AccountIdBytes::protocol(domain, fields)",
+    "hex": "lowercase, no prefix",
+    "rekey": "new_id = new header | curve byte (0x00 for multisig) | BLAKE2b-384(new header | retired ID bytes after the header), after the retired decoder validates the controller; new header 0x04 for single key, 0x0C for multisig",
+    "retired_decoder": "AccountAddress::from_i105_for_discriminant(literal, Some(753)), the canonical-spelling check and AccountAddress::to_account_id, as the claim path parses sora_nexus_claim_recipient today"
+  },
+  "derived": [
+    {
+      "case_id": "D1",
+      "derivation_counter": 0,
+      "derived_ed25519_key_hex": "41447ab5f6087cbfedd28aa767cf5d92fa83f96b6f48c87cd5cdb83c7cf9e2f6",
+      "domain_ascii": "iroha-native-asset-escrow-v1",
+      "fields_hex": [
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "3632466b344650634d754c765735516a44474e463261346a416d6a4d"
+      ],
+      "fields_shape": "network ID (32 bytes), escrow ID hash (32 bytes), asset definition literal",
+      "new_i105": {
+        "sora": "sora2FAﾚTﾀヱﾎｱﾚｱG5Wﾜｷヱｳ9PbﾐﾂﾉｲﾓｦｳLﾍwDｵmﾓtﾉｱgpﾑcCｼ4ｽCoｶyﾆﾊjヰﾄdBwAiVWJ42T",
+        "test": "test2FAﾚTﾀヱﾎｱﾚｱG5Wﾜｷヱｳ9PbﾐﾂﾉｲﾓｦｳLﾍwDｵmﾓtﾉｱgpﾑcCｼ4ｽCoｶyﾆﾊjヰﾄdBwAiVWJ42T"
+      },
+      "new_id_hex": "1400e335f6957a7a5678bc00fc4f24eec7f8bacd4bdd308ce4252523aa59a0e76ab1a843f951bab93ed5279621e3a32a7d2e",
+      "owner": "iroha_core smartcontracts/isi/escrow.rs",
+      "retired_i105": {
+        "sora": "sorauﾛ1NﾉﾈKkHｲﾀtﾇEﾕﾇVWpbfｴDﾌﾐｴpﾀﾈEｱB4ﾂﾂnﾎy1oｹヰSR3PFW"
+      },
+      "retired_id_hex": "0200012041447ab5f6087cbfedd28aa767cf5d92fa83f96b6f48c87cd5cdb83c7cf9e2f6",
+      "single_key_branch_id_hex": "04012542d331f04d4620834eb19a51552640758029a9df14d9333d6148d5fefe0f8c3017d569ae4513a6dfea4676460d73bf",
+      "single_key_branch_note": "R's single-key branch applied to the retired derived ID: a single-key ID of the derived point, which no key controls and which differs from the protocol ID; D applies first"
+    },
+    {
+      "case_id": "D2",
+      "derivation_counter": 6,
+      "derived_ed25519_key_hex": "30060aa66233f7bd052dfacd5b6964fae5a785d3cb8b7258813d06f4fe1fcc52",
+      "domain_ascii": "iroha:bond:vault:v1",
+      "fields_hex": [
+        "00112233445566778899aabbccddeeff"
+      ],
+      "fields_shape": "asset definition AID bytes",
+      "new_i105": {
+        "sora": "sora2FAhpZTﾈqヰUjpdｱxEaRﾌqﾜ9JｽｦｾZﾜﾜﾃｿｦｷGﾖヱｷuP4ﾍpﾉCﾜﾐvﾌdｼﾛ2sCｿNp261WESB4",
+        "test": "test2FAhpZTﾈqヰUjpdｱxEaRﾌqﾜ9JｽｦｾZﾜﾜﾃｿｦｷGﾖヱｷuP4ﾍpﾉCﾜﾐvﾌdｼﾛ2sCｿNp261WESB4"
+      },
+      "new_id_hex": "1400c175afc89a0ee242f8d49179d69d055c0754ff3507c31c451cd0ea79e12ee8f3122e0bb61d6f37ae3228c1905fb62d83",
+      "owner": "iroha_data_model bond.rs",
+      "retired_i105": {
+        "sora": "sorauﾛ1NﾜｷvﾊｽmWﾒZｴDｺﾈKykDｼ39ｹﾐHﾚQMpｾ4tヱﾆﾏyDﾌｳiU456HC"
+      },
+      "retired_id_hex": "0200012030060aa66233f7bd052dfacd5b6964fae5a785d3cb8b7258813d06f4fe1fcc52",
+      "single_key_branch_id_hex": "0401379770287493161b3320a6eeed97138705609dfb8286f019a7d49f112860a0694027a5c12d88e78e85aafd066926585a",
+      "single_key_branch_note": "R's single-key branch applied to the retired derived ID: a single-key ID of the derived point, which no key controls and which differs from the protocol ID; D applies first"
+    },
+    {
+      "case_id": "D3",
+      "derivation_counter": 10,
+      "derived_ed25519_key_hex": "17ebe9f3427cf1a136d61a39d814e9f53dc6bdae6365f72bccdb16c8ee784b39",
+      "domain_ascii": "iroha:sccp:v1:route-escrow",
+      "fields_hex": [
+        "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        "74616972615f6574685f786f72",
+        "786f72"
+      ],
+      "fields_shape": "network ID (32 bytes), route ID, asset label",
+      "new_i105": {
+        "sora": "sora2F9ﾕﾗﾈﾅQｽｷoﾃﾁRy2Mmﾁﾉ6cﾚﾖﾂｻｻｱｺJTuﾗﾙU6tUﾉZtｼﾚﾒｿDﾈ5b8X6ｷﾀｼﾐｹaﾘUMCPP6F",
+        "test": "test2F9ﾕﾗﾈﾅQｽｷoﾃﾁRy2Mmﾁﾉ6cﾚﾖﾂｻｻｱｺJTuﾗﾙU6tUﾉZtｼﾚﾒｿDﾈ5b8X6ｷﾀｼﾐｹaﾘUMCPP6F"
+      },
+      "new_id_hex": "140090d83213e7d8c6df1acb0ebdb631a1736243db5ac4427a8c69a2fae1b90e85368f21682dd0f4bd78d247d7814bf4be73",
+      "owner": "iroha_data_model sccp/escrow.rs",
+      "retired_i105": {
+        "sora": "sorauﾛ1NuｾTﾌヱｼL5ﾃヰﾐTﾓXｾbuNﾍﾄﾓｦﾖﾃｳjHﾓgbDfJｺ75nv4JMP4D"
+      },
+      "retired_id_hex": "0200012017ebe9f3427cf1a136d61a39d814e9f53dc6bdae6365f72bccdb16c8ee784b39",
+      "single_key_branch_id_hex": "04019d0705244c9937bbd216180fe15b6ffe6035919cd0eedf2b69ba4b07bca857b8021c49ee599052e2e919e573665dac40",
+      "single_key_branch_note": "R's single-key branch applied to the retired derived ID: a single-key ID of the derived point, which no key controls and which differs from the protocol ID; D applies first"
+    },
+    {
+      "case_id": "D4",
+      "derivation_counter": 7,
+      "derived_ed25519_key_hex": "2b1d6ac4570414a980453b781a1cb2469e03300de2c28f77155e40ac286bc75c",
+      "domain_ascii": "iroha:localnet:gas-custody:v1",
+      "fields_hex": [
+        "65643031323044373541393830313832423130414237443534424645443343393634303733413045453137324633444141363233323541463032314136384637303735313141"
+      ],
+      "fields_shape": "genesis public key in its text form",
+      "new_i105": {
+        "sora": "sora2FAtｾWﾋS6BｱﾋﾊﾏKｷﾀxCﾂ4oeｸ7wﾗvpﾆｲｿHﾗｴNEﾙﾂV697cCﾛGHﾋPoXﾂﾚEｴｲisM45QDG6",
+        "test": "test2FAtｾWﾋS6BｱﾋﾊﾏKｷﾀxCﾂ4oeｸ7wﾗvpﾆｲｿHﾗｴNEﾙﾂV697cCﾛGHﾋPoXﾂﾚEｴｲisM45QDG6"
+      },
+      "new_id_hex": "1400ccf9904e4afd2ab9f6f461fb595c1d89f05fd9c4bbdccf60872732dacc5d8c6bb56a91f163ece7febd31bddfd595675e",
+      "owner": "iroha_deploy localnet/genesis.rs and sora_network.rs",
+      "retired_i105": {
+        "sora": "sorauﾛ1NﾇUJf95ﾕｶapｲｲtｻUhﾕﾀｽGnTBNrﾒ9ｹAｻ4ﾄﾕvJ5ｦG5T57GP"
+      },
+      "retired_id_hex": "020001202b1d6ac4570414a980453b781a1cb2469e03300de2c28f77155e40ac286bc75c",
+      "single_key_branch_id_hex": "0401c50f1c9cd2416f55f1f597982bd692320c4736c4e07bfb1fb3b744049ff029f33ea5fedd60d6cc0a6bf259f38439dfd2",
+      "single_key_branch_note": "R's single-key branch applied to the retired derived ID: a single-key ID of the derived point, which no key controls and which differs from the protocol ID; D applies first"
+    }
+  ],
+  "format_version": 1,
+  "generator": "scripts/account_rekey_vectors.py",
+  "negative": [
+    {
+      "burn_page_accepts": false,
+      "case_id": "RN1",
+      "detail": "extended single-key form for a key of at most 255 bytes",
+      "i105": "sora2QﾙjCaｻQｿｿﾇpｻヱr7ExKGPﾛPﾏﾙk1DhiZｦSｷｼAﾙX8ﾊヰDｦNHFAFPM",
+      "input_hex": "02020100200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "layer": "id_bytes",
+      "note": "extended single-key form (tag 0x02) for a 32-byte key; canonical only above 255 bytes",
+      "refusal": "non_canonical_encoding",
+      "retired_decoder_error": "ERR_INVALID_LENGTH",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (a non-canonical retired encoding); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN2",
+      "detail": "norm_version 0",
+      "i105": "sora115ﾓbﾄYﾚﾃZDzﾙEｿokｷVｳｹｽZﾃｶsｻdﾐｴﾊQXVgﾋAﾅﾂ5ｿp3A6QH8",
+      "input_hex": "000001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "layer": "id_bytes",
+      "note": "header 0x00 (norm_version 0) before a valid single-key payload; the burn page reads only the extension bit and the class of the header",
+      "refusal": "non_canonical_encoding",
+      "retired_decoder_error": "ERR_INVALID_NORM_VERSION",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (a non-canonical retired encoding); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN3",
+      "detail": "version 1",
+      "i105": "sora9vzVｴヰzｷtxﾄPrｳEｽYﾒｵUｼZ5ﾍﾂXphvｦiTWﾆﾄNﾁpﾐｼF9ﾘELT3U3",
+      "input_hex": "220001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "layer": "id_bytes",
+      "note": "header 0x22 (header version 1) before a valid single-key payload",
+      "refusal": "non_canonical_encoding",
+      "retired_decoder_error": "ERR_INVALID_HEADER_VERSION",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (a non-canonical retired encoding); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN4",
+      "detail": "members not in canonical order or repeated",
+      "i105": "soramYXkｿuDｦMﾆHaﾅﾏﾋﾖｼ5ﾏﾜFｽﾂnQｴKajkGﾒﾈｶｵﾃxAb8Vaﾀkｲﾎｼeﾑｺﾜ7RkｾPｵgﾍXﾓU3ｹｴyﾅLjﾛN2KﾄｲﾐbｿiｻfｴEﾑｴﾎdHﾈUｸｸｻeWT45N7GU",
+      "input_hex": "0a0101000200020100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c977873701000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84",
+      "layer": "id_bytes",
+      "note": "the 2-of-2 multisig of address_vectors.json with its members swapped: not in canonical order; the burn page checks no policy rule",
+      "refusal": "invalid_multisig_policy",
+      "retired_decoder_error": "ERR_INVALID_MULTISIG_POLICY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (the multisig policy rules); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RN5",
+      "detail": "1 bytes after the controller",
+      "i105": "sora2QGﾌuPaｺ6ﾅ3otmuｹEﾓzKｸXﾊ3ﾚヰｾｼMﾐSﾊﾍﾁrｶﾓﾏyヱSヰｳﾄHBJ6G1",
+      "input_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d00",
+      "layer": "id_bytes",
+      "note": "a zero byte after a valid single-key payload",
+      "refusal": "non_canonical_encoding",
+      "retired_decoder_error": "ERR_UNEXPECTED_TRAILING_BYTES",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (a non-canonical retired encoding); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN6",
+      "detail": "small-order Ed25519 point",
+      "i105": "sorauﾛ1NcﾐMkRAﾄMCﾘﾜRnヰSRﾐﾋhﾐdJﾏTｴ7ｼvｾSﾒﾖmﾉ9vﾒﾘDH7VEV",
+      "input_hex": "020001200100000000000000000000000000000000000000000000000000000000000000",
+      "layer": "id_bytes",
+      "note": "Ed25519 identity point: small order",
+      "refusal": "invalid_key",
+      "retired_decoder_error": "ERR_INVALID_PUBLIC_KEY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (invalid key); 9.3.5: manual review (an invalid key)"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN7",
+      "detail": "Ed25519 point outside the prime-order subgroup",
+      "i105": "sorauﾛ1Nu4ﾙkﾒﾓﾁﾜZﾅcyQｾｳ6ﾋHmﾚhgﾇﾌNﾔﾅ5ｶyBｿﾕ5YrﾓGFN75S1",
+      "input_hex": "0200012016a567fe7d4ef5482ab4012c369bf8c5f11e8d0c2559dcda50fde59708f8aee5",
+      "layer": "id_bytes",
+      "note": "RFC 8032 TEST 1 point plus the point of order 2: outside the prime-order subgroup",
+      "refusal": "invalid_key",
+      "retired_decoder_error": "ERR_INVALID_PUBLIC_KEY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (invalid key); 9.3.5: manual review (an invalid key)"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN8",
+      "detail": "non-canonical Ed25519 encoding",
+      "i105": "sorauﾛ1Q3ｼｹﾘｳeHCVDﾕｶLﾆﾙCDJｴxMﾍ5uWｻｦS6hﾋﾕx5ﾉDoﾜGEK4RS",
+      "input_hex": "02000120eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "layer": "id_bytes",
+      "note": "y = p + 1: a non-canonical encoding of the identity",
+      "refusal": "invalid_key",
+      "retired_decoder_error": "ERR_INVALID_PUBLIC_KEY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (invalid key); 9.3.5: manual review (an invalid key)"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN9",
+      "detail": "secp256k1 x coordinate is not on the curve",
+      "i105": "sora2QHHｴﾒA6qmﾊｲﾍｾ3zLｻzPﾀﾌTMｳHvrhｵﾋｸcGgqbﾜﾗnSｽﾑｱAW6299",
+      "input_hex": "020004210212273e8810581e58948d3fb8f9e8ad53aaa21492ebb8703915bbb565a21b7fcd",
+      "layer": "id_bytes",
+      "note": "secp256k1 x coordinate with no curve point",
+      "refusal": "invalid_key",
+      "retired_decoder_error": "ERR_INVALID_PUBLIC_KEY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (invalid key); 9.3.5: manual review (an invalid key)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RN10",
+      "detail": "curve identifier 0x06 is not assigned",
+      "i105": "sorauﾛPZx4Ue9ﾓﾕcﾙｦﾀYｾﾁｲﾙ6nb1JﾚRPﾃﾆﾉsQoｴuﾀyﾄgｼｵTQCEUS",
+      "input_hex": "020006200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "layer": "id_bytes",
+      "note": "curve 0x06, assigned to no algorithm. No curve exists that the retired layout accepted and section 3.2 does not assign: the retired decoder's registry is section 3.2's thirteen identifiers, and the burn page accepts a subset of them",
+      "refusal": "unassigned_curve",
+      "retired_decoder_error": "ERR_UNKNOWN_CURVE",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (no section 3.2 curve); 9.3.5: manual review (a curve section 3.2 does not assign)"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN11",
+      "detail": "zero threshold",
+      "i105": "soramYXkｿSｵkRヱehｻ2ｿXﾗdｿcﾎbｷﾛTSｸoRtAEｲcxUxﾉﾈqZqKｵuｻPwﾛｾﾃbFYu9NXﾓｹxﾎTﾋｿPRyQﾜBﾅﾋAPCZDWzQXｼｺcYV96ﾌ8ﾅR6BｵAWUWDA",
+      "input_hex": "0a01010000000201000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de840100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "layer": "id_bytes",
+      "note": "multisig threshold 0",
+      "refusal": "invalid_multisig_policy",
+      "retired_decoder_error": "ERR_INVALID_MULTISIG_POLICY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (the multisig policy rules); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN12",
+      "detail": "policy has no members",
+      "i105": "soraM2Ru4ﾓﾔｹ32PLLN",
+      "input_hex": "0a010100010000",
+      "layer": "id_bytes",
+      "note": "multisig with no members; the burn page accepts it",
+      "refusal": "invalid_multisig_policy",
+      "retired_decoder_error": "ERR_INVALID_MULTISIG_POLICY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (the multisig policy rules); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN13",
+      "detail": "policy version 2",
+      "i105": "soramYYHﾐXヰﾇgyﾙﾛﾂﾂﾃNﾌFｿ2PﾖﾌDﾍﾄｴﾂYﾉﾄﾘoﾜﾌK5mNeｸ4ﾏzb76cﾘﾍﾏGﾙﾍﾄﾘｺﾚFﾈEﾃﾎcQXｦﾓGCﾈBｷj6ob2G9ﾓﾄｹﾁKヰTﾅ4bﾒﾎJﾌ4ﾖXMR91S",
+      "input_hex": "0a01020002000201000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de840100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "layer": "id_bytes",
+      "note": "multisig policy version 2; the burn page skips the version byte",
+      "refusal": "invalid_multisig_policy",
+      "retired_decoder_error": "ERR_INVALID_MULTISIG_POLICY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (the multisig policy rules); 9.3.5: manual review"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "RN14",
+      "detail": "ed25519 key is not 32 non-zero bytes",
+      "i105": "soraNｲﾙﾊEﾁ4ﾅﾍｶutUﾒｱqﾆsﾅ5DmﾉﾃﾔEﾚ1ﾑﾐﾈﾅqヱｷ3ｼﾔmﾁﾅQYFHP8",
+      "input_hex": "0200011f0b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f",
+      "layer": "id_bytes",
+      "note": "31-byte Ed25519 key; the burn page accepts any non-zero key length",
+      "refusal": "invalid_key",
+      "retired_decoder_error": "ERR_INVALID_PUBLIC_KEY",
+      "spec_reason": "9.3.2: the controller fails the validation of section 3.2 (invalid key); 9.3.5: manual review (an invalid key)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL1",
+      "detail": "symbol '0' is not in the I105 alphabet",
+      "i105": "sorauﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV0",
+      "layer": "i105",
+      "note": "the last symbol replaced by `0`, outside the alphabet",
+      "refusal": "malformed_literal",
+      "retired_decoder_error": "ERR_INVALID_I105_CHAR",
+      "spec_reason": "9.3.5: manual review (a malformed literal)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL2",
+      "detail": "6 symbols",
+      "i105": "sorauﾛ1Nkﾍ",
+      "layer": "i105",
+      "note": "six payload symbols: no room for a payload",
+      "refusal": "malformed_literal",
+      "retired_decoder_error": "ERR_I105_TOO_SHORT",
+      "spec_reason": "9.3.5: manual review (a malformed literal)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL3",
+      "detail": "the I105 checksum does not match",
+      "i105": "sorauﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV2",
+      "layer": "i105",
+      "note": "the last checksum symbol changed",
+      "refusal": "bad_checksum",
+      "retired_decoder_error": "ERR_CHECKSUM_MISMATCH",
+      "spec_reason": "9.3.5: manual review (a malformed literal: the I105 checksum fails)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL4",
+      "detail": "no chain sentinel",
+      "i105": "uﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "layer": "i105",
+      "note": "the sentinel removed",
+      "refusal": "malformed_literal",
+      "retired_decoder_error": "ERR_MISSING_I105_SENTINEL",
+      "spec_reason": "9.3.5: manual review (a malformed literal)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL5",
+      "detail": "sentinel 'test', not chain 753",
+      "i105": "testuﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "layer": "i105",
+      "note": "a valid retired literal under the `test` sentinel",
+      "refusal": "wrong_network",
+      "retired_decoder_error": "ERR_UNEXPECTED_NETWORK_PREFIX",
+      "spec_reason": "9.3.5: manual review (a malformed literal: another chain's sentinel)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL6",
+      "detail": "norm_version 2",
+      "i105": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+      "layer": "i105",
+      "note": "commitment-form single-key literal (section 10 V1) in a version 1 remark",
+      "refusal": "commitment_form_literal",
+      "retired_decoder_error": "ERR_INVALID_NORM_VERSION",
+      "spec_reason": "9.3.5: manual review (a version 1 remark carries a commitment-form literal; the version 1 parser reads only the retired layout and never falls back to the commitment parser)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL7",
+      "detail": "norm_version 2",
+      "i105": "soraｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA",
+      "layer": "i105",
+      "note": "commitment-form multisig literal (section 10 V5) in a version 1 remark",
+      "refusal": "commitment_form_literal",
+      "retired_decoder_error": "ERR_INVALID_NORM_VERSION",
+      "spec_reason": "9.3.5: manual review (a version 1 remark carries a commitment-form literal; the version 1 parser reads only the retired layout and never falls back to the commitment parser)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL8",
+      "detail": "class 2",
+      "i105": "sora2FAkNjｱｱﾏaﾒ1mA5ﾉﾁヰ4eGﾊwpﾚﾊEuﾉｼｷcﾉCkﾃｿﾈﾌvvRﾇtﾈﾐfﾐヱ3ﾛTS3ﾆｵV1ヰﾎHWDX8Q",
+      "layer": "i105",
+      "note": "commitment-form protocol literal (section 10 V7) in a version 1 remark",
+      "refusal": "commitment_form_literal",
+      "retired_decoder_error": "ERR_UNKNOWN_ADDRESS_CLASS",
+      "spec_reason": "9.3.5: manual review (a version 1 remark carries a commitment-form literal; the version 1 parser reads only the retired layout and never falls back to the commitment parser)"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "RL9",
+      "detail": "norm_version 2",
+      "i105": "soraQﾃeﾂ1ivｳ6ｿnnDPｲnｷzGﾎﾌｾYﾋSｶfﾄTWﾁjヱｽｹKﾕpZ9jaNﾗﾄfﾋﾃﾔJﾗaﾀzVEbヰCAME7PF",
+      "layer": "i105",
+      "note": "commitment-form ML-DSA-65 literal (section 10 V3) in a version 1 remark: its curve byte 0x02 is the retired extended single-key tag, so the burn page refuses it on the key length, not on the controller tag",
+      "refusal": "commitment_form_literal",
+      "retired_decoder_error": "ERR_INVALID_NORM_VERSION",
+      "spec_reason": "9.3.5: manual review (a version 1 remark carries a commitment-form literal; the version 1 parser reads only the retired layout and never falls back to the commitment parser)"
+    }
+  ],
+  "positive": [
+    {
+      "burn_page_accepts": true,
+      "case_id": "R1",
+      "class": "single",
+      "controller": {
+        "algorithm": "ed25519",
+        "curve_id": 1,
+        "key_len": 32,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK",
+        "test": "testQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK"
+      },
+      "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5",
+      "preimage_blake2b256_hex": "a004fb08d2abfb0facb7994a9a033bf9f0881c7aaeb05dcb5dd62983e4851e1c",
+      "preimage_hex": "040001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "preimage_len": 36,
+      "retired_i105": {
+        "sora": "sorauﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1"
+      },
+      "retired_id_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "source": "address_vectors.json addr-single-default-ed25519"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R2",
+      "class": "single",
+      "controller": {
+        "algorithm": "ed25519",
+        "curve_id": 1,
+        "key_len": 32,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+        "test": "testQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
+      },
+      "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46",
+      "preimage_blake2b256_hex": "ac1de08f00f5ae36498e3b27e82830286cd410f462993bafbd8118c05a7bce90",
+      "preimage_hex": "040001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "preimage_len": 36,
+      "retired_i105": {
+        "sora": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+      },
+      "retired_id_hex": "020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "source": "address_vectors.json addr-single-treasury-ed25519"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R3",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 3,
+        "threshold": 3,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶpﾕKTﾚvｽ5GPpﾕoBsﾗdﾐﾙｾLﾙﾓSYkﾀT8xﾇｱBPｹxﾆc8ｱxﾌﾛpH5ﾈｾjｲWgﾉｷﾇLC3E2B9NB",
+        "test": "testｶpﾕKTﾚvｽ5GPpﾕoBsﾗdﾐﾙｾLﾙﾓSYkﾀT8xﾇｱBPｹxﾆc8ｱxﾌﾛpH5ﾈｾjｲWgﾉｷﾇLC3E2B9NB"
+      },
+      "new_id_hex": "0c0091eec77541d9888cba71850dcd65fbdf1f4c42dd1804c1f5e9207723b372c74ca2099afc5216fc448b2eb105a8af7576",
+      "preimage_blake2b256_hex": "0bf70550ec953cc3136e6ed519bf501df22e9652420b25bb6613d5a794f30f74",
+      "preimage_hex": "0c010100030003010001002068f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f9601000100207ea0e3bd52e207c9d3b0eba65c0704e66fca2d8e165a175218b174fc4160e4130100020020884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "preimage_len": 118,
+      "retired_i105": {
+        "sora": "soraﾁｷVMXfkAweDFﾃqSkhXｳrdUｲﾋﾆ4eYqｻｱYsﾐヰｦt4ｵｻｳｷHヰkNﾁｦﾒﾐwjQgmﾜdnｸ9h5BSkヱﾜﾙvｾ6ｻyWtSﾖﾛAｶaヱﾛﾚｻxﾄﾒｼMAyｽ8ｿjDZﾅｲｽMwﾁBﾓヰ9ﾎヰﾛRﾕQｺk3ｷﾆﾘｼmDﾗyiRGﾕfGｺHaﾏVY5phTKQ316"
+      },
+      "retired_id_hex": "0a010100030003010001002068f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f9601000100207ea0e3bd52e207c9d3b0eba65c0704e66fca2d8e165a175218b174fc4160e4130100020020884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "source": "address_vectors.json addr-multisig-council-threshold3"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R4",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 2,
+        "threshold": 2,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶoﾐｻxﾖqﾚｻqﾙVﾃCZgﾊeX65DヱHSe4eqVﾃvNｺﾘｾﾏovﾛｴogヱBﾑｲLiFbﾚﾎﾈｲAﾋｹ7N5QGH5",
+        "test": "testｶoﾐｻxﾖqﾚｻqﾙVﾃCZgﾊeX65DヱHSe4eqVﾃvNｺﾘｾﾏovﾛｴogヱBﾑｲLiFbﾚﾎﾈｲAﾋｹ7N5QGH5"
+      },
+      "new_id_hex": "0c002bd1911910b8e969b9a9a29fdc33278e0c3528d311893d5b6a9900af160c209c6102c6a7aeb61e3b132e2c99fd319421",
+      "preimage_blake2b256_hex": "711cc3e1c3b00d0e64c2bed0157881c0a724de8e9dd2e86479c9679bfaee0d1d",
+      "preimage_hex": "0c01010002000201000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de840100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "preimage_len": 81,
+      "retired_i105": {
+        "sora": "soramYXkｿuDｦMﾆHJﾚｱkﾄ4ZﾃﾃYZZﾔヱ1ﾕｿNﾂnLmyﾅｽeﾈ3ｸﾁ1XｸhﾜVｾqﾗｦ1EyﾎﾛAﾕsﾄKﾛtgyﾎｾﾔ6ﾉ5rjtﾍieﾗnjﾕﾆ7zｽEﾅｲA1qﾏAﾍｿｶNR44XV"
+      },
+      "retired_id_hex": "0a01010002000201000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de840100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "source": "address_vectors.json addr-multisig-wonderland-threshold2"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R5",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 4,
+        "threshold": 3,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶpnbﾀt9xｼbnﾒQｳﾊｦWup4ﾄFﾑﾄｲﾖｷヱJmﾏﾑySﾒX7ﾌQ2suｲSﾋﾘﾕVmyryｽJﾘbｸｷﾊWLMRBA",
+        "test": "testｶpnbﾀt9xｼbnﾒQｳﾊｦWup4ﾄFﾑﾄｲﾖｷヱJmﾏﾑySﾒX7ﾌQ2suｲSﾋﾘﾕVmyryｽJﾘbｸｷﾊWLMRBA"
+      },
+      "new_id_hex": "0c005f2b2ade539e1e27022f507d88fb3ab186636948c7774392d19755f16d6a663f8e71870d33ef0268e00cb8aeac25e97b",
+      "preimage_blake2b256_hex": "40692b8f24273f37590770b0356e23191ebfba00e7b415d1026eed6b43934d48",
+      "preimage_len": 155,
+      "retired_i105": {
+        "sora": "soraﾐ7AﾃjFﾖﾋFヱEkﾒ8e5NﾎTﾑｸﾖｻtｿiPﾜﾀﾌah2ｿEﾌｦｴAJｦ8ヱﾀヰｻqｲxｵｱKeﾂｳkｷadJgXｴﾔBﾗｳG7ﾕtﾈｺjsrVﾜutｽRｽZFsｲﾁﾇqｦRﾍｼﾚﾄﾔX3ﾜFｾNkｼyﾅZﾕHgﾁﾗｦspHgEﾓcnﾄｿ3ｴ5wｦｷｺﾎeﾇk2ﾄQUag1ヱｼﾛﾆｹｷpXizxﾇﾁbｺMﾚヱRKCinoｦTﾁCTtﾔﾑoﾌjKﾉyKｲWﾚAGMQH2"
+      },
+      "retired_id_hex": "0a010100030004010001002065e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec0100010020acf12b4acc1c660a8326aed34039efb728a5e496488240f50a932ab7aba517510100010020b533d8ad9fcfbdde0b481c1b334ddc3c53412fd614564e7e5afd020368d382c30100010020bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5",
+      "source": "address_vectors.json addr-multisig-default-quorum3"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R6",
+      "class": "single",
+      "controller": {
+        "algorithm": "ed25519",
+        "curve_id": 1,
+        "key_len": 32,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQﾏｾﾛeﾓX1tYｳGQｺﾓCｦPﾗﾏ5ﾑﾂTgVﾊ6HzCvﾍﾋｳu1cVgﾛBKsnCiTﾍrehXｺLFTwﾚY61YBW",
+        "test": "testQﾏｾﾛeﾓX1tYｳGQｺﾓCｦPﾗﾏ5ﾑﾂTgVﾊ6HzCvﾍﾋｳu1cVgﾛBKsnCiTﾍrehXｺLFTwﾚY61YBW"
+      },
+      "new_id_hex": "040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "preimage_blake2b256_hex": "69b7515ada5dcc3a80a1029a82eda60aa2ccb23aac64850e2b9c05c61a313e26",
+      "preimage_hex": "040001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
+      "preimage_len": 36,
+      "retired_i105": {
+        "sora": "sorauﾛ1P2PMｲbjRｦ2jrLFﾁｽｸFjjBヱYﾜｴ3ﾋNRjﾌｸﾆｺNXcfﾒXSKXAW"
+      },
+      "retired_id_hex": "020001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
+      "source": "multisig_wire_v1.json ed25519"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R7",
+      "class": "single",
+      "controller": {
+        "algorithm": "secp256k1",
+        "curve_id": 4,
+        "key_len": 33,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQｷovmｱｾﾋｿﾐqｱHﾌvﾎﾆ6BaSSrAｺｽJvﾅﾎxPLｲﾈ9kUGｶMﾋｱﾊFﾊｦRhMzﾇ2bﾓﾕqﾑヱUXA46Y",
+        "test": "testQｷovmｱｾﾋｿﾐqｱHﾌvﾎﾆ6BaSSrAｺｽJvﾅﾎxPLｲﾈ9kUGｶMﾋｱﾊFﾊｦRhMzﾇ2bﾓﾕqﾑヱUXA46Y"
+      },
+      "new_id_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+      "preimage_blake2b256_hex": "6b023decd92ff293fdd7abc9fb26046471a4359c75158ec6e57e7762ce1b3c0b",
+      "preimage_hex": "04000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+      "preimage_len": 37,
+      "retired_i105": {
+        "sora": "sora2QHHｴﾒh1oﾓﾜQKﾂﾂedﾋ1Me9fﾇｻｲﾘヰ9ｷﾃﾎﾍｵｸﾈﾑvFkﾏYga2YHVEU"
+      },
+      "retired_id_hex": "02000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+      "source": "multisig_wire_v1.json secp256k1"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "R8",
+      "class": "single",
+      "controller": {
+        "algorithm": "bls_normal",
+        "curve_id": 3,
+        "key_len": 48,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQｱﾆHｳkｻKcﾖｸ7EhP8i7hﾃｳAﾛRﾔnwrjｽ5ｺﾀTXﾋｻoﾌｲﾑﾄVLxﾌMﾀPsVpxﾊs5E4ﾀ1HA6TQ",
+        "test": "testQｱﾆHｳkｻKcﾖｸ7EhP8i7hﾃｳAﾛRﾔnwrjｽ5ｺﾀTXﾋｻoﾌｲﾑﾄVLxﾌMﾀPsVpxﾊs5E4ﾀ1HA6TQ"
+      },
+      "new_id_hex": "04034e800d960a4a2b82a04fef1bfa2f6c29fb7fa55cb44fa9d986304069e1e73b5054d8b3b87fe6a28c9b2c4b94f80fffb5",
+      "preimage_blake2b256_hex": "bd5f913f43300215f6b84c39d7e1ea1d43735dd39951669482b00492a9dd895e",
+      "preimage_hex": "04000330a553866a91362d7db496c882d4b803e769a59f0220150d4693eb80ca89ca4fec88fccfa52b89b3f12983a77e48cb62ba",
+      "preimage_len": 52,
+      "retired_i105": {
+        "sora": "soraﾜヰ8ｽﾄEfﾐﾀcbGbF6ﾛiﾛ2Tﾕtｿ1YAｺﾜヱ96ｲｱﾄﾚzｺﾁﾉﾈ3ｾｿﾑﾐfｱRｦvﾜopﾗyW3ｷFｹeRJDNT8"
+      },
+      "retired_id_hex": "02000330a553866a91362d7db496c882d4b803e769a59f0220150d4693eb80ca89ca4fec88fccfa52b89b3f12983a77e48cb62ba",
+      "source": "multisig_wire_v1.json bls_normal"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "R9",
+      "class": "single",
+      "controller": {
+        "algorithm": "bls_small",
+        "curve_id": 5,
+        "key_len": 96,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQﾐNQｸﾉorｷｽヱﾛﾋeﾋSｾYBxﾈDHｺﾈgﾎmQﾉjR1ﾌﾌqkﾗFbXｼﾛﾓvｦｱtﾂRaWﾅｴﾕﾋﾚ4JASPEEJ",
+        "test": "testQﾐNQｸﾉorｷｽヱﾛﾋeﾋSｾYBxﾈDHｺﾈgﾎmQﾉjR1ﾌﾌqkﾗFbXｼﾛﾓvｦｱtﾂRaWﾅｴﾕﾋﾚ4JASPEEJ"
+      },
+      "new_id_hex": "040532cf9efe8dc5433c3ffe9494061f20e3522f3a4e96eb1629d49d2d4521e5058865df62bbb48e54efaeb8adffcd0a090c",
+      "preimage_blake2b256_hex": "7bdf9b8ee9091a28daa46b0250935306c925a2ff4a394e608303732c21f7e001",
+      "preimage_hex": "040005608ac27b9e14c70088a63e8af01064351d26f1d5e9ddc5a951e5bd051030528db542d7f3eacccac2b93c8c8e52ce7bb85214e473760785bf8bdf833f0c91e80eb7358111620781316b11a5f079530c01d16596a765294a8c4c0ec8a6bf5f338276",
+      "preimage_len": 100,
+      "retired_i105": {
+        "sora": "sora2ﾇｹﾚPｽBtaUHﾍﾕjﾛUT2HﾉGﾄjｱｲeｽ6CﾉｾﾃPﾔmｱﾁrﾁｸHjﾓaﾚGﾎｷ3TﾏﾎﾜﾂpuｳDYWinﾖtH9ｳWgfヱQVﾓCﾈ5ｵﾊ7ﾁyUｺﾌJｹﾐnﾍ9hPｵVﾙﾒGDﾎヰqtﾃﾒ9mﾍｷﾖqﾀpYﾁﾁ99ﾃU14YWW"
+      },
+      "retired_id_hex": "020005608ac27b9e14c70088a63e8af01064351d26f1d5e9ddc5a951e5bd051030528db542d7f3eacccac2b93c8c8e52ce7bb85214e473760785bf8bdf833f0c91e80eb7358111620781316b11a5f079530c01d16596a765294a8c4c0ec8a6bf5f338276",
+      "source": "multisig_wire_v1.json bls_small"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R10",
+      "class": "single",
+      "controller": {
+        "algorithm": "ml-dsa",
+        "curve_id": 2,
+        "key_len": 1952,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQｺﾘﾄ7ｷﾘyQJGﾆKxcNﾑPqLｿｺ51tQ6ｼﾄXﾊwFﾃｹﾍﾒﾈｵﾇzfﾓBjJX29ﾆBﾉｲLfuYuxKFAVTS",
+        "test": "testQｺﾘﾄ7ｷﾘyQJGﾆKxcNﾑPqLｿｺ51tQ6ｼﾄXﾊwFﾃｹﾍﾒﾈｵﾇzfﾓBjJX29ﾆBﾉｲLfuYuxKFAVTS"
+      },
+      "new_id_hex": "0402196ee634558d5988b0ea819dc5ea60b0c84bf6bc2f6d37e345fa966393118ed5fc11c961ba965894737012f77e535aad",
+      "preimage_blake2b256_hex": "0300aa8f3f56883ce59c31dd5ba901df387debb45fe87580629f346217c15f62",
+      "preimage_len": 1957,
+      "retired_i105": {
+        "sora": "soraVDﾈKHﾙｾﾁﾄVFヰYヰipﾁﾓjｽU3Jｷbzﾉpﾆpﾓﾊﾛﾏｳ9ｺﾚsﾁjjQMVYﾃMNﾙVzｺｺRﾄｿPﾃｽﾆﾉﾓﾑUｷﾀ4ﾍﾚVP42ﾊcﾑR7ﾔﾁFﾜﾖk2jeoﾚJhﾒﾏe6ﾑｵCZyｳヱ23wo2ﾈcｳBL46ﾜﾈM5kPTnmｹｺ5ﾌ1Uﾒx3gﾙLhTsﾚovrﾋｿrｲﾄｿﾕﾏｶsbQzｺｱﾉwﾂZｲeﾁ5ヱﾙsｽﾋﾘ4ｻｺZﾋﾇ3ｶｵﾌXyｸkuﾐsﾔﾘ2sｷqTkmXmﾃMﾏWﾏwｲﾓﾈHｿ7u7Ndﾃﾃer9BFﾛ1ﾁﾛﾑLXﾓKﾊヰnZrRiｺﾉｻiLｾﾐﾊjv7ﾗﾄﾀｵBurYvvcqｴﾁE2ｹﾗpﾛXﾖgFｱ637jsｹMfzｵﾘuﾊmhKxkﾚaJKﾍvﾐﾑﾏTW3rﾘT9ｺkKｱｦQiXｴﾕｴnMｸzXpMpqヰﾁﾋgXﾒBBｷﾈｺ4eｸﾓｾ5qﾗqDxDｿﾊﾂRK6ﾜFYﾛU7uhﾉﾋﾊ4ﾉsﾍﾒ4ﾓﾚTC2rｲﾉｸoﾓXGh9QzRﾈﾐfﾜﾀﾀx1LｽSﾗｵ1tgﾆｵヰｲﾎ1VQm4pｺvﾙﾏcﾇ7ﾀBNﾚﾄs2bAﾓjFueｵﾌkﾖXｸbﾂssxcｺﾋｾ2ﾈaUkﾒｽPﾇ3eﾐmKｴﾃﾙoｱﾓbﾖヰLrNJｶgﾂ5dﾎｦﾌｼsHg7ﾓヰ7ﾙ7ｾﾋr7RACﾔ7trnDDﾂtｺVｴｦEGｿgfﾒﾖRRﾚaｴAﾈﾓｷﾀﾊｱﾃ2ｳjACfﾏxｦNﾇFﾌﾓｺﾏｦwｶrubﾐ1ｼNx6ﾓiヰﾌヱbEﾁﾓﾈﾛｱｽｾ9WTﾈkｷﾂヰﾙZｴﾄ2LCmｷxﾒﾆjfbｳヰﾓZVF9Aｱﾆt9YAZAﾋﾅfDヰpWnfQ9ヱwﾄﾃ7SDBヱｲｸｵBﾚd1ｹskﾉGuﾏｻﾔqiﾋsヱﾔFFaWEuｻﾇ8ﾓEKﾂpｿMｽｾ1wﾘﾌﾛﾐｸnﾇBLﾐﾑヰXﾗNUEGmQﾎﾂﾌﾋｹｲpｾﾚfvAkヰCKﾔMayﾔﾓ3L2EZjﾕｷp8ﾛﾁyﾔﾑﾇ6ﾙﾃﾖｵoﾖAuﾛﾌSｳ85pﾗEﾄcｹｴhﾗMBzﾋUﾆﾂﾒzCQdgohｵﾐH3ﾁｸEﾙT8ﾕHﾕﾚヱﾒCﾃヱﾜZrTL77gkｹYkVﾚﾉﾙNヱwwﾐｱﾔbﾐﾎﾀﾋgﾖｲｾｳﾏﾕWｱCSiﾉﾍiﾆｹｻxｳzXﾌjﾏﾇﾌHﾄ1AｿｲﾉFｽﾏﾊf7ﾋﾅ6aNﾇﾌﾖｾpｷyｺVHｺWｳDJﾗgﾔ6nｾAｿﾉjTZPﾎﾔ7ｹvBxaﾉXﾗｻR3ﾇ9Rｻ5zﾜFｲ1ｳﾉiaEﾙﾉ3ｽ4QヱAﾆeyFhgUoｻｽ9ｸﾏﾇ4ｼRnﾒNﾄQoﾒwﾚYﾇﾙpﾕMﾘResﾑﾜQKｴKfEﾋwﾒｺﾅwSPDnﾖ2ﾑﾋｷMﾂﾔmﾕeLﾃﾑ97ﾔﾔﾛCﾂuｹｹ9AﾗMwhﾜﾋﾛzgｴｦRヰヰboｲpｻzbxﾒﾇﾐjﾐCﾉﾘjuｿﾃﾄJｻﾏHｿqToﾇﾏｻBDｲｾGYcPaVﾛｻﾐｻJnﾗﾆﾔKﾔ85CﾒﾊﾜwCｺﾃ13ﾆsi9ﾌヱHHﾒATdﾈbｦwqZdCｿﾘ7xｦqMoSﾒｷYJﾉﾖ6ﾃｾﾓxﾃcTﾑgﾓjﾈﾀiﾕrfﾐﾏﾆﾚARﾒﾓﾜﾅoヱg4DRﾃｳﾑvPaｱﾃiｽﾑﾌ8mPﾍafUyRｲｶﾀdｲRﾔｻoﾂﾗTｦNｶHﾓZﾓCﾎｸP3DｻfZﾘﾅﾅrodMUｦﾁWｶGﾅﾘUbﾎoWZtf7pﾛdﾅﾋN9ﾐNHﾌiﾏ9ﾗ9ヱDdﾍｹQ9ﾀﾎA2ﾌｴhﾐxﾄMﾅﾜﾊGQRﾒｳCQｿﾗ61ﾔoヰﾌﾌｹ7ｲCヱR9ﾉJJﾚZWSZr95HZwﾗUｷﾎdBﾁCヰｹwsﾄﾉUｼjｲwﾐﾗVﾁﾛEviｻ44ｳwsﾜnｴヰLﾋU2ﾒKwLｲTﾂﾑｱhwbXｸyﾉﾖuヱuﾘﾌgwVM2TfｸVtaZnﾌ3ｷz1ﾕFs3ﾐ1tﾘyﾎCﾎJhNﾌﾘm8ﾇﾙTﾚPヰwRjﾕ4zYｳHJRﾐﾄﾇﾙﾓｵ8ｾﾀ6ﾜﾕvﾖｽﾉXｹﾄﾒEUtﾍNiｲｿPxﾐ9wﾗ9ﾉNﾔﾍaｼｾGFｹﾔEｷvZﾊｱﾊﾖit63XｾﾍmｺZｺ3ﾑpｱヱaeﾔeｳﾄJﾜf5k2ENGRﾚﾘｶｸﾈﾁXJGｶﾂ3nEﾋUｱﾍﾄヱzﾑﾜtJﾊｽｿﾜRﾁSﾐGﾈｹｷヱﾘr7ﾃMeﾁEfwGﾁk2pRkRkｿ9DqgEﾛ7ﾔoﾍｶiAｷﾗYｦﾀﾊｴPvｳRﾜKｺﾔJﾐQDﾖｿXYｺﾑNVUﾐDｵﾅﾓwWnｺKw2ヱY4AiﾅﾉﾈﾑDｸ77FUﾛuﾁﾎﾄUﾛﾜｿRRQYttﾋSﾕﾇht5xFｦSﾄkヰｸﾖxﾕｲﾘﾗf83ﾒZeﾐヱRｳgSｳCxｵBﾚﾗﾙｱﾙｴMTvMﾔﾇﾐWZzJPKtｱw5Aｵｿｷｺnｽ9ﾖuZﾌ7ｱUe9ﾒヰﾓvPｳﾕpXﾏGhXﾉｴﾌﾆﾛcuﾖﾙHjZｶeywhjvTAﾍｱKwnjp2ﾜNVYﾀvwrY4tｦｷLWﾓﾅﾄｴﾗZPSh1ﾓｶtｻWam4ﾏﾖﾗ2yrﾒｶｼﾍBASﾕ6BSｵzFnﾚ2wewmKAenﾜhG3NｺﾕｸvpnpSﾘyｷLﾆ7A2ﾂz9ｱﾊbﾔｿPﾜﾉjkWK4cｷﾀﾘﾖzpzofgｽﾕHeﾍ5ﾅﾙfﾁ9vｾｲ3ｼA2osvs1BGi6nﾍ1UVZﾕｴｵNVFﾉﾋhZqKc2TMPｸｺEvp5ｷｼBｻｺvﾆChﾗﾉ2ﾇkyｲｽﾏuNﾁLﾀ7r92ﾑ2ｸtowﾘｸﾍdDit9ﾍCXuｴﾋQUﾍzFﾚﾁﾑｶdｿbｱﾎM9ｵYﾐヰﾈｼsuﾎBXﾋirEｷﾖﾆﾖMBjEsuｱ4HﾘX2ﾏTPM1ｴｾﾁﾋpﾖBﾄﾊﾗPﾌPﾁfﾆﾊ1ﾕjﾊﾐwﾁﾄｻ2ｽgﾑｷｲｼPyﾘvﾊYpﾁmuﾛｺhJUCsT7ﾖｿﾇnjyHｦｿｵvrﾙﾂﾑoAt6LXXvﾊﾚqｳﾀwﾇcﾕYtp31ｿｶkﾕA1zﾑF6ｽFﾓkﾅﾜｺrﾊﾗGﾈﾊsｾｿﾗ7XrﾊｸVﾂﾓLhﾎﾁMｻoﾉhgpﾏﾐﾁｵaQｼeﾔ5uﾌﾆｽH6G5YiﾏiﾚﾇbrﾒUGﾚMｹeﾛp3ﾊpMxBtﾃｵｦsrﾍSｾｸﾚﾁﾀ3aﾃﾖｳDｼHﾇCヰ2EsXCﾊsAtCyｴﾙPｼAxTﾑMpHﾀWfﾚxrKﾉqYBKﾚヱ9ﾔLｹoﾄﾄcﾗｶｺGFqqnヰﾔxﾙﾍ2ｺeTﾂmﾖﾖｾNxﾙﾔｼPHGｹjﾒD1ﾄoﾚmEﾘoXBC72WQ"
+      },
+      "retired_id_hex": "02020207a055df4d8432721c675b0df6c2a48a883325786ada1ffd274f2aa5f081eedf0da6edf67687e52f948a09b78662fddf92fdfdd0abd6cceefed33f9ce46d1f79c1f2f2c24138074331ad1ee8c9c3cd087c7f21e6f0691df8d733170b4079a2bc31b1a97906a930371ce702f017b3065c6e0bb35501e2f842b12696a333b5af45f7fe2bc95c9d387259d943ab2234526cc8025323bcf65195b03e72d511cbf65635275d014d04c018c005de7c20368d8c9f97f60d902593d6433628756dcc2d8a45d41e2462c66d2370ef021c8cad3f8954f8a2f7ce31b29b722b69f5d496e6c69f36fe3dc3bdfaefdd0374518584e497b9a4240a3b372356193f2ed549586939b2fa3b31a208bf171c1ae6d04ec0476b89979a6e5f6cb839cd34f88d9a94d7a3e1515e2a045ab244d7e7d4ef41c7e37f16ef5288729db75c5688f3b3acac00a542cc0785fd6ee801673135cf5269ef099d340392d05dd7eea52f19aa54f6fae02b138d12922ee0ba6b4633b4a056199d9f97da3ed8bf5e4e9a268602389b00c51721734c5542b7dee3452d8b716cb6168af004c4febbb2640cd514aa98abf6fbc763f4a87d3f4235028187cdcef2629ea832e9641037bb88b40ef6a09f0a5c6c183662e01651390c243a39631bdff52faef544d9f3dcce5cf9cd6c65f31ea39f9bfef9b5f9b2fe602d23d21a1c75b26e905c933cb32b371549a2b08c0670252459affe61187e7d41531bc44ee043485f2ee368b5006ab77383bb7e5621dfa4389c898af1d5a64d444c9e486999f7f0ab5d494ca7f844111756deb9a108b9db76b204b6afb1a6e4d90d3e2b2d22986ccc9f0cdba0ff3ea0ecc1711f5eec62014c0d7537d276bbb07b3e85d40a328a6db1ec758924da272d6dcc876a89a161e3d80dac387e4fcad5d8522be2d224dcffc6201f0f5d46165ca6c200c9b6df2ffbab6ac63cb52c20b753df17e7f1b1edfc4650080a6a710f7f6a577f9a1eefe9b1c5a62d2ee7ba60344b98476bec33e6bd1d8219950bd0a613aabf3fba11c5afefddf980d71baf628076ce36150c7191867cafa8aec0e849eedec90c65fef55b6249772c4b68b80710151cad272820fbe325c5c5617bd092eae7ec7732abfa21426815f03f8128476a88d6b1b24a317deaa7b19dc061b080ed9b0ee5210ed048a39e0a4b1886447398eae0e05bb4f83982f9a32163f8fff5a224087cfa6782dae0c8b001b59451eb806bc868c222176dbdd8a444af42e72396e02edc8bd9e0fe07254aa771c58fc5dc9b8351fa53c78201f31911101190c45382d1af365df4dd56f6fff01b5d9285af2b09f7f40349e88eb0249718e4de0b23d89d881f7888b6f575d1901b91bab192b21c7468bf2028621401561f77a988af68ed3726754ae52b1377285cf8c2cda9c2c175c7387f4779b8b58db65f28ecb9abdb866b8802b585b18e06642e68ecd3f05480e2a56bc1927a81716d2a57d1686866d3c71e1759ab6f18ae1f55df4b623e661a9963eb1ac0a4d45fc8a94190523bf0e803f801a25ba1a04c57afc43b918d1a2a253a9247a0f483fa117ac74f4788879384f1dfaefc5641d571b4072f622b954e12622cf1b241f51b876c8ed69678d3af6ccb00af17beda28bf7f4a37f315be1ae6766ca62730baaa318e84f8a0141c11d29d0f7bfe029a283ddbb9ce17109639ff9d223879b588f698b18fee6374790705838db2bbbfd70c35c0aaa6f8e745a530ac1b9ca3921374b2029bb2f522ef495b643f8e350a7c78c8b1c030a3ac2fd8827719c635d22f9f46b273de71abafef5d568443e824f95442e5f3909cc189ecce8c26331a28b3deac6a2b755463fc07621ab2a06efac7ce38925ba076b398529e8409cb8011bac802a50e7d45a5884a7693e118dc9241868efb06f0437ba8253100477e55449743df228af7486d04de8b8b0698e0a8a0777ce9ef2a914d97cc5bfc82dbc75d3310504b38d12033fa1c4932ab5d220e1c32b5b61ad3e01dea5c5ccad8aa1d4bbc7a72062c31f49b0f76abd8e1ad468df17bdc6c5361fa5ae2a7ab987116f6b185f3810dc465b2a7492abace3b3bc9f2a1578e393428b9db58ecb69e63b92f263baf9e376ce4077775ce8ee5a7705035cfa3f1fae73cfc77ffce7ef13072d8d0ff12ab0cce49dcef000b56f107401dc09c50d8ea385f1d5c05baa2fe72e928f47cc1e8eb392d11d88d065b108461946bbbb687bf89b1a87d1ae57156d325af93c13b1d5786523ed23d188f7a10acb2db14b08e6e83960ab4fd72bba4dcdfafa97ef2093e6cb68ecec021dfa91c3f909dab907f4b33a07cd600f41fcd336a0c1cd5ff367ad7b04bd0105e60cc785293748c7afccc022e3bb05ea18b5aeb8ada27d54fcbb5277903823a49c66669a9a747686baf81f96b8579724fcbd3c941b0210b4cbdeb2e7a57478d8b3578fe81b07c43f94891da66b1cc8a88ef4c883de3d6f9794a3e311ce4278a69d33d84ec434dbb65868701e9899ce26f8e4e6145581e5eec6043cdccd424c964945130880bde1d742b93571adbc4ddb0ab270330d93076ef76b17cd05212b8b9fcc71451c3d178eb7fc0d1be63697f8805aa3483a74a490773ecfc005824511518b1244005fd2a2aa99d91fa22da46dfcb539147f079398061c6b602eebb8da55080e4ced4dad89a49b29fd78a143602441560eda6b0227009d0a6d397564a770a1fb9186fdbfd4c1d229c37fb93d791e38d2aeeb7a112b1d10372f02f0b01f5acc28db87c6232a1",
+      "source": "multisig_wire_v1.json ml-dsa"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R11",
+      "class": "single",
+      "controller": {
+        "algorithm": "gost3410-2012-256-paramset-a",
+        "curve_id": 10,
+        "key_len": 64,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraR6ﾋｦjVrCｱSVpﾘxNy1FYubjﾍpvkxk18ToﾌｿﾁNUｶwｸkkﾌｿｲｼdﾕｴﾀﾉ4LQﾁﾙｼｴaPGWR97",
+        "test": "testR6ﾋｦjVrCｱSVpﾘxNy1FYubjﾍpvkxk18ToﾌｿﾁNUｶwｸkkﾌｿｲｼdﾕｴﾀﾉ4LQﾁﾙｼｴaPGWR97"
+      },
+      "new_id_hex": "040a6d27c492c00b1bec75e15477bc3915ee5b3f445e83148c2bfcb37aac4827fd724a6bf9e3930b9adf54f9f5667490717e",
+      "preimage_blake2b256_hex": "049348c81e7db36bdd2454a06d78d548a0827eb2a72f8e626657da13428a1ff0",
+      "preimage_hex": "04000a402c504a779ac1f7162616bc2dd5279fb7f2ffb79a264d2580949e695f8f9b955bcd677ed69ff50b8b8bcfeb0384817e495b7da024bd8d432de13fc25c47df83b3",
+      "preimage_len": 68,
+      "retired_i105": {
+        "sora": "soraｷaﾜMﾉｼﾅﾕEqﾑｵｼﾁｳPeBﾈUﾈﾜuﾍｶDﾏdP1ｺﾏﾃRﾖhｽg8nﾃﾐyyﾊFﾐﾊRｿﾊT1ﾊｵQｽｱA72ﾓoSﾑhnﾎﾙJﾇﾈwf7oﾊヱGﾒ8SUER2"
+      },
+      "retired_id_hex": "02000a402c504a779ac1f7162616bc2dd5279fb7f2ffb79a264d2580949e695f8f9b955bcd677ed69ff50b8b8bcfeb0384817e495b7da024bd8d432de13fc25c47df83b3",
+      "source": "multisig_wire_v1.json gost3410-2012-256-paramset-a"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R12",
+      "class": "single",
+      "controller": {
+        "algorithm": "gost3410-2012-256-paramset-b",
+        "curve_id": 11,
+        "key_len": 64,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraR93ﾛMYﾒKrfuﾑAYZﾗﾁEPﾛｿﾜﾛﾇEiｵｸhU7fuﾎﾓ5wsｾｱuｦﾛﾓKﾓqﾉeﾗ2yｺﾜ5ﾋesヱSU48JJ",
+        "test": "testR93ﾛMYﾒKrfuﾑAYZﾗﾁEPﾛｿﾜﾛﾇEiｵｸhU7fuﾎﾓ5wsｾｱuｦﾛﾓKﾓqﾉeﾗ2yｺﾜ5ﾋesヱSU48JJ"
+      },
+      "new_id_hex": "040b44b8b4a0e13199aeb130ce06ef47c45ca30f9cce7bdec20a86e84dfe6a8da4a92030f4149c9a7a7c4d555a78bdce10b7",
+      "preimage_blake2b256_hex": "7e0f63a8259c017cf69b8baa520c428fe9b51cd3e29090322b1a32cc71c1caed",
+      "preimage_hex": "04000b40e0b10c11593bc9ebca7db3e11d6a68ad431c6adb951ee86d4607f95abcb8f12f43424f0281857036e535a2fee664545309268b2732f1aec5bc9b3fd0ab54a75e",
+      "preimage_len": 68,
+      "retired_i105": {
+        "sora": "soraｷaﾅRﾕﾙﾗｷ9HｶﾓnヱｸqﾇgPpﾆｱヱtTﾊｲｾPﾅJﾊﾜﾒﾗ6zﾂｾｽyヰJAｲ2ﾆﾙXLuTﾁDｺW7ｶ3Reﾋ64SﾔdﾜcﾏﾂﾑMヱ4ﾏJBVﾄTF5PJ2"
+      },
+      "retired_id_hex": "02000b40e0b10c11593bc9ebca7db3e11d6a68ad431c6adb951ee86d4607f95abcb8f12f43424f0281857036e535a2fee664545309268b2732f1aec5bc9b3fd0ab54a75e",
+      "source": "multisig_wire_v1.json gost3410-2012-256-paramset-b"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R13",
+      "class": "single",
+      "controller": {
+        "algorithm": "gost3410-2012-256-paramset-c",
+        "curve_id": 12,
+        "key_len": 64,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRBiﾄXﾔﾙﾑaWYaﾐﾑｼkｿfLM6QYpﾎﾉﾉjD7ﾃrﾃAｺﾍﾛfﾆｸfｻｽｺｼFﾋtYfﾔVﾋｳiﾀﾐbWCM1VL1",
+        "test": "testRBiﾄXﾔﾙﾑaWYaﾐﾑｼkｿfLM6QYpﾎﾉﾉjD7ﾃrﾃAｺﾍﾛfﾆｸfｻｽｺｼFﾋtYfﾔVﾋｳiﾀﾐbWCM1VL1"
+      },
+      "new_id_hex": "040c3d61bd6bc16ad8c1e8ff9227d9977d41dac328c612db1aedb8deb996b8cc4c2512aae01ddc0574053e68d7d7b27ae6c8",
+      "preimage_blake2b256_hex": "513f13a9be83727f0f47a11f372f9685b4ec384db9c1351f31d471a6a5b92c82",
+      "preimage_hex": "04000c40a4785c47c15122c64eb2e0c0836e9b2f5e13d3b18b435d825ca6795f4f9195592d9679f9cdde447ca39111d0fc1a5068f8fc2bb52796d53d4906975ee016fb7b",
+      "preimage_len": 68,
+      "retired_i105": {
+        "sora": "soraｷaﾔSｼｺTﾗﾇﾗｴﾐﾊﾂｻﾐeMﾎﾅbｿｱﾎｱﾅｽ9EｶhﾎﾖwｱﾀｶｴﾀpA8dヱﾅﾄC9Cm7h7z2zｽJDﾀﾖﾘmﾏﾃ6ﾇﾄ46ﾌﾃohﾒpﾓvｲzHX73KA"
+      },
+      "retired_id_hex": "02000c40a4785c47c15122c64eb2e0c0836e9b2f5e13d3b18b435d825ca6795f4f9195592d9679f9cdde447ca39111d0fc1a5068f8fc2bb52796d53d4906975ee016fb7b",
+      "source": "multisig_wire_v1.json gost3410-2012-256-paramset-c"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R14",
+      "class": "single",
+      "controller": {
+        "algorithm": "gost3410-2012-512-paramset-a",
+        "curve_id": 13,
+        "key_len": 128,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRFﾄﾆﾔpﾖLｿｸｼfｳﾕﾘﾛﾏヱﾜｦB21ﾑﾎﾃﾓｼqybｱfYNｹzﾇhNeﾍKQwUｹ8HｽｲﾔﾀﾈC5ｺPD552U73",
+        "test": "testRFﾄﾆﾔpﾖLｿｸｼfｳﾕﾘﾛﾏヱﾜｦB21ﾑﾎﾃﾓｼqybｱfYNｹzﾇhNeﾍKQwUｹ8HｽｲﾔﾀﾈC5ｺPD552U73"
+      },
+      "new_id_hex": "040df7aaea90e34fbcfd0e6396a989db730bc9994cc2bd3b5f40c9cf3c94df025f84114b4ba0138be25bb6d2305a98b36fce",
+      "preimage_blake2b256_hex": "04f9b3596c2f587690f82c4e947a9babc4cb774d0e36afd53017e135e15c9a50",
+      "preimage_len": 132,
+      "retired_i105": {
+        "sora": "sora3ｾpXﾙﾅｹujﾚｽeo3KFヱDｾｻJWﾗp5ｻBﾂamJｺヰfｻFCｹﾌQｵ6ﾆLBjｴﾑｵzﾏヱoｱｲBﾙﾅTヰRfkMﾎxﾕBYﾑ6ﾋvXﾃヰcN2ｿｱヱBﾓｾﾐwﾎkｻYﾙXRﾕZｲzJﾐﾀﾂﾒKﾎwﾂFﾗ9N5ﾈｹeﾖCﾐｦヱｲnSﾑUｹWヱ1TﾗﾔnyxeUﾜijﾐﾍHCLｼﾋ9vﾓﾚｳﾍqxYﾓ1XJPB2"
+      },
+      "retired_id_hex": "02000d804354cb568777d68f68bf66f48979ec4a638637bf31e205b2ea6a9f4f2fe75d6331cc7b3b6f2f327a8f7d7af7b2534314d8fb39dd1dfe24801c7462a0755b8aa6762a6776faf500dfd1d9f572e51c6200d168cd847c9fec49d89ec751fc0cf16563338d4cc70b71d5789ce67f6534ab519903aa3cda3d3974d98557902544e738",
+      "source": "multisig_wire_v1.json gost3410-2012-512-paramset-a"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R15",
+      "class": "single",
+      "controller": {
+        "algorithm": "gost3410-2012-512-paramset-b",
+        "curve_id": 14,
+        "key_len": 128,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRGxf8AﾙｲｸﾔTEonRﾍｷfL5spckoaMﾗﾏwｲ6ｶﾅﾎCｺkﾍｽﾛﾔヰj1ﾈ7GuﾖdｶR6Zk6MﾊYRRDXD",
+        "test": "testRGxf8AﾙｲｸﾔTEonRﾍｷfL5spckoaMﾗﾏwｲ6ｶﾅﾎCｺkﾍｽﾛﾔヰj1ﾈ7GuﾖdｶR6Zk6MﾊYRRDXD"
+      },
+      "new_id_hex": "040e574ac5a27d63c5af45708a7a4f43fe9babf16600ea63e1d0855c8a7be3ed1beb282ac1861259bfe8c07b79b41b343344",
+      "preimage_blake2b256_hex": "bc8abede7357e5dfee96480c12f3fdfd68cdcf7224472907938a20e52d382798",
+      "preimage_len": 132,
+      "retired_i105": {
+        "sora": "sora3ｾpz8ﾅw6ｵDﾘｺiﾁﾓ4pﾜﾓUﾓiLﾜｿKG1ﾁQﾏ1Rｶ6vQfﾁkｲｿhZｱﾑﾈﾖﾛQｿ8zm3yUZVyﾂｾｴJ8CﾅYrﾍj8KｵｻheAﾗｳﾑﾕﾛﾈqbﾍﾛaﾀｽvﾜ7ﾎﾋｽ6erQｺbｳ3Uj5WMvﾌｵｷQRDGﾄｺKﾂﾙvhｦ33ﾈnsBin6ｼﾌﾊﾎﾍﾘﾀｽヱk8ｽｼL9KﾖﾔW3ﾛﾇ758823"
+      },
+      "retired_id_hex": "02000e80cee5f9c327c19510f9eb2f25b2504a423f80c51039fe2863dd9ddfd0a876fbcdf63e6cb0e64ed6396f5616e26efcdf0fd0468f8902d417a485d633b032693d79ffa0e4d4febb2f2f2c9d4b9a787149b59f474835e9058dd3f7cb7b6b5e2cddd7b7ec25f3e46876ffb9309ea76b4ffcff948e450131c8d348e13675f9db1dc949",
+      "source": "multisig_wire_v1.json gost3410-2012-512-paramset-b"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R16",
+      "class": "single",
+      "controller": {
+        "algorithm": "sm2",
+        "curve_id": 15,
+        "key_len": 83,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRKrｸBﾛvxﾗRTEoｱﾅvNYZuﾎdｱｾﾃﾛｻｽWｽﾒ8ヱ4QｷyｳﾍｻｿﾐYｽｽdBｴMcDﾑﾑｴYWﾙ1ｾXEJNM6",
+        "test": "testRKrｸBﾛvxﾗRTEoｱﾅvNYZuﾎdｱｾﾃﾛｻｽWｽﾒ8ヱ4QｷyｳﾍｻｿﾐYｽｽdBｴMcDﾑﾑｴYWﾙ1ｾXEJNM6"
+      },
+      "new_id_hex": "040f8c41efa4a0ff3e5d2c6e6090b389ba1c7604d5ed7fe5829c04a3bb4c767df2335955083b5a13d4db5842b7e1fa412b1a",
+      "preimage_blake2b256_hex": "084060f20046e771297f7c2b0f24271925970dec76213d189b92a10ce9c42268",
+      "preimage_hex": "04000f5300103132333435363738313233343536373804c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0",
+      "preimage_len": 87,
+      "retired_i105": {
+        "sora": "soraJｿfvｱUBﾂﾉﾚﾑﾓGｽPYﾒｸｿﾂ1ﾆGｾｽbﾅeｳﾒJVﾍqJoRQvﾆｷヰﾍ9ﾜmｱｷ6ijh8ﾉQﾁﾕﾍﾛﾋcUnzyﾘZ93ﾘjK2ｳJｵｷzXGJﾁexqﾂ1VwFﾛppｼヱArﾎﾍﾅｴｿc5CWWQU"
+      },
+      "retired_id_hex": "02000f5300103132333435363738313233343536373804c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0",
+      "source": "multisig_wire_v1.json sm2"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R17",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 2,
+        "threshold": 2,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶpAb4MﾆKﾜﾙnﾍwﾋMﾀﾀgﾉo3ｼﾔﾄuｴ81ｹｶEｵﾊﾎｲヰ7mFxｹ1ｸqｿﾊﾒuJﾙnDfnyﾃﾌﾃSXGB4HM",
+        "test": "testｶpAb4MﾆKﾜﾙnﾍwﾋMﾀﾀgﾉo3ｼﾔﾄuｴ81ｹｶEｵﾊﾎｲヰ7mFxｹ1ｸqｿﾊﾒuJﾙnDfnyﾃﾌﾃSXGB4HM"
+      },
+      "new_id_hex": "0c003b37e7fcdeefd5a1a3aaaf0cc3db21dfa04dee80a20a52d25349e59303c2e0f67f4c16eb3088b3858bfc9ddb3b97b330",
+      "preimage_blake2b256_hex": "950995208298dc2e9d3260582bec4a16a953d5f558eee2211ec32123d9b58009",
+      "preimage_hex": "0c010100020002010001002093dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca0100020020d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+      "preimage_len": 81,
+      "retired_i105": {
+        "sora": "soramYXkｿuDｦMﾆHJﾚｱｽﾑNヰ7ｲﾊeﾎｿSｱRKLｴﾂﾜuｴﾕｷaCofi4SヰGCﾚVﾇﾈgｾﾙYDﾁｼsｶﾄcBPｶ3ｱﾕｷJXﾕ1ｿX5ｸ9hｦenEﾙﾙﾗmﾔﾂ9CsｺｶﾄﾒV5PBXGD"
+      },
+      "retired_id_hex": "0a010100020002010001002093dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca0100020020d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+      "source": "multisig_wire_v1.json weighted-two"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R18",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 2,
+        "threshold": 3,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶqﾂ5cｲNrﾙﾐﾖｱﾔsZnLCqMｽﾋoH9ﾃ4D6ｻvﾊﾗoﾊkoXF4odﾚﾄﾍUｱﾙｷPRUvﾚﾄｽｽmｶDPUD7D",
+        "test": "testｶqﾂ5cｲNrﾙﾐﾖｱﾔsZnLCqMｽﾋoH9ﾃ4D6ｻvﾊﾗoﾊkoXF4odﾚﾄﾍUｱﾙｷPRUvﾚﾄｽｽmｶDPUD7D"
+      },
+      "new_id_hex": "0c00e6aafa93644f78a655c9d25f3fa81aff3b9b3fd4e7076542f8728904b5a05efe603b35320c7318c2a22121d41307a0b8",
+      "preimage_blake2b256_hex": "9e95833329d4b038c37cdf79a7de06a0c16929a85e2191ecca34f04d619c2264",
+      "preimage_hex": "0c010100030002010001002093dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca0100020020d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+      "preimage_len": 81,
+      "retired_i105": {
+        "sora": "soramYXkｿﾁWWﾜｻ6ｲﾁbｹﾕｹﾑGbmｹﾉﾌBVWｸKtｻﾀnﾓyVﾂﾊﾆz5ｵYヰﾆuS1ﾎDﾑﾔﾇﾕJｴiXﾒｽｦ9ﾏgﾐﾆｵ69ehfnｾﾈヱCNﾈXWVﾚuﾆd7ﾋAﾖKｷCｻRﾚB17J7K"
+      },
+      "retired_id_hex": "0a010100030002010001002093dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca0100020020d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+      "source": "multisig_wire_v1.json threshold-three"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R19",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 2,
+        "threshold": 2,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶpﾕ9ﾃﾗﾊZKﾐJuﾈ6Spaw9J7ﾔﾂｹ57kﾜ1ﾓﾙpRﾆvfZﾎjﾏcJ7ヰkヱﾀL9ｷt5ﾚ8VZﾁUﾂKPVMRQ",
+        "test": "testｶpﾕ9ﾃﾗﾊZKﾐJuﾈ6Spaw9J7ﾔﾂｹ57kﾜ1ﾓﾙpRﾆvfZﾎjﾏcJ7ヰkヱﾀL9ｷt5ﾚ8VZﾁUﾂKPVMRQ"
+      },
+      "new_id_hex": "0c0091d7f7a9f44bcc803383c6b4e50b1d584ef9d88dae1178b599afb665cd5d2daffb34ddd06ee7a8b6323a539b4cdfac2d",
+      "preimage_blake2b256_hex": "18c9ae52a92a06305d2c0bc52003949a2921066a7a19c7b0c4d34b9e0ec52602",
+      "preimage_hex": "0c010100020002010002002093dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca0100010020d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+      "preimage_len": 81,
+      "retired_i105": {
+        "sora": "soramYXkｿuDｦMﾆHaﾅﾏbｹ3VｹhmﾋﾓtヱVHqﾖvｽ9ﾒﾏQﾄ5oｴ3ﾓｵLrbﾘ7ｹﾗｵ4R7ｺｻｷｵSW8ﾌCX7ﾜHﾅﾓDﾗgﾒｽﾛoｾsTﾂﾕMTaﾄuｺfpﾑｴPﾆJ8bｾ9CWNJY"
+      },
+      "retired_id_hex": "0a010100020002010002002093dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca0100010020d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+      "source": "multisig_wire_v1.json weights-swapped"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "R20",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "bls_normal",
+          "bls_small",
+          "ed25519",
+          "gost3410-2012-256-paramset-a",
+          "gost3410-2012-256-paramset-b",
+          "gost3410-2012-256-paramset-c",
+          "gost3410-2012-512-paramset-a",
+          "gost3410-2012-512-paramset-b",
+          "ml-dsa",
+          "secp256k1",
+          "sm2"
+        ],
+        "member_count": 11,
+        "threshold": 11,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶqYﾕhｷuｻﾗJﾉｱﾚｾJﾐjK5WﾕMstsMwｳﾘﾉEﾁcefﾘaﾄｱ6CJjｾｷﾁTDｱﾆﾜｼｻﾖｼtQK6CSGRYN",
+        "test": "testｶqYﾕhｷuｻﾗJﾉｱﾚｾJﾐjK5WﾕMstsMwｳﾘﾉEﾁcefﾘaﾄｱ6CJjｾｷﾁTDｱﾆﾜｼｻﾖｼtQK6CSGRYN"
+      },
+      "new_id_hex": "0c00ba9d04b947b991fc2e7d857578d9a237d078126868a162b05e8e15eeccab2a77c65f69ae33efc8068f271dd5a107fd14",
+      "preimage_blake2b256_hex": "c3677a158ee2bedfe02ada404959c565d8c156df4637d6bb5e77f59b9f0c7c79",
+      "preimage_len": 2754,
+      "retired_i105": {
+        "sora": "soraRNqNﾏcqGsCﾗvﾆhﾘcﾗVQBﾆﾃDｾEﾖヰﾈﾑヰｷｺﾎibBVuｲaCｾQrﾜｲmﾐfﾁ9xX4SkkAｾfwAﾖｳMuismJYwﾚﾁﾔﾉKﾅ9ﾊ5Dﾓｴｺs83DﾇzﾌqヱgﾈﾀヰexQoｶヱQヰﾑA83c1ﾏｶYqsｷﾓﾊｾToｱbQPKｶｹjhCUｴfﾉdｸDﾑiﾀdﾛｿaﾛiﾋbpｽVﾙﾒRKﾛｴﾆFｹaqPｸﾉGヰBRciﾒFｺdﾃｺｺEﾂADﾎtZQﾚﾁfAMPGｻ92dTpNﾔﾋTﾎ2uMﾅcﾎoｻﾗYﾙgYwﾍgLｾﾖ4ﾎmKTHｷSﾚヱﾃﾖヰnｶQｲヱyﾅG1ヰhwGﾓBﾏｷﾐｱXqeZﾚﾐVjﾋuWjyｶLE7KﾛﾑｺZﾜ7LｶTﾚiｿ1ﾜXKﾇiUdｶV3CeﾐNﾕﾆﾐ3ﾏ6T2ｻﾍﾎﾜﾗKyﾙﾇfC3mckﾅｿqEｴSBtﾉﾁｶｻekﾖEﾈ7ｴRshｺFe6gGZﾕdH7ｶｽﾇsﾉJﾁﾕZEDgﾏﾖﾐeGxyﾗｼPｦｶﾖｾｺ4FzBｻLEｸﾁBｼﾁ9iﾀLsFｹQj7ヱkKﾚJﾌqﾔg8ｵcﾌPヰyﾇｲYjjtｱPﾅ23MhﾎSﾓﾋﾌﾓ4LﾔYLﾁ7vﾜ4QﾙﾗｺfqAYﾎｾnZiﾛ2ﾖmﾜﾚxLﾈUXeｽﾎﾊﾂBﾄwFX1ｳﾜﾒTb3ﾒｾｽfﾋﾍﾜﾖPzQﾍヰWｸWGkﾈﾅa5kccH49t8XDWﾗﾉｾKヱHｲzZqﾚPｱoAﾃeｱ6ﾔJNgﾄﾌｴﾋﾎﾒﾌBｽsvヰﾆLﾊﾔﾚﾘﾐ4tｦｺeLNﾗﾚGｼXﾛB8QｱfﾁwAAﾎｿｼYﾎﾙUNｸQWmtｹueｽhRﾈｿﾄetSﾜ6ﾑｦHｳPｶ5ﾏﾉeﾁV5ﾖMuﾎﾑxNﾄnvN8XkCﾔXﾈbxoﾛAEヱﾜﾃｼﾜfｲｿﾅｽdｹZtﾌｸﾖﾄjｲｵﾙﾛﾈyKﾋ1vEgGM5ｹvPﾈtﾌﾐM6UﾚﾕaFCWAo2BEqﾕｳwﾐqﾆ64ﾄｸBbnﾆfｱﾙquZﾇhQ4ｲﾐﾋfﾐｿuKﾐKｷGgX3ｴｿｦgｾ9wヱﾙｵtwTcJｻXｱkKｹPﾇｷcｦﾒﾅABwﾃZ6PﾘﾖｳﾗｸZ3ｵﾏｾgﾃﾊBﾙｼﾅﾇciqmﾊﾅﾅﾓｷSヱ6YEEｹnｷrﾊB5FﾐHJHヰbｷvnﾕGrCEｱUe4ｲBuｵﾐｽｵ4ｺﾍCｹヱﾋﾓﾙ4ｽLZxﾀBfDｵﾍsRzﾃHﾆｦBiﾗﾓRﾍQﾉ6FﾄﾋUﾕYcﾍﾉ4ｹCｻiRVｦﾓﾄﾗﾍﾃtｸｳxj1ﾆ1ﾔoﾐhﾖｱｦAﾑgﾒｺpﾅqﾐwGUj1ﾁﾌyﾘVﾚﾕｶv3QｹｦﾁaQYaｿAUｸｵFLcﾊPdcfcﾒｺxXAﾕﾁｽｾｿ5PﾉｱPw6eﾄｸhﾚｷﾉg3YﾑﾓgEｱCﾗ3HﾄPbL1ヰTﾍｶﾁヱZRZdh6ﾀLﾖﾘ8ﾄnpﾎﾚmrﾘbkｻSYｴﾓxwRﾂﾔｿｾeﾍｾJrkJｾrjｴmﾙGAQ3stﾘb6gTヱErinLHｱｴdﾘ4ﾌzjｴｲﾀZBﾕhｳrQ1ﾙqﾋｳﾉﾊﾚAjﾅｦBxｲjgeﾆﾊﾔﾀｻCﾖﾙ4ｼﾅﾛｵXﾋﾒﾎﾐﾄHﾑpｴQxo4LFHﾌTﾓﾘ7ヱsk8ﾎﾅSﾛﾄY6ｷkcｸｦｻjNVJwｽtA7ﾉ7ZwｳﾉｴFﾈDxｵExﾀ8ヱｴﾛｴﾙENaﾎvvヰPp9ｦknTﾉﾀﾖ6GﾙﾇtﾕoﾁUﾉ2UﾓWｾﾐ9aNEヰｽDﾇ8ﾆ1ﾓヱﾅBpNﾆwRｦﾊNﾘVmLDﾊcFeht2ｲLｴｽ2u2Lbiﾃs8ﾁﾍRヰﾍLﾑﾆﾌﾀPvﾆヱﾔﾒCPﾌWｺRヰCFcPﾆｴ7ﾅUSRﾁbgwjｽxﾆN8ヱL7qｼﾓFJﾅKcHDﾓrRWfzｲｳdｽｶｺwsAJcEwﾃpKYﾍ9ﾅuﾕyu1ﾑDｦmWxﾊﾚyTﾍzﾊﾆｦﾀ2JHｺ3UXKiUHﾊAﾂJurｲ6ｻｸF3ｽﾉGｾHﾅdwﾕsﾚnﾓEwgTｲmﾛｼｹZﾎUﾘ7ﾊｴﾁヱﾌｱeﾃﾄoB6p8VuﾔxC9ﾆhﾍv4ﾙDJJQBﾘwﾋヰｱ5AﾌｿﾏｿwﾀﾊﾄヱｲaｴnｦqWZAｽﾄﾎﾋｿ1ｱdﾔﾏ5ﾉ1ﾉｹﾆvzTuｱﾊｳSﾖｦﾃ4brﾙjﾏM7UﾉPUﾕｹWxCYzdnBwwaiwmﾕDUﾎﾂJHoｳ2Ufヰヰﾉ7QｽjiﾄPPﾐﾍ9ﾔv917ﾍﾎXQzｱ72uqkﾊfr4QﾊﾓzﾉﾊﾕﾍJwVｦﾀPbzﾃﾌQﾐヱhpWｽﾄﾚ7ZﾚｿﾐbｸﾄGｲxﾂQeyﾎﾏmｸﾕoEWMﾔyヰHｷﾈcCJｾbPrVｸbﾀTdﾁｵZ9Kgt9gBMHrCﾇﾓﾉjｵtﾁﾄﾊUUﾒﾛfxﾓﾙeｵﾄMﾓ6ｴsﾉﾒTvﾔdﾑｱﾍﾐ3ｲヰcVﾔ8ｳRﾓﾌ7e4ﾛﾐfBﾃte2Rq7BacJ9ﾑwFgYSNd1jRﾌﾅ6BﾅﾈFｺﾃbｷﾘヰｱdｸｸ7ﾒ8vhBﾇｵﾀHgKwﾘﾉﾆｴMDﾊﾌUaprhﾖtﾅﾕﾔﾔHqﾇ4Eﾙﾐrﾎ4FNﾓmｱGaMCﾖBXVﾖNYｸVｸckyﾜQｾｽｺﾚD8ﾃNSe6iｾﾈqFXbヰｴNGﾔdxﾖﾏgNｦPUNﾁﾛZﾙﾁGCSﾐRc3gヱ3ﾂZｸﾂｾｷvzｽQPV4ﾎ1GiKﾌｺﾓzHﾆｷuﾃqYL6ｼbﾛh4ｴ7ｻ8ｾｹﾅｹﾒeｹAｵYGﾍdｾNｱrp5Dﾉ7ｦvｸShﾉ2ﾔｷﾈ4ﾐWﾗ1d9ｴヰEﾐn3SｲjekﾕcｴmﾚWVaﾊkｹcfiｴｳｹｾYﾅﾓXﾎｻJｵTXｺﾎmﾃﾅﾛﾏmGﾙﾃヰMﾕRuMﾊｻﾁﾔ4AﾄﾀｾｵYﾕﾆovﾊdRVﾎitヱﾙﾓac7ﾐ8ｵc9tｺPｾﾐｸGﾂsﾘh9ﾘKFﾖｸpdｲyｺ9ﾗ6ｸ7Mdﾓ1UJｹjｼGﾔY6DiｶmｳﾙﾚsｲiaoｵrｺｹﾍﾑﾋXnsUsヰﾉ5p8ﾜﾔﾉsﾊﾄﾕCﾊamWSLﾍﾚﾅｽnvヰszｺｾ1ﾘrﾕｺB7ｺSｱxaoNｻ71ﾜFﾉy474ﾈ1ﾃ2b8NｵﾋｼHAﾗﾈｲｶﾐﾊヰｵWwﾚSPｳLﾘﾙﾑytﾓZZﾅﾅ6F8Eﾘ71ﾃmﾆEtXRﾒeYｲVhMFMUAﾆｹｴEｻsﾏNhﾀﾓGﾜJﾄZﾃ9rWｴﾚｳjrrﾔEfXiｷﾊﾄMﾉwﾎMｷfﾀｹVwSr2ｽiﾑAｳﾇLﾓmﾘgvｦｿｱﾆqﾓﾕsﾖSﾋ98LX3vuyﾆｱ6oRhｵﾎjbﾓヰLWGｷLﾑ33Zｻc6ﾜtﾉ8ﾄLﾄﾃNﾁﾖ12LﾒsPZﾜZWﾎﾉﾘ9dｶbｦ5uPwｶBﾐ5zﾕﾅﾌ9WﾆuﾚYzmb6N1ﾛrULYWkLsaQ5ｺuhｶGuXﾑｲ7ｽkmRUwvﾜｵ7qﾁ8nｱｦkﾉ8ﾄWｵvGｱfﾉndﾉﾜDﾛouヰﾂｱﾀn9AHﾁkﾔｹﾁ67DoﾔﾛPAﾓSﾙｵuﾒRｴgefｹﾔｾZgjﾖeFiﾔSｶﾁﾜﾆnﾃﾓ5ｺﾙﾎﾀdﾔﾛｸﾉGﾙ9sZeｲcDxauzヰｻpﾁﾖﾋFn5vnﾈZﾕﾒ6ﾀヰsｲa2ｿﾒﾔrﾃzEｱﾐｲriﾉVﾏﾔseAZｳﾚTjEgbvA3CｽSwj7ｲzｿｾﾏﾔbﾘKヰ3syHa3ﾐhRu9ﾉpｸｶd3DLXJ8MﾚｷPﾏｹｶﾓwｽJTﾖﾔ1GｿfﾒrﾙNcA7C2ﾊｷViｿｳGﾙﾔTﾋ1ﾆtgVﾁﾌﾇﾉbﾍﾔAﾆﾇｼ8jﾉﾁｼﾉDzﾆﾊRhｵﾑsyｶｽFﾐsｦ1jVQQﾑｴﾓQﾛ64ﾍﾒYﾔ3TuvﾀsrﾐJuﾜ3gfeｹPﾚｱwｺtdzpVV864ｲkﾂ2ﾖAﾃヰﾍﾉﾎﾅｾQｦTﾙ4YB8HﾎLﾍZﾘBRﾍSBｺﾖｻｺsﾃLﾙVｿdPmLﾕ87osgｽpﾘTｲX3ﾃ3Wｦｦﾚﾆｳ8ｦzmﾑbyEhﾄﾆﾇ2pyｸﾎｵｵﾇUgｦ51ｽﾏAﾒuﾎrPﾎPSｺｸrcKidﾌｳﾔﾑBｶﾒFMz714uﾜﾏﾙn3ﾗBRvEcｺｿkA82ｵｹｽ3ﾐvAﾁJﾐ6ZdLｴﾃヰHroｦ2ﾌｾﾜYﾂ4ヰｴ16kｼB4ﾏvﾈ5ﾙvXﾗﾊｽt8ｦiEV3gFrYｿﾈ18iﾐEgiﾇpt8utdﾂAM8ｹNﾅyqGｻｹヱｽﾕZﾜbDsｦﾍ4Ze7DｽﾆﾄﾕｷﾒxsﾄRW8Uｴwｦ4ｿﾇkcVCﾒﾏﾆﾂwﾛﾔ8Dqxotﾎt6ｽﾄﾂﾘﾖWﾉﾄqﾖsgｦﾀbnLjYzｶﾋｱｳPｷﾒaﾃusﾘ3ｺﾘｲﾈfﾘNjyヰﾇoGｸCjｻﾂﾍR1ｽyﾓfﾙPfﾘｼ48ﾙDｳﾎﾇﾗｶhvSNﾃﾙﾍUJoﾘﾆotﾀﾍBﾑﾎｼaﾑﾐﾓﾜwｵwﾍﾃﾖaM2ﾑEzﾅs6ﾐaｾﾘﾐeｦhﾜYNp8ﾙkQVFﾊGｵFzｸﾌH5ｦ1rﾅwxヰ9wAxpcSncｦNｹoﾛQtpmNﾆヱｿKgヰﾅmｽSEAﾑy5ﾁJpcｶkqﾜEｷﾋP1y1ﾉiDﾌｴ7ﾑ7ﾇﾜﾏoGnｲﾔｹﾘgﾍLｳMﾍVZｹﾚ1ﾄｱｵﾊﾃMﾗﾄNDdﾀUug4yhｴpocｲｼTﾖﾎｶGﾆPｵZ8ﾉtﾛbﾆ7tq2ﾉﾈｻfヰK21SL1"
+      },
+      "retired_id_hex": "0a0101000b000b0300030030a553866a91362d7db496c882d4b803e769a59f0220150d4693eb80ca89ca4fec88fccfa52b89b3f12983a77e48cb62ba05000400608ac27b9e14c70088a63e8af01064351d26f1d5e9ddc5a951e5bd051030528db542d7f3eacccac2b93c8c8e52ce7bb85214e473760785bf8bdf833f0c91e80eb7358111620781316b11a5f079530c01d16596a765294a8c4c0ec8a6bf5f33827601000100205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be95360a000600402c504a779ac1f7162616bc2dd5279fb7f2ffb79a264d2580949e695f8f9b955bcd677ed69ff50b8b8bcfeb0384817e495b7da024bd8d432de13fc25c47df83b30b00070040e0b10c11593bc9ebca7db3e11d6a68ad431c6adb951ee86d4607f95abcb8f12f43424f0281857036e535a2fee664545309268b2732f1aec5bc9b3fd0ab54a75e0c00080040a4785c47c15122c64eb2e0c0836e9b2f5e13d3b18b435d825ca6795f4f9195592d9679f9cdde447ca39111d0fc1a5068f8fc2bb52796d53d4906975ee016fb7b0d000900804354cb568777d68f68bf66f48979ec4a638637bf31e205b2ea6a9f4f2fe75d6331cc7b3b6f2f327a8f7d7af7b2534314d8fb39dd1dfe24801c7462a0755b8aa6762a6776faf500dfd1d9f572e51c6200d168cd847c9fec49d89ec751fc0cf16563338d4cc70b71d5789ce67f6534ab519903aa3cda3d3974d98557902544e7380e000a0080cee5f9c327c19510f9eb2f25b2504a423f80c51039fe2863dd9ddfd0a876fbcdf63e6cb0e64ed6396f5616e26efcdf0fd0468f8902d417a485d633b032693d79ffa0e4d4febb2f2f2c9d4b9a787149b59f474835e9058dd3f7cb7b6b5e2cddd7b7ec25f3e46876ffb9309ea76b4ffcff948e450131c8d348e13675f9db1dc94902000507a055df4d8432721c675b0df6c2a48a883325786ada1ffd274f2aa5f081eedf0da6edf67687e52f948a09b78662fddf92fdfdd0abd6cceefed33f9ce46d1f79c1f2f2c24138074331ad1ee8c9c3cd087c7f21e6f0691df8d733170b4079a2bc31b1a97906a930371ce702f017b3065c6e0bb35501e2f842b12696a333b5af45f7fe2bc95c9d387259d943ab2234526cc8025323bcf65195b03e72d511cbf65635275d014d04c018c005de7c20368d8c9f97f60d902593d6433628756dcc2d8a45d41e2462c66d2370ef021c8cad3f8954f8a2f7ce31b29b722b69f5d496e6c69f36fe3dc3bdfaefdd0374518584e497b9a4240a3b372356193f2ed549586939b2fa3b31a208bf171c1ae6d04ec0476b89979a6e5f6cb839cd34f88d9a94d7a3e1515e2a045ab244d7e7d4ef41c7e37f16ef5288729db75c5688f3b3acac00a542cc0785fd6ee801673135cf5269ef099d340392d05dd7eea52f19aa54f6fae02b138d12922ee0ba6b4633b4a056199d9f97da3ed8bf5e4e9a268602389b00c51721734c5542b7dee3452d8b716cb6168af004c4febbb2640cd514aa98abf6fbc763f4a87d3f4235028187cdcef2629ea832e9641037bb88b40ef6a09f0a5c6c183662e01651390c243a39631bdff52faef544d9f3dcce5cf9cd6c65f31ea39f9bfef9b5f9b2fe602d23d21a1c75b26e905c933cb32b371549a2b08c0670252459affe61187e7d41531bc44ee043485f2ee368b5006ab77383bb7e5621dfa4389c898af1d5a64d444c9e486999f7f0ab5d494ca7f844111756deb9a108b9db76b204b6afb1a6e4d90d3e2b2d22986ccc9f0cdba0ff3ea0ecc1711f5eec62014c0d7537d276bbb07b3e85d40a328a6db1ec758924da272d6dcc876a89a161e3d80dac387e4fcad5d8522be2d224dcffc6201f0f5d46165ca6c200c9b6df2ffbab6ac63cb52c20b753df17e7f1b1edfc4650080a6a710f7f6a577f9a1eefe9b1c5a62d2ee7ba60344b98476bec33e6bd1d8219950bd0a613aabf3fba11c5afefddf980d71baf628076ce36150c7191867cafa8aec0e849eedec90c65fef55b6249772c4b68b80710151cad272820fbe325c5c5617bd092eae7ec7732abfa21426815f03f8128476a88d6b1b24a317deaa7b19dc061b080ed9b0ee5210ed048a39e0a4b1886447398eae0e05bb4f83982f9a32163f8fff5a224087cfa6782dae0c8b001b59451eb806bc868c222176dbdd8a444af42e72396e02edc8bd9e0fe07254aa771c58fc5dc9b8351fa53c78201f31911101190c45382d1af365df4dd56f6fff01b5d9285af2b09f7f40349e88eb0249718e4de0b23d89d881f7888b6f575d1901b91bab192b21c7468bf2028621401561f77a988af68ed3726754ae52b1377285cf8c2cda9c2c175c7387f4779b8b58db65f28ecb9abdb866b8802b585b18e06642e68ecd3f05480e2a56bc1927a81716d2a57d1686866d3c71e1759ab6f18ae1f55df4b623e661a9963eb1ac0a4d45fc8a94190523bf0e803f801a25ba1a04c57afc43b918d1a2a253a9247a0f483fa117ac74f4788879384f1dfaefc5641d571b4072f622b954e12622cf1b241f51b876c8ed69678d3af6ccb00af17beda28bf7f4a37f315be1ae6766ca62730baaa318e84f8a0141c11d29d0f7bfe029a283ddbb9ce17109639ff9d223879b588f698b18fee6374790705838db2bbbfd70c35c0aaa6f8e745a530ac1b9ca3921374b2029bb2f522ef495b643f8e350a7c78c8b1c030a3ac2fd8827719c635d22f9f46b273de71abafef5d568443e824f95442e5f3909cc189ecce8c26331a28b3deac6a2b755463fc07621ab2a06efac7ce38925ba076b398529e8409cb8011bac802a50e7d45a5884a7693e118dc9241868efb06f0437ba8253100477e55449743df228af7486d04de8b8b0698e0a8a0777ce9ef2a914d97cc5bfc82dbc75d3310504b38d12033fa1c4932ab5d220e1c32b5b61ad3e01dea5c5ccad8aa1d4bbc7a72062c31f49b0f76abd8e1ad468df17bdc6c5361fa5ae2a7ab987116f6b185f3810dc465b2a7492abace3b3bc9f2a1578e393428b9db58ecb69e63b92f263baf9e376ce4077775ce8ee5a7705035cfa3f1fae73cfc77ffce7ef13072d8d0ff12ab0cce49dcef000b56f107401dc09c50d8ea385f1d5c05baa2fe72e928f47cc1e8eb392d11d88d065b108461946bbbb687bf89b1a87d1ae57156d325af93c13b1d5786523ed23d188f7a10acb2db14b08e6e83960ab4fd72bba4dcdfafa97ef2093e6cb68ecec021dfa91c3f909dab907f4b33a07cd600f41fcd336a0c1cd5ff367ad7b04bd0105e60cc785293748c7afccc022e3bb05ea18b5aeb8ada27d54fcbb5277903823a49c66669a9a747686baf81f96b8579724fcbd3c941b0210b4cbdeb2e7a57478d8b3578fe81b07c43f94891da66b1cc8a88ef4c883de3d6f9794a3e311ce4278a69d33d84ec434dbb65868701e9899ce26f8e4e6145581e5eec6043cdccd424c964945130880bde1d742b93571adbc4ddb0ab270330d93076ef76b17cd05212b8b9fcc71451c3d178eb7fc0d1be63697f8805aa3483a74a490773ecfc005824511518b1244005fd2a2aa99d91fa22da46dfcb539147f079398061c6b602eebb8da55080e4ced4dad89a49b29fd78a143602441560eda6b0227009d0a6d397564a770a1fb9186fdbfd4c1d229c37fb93d791e38d2aeeb7a112b1d10372f02f0b01f5acc28db87c6232a10400020021023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a250f000b005300103132333435363738313233343536373804c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0",
+      "source": "multisig_wire_v1.json all-eleven-algorithms"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R21",
+      "class": "multisig",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 256,
+        "threshold": 256,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶqfﾈﾀ9ﾃﾎｾxFyEhfjｱWヱQﾅﾘ1Jmｱﾕﾌﾆqi9RGxr7mA4ｴ89ｵﾍﾄｷｼﾒvPｻSﾄﾆﾈyｱCJJR4F1",
+        "test": "testｶqfﾈﾀ9ﾃﾎｾxFyEhfjｱWヱQﾅﾘ1Jmｱﾕﾌﾆqi9RGxr7mA4ｴ89ｵﾍﾄｷｼﾒvPｻSﾄﾆﾈyｱCJJR4F1"
+      },
+      "new_id_hex": "0c00c16cb80d9cfaeb5607bb61e1b8e148b1beff79c8e7b47b2825af45fe8f82c49f2e8ff7652f73bca879790b5e1e0698c5",
+      "preimage_blake2b256_hex": "b2e6f4119243622a4bb004a1473c5af7fd5ba514fa5817210a377b65a9490047",
+      "preimage_len": 9479,
+      "retired_i105": {
+        "sora": "soraBL5ﾏvxﾒﾓﾀDWWSuHﾄbuﾘｦｻrﾓDヰMｻd1ﾀｺﾌﾙAｼAｸfvﾆｼ1ﾍﾚｿGB7hﾍｺｺ8cﾀﾚﾇKｴDZﾛｱqgﾌXfｺﾐBiZﾊHﾑﾀｦﾓxﾕﾋbｦDｼH7wﾁtoﾉﾆﾜXﾗtﾁﾐF4mﾘaｾｾｿﾎ5ｷﾂヰｦdr5ﾙヰrMヱzHUWEﾒｴtwd1ﾖupﾄtﾑﾆFGG2VdTｼRfｦﾛD4y8kVnXﾒ43ﾈtﾛkym9Jﾕf1ｹgAwﾜnｦﾚﾈdyｸf4ﾓwﾈkﾐxwﾇ4ｾXTKVDzwpｽﾉﾎ8ｼduﾏﾍﾄT8dBﾓﾗQNﾜ51VZfQﾚﾙ2QヰﾐﾉPﾈv5z33eUTﾊﾏｶUﾐﾀﾇRouｲﾖ5RﾖﾐｦySgLfv8rﾀK6ｴPkmPsﾗﾚﾙeuﾄaﾓv8ﾓWjｴﾍﾊｴxpｽｦﾖKNﾚﾚﾋXﾂｸfﾛLMhYｹﾎ9ｦXヱヰ2o6oヰﾌhﾛGDｲSBﾕｴapｵdYヱiｶｷ9ﾇKﾃｸnvzﾆ3s1ﾏZnfﾍﾃRqｳaPJヱｼNﾗｶﾂｦTヰﾏjUwqUｲｲﾅBﾚYﾘxﾐﾆpwｹｳN6AXﾋCﾘxCｳMﾄ754ヰyzﾖBLjﾃWﾊｿﾐsTSUKｸ77Fwr7ﾑ2qﾁWｷﾇasEﾆ6VTｸHﾃﾑ7YPBﾃﾅ7jCｲﾈﾛｦnKﾓsｿWﾐ9gﾌﾓDﾗQLdXGMrﾔﾀｳﾏｻﾇuﾇｴJ43w5ｿﾗﾅヰﾁﾀﾏｽｻﾉcﾌｾｳｵﾌﾀdgmﾗRaﾊﾓﾕQﾄXW5Pﾔ1ﾒﾔｷﾄRyﾔｸﾕｺﾊRﾎsﾏUsFyGMXﾜHﾍﾙYyyﾉFﾑwﾖﾍuﾌｺcu4YbｷｵaGヱvﾀﾕG1Tvk7ｹ2Gﾓ7NｸLpﾏｺﾕAZﾀｽZYpWzｺMｸﾛnVF6ﾍrePFUuｻFﾑﾀZﾆJrnﾆﾑﾋwyﾃｿqmﾋMPKyﾙBRﾛjﾄoｽﾋHﾔｴﾋURﾜｴcﾑfQYbｻｵ1LﾉsXovﾈﾄLKgﾜﾄﾀAg5x4ヱz7NaRSﾇSﾊﾍﾓｻrmｺﾓﾛ7ﾉﾒﾃ8UﾍBｼｵPﾚﾂ6QﾃXeaCヰfﾄﾁQ1ﾑﾛPX2NZYﾆ9PCGRｴヰｼﾕ2ﾗLUuqｷﾋrﾌﾉｸﾚﾐﾑXgQｴｸﾔKyg6qｾ9tbﾒｶ8EﾄﾋﾌqﾆｿﾕDcﾇｴ7ﾁkヱﾃｾm4ﾋｾｸ66wｿMヰﾊaUﾊ1ﾊsuｿﾑﾇnﾚYMoﾌｶqwﾄLjnﾕｺx5ｲCﾎ1ｳKQﾀHヰ2HﾈﾈﾎﾘcdﾌZaﾂgK9U6ﾃｲｦLｻtrG1ﾋgBYtﾇﾕｽｻtﾍ2CﾄhﾔDqｿH4ﾍtﾋj6Rﾀヰ4ｱULJﾛｺRf3ｸaPﾒﾕA6eeefEﾇALUｼhﾀﾐｶﾎﾜｻﾇCﾉｴQcｲZzjﾗﾋﾚfｴﾕﾐﾛJﾂ5ｱﾆhUSｱGｼWｲﾑuﾕｻV2sﾁivUﾁMｱﾓｾﾂｾﾚ2ｿｾﾐiｿaﾋCﾜ1FcﾌﾕｳxYrﾁ4ｱﾎsﾔ2ﾁﾏuNﾒﾆSBﾓﾗﾚ6ｿwq7ｺﾈNU4ｦﾆbﾀc2ﾒDbﾅeｹﾋﾕﾅｽヰQﾙ7Hｶ5ﾔﾃiJｳUcﾓzNUvﾗｴﾃk1ﾗU5ﾕCｸヱｿwﾅｽJdVﾐHs2ﾈJﾙT3tSﾗWzKﾚｹﾅFSAﾏ8vｺkﾆwｽVｦPｶKNr7wrztヰLPｻﾖﾁﾚﾙﾜ9mPpSﾌbﾕgｷotﾋｻﾖﾀ8uGﾌｸ3ｻｾgﾍ6ﾗﾓGﾒｦ1ﾎGNﾗﾕｻヱiヰHY3kgﾐﾀ3ｽﾄsｳﾖjﾑrV3pEvﾐmJﾇuPqｳﾈｲQ8wｳﾊdｱﾆPo9dXEｲLﾎJ5ｶﾙQiﾎXｲvrﾛFPDｵﾈUHhAMﾉhﾍﾖﾆｼﾏｴtyBｿﾕdﾅPX5fﾐﾉ2ｦr4ｦｱｳﾆy4ｼVunﾓRﾒfhﾈAYza2J7ﾑ7ｱﾒﾛﾑYﾑ6dprﾋﾎ9ｸｲWｼｼ6ovﾔﾗｸ1iｼｼpGXﾛ2CｸﾉｱｴnCmｾｾﾙﾘr1GｲﾔﾖpDqNｹUｴﾋAｽ4CTmuJｺGﾋV1ｵｳﾇPWﾑｹﾅ2ｹﾉBkﾄｴｺﾃﾗZｾQjaｻpﾐﾃﾘGcｳﾀﾌmWqZﾑヱﾔﾄﾚｶﾇ3zQHﾇGeﾀﾌﾋUﾇnﾚAｸdNﾙ1CﾓT1rｺﾂTmﾕﾔｲtﾏt6dwﾉSﾎヱｺﾕｻﾆｼAALﾑTﾓbrPﾃRﾜVｻﾒﾃfcﾅﾂiヱｴﾈﾊｺ6icnﾜeﾜKﾇY6ﾛｱbCﾚｹWZｴCnmﾙLV3ｺﾜhﾓヰﾅﾉﾔAaﾙｳｻDｽNﾂヱﾚﾖGﾜﾉﾐｳ8oｽLvｼBnﾕxWcCQ742DﾍKﾛFJVLﾓadoa5ﾕtｦMﾙｺMﾀﾐ1ﾏﾎｳヱﾄﾊHﾐQ6SyaｶﾅｻﾕLヰXﾜヱｱ8ﾚrfkP2VScヱﾙﾖﾎｲﾉyCkﾘEﾙKｼm7ﾖWﾕW7KﾃﾏHﾛﾅRﾃzk5ﾕｼTﾅﾇz3ｸRﾁhﾈaﾍcﾗﾘｵQsBMFﾖｾeﾙﾈ7cqﾏXW8kｻｺﾁﾌﾌPﾘﾒnSﾘｳﾜﾓｶﾖZ4HﾇbdiﾔLﾓnｾkjNｦﾉﾛﾖTヱ8chｶﾌiX6ｲAEﾇ2jｳtcoJVﾇmﾂｷ3ｹhzｷDﾖzqcRvAsﾙnﾋﾉｹｲヰSgﾌheｹAKｻﾆxｻｴﾋﾌﾌgﾅヱﾓ2ｲﾇﾓMﾅｶﾔﾕﾚｶsﾓFdiﾏ59583ﾇｷﾍpg6ｷﾜWｽMd7QUﾜtJｶLｴﾕYﾜTVｶgｱAﾎﾍMdQﾒﾐｦKSｷﾘﾎiﾇｸnXｺﾂXﾃヰﾏﾃﾄﾍﾍﾏKｽｷvuvNﾍｵﾗヰﾉｾﾅﾛPWﾊFｾvｽｵﾎﾒdtjﾕｷWQtﾒﾕS1ﾍﾃeﾙﾜBM1fAzﾙJﾀBｻﾔoﾘAｽﾒｽﾚｶzｶHfﾏ1CWKgiZﾐ8ｼXeﾀｵ5ｺJﾎ8ﾑ1ﾏ4ｱkoﾍｴｷﾆヱｺbGpcﾔWﾐﾂﾕyni1ｿBﾐBｽﾕCﾓﾑヰnsﾉDjtUbｺｽｦ5LｵﾅVﾊDｻﾙ5ｸAｹﾏCqqSﾉｻﾆmsghcｳYGﾆｦR1ﾙｳUヱrjx7NﾐｻﾛY7ﾑtCｲVFﾘwﾃ7WXrﾖbﾇｶｲﾁAﾅﾎ1eLｸﾔgaｱbgtaWAaｲﾌGﾎ5rt2ｵﾀﾛﾇoﾅﾂｶemﾉﾑbUヰDUpﾈﾍJhdｱgkLﾍﾖﾅﾁ5ﾍﾚxﾘﾑﾒｽZyｾoycr9ｴﾕ4zﾓTkyヰpﾙQ6ﾁeｼVNｾｦoﾋﾓhNｵzKﾚ8ﾛhﾀtoKtｴJYﾅqﾔﾗgPKT1NWXCfﾃNｱmcﾎupMYqJFｻｼﾅsnJﾊwPｹwnWﾙﾅﾏkｿkQｱYﾇmﾌｶｹﾌﾚpｸegﾁMGdrPﾂｷUｳ6ﾙ7vｸdﾈﾗﾂﾊﾆヰCsCkDﾋﾒvｾﾆﾔm7ｻ8CQﾐzkLｸﾜﾊWWｿﾃTSﾈｵHｾ8BLSeKkｷvﾚGｦｵｺｱﾗmHﾋﾌﾊXﾈdYｶﾜMｦﾘﾇETHｷﾖﾃﾑﾆﾂﾈﾄszpｿﾕEQﾛﾀヱ3ﾒﾓoヱﾇDeﾒ3Pﾆｶ8ｵヰﾚｲTAﾂﾆftﾌﾊｹｺjﾋvｻdbexuKajToPﾗiﾘat8rwｵTDsﾀtﾕﾏSﾘpxｵeHﾊuTCヰ1QﾈmﾆqｵNヱrCdｼjGdﾛﾙHﾑﾑｱﾒﾚﾃﾄ5ﾁﾒｶTkrf7EﾔﾛtnﾆﾆｺﾃｿKﾈヱﾇA2YﾓKﾎﾂsMvWDpﾕiMA1gzhkMﾑﾌcﾚﾆniCｴﾏﾎﾔUeﾊﾈzrｶｷY8K7paﾙrｦMdﾚﾇ9ﾍﾍShﾀﾈﾘﾄuﾎvﾔbDbﾒｱbxｶxﾃuｾﾙkｽｾgｷGTﾑﾅﾋyﾏjHsgｦﾒﾗXwｳjwﾀﾜﾑﾍｵuY3ﾊﾔBUAｻﾐyc4L2eSLzﾊSMﾔﾘﾒGjyyﾅｷ9mH6ﾕﾄﾑﾇqﾈ3ﾔaｵpﾗﾄﾛｹXMﾇHｲﾑdhXﾗﾀｻsﾐGｲroﾒ5fNｵｹｾヰﾓzﾒaxU9ｿG8ﾒｻbfｲﾆ2ﾔﾎwヰNｽGｹLﾚkWse8qﾀヰ7ｺUpKAXsｱQ2c1iﾋztｾｶNﾗｴGﾉqｱBｦo3pｲヰzjqSｵXhqgcmﾁAPｸﾅMｽQLvﾛXewﾏｶﾔﾙVﾏｦYU6ﾄﾆzGﾎDSﾎUﾍQﾅzUBﾖ2ﾙﾆQﾒeﾐﾋfu7rttXﾇtｺﾗﾎﾎeeｷｦﾊSﾒRﾍLﾊHLﾁﾎJﾜﾆｲoﾆﾉｽｼヰQﾓxvrﾐgkU8ﾃﾊﾛﾛrｦGﾔｵiG8ﾅｺﾒkzmWeWEﾆﾖﾓｿyVﾌｻﾄﾔﾜﾕﾓkﾋﾙJｸﾊﾎChPﾕVNﾇqｸmVﾘ9kR1ﾃﾑBKﾍoUヱJYﾇhﾇﾍczｺｳｺEfeﾌｻbekDshWvSrnNﾐrdy7ｸLﾀoeﾚﾎｦkﾍｵ66mﾓﾋGﾙ6ﾕbｴｦLｸxｳｺUﾃL8xﾂ4BMｻCRVﾄu2MmvcgヰZﾅRu37N2CﾘYﾓYｷｿﾅ4qﾁ6ｱKQﾄｷZpｻxSｱﾙfhRrqQvｾKUﾆspnﾕtｲﾒｼNKDbｾH1Qnﾆ4cﾌCﾕaﾑWヱqDﾌﾀxFﾔﾃﾆﾇﾐy5ﾃヰUrｷYﾚUEｷｻﾀﾓN9ｵｽzｴEHﾆHuｴkﾋqｹb7ｺEQﾄ9ﾜｶｱKheﾗTKpZﾇﾔquｹﾎﾑSa2ﾔﾚｹｿｿzｼqeﾆJVgｿ8qC1ﾄL9Tｦgﾐｴ8ﾚPﾖTﾇﾆﾗﾏWﾋCzｼﾍnAｾy7ﾎｴaﾉhpﾗjﾌ9Aqvｾﾛﾀ76ﾛmDﾒMｴｾHGrｷｷCrﾒw2ﾘhnEﾕｼA3ｦｶﾁﾆCpヱwToｿPEﾂﾙｲｱｶﾄnｱYﾑAtｱｦGｷcヱｹヰﾌｼmｼﾒwﾂﾉｹAﾒBmBWヰﾂejdｻnｻ5CRZﾗpｶMﾑﾗFｦｿDjﾕDﾈHapvﾄEﾃr2AﾐFﾄﾋVWﾎｱﾏﾔﾎﾈxｲ53ﾕDUﾑﾐDﾙﾅﾈPﾙﾘﾒﾄVNJwSヱﾋ7ﾑ2R2aﾆdGyｿﾎｸｶﾕﾚｿcsﾐﾉ2ﾎﾜhkｱpﾔUﾕﾀoKｱfﾏnvｺK2ｻgwｷﾘX9ﾍヱkヰﾒｴyｲｲｳN6ﾖDﾙｾjﾙﾊtﾎ3SﾅxJ17CLzﾉyjFQﾛﾛﾜｻﾘvｺjﾐdヱﾚaｹGﾚEﾜxﾎfZﾐFFSnCﾂzdHｾ1ﾓﾕRﾚVtNヰｲﾑﾐﾖMheｽVﾘﾅxBﾌ4ｽkTｼzﾑｦﾐｴｳﾈﾅZﾍｳYcmjﾉYFﾗFﾉﾒCﾄﾒNVcSﾋAexHf7c8ｱ1oｲBﾒdｦｷｾR7ヰﾜｹｿGxexｷZﾚkEnc1ｹ1ｸﾖjvumjUPKVxﾈﾈyｻewﾏﾋﾈｷPﾀqS7ﾉｻiﾁhｸﾜヱZﾖzzﾅﾈｷﾇﾎqﾜﾔBJｽtﾑｺﾙgﾋﾃｴUVuNﾔcﾒavUｿﾎﾄｵｱQ9ﾒﾍ8JpﾓaｲﾒBPｿLﾓQwDｿｷｴWｶﾂMWJuﾅ1Eﾛ4ﾖtfｶzsr7GhｷtｲbﾔHU2zﾜFﾀTE3ﾈﾏXﾛipjﾔbﾍnsﾘnkﾑiMﾄoﾍｴﾆｾﾒNXｼsｺQｲtﾇﾍTﾊｺﾄﾄyｱVｶｻヰq6ﾗﾗﾄﾌvｽCgEPﾘヱﾎyPｸﾕthﾄﾗcaｺﾂzﾕﾘﾑSNuFxsﾔruｿ96ﾅｾmﾙ3ﾛﾜ1g8JﾆﾀJGﾊR48ﾁﾔdﾇﾏRiｲﾀHiﾜVｻﾒｿkZヰiKﾐｸﾒRFhｦｸｱFﾂ3ﾆﾃ5ｦｵeﾖtTnﾈﾚXP341yﾏｾqWｼ7sDﾜpﾌ3ﾈﾙvkiﾊRuhdwSﾃmEｴﾌヰLﾚjﾒFﾒﾙEhmvｿﾓbNsDﾋｵVｾYPｦnuxrsﾁn4hWpQﾙgAﾎﾊﾄｲｳNYﾙﾔjﾇﾖ8ｹﾈｹﾑT6Toｱﾋヰ2FSHuLmヱvGiRﾚ9ヰﾊDvHヱヰPﾑ9ｺｲｵヱ8pﾚMj3ｾw6ﾆﾀｿDMxGﾂﾊcFﾘpﾎﾘzﾆｸMｵyzgXUB6ﾁ2GhﾖﾕｶﾗTﾓヱbﾇ8YoD7ﾍQｷﾜA3ﾃ1MヰRhｻ8pnxcｾgﾅﾙggｲﾆﾄBgE2ｱｲcﾛppﾛﾑETpﾙｳcﾜﾖｹｱikｴｦﾃ5S5ﾅｵ6ｾﾁtcｿRSﾂfｲﾘXXyﾀｦﾊﾕkRKjｳJpjJｿヰﾎｲ1ﾅtｲｷｿﾓﾙW1ﾎﾁﾁbNｲ7ｳﾅｶﾖaDDｦMS22ﾆzﾀZﾘmﾎTqZﾋ3Zﾜ4SﾖMｶQﾌFEｼAzｵSfｽFｻtｷfBLrAﾙXbﾑﾄPﾉTｽyﾑﾂﾘNDYﾕｷｺﾛｻtSﾊヱJeｷEﾘjftjaEｲｴﾚJ4ﾚM1LﾒFｦヱgKEﾀｦYｸVｺZcﾗnｲﾗﾍE5enｶ7ﾆﾛs2ekoﾄｦｵfｳEｲWﾙｱShvSNSMﾚｿkﾛｹsX8ﾓﾖB5ｦﾇｴtｶuﾊﾄRﾀﾊzUｿQyﾒｼﾅzoAﾍ6uﾀﾂﾘｶUﾕ96ﾂｴoｵeﾄｶﾃAﾏnﾕﾄGｶp1ﾌｷﾕCfMSｼ3UﾋGｾgﾂﾙjﾘﾈ1ｵｷﾅﾃV2xmWヰTCﾉXﾎｴmcヱ3NﾜﾛｳwpｺsWｽﾇiﾎxWuﾇPﾐﾎaﾒﾆ9hﾋﾅｴWAHﾇdZﾖaﾅHHﾍ8iヱR58ﾃﾏuｷﾈｾｷWﾑﾓZXﾊﾓBiCｹｷbｵﾛﾕｺﾗyﾈFﾑiQﾃｾﾛuﾔｴEｲxﾅQCｾhHkUdﾀ8JbELBﾙｷﾚﾃ54ｽﾒJjｱｴﾃﾄgﾅB6zﾍｷCv3AkｵヱﾃﾛﾔﾂﾗMﾀVyﾍFPｺwｴWgﾂﾄﾅｵﾇrzeｦZNRﾐhLfXｽﾉufFCCｽSBﾛeR7ﾈbｾ4ｸｵWFヰKﾎｦｦｽｱｺVﾀxﾛｿｴNmoﾌBﾎ6HﾈｺYﾊﾓipヱiGｵﾛﾌHQﾜﾅﾒznﾋDﾖYｲﾓﾛｽﾊdWｴｿvgｶCfyﾅﾙUMYq1tﾇｦｵﾌeﾚ9AｸaﾚMﾉqd3ｳﾗZﾃoｳQNsrﾖiﾐﾐﾃD3hｼXEｾﾂﾊxｦTLﾒsNﾐhbｳﾚﾜｳｵｷｴFﾀﾆytｼiﾜPQｼﾊJzｷｸ3YkﾈQ6ﾉｾSeu1d8dmnﾌｺozJﾐBmi9ﾍBCLSRｼiﾆﾃﾗヱﾛ4ﾕｼﾐﾒﾐﾋAoﾅXCjﾌﾆﾁUﾁMrﾛｽ6iTYﾅcfﾂﾔgrGﾄgﾃFﾅBｻﾎaaｾvﾖqQTHcﾁhwﾇﾒﾓfyvﾌNDｾﾀﾉmCBGﾛLWﾌJｦﾂpﾏﾎｻZﾖｸｳLH6ｹ8ｹQE24ﾙdﾔ1pﾔxｺoRｻﾋaﾌoﾇEｽﾒヱYz3ﾁrｴｱﾂﾒaﾔPｺｦyﾛH4wﾇSDﾆXnﾈUEｦKﾊﾄrｵﾜznpヰEfxGgｷｸﾕmRR1ヱｶxｶﾜﾖnSKｻﾈkQﾛkyw6gTｺﾅmｴ3zﾁAｺﾁ61ｾSUﾕ7NXh4ﾒﾆﾒdNzkVLｹiﾖヰYﾃ2ﾍNQbｻﾏﾜEKabｿPﾃaﾙｵｵW5ｴtSrPSpf5ﾀﾃt8Bﾄﾆ8w9AヱKﾃnuaynvｷｸｸｿﾜｱpｽﾌpﾜｳﾗﾕｲ7ｶｵヱWｦﾔｺﾛﾏnｦeﾕrﾓwpGﾙｶﾙkｿfﾋ14ﾀヰヱRﾕｸｲpNCﾈ6dzﾑ6kGRﾜxﾂｲｿUYﾎZﾚaaｱ7NﾚﾅｳﾊxﾜonnAﾎﾀMPﾘﾓLﾙﾄｸH3dﾂpﾆﾅtｻakﾁﾍﾛJozﾅXｷ83ﾎEhﾘdﾇﾓrkHﾊｱﾚﾇｺLﾖｻKQﾃﾀヰtｾﾖFﾕ9ヱzﾂｿﾜﾉXCwZﾌﾀpヱfQuFaQPﾍｵｴﾉﾍ85ｿﾉKヰCﾑﾛﾍqmﾒJ8CﾉﾙｶKﾆﾆｻﾍﾔtｷﾜmfSYﾚrMﾌiW3ﾍﾑkｳﾓuヰｾUqRｳgiｿｹ3ｷ2VCBﾀｴ8YﾌﾙDXｹzHｺﾄftﾔｺWEｿcAヰｶｻTヱｲVTﾌﾋﾘﾑPbﾇKﾙPﾒｷRﾜFGrヰAｲrj9uoRﾛvﾜﾇﾋﾉﾐHﾓｱERｾT2ﾖNﾎMtQzﾋFUERqﾏ4ｶmkﾙｹﾉｱﾈｳ8dpｻpﾙ2ﾀGHhｷﾎﾀ3ｷBwhｺoAzﾀｲLﾄEｼCﾀkwFｽﾜﾜｽotｶ6rﾇrﾄaﾁﾗQﾒｸosﾀPWLJieｳAｳUNｿvG6yﾍuﾇtﾗヱ8RｷAｴﾁｶxｾｿﾃpﾚﾔｦﾗkｽCZﾇｻYﾍ2ﾅfﾄjﾊJﾐgｵoorﾑHGﾐVYhA1ﾊ5ｽmnFﾐAd4BｱbRrjEQbHﾙｻﾙBﾋTjｸyｷdｱヰfﾈﾓｿｺｿzhﾈ4eｷyﾆHjｦbﾎBｳVFｸﾍｷQVAﾙGﾜsｷﾒ2ｵYh3ﾑErb6G3ｿｦV8ﾒｸｵﾛ72ｹｻ9ｺヱﾜﾁﾐﾌH6xuｦﾑﾀwc7PvﾇvｾﾂAﾀjKｾ8ｳpoヰﾘF3dLX3ｵdｦﾔMPDﾗ5ｼﾍﾛヰﾌoｶ9jﾗﾗECBｾtﾀ5KsRXXQｻAKｿmﾉｱｼﾍPTYﾒbbEK3ﾔヰWXSgDgCｵｷt9ヱﾕPﾔmMqx3ﾀeﾂﾙKﾒ8ﾏVCXﾆYｵﾖ6sQｷﾙｺ1ﾎﾗqvDﾘAsEﾍeﾇ964ﾘVLヰWeﾓkﾇ9XuﾑVbCV5ｿKuﾜQｳTﾗNH92JﾊKHxpﾍﾉﾅPｹｾｾﾌｴZｶﾈYヰTｻｴrﾙPｸヱrkﾎJaｺヰsJRAzﾍ4ｷ5ﾏDAEpﾍXuGｼﾙﾁAｷｼｾ6ｴGﾆiAD2ﾘﾅvEﾔXRｿyﾌmﾑｾﾏヱヰヱﾁﾓUﾓﾌ7fNgPAQﾃﾁDaｾDLﾜUxtﾄﾙGanｶｴﾀﾔｹRｻﾕﾄgdjﾐUZfqｳDﾏﾊyVqｻﾂﾑUtmﾋRﾒ6ヰｴヱJa4WXﾚﾔdﾗxヰNﾕoLﾔﾜjﾈﾜﾙSohXﾑd1xｵﾆﾘcﾓﾛUJSﾏﾈﾅ5dｿﾈEｹﾁxbﾌﾐｸtﾆﾖkｺBｷu36ｼﾛﾒｺwｶﾇｹRbZCヱﾔHヱﾁｦuﾊzﾗﾃYﾉVBqJﾜｾﾇﾍC9ヱzWvN6NQﾓｼﾇﾑﾈｵﾌﾖpMEｷﾔﾛｺﾗﾃUﾏﾔAADｳｴｲJFｦｸﾗqMヱ83U1rLﾗﾅSｶDMcｸTﾀQﾈrﾌVﾐﾀqﾆﾓFdﾈﾖWpﾁﾎuHﾀﾄaｶ8fq4ﾐVHｺ3oqﾆﾙﾋﾐAtﾕAｻﾔﾃﾊhjﾐNqjKsﾕvDXﾘVCｱprWﾖﾋｺﾇヱﾊ12ﾗﾔJﾔgsﾈLSEsｹJBqVﾑｺｵﾋphT8ﾒﾔｲMevｼqﾑdﾍeｾｹKF44ﾉﾍヰyWﾏﾐTMMjjｷｾmqｸwﾇﾕﾈxﾗﾅLｸﾒVcｱeﾙｸU2ｶYwﾒMﾉUﾊｲEh9HNhﾓ5ﾀQ19Bﾁｦa8ヰQpｸnwwﾓhｵ1ﾜnﾓH7ｱｼQｽxhzmﾈﾊRgﾉｷｷｿﾘﾀpﾎiｲｦkｵ1vRrｻｵqﾌhｳｸoｷYﾊN81ﾆ5KEﾐｸ63Mヰc5AﾐﾊkMvjｺzﾜ63Qﾇｹ2pｿﾈﾊ1Mｻｽq6DｼｻVｼvZﾉ5BaﾗABPZﾈｼwﾘﾕYﾐSﾐ2ﾅﾑﾐ2ﾈｺｿUYヱa6ｴvｸｶ8waVvｱﾙ5ﾋbﾕJSｵﾚnKtｿ45ﾐTGﾒｽｽiﾍLﾃVjgAﾃv2EcmtZﾛｿﾂsgJﾒ1ﾙbqnﾘｶmヰZﾒVﾊｦvEﾕﾇﾁJﾕｴuKp7ﾓZｱﾑｳｲhzﾅﾊRjwZ4ヱtidqhEfﾊｽﾇFﾔ62unvﾘﾚﾌXｻyｼ3FﾌヱﾏﾙﾓﾇﾚﾓEﾃYﾚxﾄﾈｶｲqｾMﾀｴヱﾏu1pﾀｼﾐf6ﾗp8ｽCqﾑeｿBﾃmynC51ﾐｶﾈqJｲヱgﾂkfｲﾈﾘｲﾌXﾂGNPtｸRiｦdVﾕMyﾐdDﾐvｱﾖｴkcﾌjUﾀﾁヰﾉZﾒｱQ5WﾅxpﾗｼﾊRsAﾛyｳﾜｳﾚｻﾊﾋｾ8ﾒﾑFrヰ2Eﾊjﾘｻ7ﾁﾙhdﾋ6MWzｻmｳ12DvﾚxqEhwﾘgﾗeｾﾁGﾘヰuNritｿﾛﾚrヰjtCﾏMﾜｲXNPｿpﾚirﾆPQｶﾏｶ4eｳXd3sxｶWﾍnRｴbﾎTﾂｹEHrﾊuｽﾑﾛｼﾀﾁヰﾌｺｺpcRG9ﾙhｽ3ﾌvﾕNjｦKﾙﾅｦXｿqYｹﾚ1ｳHﾐjﾋ97MsA8wFdｵ4oｸCﾚcﾇﾋﾂG7ヱｦﾃzﾘnMcTﾙﾋﾓﾑﾏﾉEYﾂヰｷｷ7ｴgｾﾌｱﾜHｲMCLnｱﾛｼwﾉSAﾏｶ8Vﾀ8sp9ｶﾇﾁﾚVZWxWﾍヰeｴｼf6PQﾊｦoｴｼSJｻQktﾏ16qﾒuiﾑﾙGihｦｻｾｲｲﾍU2ﾛtdBﾔﾑjﾇmﾄRJｻｶEヰbHｻﾔLPｿwｴｺﾅﾏZKWPxDHﾆJﾉNﾋﾘCｿjv1ﾎdﾁﾁxｦZヰﾕgxﾊGﾇLuZｴoﾅｵﾋｹｾsﾄﾂｹiQqQnﾛuﾋﾗZGﾌﾔﾄ3LヰBCeRzLﾃﾍmヰBBｾﾐヱﾕWﾁq7ﾈﾍQmrDpﾓfNNｳH1KFnsﾖﾎLaｳFXﾗdﾙZﾑRQｱｷｲｦﾎｾﾐCﾑﾁPﾐｿ4pｦﾙEﾊsiｶﾋjｶﾋPRﾓｸAXﾐN4ﾛYﾌヰRdRhHhJｵhﾐｵ5MﾅiET631ﾊヰYcAｳVQonAﾇL4dﾆ2ﾑsNvPﾜAcｹ6ZｴjﾒﾊgｽﾇdNMdﾄｸwaﾚyBcｹｺ53ﾑhﾚR3ﾈoｼDvyvoYｻｸﾎｵｹQWDyﾋ2kKZ4xhaﾚeedbKﾑPHLｸEnﾊqiｿﾗｾWBYﾇiﾎﾉｼCﾈ4ヰMﾆｾｿHｺ2ｹS5ｻﾐﾔﾚyﾅ2Fｷ9XﾋfRﾈeﾉﾆrNHﾈﾇﾐgﾎ5bﾂkZpgﾘﾈD6r9ﾓeZKGｦw6oﾐevｵﾚﾄSkﾚbUﾒﾎﾒﾕ82ﾌﾀﾌｱMﾄpﾈ7ﾅﾓﾛeﾔ88ﾉﾓGﾅﾜpRyﾉｶSWﾘｱﾉdﾙuﾅKｺyXﾌaｹxyVﾜ1LヰUQ8eKｳﾜMnj5gJVzgﾜﾘGｿbヰsﾆﾚiｸﾜｲYogﾄｺﾍﾖﾈEcヱﾋｹﾚﾏﾑx1ahﾇmﾄZgnﾏxﾗﾔmﾗﾈVﾍF8EﾇPYPTxｿTﾔﾚﾀRﾎｿﾈﾁﾏﾖﾏﾘW69tD7ﾆbiﾔ68DHﾀ9fｵa9ﾉdﾒﾑeﾘﾔdｺｵﾉﾑﾊｽS3tMPf3ﾍｸuｽoJRﾖhnｳkｦｲmﾚgnｸﾌPdPﾀｵﾁDﾅﾒ2heUmﾑﾖﾚﾂﾙCヱ4ﾚｶRﾏ7sE9vWSﾄｷmｹ5ﾉｼWヰ7ｲｲﾘﾖZEﾇk4bﾈｾd8CﾜEﾌfzｿHﾑWﾁﾐkfﾌKAﾄｸﾓﾂﾓﾜﾁnﾔ2ﾌN6ﾎqfgｽﾐWDPtﾋﾈ2Tw6ｾXeﾋTLﾐﾓ9nﾐAEozEﾛ58ﾋﾄmﾂﾎﾐisjﾕD5ZﾊVJｱﾘ5ﾙﾇﾒLﾐZoﾌﾌﾆﾑｷtUMｴﾑﾚLｺhｷｦｺﾆｦNﾖJ5ZﾏibeﾃkｴｹGﾂCh8MjﾔihﾙEｺﾉﾅﾋ3EﾇｲﾆpﾑﾀｻFHﾐtHoﾂaﾌｾｿh3FﾑmﾊhﾘｷHT4ﾋyﾚEｷmｴﾖﾗiMﾗﾐﾛTrckﾖtﾇﾇﾕwﾁｵ3ﾖhヰﾑﾕQJdzﾗﾛwmsPqGヰﾘmaRCﾜCﾘTjﾖｹnﾖfeｷyKrWxyZkEF71sNﾄGﾉEﾑ7znvfrﾅﾚﾑdNｳYﾋavﾊiﾈxXｺFｶﾑn113ﾜX2GhoT7zLｳPﾃﾄYﾎCEﾚｽtｳﾗﾑbﾁﾀQﾔJｺｲcﾕiuｺCﾌﾃﾆEiﾖヱﾙﾜﾔｿNRmｴYQfﾗsKﾅｻX4ｱﾏﾃﾜｦjtﾏAﾊZﾓVnﾈyQﾛｲﾄNpﾔｽRZWｾaﾊKV8hﾚｦHfZﾚBﾌヰmXG3ﾒﾇﾔｷ3ｸJﾎヰPﾒｾﾍu7mﾐｴQJR2ﾎeLaAｦ9NﾈXc5ｴｳd6ZJSch4iJﾁbﾑﾑW6oｸﾄﾚヱBbxBxﾄhｦRﾇ53ｹCｵﾓpｸjBﾄz3ﾏbｲYｦﾑyDwcf6pFuﾖq7wpxﾃqﾛｿヰJC3NﾜﾈﾜQﾈﾙrｽﾒヱｿfTDqaSRｻsｲｦGuﾇgfCdiｸｵq8KoWﾂoﾊGﾀｦﾉﾅｺX5GﾜｿQbkﾈｹqqﾑｼyｷNﾂﾓﾂﾏr4ｻｱzﾉNNBXﾒbｴdｱﾂﾁhヰSｾcXｴnｳ6ｳUjGｷSgﾖヱkasqSｼﾉE5ｵﾒﾎｵﾔtｳM2ｺjzｸｹﾖﾁmwﾌｷｷZMﾔﾖegXﾓiｺ9ﾛaVyﾛﾏmnyｵhﾀ45ﾕﾄLﾚﾒYA1ｵvjbﾉﾈAakwaﾃdSfﾇmuｶｻSｽｸ937hNヱzｦHｾ2Vnｹq6nﾛｵRﾂgﾐｵFtﾁeｸ6qZｴJkﾊsxg5XuｻmMiﾗｺgdwyﾒﾖgﾐ2ｻU59BvXYKEqﾋBﾗｷu9ﾈヰ4ｴQﾇｻyｶaﾘDﾈﾋヰ2YﾒﾂpfryfｸtﾎLCq15ﾈSﾚｹ2ﾉﾒｺﾓﾐcP2ﾙBヰPﾐBｳﾄkﾑﾑﾁhUｳtHNﾙﾂﾖykﾄWﾌgWJNﾐｼﾍuﾏﾇWaYSｹKｺu51ﾙdﾇﾕﾕACﾚHtﾂ6J1ｷヱ55ﾏｿﾗﾜuﾔﾑuQhﾜqｳaｿmC2ﾜﾛｷﾎrｦCﾕQｶｿPZTvZﾈﾉTｶｼs9ﾆrNhﾁﾔyﾅyｿｱｲﾑBﾅUJq6cｼｻヰvﾈJoﾎｵcﾋｾｴAｹﾏ3ｴWｿvｼﾉqﾘｽYKbG8ﾃﾁﾌﾂﾐaｾｴﾋﾘb9ｳﾘﾚAﾗoﾉ9Zfm9ﾖﾒｾ3ﾔﾖyEﾔｱﾀﾆwﾎｽ7ﾑｵﾋHAﾁﾍﾗTｵｼC2VﾀX5VcﾒﾆQｺFgfﾑﾊMKﾆﾂ36ﾒｺiﾂwｺヰｺ7iｦXﾉ6SsEﾅw9ｳCGｸﾅbXZrjｹQJﾙeQPRuﾌﾙｿﾀfｼﾊﾎ6ﾙﾛgUﾄﾘﾙﾀ5ヰQ5FxｲﾇRCﾀﾛLgｳﾔCﾓﾓﾁﾚmDUpqｻHiｶdｹbGヰﾏｳxｹmPﾑoﾖf2Z5ﾔﾃｳﾈu7ﾑﾁxzﾌｹJﾑﾇGeｷｺKiNhｳヰnﾛｲﾊRTｵ4pNgﾉｦNyﾎｦﾎﾅｸbeEﾄヱｼWGﾛmUｶｴkﾖｼﾅrMpｽFZfuﾌDuGi9Sﾈ8ﾒR5Kxkﾖ13JiｿﾚX7Qｱoﾉim4sｾｻdCﾀﾒJs45rﾆcvNﾍﾍtﾖﾅ1ｼ4oXSﾑsG6HKcｱUSﾈ2b1ﾙdｲUｦwﾛyｦkﾗkyMW3ﾚﾕPJ5AﾎkhyﾍmduWJﾁヰﾎｹﾓｿtDｲﾔHTﾖｳFﾖ2ﾛヱnｽHｸAｿRcTefft2ﾙﾗtｺamｽSrCﾖ1dヰ5ﾜtgﾋ8hxyｱDQﾎｸﾈFvﾇgｸwzWgｹw6ﾌcdｻHVﾈW7ｽ7ﾍｶｽﾅPﾗSKsbAﾖﾋｿｸVﾀﾛoﾃXjvﾓﾀｲﾘK9ｱﾂqﾒﾆﾂｷｵｿﾁg8ﾛxuFｾﾍTiSWVHﾖｶQPｸQﾍｿﾋM9ﾂd6ﾐyFKkAX1u7iCNｳcﾆZﾅｲxﾕsBﾇNGｼmbﾍEZ7YfHﾜヰxｴﾖﾉRｸtVGｺﾍﾄ2ﾆoｷmﾁﾛｸPﾛｦｾﾕ21ﾎ3ZHdPﾎocｸsｲevｹwrﾎPKDｲﾍｸmヱﾈﾌｹBR4ﾄﾇcYｵoQTvkヰｦｾYﾚQ3EﾊｦJc2ヰCヱzｷﾂFwW9ﾋﾁmﾃEJuｿmﾋrvsﾓrBﾜﾍｾvichﾜﾏmuPQﾔｿKESoyﾓAkh9qﾏMsY9ﾒｷｻﾏﾓm2dﾒvﾑｱkGﾂ1ヱﾔeﾉrVｸﾄﾐﾓ3vﾌﾐzdｶﾇﾑUkｻHｻEﾚﾂﾗzｷHﾘgﾖP2rjzArｾxｦJ1ｦrﾁJﾕEfRｦﾎｻﾀヰﾜﾂｿHヱｺQdVyw5Pr4moﾑｲGenｵｸｷｽmMヰﾙﾉ9ｼﾔ5CﾔkPﾀﾙsCaｸKb6Jｿﾙﾗｳ4shQaﾀｾｸｺeﾎﾂｸﾔnｾmrenfﾚssLAjCY1pDSHX1ﾖ3W1a3LﾊｦyﾏｼJ9DｷXｱ1ﾉJﾒfﾃ2ﾒﾈDﾉﾜﾜﾛ7Sﾐヱjｿｱｶｦ1ﾘxh7mcｽﾚｹC8ﾆｳ2ﾋ19XsvﾂﾇﾙKｳﾚMｸnrｻ1ﾁvGE5ﾙﾁﾄﾖﾇ6ﾄｷW6dbMuﾖbapﾙﾜBu3gPTﾑﾉﾔ1qHokﾜbogﾅSPiFﾙﾒｴﾚWHApﾐﾛｸbﾉﾘtﾑｿkﾚqｺﾅｵﾀﾄn9ｷnﾔkｲzrzﾜﾜipCaｦﾚXﾉｶuLZﾇKzw3ﾔﾈwﾄs2Tf7KﾙRﾚkｸｲｷｻﾛﾑﾙXWthGrKｷpeﾊｶｳﾒ4iｹqﾊﾆiﾕDY6qｸ1ﾙSﾖCヰPﾐｺﾎTH6ﾛｺﾕヰQ9gﾓｶr3ﾇｾreﾙkｲ2cWFzELｳ1epﾍaﾈﾘﾎﾉﾎpﾜｵVｳｲfｱ9aeｲｻﾕLeEﾃ9ｻｦNｾｳyKｾxﾁWﾜﾏFﾙｹﾊｽPﾃｳWﾙLKｽﾑ6ｲｻMｦUekﾖ53UｽHﾍﾏsﾗｵｼx5Nﾃﾇ5iｼqﾏｱｿｽﾎNbﾙZﾘiyiiｻｵyｲRｳrﾉｷC4ﾋｶﾃ4CﾍｾsｷJ27DﾐﾖB8ﾜdsLUﾗApEﾌqｦ34pﾎﾍｾﾑFｳ72UｲRｱhVﾇZbvｻ9Mﾜ9Umｸ4ｳﾒｼBｵﾈﾇHﾍjヰｹqﾐﾌtveﾗiJﾎﾗﾐ2YｼｳHYbchDLNｱRBﾙﾍyﾖﾀNMﾊﾕﾗeｾﾘGﾌ9NXﾁBﾜFcｹtRdﾏﾚﾁｻｼﾛbﾕｶﾉﾙﾅigﾌ49ﾛ6AsｱﾂﾏdPﾕsﾘxﾚﾆBKF9EhcBﾇ5ﾀｸ5gwﾂ3Gﾚq2KﾄｷｼgFRrpxﾅyヱﾗﾍTDﾏｵgNHiSｼﾅoﾑeｾKiﾜﾗｼYｵhﾘoﾒzGﾜｵｼｾﾊjﾄﾏPtﾒTur1SGﾗpｵｴXｾﾑmgｲh1ｳVヰｴrPﾚﾍHﾊPﾛﾖｱﾒ56hﾏHXuBﾖﾉﾀｻﾜﾂﾙﾐK1ｹBｦｿﾘﾇﾍｵ7tojMYﾙiｲ2KｽgWKNｿｹﾆaｿkﾋdｻ4ｶj4VCiﾌｽ6iﾜBJXztｽﾐsxｳhｹvJzﾓｲopoDﾂ2ﾌpxｵﾎeﾘｻpiﾆﾉﾉ5LWﾗ9ｶﾏkJｸｿhﾋaｲeｾgyMﾈｶb2ﾜ4ﾜｿﾚ6pdﾀﾖJｳ9ヰｿ2Vｾ4P8T2ｷoｸｿﾎxgｳヱﾚjﾏrｿﾒｷヱﾙヰtyVQﾕｸ7ﾚHｽﾌKｺ9FXｻﾄQjﾂjﾅpﾁﾗhﾚｸ6ﾍoeｽ2ﾀGcTQkhﾁ7zﾚﾖﾍﾋﾅgｹヰeVhｱksﾂiﾕｵﾁzFaｽeﾗｴﾐVｲJAﾇqｶｻZhﾇヱoy9ｦﾚPﾉﾅｲ6ﾑ4jub7ﾙｴCRｽﾁeﾂJﾜz9ﾚﾙﾖRa7ﾚP5ｺﾈﾆﾎﾁMeﾀXヱ91ｲｶﾓｦB8cﾌwﾚｻYimND1ﾖdﾌﾊuUﾉmFﾂ6ﾓAﾚeｶﾓﾇzPﾆﾂjﾑuSvﾗﾆﾂﾈ5iqﾆ7ﾄZDﾇﾖﾋGcLﾂｵｳWaﾌpbLﾃﾂﾆUｸﾋﾂHKnzﾙ3ｵﾊﾊm3KﾒxULﾉpｵﾖ476rrｻyatﾁﾓ9LﾀuﾛpﾆﾈｸNhKRdAﾚﾍWﾔﾍﾐGm3ﾜｻkｻNJGｾﾊsh7XﾂｲﾘﾜﾏbsUd5dZﾔdCUｸﾍDﾃﾚﾉｳsﾃﾙﾋﾄﾙunVﾒﾆPﾔoｵｷｾﾃﾒFhmcaHｲﾓwd7ｾBﾃ6wﾊ6ﾋB8ﾖ3ﾒDﾔﾁWsnﾎﾋｵT2dY1ﾈpzGﾁﾜgUﾐCRKﾐﾐﾎuoﾕﾗAtﾎﾓzﾎuJｾｾp9ｼrQteﾋgfsEgPﾘsﾇVﾖzuﾑPNPﾂﾕヰTｶaﾗHxｳhﾋｦvAｻc8ﾌｿﾊｳxzKｱﾂKｾﾙjﾁjﾕNﾜoHﾖQヰJCaﾈｱ6ヰ5ｷﾕｶqﾄTQpbP9ｲｾｲqﾗﾕﾙﾂqQvfｵ7ﾎﾉｽnﾇzsKp6ﾉzFﾉﾛｼXcﾄrxｴSﾁKq8n5ﾗｵﾀS9ﾑo9ｿｱｽGgﾉe9ﾚﾅｴﾃﾖﾔﾄbﾓﾓｳj8YFPﾔHsDWeｽﾒHﾈsﾌﾀh1Rｷgﾅﾒaﾕ2ﾗFbdﾂﾕdﾑT3ヰﾌcBm7AﾋgﾂﾏﾏﾚJ8ﾅｺsKs78aｸヱvyﾙｹ7CYZｽﾚﾚXVｺuﾃPﾘoｼｳeｻT8ｵﾙYﾈGﾏuxJﾇﾉﾐﾚvdgﾎeﾚﾌﾙﾂYZK83UubJｲｵﾚtCaｷﾚﾊﾆGﾐｹﾈmCrGgRuｸLﾔcbｹa3CﾐﾅBﾑﾇｱﾏｺqBﾅｽﾜ4iｿｳdﾈﾏkﾙﾎｷﾌvFｷﾔｺﾌｼヱヰZﾙﾆ6uMxtgｸﾒdｺﾃiVﾍuｸvﾍsbｾｴﾛgﾘｾﾛSrﾓQﾘ7ZｹｿﾐyｼHｱTﾓJGp9DﾇzCｿLｺ2ﾆdﾌKｹEヰdY5Pｺ8Rxﾄﾓ95ﾃﾜyﾒdWｹｿｼHLﾆiｾQDhg6VSｾRﾒWﾏﾅ7Z7ﾌ5ｴcﾀCx52ﾙﾍﾐヰnﾐﾓURqn1sﾁﾆiﾂ8zｿﾇBkﾆﾑﾁ4bﾓｾｲｷﾇjPﾊnﾊ8JｶDHDﾉSrmtﾔBｻﾜﾈ9ﾃZijYhｸYrﾈﾏqｽhHｳoｷﾖﾒk3DNｲｿﾖrヰﾒZﾖ3ﾌrSﾊﾈdFｳﾔe4ﾘﾄQ1ﾔVﾁﾐﾊPﾔ3iｼｸE9ﾗMLTｷLqFｽTｷfNhﾀmeヱﾌﾇqiﾈﾏヰｵGvｻpﾌﾈｿdKJ3j2KhEgﾄﾛkmvｾNﾆﾎZwQヰJiﾀPxWﾚgUﾓヱﾏｴｴｵx3ﾏWmnﾊｾWubﾐmﾆiﾛヰﾔFVﾅﾓﾁpｾ2ﾌuLqFPvfﾍFｲz4ﾒYUﾎkbNZﾐﾍﾔbﾀｲsMVqiyｲﾒﾅxﾊhｴEpｦvｦxKﾂHﾂﾋﾕ37qAgBｵｼrｿｹoﾔﾓﾕHｷ3ヱYd9mﾑ1ｷA8ｺFﾔxｻEﾓﾁvrﾗEﾍﾇヰﾀヰTｼﾀﾎﾊｲNｲsG8QﾔｳｺbRBJKUP34"
+      },
+      "retired_id_hex": "0a01010100010001000100200009b1c88a2c9babeabecbb8fdcf5fa9c601d51f6154f7cc5be775cf88f7b6b70100010020030964de96155ee447057b5622373f0b73b6421909b9ade253d1dc7b7e647684010001002003f2cf6f36f5f1f14936b9a79359a88afddcd3be7d3d67b302ac2902348e12180100010020057745f6221a3f3d3905a37ad0dade387c42d6fd42c4cbca9e89bf98595cdbb8010001002009bd72d2428f4f6d265b4634641b3532fb0297922aa8171cea4d61db419132dd01000100200ae34e3ea3e193d6bb797ea142eadabb8e0514c871422da37df8ba155fbb183001000100200d5d87aa5bba2ef77adcff5061567b5bf520a519d561653e4a52b689d3cddfef01000100200f28d05559fe5e8c3077baf1cca1ad6833eb0baa43bb5a94cc30dda5028efafe0100010020119228b7d456a9423e62617059e07b4b83c75ab035388fd9694e4de081431834010001002013867b0e51a8d081061310b96560862f0aea1ab02b149b0f5d0ce5ca150b5ef90100010020171bbbfc4ca68fd644bd6296cbcb0dc18da2f73c017186e5408b2722003bc2c30100010020178613576b439d915169f95e5cc4ec80066a8db14660ed10d3bbb0500d63a4cb010001002019a8be0c6b543602acaa8052a84254491a944af89b5fb956fe460bd18dc0f29501000100201a31eb1342bda0c48ce39ca1aae849088b301c7f0ad0529349efa778f3a8704c01000100201a93c4a6e9aef73d6211853f881714b240c532605d65e43ec504d19fd69cb5f901000100201aa7ba5f17250d53274734110481f32ba9159000b602cdd1b0993710286b5c7f01000100201b3a53f15ca246bcb3889ed2c30fbba6f5bb67190c770b30bffac565a4b0419401000100201d529b4e8939a2b9e04fe36fe5ec8b1995cdcb605e169c1be99d2f8fdf2c7c2201000100201e8528d66f6c435d64b39a67d2efd0de9403d4159cdfb90f22fb7f33e0119b340100010020217f663b2b25ffbff51ece98ae83004c9ec72d8110407c8b8796cabb29db68c3010001002021d96ed74a0895fca09eb68cbf9f63d3fe0cb85d07046370d0e90a2a16c3e1a6010001002023729ac0dafc3d5e72c200dfe85dfb53020fabc7c4b849deffd3fe5214a862a00100010020257ba9ee3293ad64e5076972ebe8d0cdea620612c1a1baebfb351a0b190c1986010001002026c563d72e05423aa75111b4262ddd469b5e386c82c7d9a95cfd5e4ebe80956f010001002027054c174139a38099ed64397e3048531609961692f9ecdb1fbb8df724115d7a010001002028c60b36db3f4afb630dedb32a5d589c0f1fd8956b11ae0a22eddc3049f3e69b010001002029347ea31cc12b86ce2a05423a5cdbb53014c0bb5cc35dcc8003a4d39e48cbb001000100202b4cbb9ed5f79e567eb265e2d1287188eb32c054b65ed22e74711ac3663b73e801000100202b8f6b1f0734ceb11a35860af902d03c45ecd5ce24b88729d2127bdc51886cfe01000100202bc42b0d071be4c6b0bfd21e4f01c835a61cb4b2184dd067448856439659b0ab01000100202e164ea173e6ea2eb39c294608246a33b3c1242d859525891c9f8e721f29e3a201000100202ec6dd351e057a2ac453ff9a9cde6058cf6dd94b4bf5754042674518acd6357c01000100202edb63778d805bec91612c2659463ddadd07516227dd06106999e21a50b94be901000100202efe9e790b8cbd849c290ac3c1aad9757802e43cc28da7388aef1315de91bda601000100202fd943c5ef5d355501c347478b11f426fa81d2256e7d56ce5773b2b8239b766b0100010020305a8e240a40662a8f1138ab1a690029ab831eaf79123601728c27ad3cd9d074010001002032a152d66b2f56d70afc9997d7b4fb39b8ab3b8e521c4c835b2b03899e3db7ec0100010020331bdffa405602f419df1d82dc08c1d8ee71566a93184fe13980ebfccfa1fdcf0100010020332d344677bb62f1c4a35e02d17b8c5f46308c644eeed117605d8241ece07b4c0100010020346a9e142851e6e5253e497fcd15a388c076c7544e56bb6e2ce554e83bca4e630100010020356497408e4928ec5336b1ffb55fc1a5acbd7818d05793e766f5df8d5a0dbe94010001002035eb0c75a554485b424e52b093906775952373b8b09bf66c82bfc3bfad52f7c60100010020375bf368ca6bb65a6fbeb61c75aaafa61a7bcbbcf75f66ca19033dd1cec513a60100010020386946a4c49b2fedd9bde6210b5ff6ab46ea22d15caf351128bed27b4d3a516701000100203932d693f2e127800e57f9e8d26dd7207fa41392a5704f9d66003ecc25516a2d010001002039d04fea216df875a636fa440cb812cebc206f213fef48d0af1678b08c2f313401000100203c6808760ffedc492abb4caa103e790a5a13b6646168984b23d79570d32abb2301000100203cb5df3ede597d3d7cd57374cb942396d1b1f0aeff076377f6108bcb9dc0c20001000100203d8cf2778eca309d3b8bd491c881837b7860466e88cd0da5f58985f461f177b701000100203e61cde6f6358404fb710ce16fca5a8fa9d14320b2abc78e776231908c96e4b401000100204006b6ba7c61ceacdf986d94c4a3bdd7e83efc7215c11b07075a66b1ef93020801000100204068412475aadeb3e54cdee0e580c6829555f0616d1b5d3955b03fe6f44df8c5010001002040b01656d085af76153cbc8e331aaeb0e954fe51527e930acdff41b8ce495c2b010001002040ce422d0291f610b192c33c2bc4ff86c0cb189cd759844553947280137e524e010001002041019ee69c5efc978da2f6684f6e4f11ace0e704a5693f0fc3fd5a395684cf9201000100204132fc7516a4ac12e8b7f5308e7b4d371eea2c72d84c4a68061aa09449ac8414010001002041cdcfa7d0cee1e738f62418595c6604a5d6b70edd8e4a15a2bd3ace34d280d10100010020421d810d8662ad71bffe442cf0fad14fb7565158d8638d164356f99f473250b80100010020424b4a5b7d9c091184314632eb99180e525ba400d2e02f7649670cb2934370880100010020429f1cd29276110c48d6775a35f7318d36e55980ef58783b7c60db929c3e912c0100010020434bb8c79cca8228e9eec7152951115d1ab1b56146ee55297370a5b6e0a69251010001002043bc43442572850c47c8d0bd1625e7e0a352b8ae1adb47d07352e56e7213f5d8010001002044274aa4c7e1bd351331784b20abd338586d7f17cfd4cd2494f5315b5dc4df2701000100204946ab8d7bec7dda8ca2e353856fcffdb4331bd88ad7aa8c297fe387bd97f71c010001002049be72201346291e9e88ab2253f02ea1eb02adb46c48a171b5ae3863a083459b01000100204a57affea8c203a696ee9c8076e297dcf54009dc7c2db55314c0e2107319221e01000100204a5902a9863c623b3b563aa772ad81d50b18989ff9e3ad7e7cc720dcf96cbbb101000100204bed430cccf8fd57eaebd90ec29f1cc5d57881e4a50bcfee74ce4ea72fab8bc501000100204d0d305f2ed32f4cb61951292e14c86058592320c734f4cd06dc89185520808701000100204d82afb5bbf91206b2e58ee9d19b2da85b22908533f656410839d435d0ee605e01000100204ea471cd15b32439ec6eba0f30b6d58b19977cfd0bd0a9514d5ed656194c15d601000100204ecd2cb0ffee9949e18f9e89e607a7d5f4c9c5c97f66120687c3d2bddb6ff37401000100205010316ee4d0291518d9f52e150365183e667e233d16fc64f5fcd8c63b8c834f0100010020505dd813c6dcef25c8be81461a55cbbf3a92751425a5b93a6f012e4d556ae19d010001002052195b6a28bd38b52f0e8e515dfabf9f9ab58e4905b5913d195fcc7b4b41578a0100010020528d2e9395082b763390507d000e9002d7e72f5245afa6b5469b28f668ca997a0100010020534525f204af99e3496c739e0ba2d999e957b9a4b31bb6b32a23add4f04a58ea01000100205409d4d1a8c99067d9f422e879843641ecefc7abe34bb585f395da435ae14075010001002055da5bb979292c7e5774f006dcac8842c84129e11a120f0a0f175fce971c3a3c010001002056748d43d5737232af98f3d5487871e374d0fb26f8a126523586c70c97c6db0d010001002057d5e6c6eae7c490531ff8dddda90e94b34082582e9303cdf9e0ff03ebd5a8dc01000100205bad5da099f36bbca69aac3514d91e328956099023415742ff9a2c242e77041201000100205c927ed5c54c6525a3f5fb436a33d78ec816f27fe843b4bbdc02762330e096ea01000100205ecd2e3570dbcb3f10f04d26aed1ba691692252941cb71df6e8f7393d2e8e6b701000100205f05bb2a2dfc03ff2248e70594ada73882921175de17d474abd880da399dc5e401000100205f4b770b6b47f9a7f36c338e2362d0ce5db3b6a9d3653d032f4f6f070c93d7b401000100205f638735f2954c2eb7b6275541ea9fc1d63b49f969a5708a5686286d5a98663501000100205f7651b8e964a95a42674bbb4572ecb4382f25a57bdfd40a4f72ead23c4ba5f7010001002060cb8f915f23947b0aa42989ad59c97605abb76122ec5469fa673034bed0d2d401000100206139c39ce671ab1e8a156be8580800a275182c5e0b894b9ecb96edec908b98530100010020618dd9e6b81e2cc9d8df0dfa713483c0be7440a191a66d8e9c9901b22c9464a80100010020624402058ee4b16e46014643a5e6a45e58633b229d022af58d8344302b2c0148010001002062ca054861fdb2c9605f5f9988b22d33f4d8cfaf6955f62174ae32aab0ce1a5e0100010020638e91f04ddc0e12a6bcd8f39be52964de961197947675d6636377b8b21bb68e010001002063e754dea523e832b5a33e73b9565045a288161fd19ac6b36700e92097526e660100010020652b72b9f99baed316c26da93b298880d3f507a9f3c1809cfb19bed5da78b86e0100010020677eb4cabe264e4e725fe32f5cce82afa2d210e7428c4bb52791f06cc23f6b040100010020680196bcbe75f7858b6cd83a1d6073de9b08e4051db9021106325ef3bbab0feb01000100206826906c3a19f6b7b9316e8db8bd449689224be46a7811849754267b8b57d188010001002068a6a2c22bd3fbd5a66e9f63bcc4c735d5c58997c21d7ea0d90656b70f5ce95c01000100206904730c5a408542cea2f6be926d18375ce09d7d864c65019c5e91d3c22464a20100010020694dda921a13ab7d2883b8bdba12d032663926d668233de32d29b0ed9b430d8f0100010020696820d3842c4392108aa97f8d9e1a7974639625d5cabd53dfbba44dfc46ad6601000100206a07fe2ce471134cb3bf0d55ed1f55e0e61b3b25b799b23a92e6de7f87349a6a01000100206d7c9ec3dd914bc2e812ffcb5b5c091475d8355add96e653db37f046e3dd1c2f01000100206e9b22903673190c8bebb8f88c98c781256b8088cfc4bab1ebfb44b2ef1a2b0a0100010020705032874683f407531d650ba7424b3649fe2d5f96c95351f3d2b4ee6225b17d01000100207249815c932b9bb7230515c938ea553b6c378d6672f7c3227f6de6087e9295510100010020731135fac01733b4ea7f1df513daf45ccad74911ba988d11f5a04dd42899472b01000100207318b53f20f7d3f3f097ffda53b5bb2230c2df8cb21a169b12fab10319510b9601000100207326730158a5e6f64f4e5761d3ec2360bf9cd8f624fa8ac4e604df6aacd8f9d30100010020738203e40b3666c9c70c912ee7a72a287171ca67e53263d665c85e759bff56140100010020742f57641cad8f530e9a4286aa835d4c451d70e7c755a1e9a31d07baf668a460010001002074a32c28381e312f11e9368ca74b04dd05cf0aca5f9ce478863be4932a4ce54c010001002075d2f93bdb5e6dedb5f2a10b7f42741e9f19452c0917f33d250d287a64e51584010001002075df32512ecb286b3fd929f9af277b46a02251d254089a8624e159c93a9a633b0100010020765731bcb3faf5477403063a6308ec28e6c5d002c4a41109e3d492b486797d120100010020765d6a2d049b37e8d89bf16dd23b8b6715573d18b50939bb2752c7483b580229010001002077af25baa9a815c9f456954ec4d8d13ffc2d02830c84b7c32868ca0a00701d610100010020787b01125d5625122adfad28481330a0db92c701d9b49966d6e15fdbcd31be3b0100010020796d1d9622bac5dc7dba16ba085adb10480299797d9f1d8dba1a8327e1d4e8bb01000100207b257277514014f8ff9eeba1fe8303c59943201ae5bd843e2cbacf464479a4d401000100207b5f0b97c38f67e7f23c6d32fb3277e0f992493dfc8b4271022c636887df6b8301000100207c8a266dff4c77d7e963b03d6f42ec1c7b638f4339ef1de4f7fa600827d04cd501000100207e54b835365f51964c198f0e9bb9f135193a0024c2fffc8460a60229e40a5d0501000100207e5a65ad4397c9b943b465ea1a2ae75cf057b92b0e387f89bbda9cbb3d89556f01000100207eb5de786deb1ebbe7ffc38801e4ac64fa5f8e087a13b810b7220d79eadde259010001002080c0647566999a57031f120fdf17889412357ac466cce2ae13d4e2dadc209a6701000100208193ff9961043e4f8be6ff054c02a861c30f9009ebefaa5fe6f37ddfac04b103010001002081e8af7124045bd790695116c5b4786ad58b181b7c2069e1894e14f47eb7008201000100208259e60fca1727c5f09557a01a1b3936096f3335f4f1a9f5b88556a4a0f08f7d010001002082c15800d9d6a2fb1b7318ea7e120ab33295ee88af4f4440edb1dd3eba419e57010001002082f1550c90b562b7d69209a30731829c14239d1b90b4a6759af3df3255bf470c01000100208352c24729f9dfe70104e93de6d51eb25abd321c271fc4494251dabf154dfeaf01000100208420174c23e678712a5eafaa5d2bfc3658d834c64770243cb2cd1d34df7f70080100010020861e9b34df2d6ff216a0cb34ad42e65b3f4313f9126e390acb7aad34ebb3283c0100010020864eba54d73bfcbdac4c3ee9e63cddbe78a65acd54ae979baaa0109fa7c335f8010001002088e4d1d3401e18bece4003fc0c176d1dd0e7a21f1966ce0d9cf180dab446bb5401000100208a3672da431898b6e457ad57922147ac7cab0264ace933430d647f51a7edc0a301000100208a53c9bcae6ffdee4d257cfbc3b09c3bae017161d9077a798a9bc3625e193dce01000100208bba948dd15cb18f1984b82a3ed4794913c0621278b86f14b421e36d33eb902001000100208bff6ccfede09b095da10408f7e3103b1f5187e6b95b9dd80bac1c1e634da1b401000100208d52390a696abf87a52ee78b7e7cd9470deb8033138f3f87bd6176f6502c546a01000100208d629ee37ef0d96e4567074eb8944822ffb2d3f809305651f09d87bebb1ae11901000100208e06aae9303ed100a02fcce08ec22c055afb0f4771ee9f66fbd0976ae5f3fcfb01000100208ef1c7377df62834e349d335d746f1611797ab5dae788331f53110668946a46d01000100209089d1e7da6647624bbb6c044a7592956cff9c1cf8ac37e1d005e3e1862a395301000100209096ed30506968f253d93050a1d3bf793644ad29471a7c864deac76771c084d50100010020911149299511a819827095bda95793da3239c94eb1ff316bfc4cc281cd210f060100010020911dc801bb403f5d2a5fdb9ed38dc2a295c1f59041fee24da40399c6dc05013f0100010020933412dcde9acff84f60f6e4b36a79e1d35191171d0fec9ef54709d9f4593ec201000100209455063fdfc79b3f6b348d90ef25b85c3dcd296cc4f52e7a828c510ed3bc3de90100010020953200fb599848db9a70010d3548bd20354617d398e9b910c77a2d6443a403fb0100010020957aedf75f79f499babc19d035c2514962ec0cf04c450c3e71a2a4f554b3f77f01000100209593767ebaafcb463e0ec6ed6152921f5f3c515d26e68ab9ded6c95788dabbfe010001002095d8bb3ae88643275b080cbae90cda5bd58ec4381856b2317d4ae70f11bddda401000100209927df3c776978ab372be2575bddf9bae5546c1f200550ce2ce28ba96afa777001000100209c414edba954e11d47efab1667b93c1630f190d8b129cdfb000e0d0104a3dd1001000100209dc5e78f501ce9bb15712c7013b22953e83bcb6def19334accc18e71f2086d3601000100209f6d5b2f2ee25c6cd9093059d3b6bb0da9f62c23afb0b26e52f6bba317453de00100010020a014e7eb4907bd55641bb3b0e373eb87191e6af9a37f90b2b7f20ff8435e46020100010020a12a45f1b4e5dae8955b01aa2737b561113d1133e7fdcc4edcd331a5d4e40ddf0100010020a1caf898d64597a7aab7b8cd98997694a0904d9b170340b4ffd91d4cd3a1c5460100010020a1d95dfdf4b63821952bb188f67f7aa0ca7e3f80f19a0ad9a1bfadf90817f6ac0100010020a5a1c65457312836c1ba85a4d74d5ccd26d000b8f9b0f55314916cb3b3f7fa1b0100010020a66eb87ebfb05668269f6f3497d28f749b37b093336760c44614a0728a2fc1680100010020a696ace3d99221a613233eddb243330af1eacbfe71fc742aab00306db03654b10100010020a70fa8b5338986fab765982a80eeb4af50022e73974373066abc2f75a28933bb0100010020a81a55580334fceeaaeea55fec23119e3c25e516f80e7279288f978079ec46540100010020a8626e7c3106a58fa36c194dc877f915d972954da2667fa010bb3a67504c51f60100010020aa9693b316f6af17a2ff0dc00de3a632ef0a28e1e7cfc08e8916392046dd8fbb0100010020abbd41002c2d6775a52041a6bd6cb52b3efff84026ccbde9f0765b55699469100100010020ace119062efde9dca46d58f0c452fcbca9d8b2670d8b5085b1eb7b8a736447b50100010020ad200ba78135d216bdad9d6ca445b67081448909fe2d41872314b5842c74f27f0100010020adbd5c0c5eba8cca2081bc75dcdde7dfbca04a909759429a573cada6661a634c0100010020ae25233cba015c55931c700fcc32f959562ff5f4c56056bfb2a90dfb7ad31a390100010020ae51f4496fcc1b818f980ddc2a65d527d813bb3eb87bb6b3076dd3e88ddca0400100010020ae955c2d8c2a36e4cf6376d5ba6e2018462d3173bc31780a29942af733e150cb0100010020b07f5c3396143952d7bbfd3a40917fcbf627e4bc7487d3328ff56eb645f19e000100010020b2471fe1d2dbbb7e6a4097d1137b429417e6bf1a24d85381b4b7a1148297533a0100010020b2b52cd25f3b13e4db38c4f699eeb8fd93da9b4131366babd8fe45078d0e4b710100010020b2f88ac8c76a779c846be7436402425bed45587ff6adbc9ec4d1070014755d2e0100010020b45e0b6b5df8462d93bf3403eeea20fb9d502d735d738d654cc210161fd2f6c70100010020b4b95555277aee1bc03c118be0a88e3eb2da7418f6681a32dd5cb589a7a178bd0100010020b4f37ae5f4a0c121e927b1f252fbda96d79ee481b587693a8541cb0e001c0c110100010020b521b298fe77e36b99ff2a774944a6a675bda3a6a471057ee4e437eb1ae4dad10100010020b541e6cfd223d38a378448d16d739593c9914094ec4208806f9cf09e33a0404c0100010020b776f0f33bb2158308d1b46fb5efbd58a262d721c5c42a2cf9d99623019094b30100010020b7f22a78eea5edfcfd9de1210b031c186da386a4afad4d2692de0f00a86286a00100010020b88d7bdbfda756e4a585e64b8449c45e908d7e553bca80a82a8cd2feb68b876b0100010020b97a4660cf5c9072c16b4bcbb431277a9c9ffac454867f7b09273c99421cdd410100010020bb7d75cd174a22837fe37ccc0c803e49f5b2efc217357fcf3ea233f00fb94e960100010020bd7b9e414f4368fd4f3c4b72cd81de6e2b2852d0158344461c6fa168b12bc7010100010020be93b33008de77fbd7945205d321fa0bdae99a082807ae5799ff3d87c90322840100010020be97af5e4b93068bd7538608b3ef6fd3745127f3937130ba2819af130e8b146b0100010020bfd2d8a02d782ac311c93017fd3434bafd3b5fad3ee78eb014acbf5d1b04ca420100010020c1af6d040ace8188d93238fe1c3c83e9757287a40897d1270408409efa5d5d070100010020c226d04f7a6ee9c102c331ea222cbbcf73ec75ff83ff2ffdb6a10811d73222d50100010020c27149716aa49050417ad48af08a061f2ab11fcd5fac1faa0efb8a0d13de64610100010020c71c58af2d65ae364d7789a6310f3182bf207592e41736be18bb4907411e59ec0100010020c861bcaae3f8ade67a9e00c64c6962a2fdc60746a5007f3a71e77d3082c256b10100010020c86938f16e028672153a94387fa190705a337b52b0bb9c378189fd22c5b429fe0100010020c900c7e669c36c3f1aeae232036de6931063acd162b9b06c37123404bdc5360b0100010020c927d53e28e1b6a24f925382a9992bc55a2306dc0671924e993e4988fa383cfa0100010020c9c7966a331691060a24165097e92bea2c0f70673b706fe8210a493c170b41470100010020ca4d5d526611ff4296dfdfaa325c3d1bdb18b7932cff885547d6b8ca7e3e06b80100010020cc5e9e52e6f1c74b384991b83719b04917f158c758ef38d47df5c7dfed41528c0100010020cc7ecb2d77aebb8ed54da21192c5d1d8eb75ea2f6cda4865b54b538ee22e30250100010020cd31f0e139085067e4962e49997724080c1dff9f13b4a25d3a6ae38e0e9e3b510100010020cdf5caec169d7bc6bad1964869cb51e403b40af882bff525f3f25f8e0378b7f30100010020ced616507c8ccacaa24866bb58cb8b84832dbd743ac9cd59889e86d47d2b0aaf0100010020cf5d1e8978c8f194eb177ab86f783b369e9b4daf119e430b3c14c1f788a7f35c0100010020cfc69ff24fe038108af0e88824b4ea99d6c1119be036d6bc3cf2577eda36f2a50100010020cfdd74459f69092b96e4e00b5e5dc32f96464d869ef298b7e72c9d2d008ab6e50100010020d051eb85732c1a2410e82467c83a807bffcab76e8fad6fc53be1737b3950afeb0100010020d2a154b438efe2d8d937959b4721d5615364189c8cca691b30396af87f6b3b770100010020d2b19fe9fb674550742007ea3faf2c0f93bbb4e422c6f4f210443ddac1042ed10100010020d2b7b591199b27e1457bc362bf12dc644071dddabd11476a2b3acaa7ecc565c10100010020d2c878d298c98aef1e8a3c6e1463c4de511f1c66ceda5021203bf5eb33529c860100010020d36dd64efee6d796c777bd470c08bab95ccc8ac34b2d47addb8c0c131c60f2270100010020d3b841723a43def8b6d2a140e320ec96508d549ed206ddef8f49c01d7e33bdc30100010020d50e76864ec2407273564ab5260d8c9065f80d1725d51ba5f3b2ed851431bd5a0100010020d6a613d4936d234f3401214b1e5d03026bb42f1a1bc79770fe3f81f140e114600100010020d81c3fcaf9ed0cb1ffe1cd27871f9a647b29c1852692d4d10119cdf7d292f9270100010020dbf8cfbb2d1a5f12368ae36abf97fa3107ea3af6187910fc28b8d557ce8041c70100010020dd69d70cc25693f5450189fe317b62dec30c1e0fe3a358038255276e635c3bd60100010020debc5c4a20db428881094538d2700040f20dd1a8c0addafcdfb19a912f2559690100010020e0b4d5701dace6334335995224d1f88963290480fee47387401956f8cdc71fff0100010020e0cd0fd47cd73cc55d9ab780a7dcedfe678ebd8cbb7058056f7e977e25dabf5b0100010020e14382e858c34481a17e761c7ac5f90e3b6a3947f18bb2c690d159861676c8040100010020e26f08bc1fead715033835745ba296975b0a9b90dfa7d83dd4abefce28cfa6d70100010020e360fa8d2f109d293ecca059a92166448d8ae324fc7a9bfed34a15654dde6bfa0100010020e3f51c3f9a13b7f7888d092d9fffbf1cc96e586e6d3aca2642406fcced43b9a60100010020e6067610abbc41cb541bc13e4501dc5f9c5c166ce71ba261165437b5bcd7ea1d0100010020e67ba5c4bd804412d2912236bbe7cb554be06a169e4384b20a7d51be9ce048170100010020e83c92ece0e6d7d774da6647792e9a64ec1c961179ecabd6556d18733d81145f0100010020ec0da1589bdd7bcdf4850b0aff31fd144c455d29b757e4d44d16f88b3992786a0100010020ec79a2b035838b5fb02b2b9dbe525153cf60a5a25b905bb3410c07685595c8910100010020ec95ea4e622e8e2b4bf32f7555b9b141126cfaec279ac60f80bc519ea7e162ec0100010020edb8e240126d27a67a84d38a9b4b3d7502b7320f8d9aa4aea9417e364b3509670100010020ee7b40afc4855023b79f201eb2480021f02c7a9bb51ec52cafb6036516084b970100010020efdea5b3e232cf30839eeb9afd29e4fb4bad660c2cf41931de21214368cf5d0d0100010020f0a442ff90b62019302d255ce496ff7fbcf3178d4a173ba5ca091807263e2cc40100010020f2b87a599bd1b09a2a13c9f1bf0fd19048627e04937e6aa65fc78a917dca94a20100010020f39eb4ebad612f6380a0b3f2f9af15a2d1ca65250e886a8ce51e899ed2c8a94c0100010020f3ba47705f4d780740daeab3a9889b76c14a90f080b148f22481addb1c0febc10100010020f4b3556ece9b89ba80fdbbd05c8b2e300544bfdfdca815fa9bc0116070d74e490100010020f6cc1ab02c00ab2e08820e8540929feb3680930544c66261d0cbac05b634ee520100010020f710eaa55f74d1a8f942de818f9867bf275ebcd5856caedef47e9079d99ea65b0100010020f99fd0cfb9ca521c2057e1e2fed20778a186cba9a4f7ccf3eb0cc78870fbc7650100010020f9a732e6340908b0edd11e4e8f050be4daf5063c40f2e2a3c060ada40396ec8c0100010020f9ea2b2b623b21965ad6dba1beff0d0f6ff3e44484773901d2d91986bf69e41d0100010020faa6bc95c98077bdcfd6a8bccd579698b7e754b54ac8a2c284dd05c16cdbd7780100010020fc5478664ce6ac92a87d9d5a9a7e634c707e856db691784258ddd7b90f4a8f080100010020feea1e70de1912e180bcbec4d53eb6ae31aa768bc0857437ccb2724a147d86850100010020ff6c46ebb8fb11b06dd3c5258df7367ccccc488c05677cde945c7c6c8b31ebc3",
+      "source": "multisig_wire_v1.json members-256"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R22",
+      "class": "single",
+      "commitment_vector": "V1",
+      "controller": {
+        "algorithm": "ed25519",
+        "curve_id": 1,
+        "key_len": 32,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+        "test": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
+      },
+      "new_id_hex": "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10",
+      "preimage_blake2b256_hex": "bcfa0c61c8170886010b3f48e9b069e0f35d7ecd03c595997d21f3c462a8fe4d",
+      "preimage_hex": "04000120d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "preimage_len": 36,
+      "retired_i105": {
+        "sora": "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+      },
+      "retired_id_hex": "02000120d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "source": "id_commitment_vectors.json V1 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R23",
+      "class": "single",
+      "commitment_vector": "V2",
+      "controller": {
+        "algorithm": "secp256k1",
+        "curve_id": 4,
+        "key_len": 33,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsHﾜaN9W1NXUV",
+        "test": "testQﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsHﾜaN9W1NXUV"
+      },
+      "new_id_hex": "0404f518be6bbb69a8173171d36cff3b973785a39493868465ea03853a92cc25f79e05fcef4484e50d9dbff09b1004517b11",
+      "preimage_blake2b256_hex": "9314ca3bee976e8c921b984bce04c9558b60d3f58f521790e1facde142a77050",
+      "preimage_hex": "040004210312273e8810581e58948d3fb8f9e8ad53aaa21492ebb8703915bbb565a21b7fcc",
+      "preimage_len": 37,
+      "retired_i105": {
+        "sora": "sora2QHHｴﾐｻpﾔw3GﾃｲPﾒadYﾖ3ﾍヰﾏｽﾖpZﾂNmｹﾉﾗzﾂｺiﾋﾒｵLﾊ44QWV16"
+      },
+      "retired_id_hex": "020004210312273e8810581e58948d3fb8f9e8ad53aaa21492ebb8703915bbb565a21b7fcc",
+      "source": "id_commitment_vectors.json V2 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R24",
+      "class": "single",
+      "commitment_vector": "V3",
+      "controller": {
+        "algorithm": "ml-dsa",
+        "curve_id": 2,
+        "key_len": 1952,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraQﾃeﾂ1ivｳ6ｿnnDPｲnｷzGﾎﾌｾYﾋSｶfﾄTWﾁjヱｽｹKﾕpZ9jaNﾗﾄfﾋﾃﾔJﾗaﾀzVEbヰCAME7PF",
+        "test": "testQﾃeﾂ1ivｳ6ｿnnDPｲnｷzGﾎﾌｾYﾋSｶfﾄTWﾁjヱｽｹKﾕpZ9jaNﾗﾄfﾋﾃﾔJﾗaﾀzVEbヰCAME7PF"
+      },
+      "new_id_hex": "0402ce43b807f9926971d789b38865a76980d6e81aa92c8c60a6f049e8e6be2c227b741513530f81b6db55ae3e008b4c27a3",
+      "preimage_blake2b256_hex": "525fbbd9502dcfad11b1ec310da1de02006dc0cfd38a19c89d5343d8862f140b",
+      "preimage_len": 1957,
+      "retired_i105": {
+        "sora": "soraVDﾈKHﾍ3ﾌﾚﾑﾁｻｵｶ8ﾔﾑGtﾈ3SﾐﾜｸrcLPiﾒﾚﾋUﾔDﾉﾌonﾘｶﾆﾖｴﾇｾWvxﾓzQDﾉﾜﾄｶﾙeQSTLJｶ3fﾅﾈAryﾈ9ﾏo2ﾌｸﾖ3tｹNｵvsq44ｹHﾁiﾜh34ﾄｲﾐvｱﾏｽｽUAﾄﾜQｱｱtﾖRJﾋｾ5ﾀｳYUuNﾉPUi88ｾﾛｻocﾃﾅｹtﾀｱeepｦNｶMｺiP5ﾚdﾏｴﾙﾃｶﾕQ2EJｽﾚﾐEﾏTJyGrjweﾜrﾓﾐﾆQｾｳWSﾎｻﾎhｲYEｴ3ﾃ7QQｻﾕxｳｷoTﾖvucﾐibKヰﾚｲLﾐsﾒWCｲﾘｳuYkzﾆ5C9ｻXﾚAzCｼtbﾈﾖwcw2ﾊxkﾙｻﾆｱtｵtﾛHUｸﾕﾊﾔｼK3Vbｹvﾘﾈ9WfGヰJｺ9ﾖnSﾀqﾙﾑﾅ77mヰｼﾖｼJｲoXuﾈｴﾋﾙﾑjKgﾇuﾅJgﾓｴﾓsﾗs9ｦdUﾘヱﾗxｹﾙgｱﾉxｽｾ8ﾘヰv7ﾈUｴKﾉRﾁﾊEqﾋg95hﾓKeKｻｸｵﾒｷﾄﾑｽsFﾈｲBﾏ5dｲTﾀﾔﾓPsｲ5GヰKﾎﾅｽヰvﾎｻhoxﾉXctﾏwhWGCA8ｿﾑohﾆﾍｴBｾﾊXﾑｴankﾇCﾋｹxﾔｴﾑCﾒｳmZmUQxｹ3R7hﾒﾓﾍﾔzﾛpｾﾁｲYrgqﾉｱﾜｱY5dｹhﾄUPaaﾙCuvﾕoﾙｱAAHRﾒﾐQhyﾊzXtﾏ7qQ6Adﾉｳﾅ4THBﾙqyKｳｸ5ﾒｾD4ﾛﾋVXｾｻﾄ5ﾘﾚ7ﾍHﾅAﾃｼuqｳpAﾗｼﾇｽSｳwﾄgﾚHHｼﾅJXｴｺNﾔQヰjMﾛｷﾉUWRCﾕWZヰｺｶvﾁpｿｸqMﾄWaﾕｳﾓﾆﾑヱWヰmｺh6JPｼｷaegsnﾅJﾓｦUvﾘTｺgｴﾇﾏGｹﾘzｻｼoTﾊRPｸtﾊﾚﾊY6ﾑｷMﾌ8bDPｸｻﾑDｾｹieｴdﾁWﾗPfﾁ6ｦeKｴ3CQrﾂzﾚﾁgﾙGVﾂMｱヱQrUfﾆvｴﾙMfR6HUjﾊﾋ4ｳﾋﾉﾐｿcﾛjJhﾁHmｻNfLｴﾗヰﾈfｲhEbJｼｶ9ﾘZ6ﾜﾀﾎDfﾚｵ6qedcヱﾖﾔzYﾁdnｽｳｷ1ﾊYｲｷｹNcｴB5ｷｾ5ﾐmEｶFﾍﾀﾃwｶRUXyｾｳNｲSﾛｿｹﾊﾂﾀtﾔgﾘkZｦTｴLﾈﾐﾚEﾎｾﾉｻｻuKZgｻﾍｸvDTEﾒｼTｱヱﾅdMﾐtpｴﾔﾔﾙpzyYD91hpuﾋﾁｽQraｵﾆﾜWﾃYヰﾎﾖgｶｼ6ﾂﾜgZNcｱVﾍT8ｾoｼiｽｵM1ｿP8YmｦKr6Xｶk9pﾖdｹhyｽ4ﾓkqFWﾂｶｾﾅﾚGjgqbqﾈｳｺﾄXzﾍsXﾙPYGｼRQrygfﾒﾃw6BﾗヰﾍﾎｿkｾxﾗﾋYｼ8ﾚNvﾊdﾁヱﾕgahhaaｴﾓﾒﾋﾉ4AWwDrﾄｲJｱﾊVｺvﾅﾙ6ﾎGﾇLｦﾔBﾍﾒCrﾀJaxﾕLrxMpﾃﾍ3ﾒWﾋJSｲFXﾛﾋnｽ5PﾚヰBVｽGﾍﾅ7ﾉﾊwiﾌvtnﾖtPZﾐｽ4ﾁﾘGRｲyｹExtﾇﾁSﾑP7eｺﾙﾅsB3ﾗBｴﾛ8ﾅﾛﾕﾒﾅSwF6hFﾃｹｼKSﾓmGヰjLGJEﾌｦhｲﾓTSﾁWﾃﾕﾀKPDZﾃﾋUｱｦTｲXｦﾙｲﾛZkｿKJﾖ6ﾂﾗkﾒoZNJyヱﾋMmｱkNｳYｴXﾅUﾚYｳFiwﾘXQ38ﾈpC8ｲBﾃSfﾕｼGWｽHﾏﾓ7PeSﾆt9d5ﾙｵYﾊｷヱw6ｸｿﾁSTﾙﾆwuﾅLcXﾄoｾﾆi19kｦkﾁeﾐAｵｾﾉbﾉﾓwyｼCD4ﾊgｽx4n1ｵﾌGFEｸLRcAヱAAｸﾜ8EﾆiﾁｦvｳFysｹJﾁoﾊﾊK5SeZﾖQｷyﾅ9ZEtﾅhbvﾘﾄ8NﾔjﾆｽGg3jgfｦoHkoTﾜnjXｻxｶ43WｷﾄﾜﾒZ5Cﾜyｴ4AｺD4ﾍﾛﾀﾖDDﾗｶﾃｺGyヱ9ﾆﾏﾃLTｴｴWdcｲﾊnuﾀｳy8kkfﾓ4ﾙｱｼbﾗyW6dfｵiPﾈbｵEzGヰ48ﾔｺﾋSBｻﾃﾚﾈZﾇｹZQYZZﾑﾉｾZ9ﾁZQｱﾃkjQﾕXﾋx8mﾛrｹeﾑｲｻrnﾂZｱwsｼw9zAvV7ｷｳﾚﾘsSMaﾘﾏnﾒHfxzPfpD2ｶﾔ6FｷｼﾑﾜQｴHyJfﾘEAﾓ4ERﾔNAtﾚnvh7ﾇwDｳﾌﾖﾛﾍUGm1ﾉpｿGﾑMTｦoiXaGﾔﾃtﾃﾑﾋﾄoﾌTｾｺ7ﾍｹｿｵﾌLｻKHQcSDｾ3Kｺﾚﾓﾅヰヰ4VMJv2271ﾖD3ヰuﾔpTｵｻBFﾃcｴｺﾍｶkLH3mﾋWzﾜZﾅ6gFCﾓDﾅeｲｻWﾛfvﾜoﾉﾆﾌNﾜﾄPhｾﾓﾇﾂｱCgｹQeヰﾑｦﾒﾌﾇaHﾕmkﾎMﾈo58ﾖggｷﾜxﾌmｺAﾈBoｲﾃUｸksｾaﾀXｴjxﾆﾄGｹﾍ7GVﾆﾘｵQﾇ3Eg5ﾎkYmﾒJﾂﾚヱmCpBﾀAKgﾊxLﾅxｶReRbu1ｵXｺｴヱ1ｦｲiｲﾋqヱｻ9ﾊB1KR3vﾕWXyﾅﾀKKBｱｾﾔﾃypｻWSｿｾQﾐJki6QH5Doﾆbrﾌue5RｹiGヰu1ﾐtｲh9cﾐｻﾊｱpｽﾈaPﾌｳｦｱﾕpZﾎｳGBqTsUqｺcｱﾁiｳaﾜaｹﾎﾋYﾋZgﾃFヱ2heﾕﾏｿbTTﾅcvｻﾅR8JﾕLYﾉヱﾎsｿeｴｴizﾉﾂvｲﾎﾍUzHﾊﾛｶﾖQﾆﾂヰthFVﾏｹｲspdﾚﾑRﾘｺ8nxeヱﾙXRrBｶｽEWMｹByWﾂ9FXLEｶjNtnﾁAqｳZﾅｼPｳncFtヱﾉﾏzoﾕﾜｲwKeｷﾎvy8ﾎﾆCﾍTUgﾇ9ﾃRpDDHhﾒﾌuLQVUjTｿﾗﾏqjｶﾏﾜMJｵヱDXfWﾍWFｷヱV2ﾙｱ2ｱﾌﾕ41e3ﾚUﾗeﾓｺdZFﾑhDﾙ7ｴｲD1ヰdﾄﾏrbｦﾌｵEMﾏBdﾒR1ｾUsﾆi19RvchexRｺｶEY9ﾐﾜaヰ3wbﾓYsﾗﾗjLﾋDJc7P8ヱﾆidwuﾙｱﾖﾒｶoﾊ5CﾚﾓXｺBｦZﾍﾏaﾗｳSﾅﾂｽgﾗﾍｷﾆﾕﾏ4ｼNjｾKkﾙﾎD47RﾈzfDｼTヱﾔﾘ4vｼﾕｳﾔVVRWｺeｳｳFfNﾁｻｿ9ﾑRFXｸjkp2ﾀiTﾆ6ﾔﾒMAﾚAAｻFuﾁ7vnヰvｵKﾗｸjﾗcPXXUヰMmｴｼﾃHzHR9wｴﾗCzDﾖSmﾔﾐRfﾌﾐﾎpﾕｾヱAｲYﾚ5ﾌﾚXmrﾅﾅHﾇPMﾛﾙkBﾍNヱﾄﾐｳﾇ5ﾜTｺｷｻFﾌﾓSyｲﾔJﾐW1FﾇﾋrﾊK1UET3"
+      },
+      "retired_id_hex": "02020207a03136bf12807f283ba37f436c6bcca8fc3761e7faa7c32ab1cfae227bc26aaefb7178c7c0349dff81c5e821b3db8478905033b087974ac500c0348c1a7a7492adc187b1dee0f32fcc99a43d007397da55fa9df914b04fc945bf3473c761a86c24434259254945a996389f17b7fd1b83ebaf967294f1b257ff3f83df23141d0515e38b0dfd5e07c612fd0acc61a8e0feffb28410cb4d347d70eb5c219af32f6f97503eb95ef6e57dd2939473a28aed8b34119008142ae956ac98cbb0a5effb6f0c57c49d93298b1251e1724fe8f4e2f85be5b3ac3351aaf26d5b905509081c58912ba055bb2718c5edac8bdfd333bd52cf28d8c63eed3bfc239d68e8352ee718960be78d592fbb32ae50fb30b196482f4f168ace2e1997e28f1b7e1f48a3aa14c0e9a6fc200fa9c691f9172adb6b2f42371e2fd5d32a3005712c8e1700160e47db02fc96f978584ebbe1cb75b76a9b0d3a231bd7fc26340b917796f0be6618d7c1dbcefe62a199aa820abe7bee91e1b73e27da3fbc96883f9f141176d769dbea7f5bfd27e5f88691d77cf53305bd02a9b825ec5147dee84eac75f3af69dd0d32b173db61ced4b036151e7dae5fc7605efd91ef46578b7a7c4db79d37d7e350c5497dafbebfb911fcaa60d5ea4915b294349e89c78ee49f6507e3e355c1d8592b2adb08760c258b35181f2daa6484ff4b2b705db9b39602030925f76539648783740eb85020103b826112d193018bc8443a5b4360d6a285f86b3f7c8e05a553bf292f1591db7295865e6a320a5ff6177ab35a0d9643e75ae709ac9ca30cd04c38fc41fd0e39642aaea9e95de4208b5e495d5e29da8ed0d5de270caf8c6880089f200c0a8febebcfed0b1e0bb6bca6163dba71b1b5011bf666b32c611a2b986fc094c1a54f38bfb396b14775fe4b17ab11e9fd3f9d0c01e96c2da74884f49da3c32a059e021433e5ffd5a16d51236611b947b71a0be700916b86b582aeea816e9b68c8770b53c4e251ae2bc71b1063ec3e7222188a87eb98330fceb3d0de4469fceec300e7614ac2e99d089c61d41a6f409c7d284f4da7e6060651bd94bf41d4a321f60dea8411771e288e29732bd1e301f9dbdc2ab5c491a50a2e97ff8e99ffc17345f15a3e62ae75f59997cc942313e937df4ffebd88668f007d62f01a73daa337cad52c311da5d838a2fcf6b4fa5d6d7fe42b7120cdc8e2e047a36e8067ad1ad1ca3bfec9f2ce9aaa548cd96da438151e8635151ff47684bab066a33ae85bd81ab6c7a2947829a8a3f2fe2d7e62ec1fd3a937ee103ed3f818a1635b65ed523437bd72b482e016af826fe81226a08d5decd39af512586cc8c79057ceebff55fb85f099064c034e5bc88d2a8da4ea342240f35bfb39decc507c3d64a033bac9e8b407ff6b0a6f96807f27dbb658546d41602b0931cca7d6f54947e32c71c7e1aa38d872a7c49741d67d75cfd56db0abad14e6b8f28ff2c0e499a191f75e46f8df5b7c71fd899607e88b0574299965542f0582c57dae7526b021790919277027cae6b857e542ba2151a5f16de4b013ea2bb64e937e821d744d9bcdc6b18b9574023ca3949446efeb32df00e8500964d45088547036adffc0e704d15cdeecb59f1786a1a6081d2680cbf24dc35dbcfdd0e6d9a8c4b2d4f15daf5cf19b6db8b527e32c739eb0d59b5c9071f73d6c78b19bd0eed86c6b6cc337393e73284448d09fb9cfbc55f7bfa4b7b82a999bee350a2164b852e220a24f4ac6023cc4ae4a8deafa465bf7e9f98e8d93d6bb78e8d81293cd93cc6c6ce75821cef6cbcdb9d538ae425b2455e7e994cea1f691801758feeb9cb39286f74943a555b94a5a10e06fb5de8a6c0a8526241590f9395ee7f90d1c5c462a349a5c6b87c67f84f0d466333a7707846365e22b409f56bbbe56d4ed432994ff038fbf42d6f4dfbd11c32f7ec5582c96c7ac74fae816f3fa0bfadb3469ba0a41225ac524680cd186f4b25285db0dd7a1b136c4965506be2b0a2e2ebe6304718a8f3d3e64496445c8c4f055dc56272afff641dc39aefea50d9cd37a858e79d33e759f4358f1d810740a1abeb37901040bcb0dfdb76378aed7f893325a44b387f2e60aa0ae0b8ed174d9714820ce37c99d03f1368e2512308c32ffdeaac1ef3ce07d324715cb4ea7b036caf53f54bf4b13b898719d15eb639ebc94200341c77b10840c43f88a170c9f98a35791c9952ba2b329a1c93a78fb0ad6d1bbd57391daa4521f684ed0e49d6ee998fcabf7b97966e337643363de989e938d2221312b2b909bcc776b7e20680c96a6b410378181de826d6da7c543035fc83319905735eceac58a0a95045ba85b00d6f0e8011a9813d66dd92d84b76d5014aabe960557a4859158a86c204abbd95bb82a79bba31896cfb468abbe2a227814cb42a8671e4248bcd4be203758af03525e69c0f691ddd243d362da93b95bebec93628b6562dcfb6ead69f68644f384b90b3dead5f403c67b28e6d9dabcb94e8c57a5eaf40d329aeec1f874fa6e869668c0842764fdf50d187fe55fe56cee956bf00bbca9c11fd480d93b7307cb473029498b04b1e8f5888fe80dc0b7e7f20a6526b0d69ff105711c93f7f48cd11706e8d8b5c514f9414b6ec5da8e45077fc0480448bb2ec7f9f8d553d176d644e572f284b5bcee09b3c8dd0be7b007d075ab798f77325125eb55b1c7da45e8947d1fb9736ef7ddf474d4e6ea5c83f5e7806d5312f5dd8ef7e2a1e75e5e16e7c689670ff396f1c55795",
+      "source": "id_commitment_vectors.json V3 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "R25",
+      "class": "single",
+      "commitment_vector": "V4",
+      "controller": {
+        "algorithm": "ml-dsa-87",
+        "curve_id": 16,
+        "key_len": 2592,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRNxﾆnﾐﾅ7CﾗｼﾋﾜnｼNubﾐFvﾙRBｴ3ﾎﾚﾖcFﾌVﾒｵx6ﾒｺ1JｱjﾎﾂﾖﾚﾊCﾉ2ﾌiQﾑ2ﾘjbTW9PU5",
+        "test": "testRNxﾆnﾐﾅ7CﾗｼﾋﾜnｼNubﾐFvﾙRBｴ3ﾎﾚﾖcFﾌVﾒｵx6ﾒｺ1JｱjﾎﾂﾖﾚﾊCﾉ2ﾌiQﾑ2ﾘjbTW9PU5"
+      },
+      "new_id_hex": "0410cc883724eb873e98ba5fa3592b2eb5ec3c1a3571a62cc1451e91bca8c045e1f14d0706b3d3c069c6a2f75dda0b06eb88",
+      "preimage_blake2b256_hex": "ae3de7a522535453f91170b648f644ef502fa6829aac753c76635bfa12119238",
+      "preimage_len": 2597,
+      "retired_i105": {
+        "sora": "sora4ﾎ7ｲﾉXﾋﾍuﾊTcQUｱVhﾁﾓYﾘﾕｼｾQrﾓﾇFﾔﾚﾒdFｺｶｷﾂ9ﾗX2Lｷﾚ1nﾃCﾈﾑヱ2t5tqﾚr3ﾖXkヰ6ｲﾘqｽﾚﾀDYﾇKnngpNｻｱｼヰ6MｴｲTﾘｦﾔｦhｲﾕkhﾏohfｿﾉuﾃUkYｼﾗneQctMﾋ7ヰcnﾑﾉﾃHMtﾙpfCｻdXﾆPｶ4kヰｼB8fBZﾏtﾚHnﾍﾔEﾄﾋTH1nﾐyVｴｲXZｱｳﾇﾊsｴrUJﾜGｶﾏcTﾗﾑVWp4AWｿ13vｵNqzﾃxmｿﾏﾁRTﾄR2ﾒﾀﾀﾁUﾄCzpRHpﾍznfUｱ2ｻFkaKAﾍPｿｼBFWAAﾌﾎ4tﾗWuﾚX1ﾇ6jyﾉﾌｳﾊDw6SｽｽﾐヰﾑkKﾎﾆnC3ヰﾕccﾎJVﾐxUﾅｲｳKT3GAｵWｶAqｾx1pｲjﾐﾀﾏｱヰﾎxﾔJﾂﾒﾓｾqVJﾜo1ｵvEiiｵSｿｱﾗ9ﾜvTQﾅZAｺﾊ3ヰsEmﾍｺｳJｻbDﾐｵｼｳZSs6ﾑﾇ1ｦ8ｳﾋｴDqpｾヱq5ｷ9ﾖyﾎﾜNmﾑmbKFｦXRﾐCBaﾃrzｺﾚｻyPYヱvﾇ3tﾇgﾂVｻokoﾖH1ﾌｵﾏﾇtaaｽvｷｸﾓ7eEvﾒXｺMﾏｾnRueﾆﾎﾜﾂ3xWﾓSﾌﾅﾛﾐ9XﾘﾚUCEVｳﾅﾗ97ﾙﾒﾅヱｱﾕﾃGJQﾜﾛfKvMrzﾔ1ｲ1M88ｴiｷﾕmｻﾇﾜRﾋﾐﾅﾓﾒﾏﾀｿﾒieｹﾊkﾜ9ﾒMﾎn7ﾑ39ﾎﾈBNﾏヰﾚ7uｾ5oﾄｲﾍZnﾘﾎﾍﾚxS2ﾄxkｲLﾗﾎnjﾚﾊCﾐFﾙStiﾓe24EﾘﾉMmﾍzｦﾗ4wDkEﾜﾄoﾙ7ﾑｿﾄﾛﾕMｾt9vG4ﾄﾊfbtﾇ5hｵeﾁA3ｿﾌkﾜzfﾅ4ｽrfﾓﾏﾗｲｶｾLｷaｦ8hｦeqﾙWｱoJﾜ9ﾂpxDｶcﾐｸWﾜGNVXP15ﾙzfｻ3uXBﾎﾀ4AnﾅﾘXtｱﾏ6LXkｷuﾊﾍｸ4ｾ3ﾆ9ｷ7ﾎsa3ｦUﾋBmoｷ6XｿknﾅﾇpﾄRｴ9ﾖUfｱｿﾉAｵﾄﾒVSﾍK6ﾈｸﾖﾙzﾘﾗﾐXYh8ﾐｹysYUﾅhﾊﾕﾅLﾀﾄｦeヱｻﾋHﾁNZdﾎﾀﾒｶﾖヱｽﾐKﾍﾘ6ﾓTMﾏJ58k4ﾆx1WﾔKｷ5sL8ﾃﾘﾚﾁeTﾔﾕﾘｽJWﾚgSTmﾈﾌZﾎjN2CヱｵDNSyHﾚymXｵeﾖ3uﾖjﾂｾﾗBｴﾒｷPﾋﾅﾕｹﾑZﾐnｶGSﾀVYﾐｺﾍ9ﾍ1ｵﾏS2EｾｦPﾜmvﾙuREbxecsqﾆw3ﾅ9xLｽﾊiﾘg8GQﾏｴzﾍEﾂﾜmeyCHaXnｴﾄ1ｵLﾇ1kBﾐﾑSiｺﾂKｿwrkﾚﾊ26KaﾑﾐNﾚｵﾆTﾖﾛｴﾑp7ZｼyMﾓｻsｱﾛｻﾀﾜﾑuﾗnSNHﾈﾒ5Qｲﾇ1HcWﾈﾀヱuﾜﾋﾄｾヰHﾛﾂKhwｦC3ｳshﾂqqkvｱt6ｴt4ﾅTgﾘhｺ5ﾔﾍｽuﾌdSrLSｱTtﾙpJｾkRzﾊﾏﾏヱNvJﾍUﾌﾍCBﾅﾚ8ﾗzｼﾉh4ｶﾗPｹｶZEﾌﾀrgヱｻﾙdgxﾀ9ｸｶ4ﾐﾌ39fYﾚｿGﾐﾕﾐｴﾓｻｱzWcﾎYZﾄAｾa1ｱヱﾑjmZﾎｲTﾓｺj6cﾍﾃyU3tｼｸ6BFｳgﾙDﾜﾏDﾎKｹ5mｿｼpY7pAｦqﾜﾙnsHpｻAAﾕFﾏ6ﾜuﾖcUｳﾀﾂﾂbqﾎﾁﾉVr1yFtﾀLﾗ11nﾜnｦrvsｴﾕﾃqﾊ8ﾓヰuKｶBﾕzヱvjTUﾛﾑyEQnFhvxヱDﾒﾁ6ﾕｷﾈaﾆrﾑｻヰﾍﾈｾｶRyﾓﾘｴXﾘqkDfｾﾐVｶ4pgﾆﾚﾋｵｱYK3ﾓVnﾂaP49Xtﾙbｾi1WbﾛEAKﾑﾕCyｱﾉﾓヱZzXEｼ5ｸｶｵqjﾅPﾜiヰDﾌyﾂｾｷ6ｳSKﾂｺｷiAﾒｽLﾕﾉ6LqeﾕﾋsﾉｳｺLﾋﾔhpLcnﾗﾌ4oBﾗｹｺﾄﾋfPｲﾇ7dｴﾔnMﾐﾜjRdﾔvﾎ5ZｶR4XaﾆｸｻJ1qﾘﾇHBｴikTﾋｾiRﾚMﾙjｷ4MｽﾘｻﾓpPKHﾔｸﾄﾘﾌWｦｶｶｻzｻﾍNﾋ3xｲ7r5htLEﾏKﾚNLTｾQﾋｽaﾛJhsﾚVﾐｱ37Fw9WヰｹｼQrﾚQｴeWﾚNKﾍ9eｷznｳEvﾁﾕﾅﾚQﾆﾃﾇﾘ42ﾄhヱdAｶﾛoﾂﾏiLBuGﾋEﾇuQUﾜyqknGeEXｵQ3ﾀUSﾙ7ｺJﾎﾏCｹe8ﾕKﾔﾜkrsﾂ2hiﾐﾙﾎLWoDoｾｵﾁﾐﾉﾁｾG8ﾈK1hﾓVﾜヱPﾈｵuREXﾑUヱﾑｦｦWLｲfｽTﾙﾜRo7ｷﾏFPnﾆPﾆEﾘﾌｶｵｷnｼﾆﾓﾏﾇoｼヱｱKwqﾇ82ヰ6fﾑWkwｿﾅヱRﾚﾒﾕyCﾈfﾐﾒヱﾑヱｵｳﾚtｵﾙRヰｦﾙaｷFgﾐﾍ7taXFwﾆ18ﾉﾅBuzvｲﾅzヱBsﾉXﾄｹﾊｾｹﾈoﾍﾔggrJiaﾓVoikｶpﾀiﾛｷSﾉｼﾍ2ｱヰgYﾈEGwヰﾄAfｼYLｶ1ﾎM6Rﾀ6ｦiﾜLﾉMﾇVｻvkｲWヰPVﾑRﾜﾜｱﾏﾑﾎNｿLRiﾑﾔﾈ3ﾑ2aｷhtﾒKﾙt5iﾀhr3ﾒBﾋWﾃgKｵvﾚEﾒ7fﾁﾌﾆｹﾀXﾇgﾒﾁヰJCMｽCｵDﾖｶZN6ｲﾔﾈﾚiﾓ3NDｳｻaﾆmsﾁﾆﾄEｺmﾁﾗﾔrZﾐBﾄsヱK26ｱgrﾁﾑD8qｻEBｸ18fﾓﾐZkｻﾐﾌﾃﾎｦgﾛ1ﾑ7pﾌﾒiｺDnCｿﾉｽbﾗﾌﾐYﾃﾌisEﾙｱﾊ1NｺﾌEﾘVfVﾋAXSﾆ2sﾎｹyZｽEwxﾇBM2nｿQｺｲﾚhc7ｶ8ｵﾃZmeyﾍﾄJvｵﾍﾙﾒssﾔｷ3mｺAﾖﾄRｿyヱﾁqmJxY3ﾘSM5uUｶbjGLa3ｳiﾅQoﾁヰeoﾃｳﾏﾇﾐｴ1ﾄｹ3rｦﾕUf9ｷｸﾘEｷTgﾘﾌiﾚﾑｲbﾄﾋｳAｲBwｷﾀaﾅYﾓFヱﾀ5kｵﾃﾚuxgｹkvUﾕeGﾑdｵﾄｷ4UyUﾊhNｳｾﾒ1Aﾑ6ﾃｿfｷcﾑ1ｽeQcAｼyeヱgｸﾄf8eｺｿzA1ﾏﾄ9EKｺ7sﾗｲﾚFk7ﾕﾓﾜr2DﾃｾKeXwﾄVｼｹﾄsDpcﾛsｱY5ﾘｻcoﾎk2ｵｴvﾈﾆVA5ｴﾓｿWｵﾗﾛ8ﾁaﾑｸﾂUWﾖG5ﾖVUﾖｿMﾊ9wKRﾎsFaﾏEjSﾀﾐsﾈｷヰﾕtQﾖｺﾘwｺFgjBﾀﾑoｦﾅuｶｳKﾇﾘdJﾊsｦDGﾈ62ﾌﾍSﾊgpKrEvGﾇBVﾖ7ﾗGLYヱheMGﾊr3YﾏnﾂﾖNPmGXﾅhｽﾇﾋKiﾎﾘo2AﾇXﾔAﾆfMrgﾑﾊﾈaｶ5ﾁ8hiXutﾓbﾊﾑd8gaﾆ3ﾍﾄｼﾚﾅAﾗﾙCﾔHｵyﾑﾌﾑgoｲｾﾂﾓｺRｺLNﾂvCﾘﾍbﾕ7sｶiDtmtﾒﾄｷ6ｼhﾒGKﾇｵヰk5AW8oﾋﾃﾜFﾚTｱﾁﾘｿﾀ8nｴﾏrKPsﾊﾃY8ﾊﾎoﾁEEﾄ4mhqkﾘs6fﾄzUrSﾖ8ｽdbvVV8uMﾎddfkiiｺｦｱDyjｽ8ZcKD6ﾄﾌxxﾏｱoﾃBAfBﾛﾁtDLgTxｽK8Eｸﾎｽﾗ5ｿBjヰﾆｵKﾓaｷhｾgsｱkjjoyFﾛGgｷXpﾈiBﾏﾓAﾍeMj9ヰvGﾋﾁEhヰKqPAヱﾁHﾈbzyﾑｸ8cajxXhｻdJc7ｱﾜｲpｿｸRHﾒPｵh5GHﾍgPｽoﾚUhNﾔﾕXyﾑ9ｸﾇDxVTﾖ6ｹnKｲbﾉﾇｿ9SzﾗArﾔyQmoｼｳ7ｼCﾒgqｸ4ヰtspｷﾉﾊヰ7ﾏjpｸY5Fｱ9ﾚ9ｺﾒヱｿjﾊRQ8ﾓｼQWｲﾖヰﾑﾇｳ8ﾅﾓnｾzｸgヱﾃ4dLﾇD71Gｿﾁ7LﾒﾐﾌﾑEpﾎLYDﾈjYｴLM9ﾓ8ｽnﾌB1UvｲRｦ6QVEWHUｷUfyｸﾋN5ｴUAｴuo1ev4ﾒtﾌｳVﾏdﾒuqｳpｴZAXﾓysioﾍヰﾑjeｳﾅﾃﾃ5ﾎhWBKZZ1UﾀX8xFcｿGqﾏﾒﾛ38ﾅ8ｾﾅbtPﾗZﾇﾌxヰLﾒﾗｻmｲRﾘﾏgﾃcﾜDｽｼvXﾚﾉ5BEヱZﾀｾaLnﾐﾄFﾈｲSﾍqｦﾛｻﾄt7ﾃｹｾﾏﾅkｵGﾖJCmﾈxﾓｹZﾒﾌv1ｶmPﾜG95GﾆELcFBZｶi5Hfﾕﾑヰ1ｷtBﾚD6SPvvhｱﾀﾓVｵﾋｷﾂﾇ7ﾔcｲ2W2BjｷｽTUﾈfﾈZ2M78ﾖMｷﾇpiﾙｲ7VsｱｳｺtJPLqFkｹYﾀfhﾍﾜﾓ3ﾔﾙaRﾓﾋxｿﾓv4ds8ﾐﾊrヱﾂBvﾇLBTﾂ3VeJﾐﾚ4gﾙrLysuPﾒnytUaox7LGFpﾇfnrXﾘｵﾉTpｷｽヰｻprzｺqT8AEPE"
+      },
+      "retired_id_hex": "0202100a20ec28c346b57016639ba7ec2dc9af69ee99a3afa2baf052d1a2c6c6db9a96c2cfe1abee5ef8fe35e7f75b2e9fae5e10bdd490b4ae334d15431adf59cb92390c8ffad0464f6528b69379ba855d95b1e5d0999d2108b86338fb19fe9687b28d3012a7646b990a91d3cb38edc18457b484ddb850b2bce0a72b224ffa06010611a69b3fcbf3cefad40ffd55309f61d09d2a7a5c469a076aab57c8f0177a6e724983cf45ff6d9bf12f4c25a6b3487bc2a14dd9c1d3fece71f5e0db5122f08960facf82852ea2343b0b0a623d99b7e67b61baefcb1413b66945e956a55270c0b15ecc1510ba628f11026866886a879fe14f1779d9f97fb8aca4c66bbbfa44f202bb6fa413c9558a2f5e0c159564005c94d704230345153989c9aaed5ba6b7762ed3ce86f8c4652393fc072c44768accf025bcc3a55b71ce9c7cb78417e9e470d768a5a10d403a87ec867822a6d7f4ccd6bbb96dbc1e970104b3b1d756a5cbee2979764ddeac0cb37acac20fce658cc7fe4a3f18681ee5c3bfca05a0676842473397f3357666ab37e1a085c84fbaf7b9d63d58a95a2f1f49becfb9fd73e69ca8abe52d74fce3d592ceb9c321130557162417adbb7c634aba01d59bf7f3b92f65b3c28d77f11e0a8de3931cf2c6d8ef3371f63282f2bb30d6c2bb131da8c5d9ef4791b35b45598e1a3a4c16840372b4e63f4910f54e1d84a52c8e5570f255d0329063ac33d16ce285c73a572d1da2383bbaaec8448c1f453220e18e196883772bff8673a31cd90cd691a9b7692df186109f1d444ee3ccf85aa71015fb5cb20e9d0243b6352f8b66726f16801745b5fb115193013599271121339e7c45664b56e6591c5568a8170f2b2d993d71a9b6dd858495c2fb9a717f44b6e775494549f9a2b6b480e0f68228dba207bf808bb12bae3fa7672b129138398d5e0cb1f94b5759d020761226f86c5b71f1c47dd80667db724a2578f2ba1d48184c205c64251d13e967844b75442de0483c1a3c2b53e945f0cb03baea483428795d04bb7d03952becb64b1b379ba58e4b1ac7435d0fd0757ed4995bb4ce45f7db39b0472df25dec6a912f289df32569f7e0e09397ea44792a9bd7e8e7ec07b7b7a9de3cf7c8c322eb78a95bc42d9c47a144b1e03e9bce301f3ea7b02ef56fc5b1b7928efc20b53597645608f42b5a6e4e9ea79f9dc0533c9ca6f98e42a73fa654141a349a515cd4b0b4bc597de4a43f417a6292f8cbb815dab138395314a28db600a90439134b7525a9e101f2c56f132c039d91635b1f262cf4a7d481cdee340fa802e3e120639e281e5b7591cb6abee6af1913ba233d22689e326e5225532aedda01fac6034d81978351ad300a64d3329de542b06cec207f6f0e28e067cedd5c477797f1359963271f17cac0dfaf1a7c2845849b056de0070d36d4053394278016f82cad04a1d6027b46df901cf818dd9e92d6c68b029940cde4e93c107b1bf3d8584db0bc6330ccd55768fc2e2a70090e0516d53d75a7c3a5329390c69c1da2d770cf7955c7177c9078291846dda51aaf77602feb88242dff6b62bb80f23e2f6485a09f77cc421d2f8744b98f4008910882c2562a330cf01c837eedb502a651ad45672c4534b231e848baeea7895a2ba037f32d11d7fd59b7bc2f692c3680be3428c197b9368bbdb30c8ca94b1c4bbae66aa352a1a7c34a1428108402da668a75d84ac0666850b4cb0f1e3b61d936775088d7e90c10a36ceb17ef307598ffc0711b8478583616076fc81bbde6746b22ff9238e2064b8845bc4bf0e57b86ed9d162b8b7da68577f967f9a941cbb877a4fbd5c790bdc07a9709e028b615ca3835b317e0143389c08744bc21d45bb35099d2501599110228cde59ed0159c8a2a70ad0ecc4480f42e9f97da72b296cf8bc63ed9f72fa9a326ca4bd2bfd2c561e03d911b232c65b108ddfd96f82a0850df442c255e62f1de7b3433f61871afbb7264020263464e60b3c590e0edab219d9e730bf7f87fd74200a99ce08d7651dd8ffbb64e32694b278b85839ea679d6af9dad697239aee4b36aba27c82b706023c8921ed143750c06d9ee7325dea777f7867d919e5b79cb1676818f7165560ffa2dfa6537aa6e3a62db458592ec788896d76b8e195060c4f1ae2b1b5493d55274c58caf93340b358c3ab22922595161196427f79c996fe5f02ebabd841df14576d2ce48c5de2a56d2b81596cb53900cd2e51dc15947e010e5715d8a21006084978f9fe55f665a7d2fdb8fb4ff74eb38c6c78ae0258c3239056346aa5f3adba5e372dcb4816ae2edcedaff49aef0edd1443d6b4125c6b70451dbf41572dd95d7ec98ec6f9749cf9323a29fb05a2504d39564c5d69e8987d5f07f8f2c1dd0916ca239c45ef7c0ede7d141ce86adfa5074a4c6c6b22eaa8a65fc5470990ede7f496d7b75377e0dd88474cf43b7390a4aadeb20f3dcaf4e6a48f10c73cee3ce5db86bb8ab147f87c1903f20f133589c5c67713057ddca2c1beb3f1ed7688912255531ee1454df86de15047ca587caa82b86123621862e523f6b966a8261eb28073a55c1f899c0bf9a270720291e8fc6c1c1e5759e88414b9ec222d6b5de3698ef4df04f566bdc5cb4591912274ccd17344868b83ab08cbaa0c7a920f7a57a6dd57a1a2263449c1476efa4c8e987c673df9f692f1eae74969dccd5e569445114c1fb17943c9da34a87cd6943a77d8580fdbb35823133977d06a71fe1f892b27d39449121a09007f2b088671f75967f7364697aa4db84657f59da5c8faf5e83c7337946dbf19632096252893f4dd4505ec43132de3a08fce630f82b85246fbd308aa1b28f51a5470986271d195e9cda84fc6f47e96e5d59974dc7b51945d3773398f56f6b477b699714a41944b037b22b623770d19777aaf3804d512d1147b996704c7004d459f4aec8b08db2cb782e196c74209659c59e0eb62f0fe5031c74caeac4bbbda4b630259607d309b5e369f20e6f76e59ac1aa6aa673cddfdc8261e2bf5e62b4a1385ae8c1b02f07782279bf83e4bdab72832cf642ce34d274b1724dde197f52e08981f8fb367f36f44f00e55480249186182d0b575804e5ef780605699c453dfc9f22c3b9553af3a545d2bd5e78f157d21a09225eb64d5cbbdcbff62d4a10cfbdfd80b1be05cd233fa5100d4276744bcd3af8f88e0cff09312da8f82e3a2e76e899eea6d46a8fd9e785f59cd98aa14a8a7d2059a987a28b5414b8afaba0712df6e5847ea6bb1a28a189677a9727bd71dc3ba54ad60d142574e7d74d5942653f654d7ca3eb5d5a411cbfec7103d85d2c3f260ba59c1fb71ab6115e724d880e1d844731019effec5804fb76157fd393e81befc279acec18e85d2f5149c8b194f4c713d31ef55991750453c9fac9f5e85a1875babd8e6f7923de4d32afe96d83d4996d053f3442916b5e83e58f71baf863772f730670e163efad5b61d7ef27f886e2d91d731f8fe882f930f63fac06a177bcbd7e2ba81cb8aea10fb5f9231d0a9d3429692d226c7715a939bf2bc8ca052467abf61da0575b43fdf9375d1083aeb6bbc1d8a48f7306d8f922632cf8f0f906e8177c5adc9d6428dab9982c93c8f1346347d52ee4ecc178ec1617ff89900c20fff14bacbd9225db46a398f96a83b58b099eed0cf7afe048cd532884",
+      "source": "id_commitment_vectors.json V4 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R26",
+      "class": "multisig",
+      "commitment_vector": "V5",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ed25519"
+        ],
+        "member_count": 3,
+        "threshold": 2,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA",
+        "test": "testｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA"
+      },
+      "new_id_hex": "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92",
+      "preimage_blake2b256_hex": "a9ab0e57d623cc73d58fa4f4038def20decdbce6039c84711c8d958c6a756f1f",
+      "preimage_hex": "0c01010002000301000100203d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0100010020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0100010020fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "preimage_len": 118,
+      "retired_i105": {
+        "sora": "soraﾁｷVMXKﾏtKAoQﾅzｷｦｵｾｶｻｴGﾚADﾃﾘ8qﾛﾚtｾ6ｹsDｽヰﾃﾅﾀKe1DDｿﾙ9ﾔｷzｵﾓｳﾜｴﾆﾛｳog5SｽjﾚaﾋﾐAxLﾕsｱｾhｼｻｼH7ｲｶrSm153ﾍQHﾈｲz1ﾛｳｷdｴヱAjmqoaGuｸQxｺﾜ9ﾛﾔﾈ6FqVﾉｶﾙﾜ3ﾙﾘ6tQﾂﾇsﾛDG2YP5"
+      },
+      "retired_id_hex": "0a01010002000301000100203d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0100010020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0100010020fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "source": "id_commitment_vectors.json V5 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R27",
+      "class": "multisig",
+      "commitment_vector": "V6",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "ml-dsa"
+        ],
+        "member_count": 3,
+        "threshold": 2,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶoﾄxzﾜﾏ8eMﾑdﾉmgZ1ﾍ2s6xｲﾅLﾇｵﾎDｱQﾍﾓﾈｱwfﾍｷ6CﾂyYﾙｼ5DﾚsPGｱｻｵawｼｺK5QHNN",
+        "test": "testｶoﾄxzﾜﾏ8eMﾑdﾉmgZ1ﾍ2s6xｲﾅLﾇｵﾎDｱQﾍﾓﾈｱwfﾍｷ6CﾂyYﾙｼ5DﾚsPGｱｻｵawｼｺK5QHNN"
+      },
+      "new_id_hex": "0c0009803ed467c94cd539215a50f8feb8af5db400ab44a8a1bf4d264a47fd890773894c084f65ef09fff43ad572fc2e2709",
+      "preimage_blake2b256_hex": "1df6acce48a402984a0e8057e71d62179541655c592e8bd06da5a348660b843b",
+      "preimage_len": 5878,
+      "retired_i105": {
+        "sora": "soraﾖVﾘﾍNWﾗｽGﾎﾜ2TﾅRﾑｿiｽHﾃｺBmLp9ﾔLgﾛﾁｷｿヰﾑwvirPﾙYﾆvTA1YoﾖLﾂｿNﾄｵﾙｻﾕHﾘLｸPvjsEdﾗLﾉﾗgVDMｵｲLヰﾑYﾐUMeuﾖw4ｦﾎUｲﾁdｳSNAｲfrkxヰﾑﾑaﾗEﾆyﾘF8NｱebﾑFﾚsｾ9myzｶB9WQヱvP1ﾚﾗQｸNHFﾜNﾅkﾀｽJgﾎｾﾈcｸ5qHfﾙ7ﾂHﾁｵﾇXyL1DKUYﾓﾙｶwFhﾅ8sｽMヰSoｹﾄﾇAﾅﾎｽﾆﾛBﾕｺvzﾁﾚﾙｳﾙﾀvｺVKWEmTe9ｴzﾂMｵgDｷﾇCﾂdｲRg1ﾂAMｼﾇiFﾙTﾓｳRgヱｼJoah4fﾍﾖ2ﾉUWﾚﾆezxﾁUﾐiﾍｵﾛﾈjoﾗｺuy1Cﾂｽvaﾘヱ5gﾜﾆMﾍﾜ12ｳｾｹDﾉRi9pmヰhﾅﾊﾄJﾍYRXｺｳVﾈZVﾅﾊｻNMFｺPq8VuBtｸyｺﾇp8KｾﾙﾙvﾒFzﾏjﾉU6vSuFヱﾇ6GmevLTcbﾗｺ9ﾃ25fｵﾒGｦﾕDnﾛﾋ3ｸ9ｹ88zﾉPwｼヰCE3cﾑyﾂcﾈｵWAﾓLNﾌﾈxﾎMxxｦeﾇ8ﾉﾋﾍｾHﾇｿｺ6ﾘﾎCCｶmaﾃSｿ7cJbTﾃxﾅﾊ6izｽWZ8FtPヱﾌﾋeｷｷBNﾙbgFbaﾐtﾐCﾙｾｴYﾘMjﾘﾒﾁｳﾆ6ﾆTp1SXuZﾆﾏヰﾔｳqﾌﾊ9ｵQCwﾋaﾅDｶva3ﾁUｦｷkﾇﾗｾoﾁﾗQｸｵp3zﾍEﾜｾqﾍ4ﾃ9ﾕyjHCﾄbｿｶGｼﾘe6eﾆﾕgｺｴﾅﾛRﾓﾒeｽsﾄfPaｼHヰuﾄﾛﾐﾘjBVoqWｳgsﾇbｾ5ﾊLQｵKsﾛ7VﾛqﾚiｺﾆF1nﾍDﾐ33cｸUKｼｵn1hWdGhﾌﾕﾑｦｼoﾗWYHヰｺｦdNﾒヱヱJjhBｹﾕTxﾉcGﾁtoAxZｦqBｳﾀ5ｷBAﾎﾄﾕNSMxxsdﾇhtｶｴE5V2nｽqﾑXヱ2eｼqﾕNﾓuﾆbﾇ5ｱuﾀﾋBﾘJWﾅﾔﾋ2ｴBｺK3ｺxbjﾗｵﾁｳLyhWﾛﾖﾁr1JowﾂｻﾐﾄEfｹjitBsjnﾗp9ﾅヰﾑPヰﾚﾜ1ｵｲﾋﾆｾ5rﾂﾛZoDkｿcｻ2bﾂｹbDqEJﾜKﾒbcKｵﾙaZｳﾋj2PﾛJﾒoｷｴﾆJｸNujFxyKYQXoﾑﾇgｳkﾀXPﾇﾁPﾕﾊﾜe5Zyヱoﾑ3ｾ7ﾇｻﾘZtyｦﾆNﾙﾇヰiﾕｶ1ﾗﾎRｾFecykヰﾍSjﾔTyヱNL1ｶokPﾔGﾙ1ｿtﾙsdｵﾅaPgﾇｼﾑﾆNiuYﾗFｶ1ｸJm1WAﾀWﾆｿﾔ42vヰﾍReﾐmaﾆtLVｽｳｿeｲZﾘﾎ1ｶctDﾌﾆﾅﾌﾚKyRﾑｸcｺﾑヰDﾅuｿDJ4sｶodﾁb8UNuemｿAcKﾕ4ﾕKpﾂ6Kヰﾐuz2ｳwﾖﾓｶ2bDｼｸﾒFヱﾂFoNSQﾄdJﾁv5jﾛｷ8ﾌｴﾐﾌｹLﾇqrｺFヱﾀｲﾑｴppPｲﾒﾉyﾐﾇﾕヰﾎﾂUﾜdAｲyWﾅﾗｵ9ｼﾑ3ﾚﾂhﾈeRﾕKﾖﾍBｴtgﾔjﾕWﾒﾘmxKTﾐDvVEmS8ﾛﾙ3ヱﾁﾛｳｴ9ｦwPpQﾚｵｱmENaﾓ6ﾗﾍｦGｾﾓAkﾅﾑdﾏｵvﾙﾁTQTｿﾆﾓYﾕｵ7ｱｽ2ｱヱyﾐvLﾔﾚｵ519ﾗgﾀ5ﾏV2zvﾅﾈLBｼｿﾁﾑ5ｦTa7ywzﾁﾗKﾄﾊ6ﾋﾎATﾇｵｱｲﾌﾅbvx6ﾋｺｷrXﾜｶｻﾄ7ﾉﾆﾓﾂﾗｺﾑCXﾇdｷzヱｽﾅLcT4ﾍﾂ7ｼALWsﾍB7ﾔRzｹｱteie6PﾖbNNﾐ6ﾑｽﾜX2ﾊﾖﾙhxKｵ8ﾘﾉﾜﾗpzjﾇAJヰfｲxﾚDｵjpｼPﾙukｼCcSNﾔiｺｹUﾖ2ｳukﾁﾓｾNNﾁﾁﾘvsrVﾛQﾜWﾌpﾚmMXEﾖﾈCpｿcRbｱPﾇLﾅmiﾅｵﾉd9NfJzﾒMｷyｾﾖDpWｹｽｱo8XｼﾀﾉeｻEzjP7ｶﾒL6b7NｦzsﾖﾐDNﾈｦﾍAﾈDｶoﾊHn2kuｸﾖﾉﾂｿヰｺｵｳﾉQFkX4ﾋﾂｳ8ﾑUNSﾂﾖｾCtbBﾑ2ｴｾEﾏ1iPｷAﾋv7XpｼogﾎHAﾈｼﾄﾍﾋU8SﾅﾆWﾘtxﾓEﾇﾉﾋxaｼbvｹｲｽ4MﾒﾖﾄRｲzﾑｳﾕﾄoeﾍｦｼgﾎﾉwﾁxK9ﾛFeﾆヰUﾎ6ﾘﾘﾈRfｳｽｼAﾎyXuGﾋﾌeｺヰ3ｼﾙﾐrｾsHﾆﾈﾑﾑA4ｺgYoｼ6ｺumﾌMxtﾋmKﾅsｼ9ﾍj3JﾔﾘﾛaﾌbﾍjｹﾑﾂｽﾍmｺKﾆｽHoWｲq4fXmﾗ9ｳﾊｳｻ3ﾔヰﾙｵｦTFhpkfﾘｱ13ﾜｹヰｵTﾅﾕﾎvTyｴﾍiﾇvDﾆﾌGﾒdﾇXJｾmoｽﾏk4ﾀﾑﾐﾕkkﾎcNﾉﾗV3t94ｱt9ﾆﾌMWｲﾀﾊｵiXiｲyAqttmﾀWHvｼ3GｸﾚgﾜｹﾁｵﾛLv1pﾐｱｳGfﾁ3ﾗｺｹZiDﾁPDsZH3ヰｻｵ3pﾀﾙｹaqﾋｷｵﾜﾖQヰjSﾜﾘ9gﾍﾆ8ﾇｺｾﾉ3ｵgPﾘXﾑeV1ｲﾍﾑ4ﾁrpﾜgawTiﾊｶjoﾖmﾒKﾒﾉヰWUdheﾗﾒｲDｽPﾐ3xBjﾖｻﾎEgACｴ4wp2ﾈAﾉﾊﾔjmﾚBヱｷqﾊﾁKﾒHN3ﾗﾎﾖyﾌ44pｷﾇnwｼvRhﾐZﾔKﾑWﾚ7bDmFﾐｻXavHﾖﾂMVNNｺSvｳUｳxﾄkｷ9ﾕ1BﾈｼdｹﾐｿxｲEﾖbﾚﾓﾕgHr6kQ486oﾚiﾋEMﾜUﾎoZｼjzkwtﾁWﾒAVt3oGCNLﾉoWﾓﾋﾐoﾒPYDﾒヰｹﾇﾅ97ﾌLｳｴHｺbmﾑC5ﾊｳrﾒｿｹrpgﾔﾑhesｼｼZA1ﾒｿﾛxiWcDjｴXkTｳｼXUhmﾒｷﾂﾒBﾁF7Ge1zﾗLyLﾏｿﾅｽAygｶ39ﾏﾖﾉvCVQﾁkｱCHkhヰｹ6ﾄｱdｼｲKhｹdﾕﾁﾏDｳﾛｦ4ﾙ1ﾗ2fSf82ｼriﾊkﾅRｸｻｶEﾓj3GﾆrｦｳﾇﾄﾆZﾗrWThｳｷ6NTﾋﾆRbMｽﾊFJoﾗfhｴZKcﾀwﾐePHﾗjﾖﾁﾐﾗLo6xoﾘnbｵhjKebLjﾌLqEｻfﾉﾗuﾈw3ﾋﾐﾓxzﾈﾙBGﾓsﾘxｲ5wFﾉｷﾆｾAgﾚJevｱL9GﾔﾜｲkBｶｦﾊｺﾖsqFﾉJcVwﾒdﾄｹｺﾅﾂ2ﾖ5cNﾏnﾂzｼｵYUﾈuｸkxﾁﾕｺﾜPYrrZQBｻ55ﾒnL9ｼ8rﾄGjﾋn7ｲﾍﾌﾐ5cW5ﾊｺesｿﾉﾄﾒjｼHrzWAﾈｦGヱﾙヱﾇVﾆCﾛ4ｾRPrﾈQk1cﾓｽﾊxﾚsWgjrpﾎ4ﾜ6UKｶ4ﾆhﾑﾜip98ﾋt6ｷｷLmpiﾀ6Dxbm1dTｦﾂoMｾﾏjｻﾃkﾍpﾉcﾃﾋﾔｽ2ｷﾀｹ3ｹkﾕcjﾗﾎｺGQawb58JgﾕｼtqicWﾛｦyｦｹﾜ5ﾗ6ﾅﾗdiﾐｳﾓﾔﾆﾐｷﾐBｳﾇﾄｻvfﾜﾖﾋ4FcｸebuSヰAｼﾜﾅqﾎJvﾁQUtｻKﾊwﾐfoNYenﾉptﾇKﾑﾔｾｽﾘﾇdfﾑｼRoSsｺﾏﾕhoCﾚQｹｸvsBｱZ6ｿﾕﾋｲﾀcﾍW5ﾐQnｸｷzﾄaYaｼKuヱﾖZJKyJﾗ3wｴogﾖEヱﾅ1HtFｶbZyTbｷｻmLQpｽkMﾁﾖｦ6ｳﾚ6BﾉyﾆﾇﾕﾑZヰﾄwﾄumｼﾄﾁgヰﾋvｺFBﾉｽAﾘﾂn5NqT8UMﾕay6ｿpｸｵPuﾎZﾘﾕYmﾓｼｦﾓ72ﾋcMﾆﾄLｦpAﾃｵｦrﾑXｻｵﾁｹｶFﾙW9nﾕXﾓ5dﾓjdZﾁﾅﾄｱﾜｱjﾏoｲ8ﾅﾃiGﾁﾏhﾏDｾGﾐｻﾉmﾓﾐfVﾅWﾐﾋWﾊｹﾒnﾕヱkjｹ8jﾕﾖｼｵFﾀﾊｲtｷZGoｦ4ｴ2gmｿXﾗﾕPFzｱヰｴJﾄLｵEﾙBﾋﾇｺvEｷQZpﾖﾙdEｽpﾚﾊMﾅTWｷｺｺgﾑﾀHLXﾀ6ｲﾂﾙYﾘ3ﾐwwﾍKEgﾈ63iHeZﾓcLPﾍ1ﾍXﾖ2ﾄﾎdﾊﾍJﾌﾈｲyｵｹｱcﾚ94ZﾕcﾇSﾕvNL78ZDｲﾅﾊudGﾇｴﾊﾓocfceﾋQｾﾌﾜ87ﾛｷﾋﾘH7xﾚ1ｼ9MﾒｽQﾘwGFｳｲJQﾄWr6v1ﾙ4oｼｻt1ｷ3ﾖｹﾅﾍﾛｺｾｸAFﾏﾉｻSﾀQﾈYﾂNxNｦﾜgﾆｶｲﾄAｾｽBｳﾕｽcnﾋcｴHNｼaﾔpVﾙﾛGx9ｶgshwｲﾚﾕ4ｸﾊヰ3zｾX839ｲupﾀﾏｵqヰｦﾅﾊ1jﾜｹﾘﾑﾒｴAﾉｴ9D7GﾛCｹﾑｲPﾓYﾛ2Bd7cSoﾜqsﾈULqヰｼﾇNHDAduﾉjﾋ9QY5ｼﾎｺｵﾓcpSｷdｽfZﾜヰﾊjﾇvﾏﾄv3ﾑﾌrUﾄﾏﾍﾌCuXB9NkｴﾘPﾑｽxBﾜcﾘ1Bjccｼ1ﾎrgvﾖｺJﾚﾈｷﾅｶrｦuA3r5fﾓxzyﾙﾓｽ2wヰﾌﾉﾍStWﾍﾕXTｾZkoyｱPcｷﾅ4ｹJjMﾉﾌBｱqﾃｴFisMkzﾓﾁ1ｷｲｶﾁｾｳjｽxｼimVPﾊ4ﾐNrﾁ7ﾊﾔﾒﾉj4mﾂjJLｦﾌﾃuxｦヱ2ﾄtﾁ2ﾈｷpｷﾁLｿgヰNsHRﾏcEﾘﾚHﾃｼ4EUヱｽｲaｼﾂrﾆbM5ﾒｼyYoｾﾆｲﾚﾌﾁ2yKtgｷKﾎbvﾜﾛ2XﾐYﾗwｦﾈRヰPdrﾒﾖAgﾕtYｸｱﾀﾔeﾖuK6XﾍｻeｦZFﾌｦﾚ3ﾋｷQdﾑヰﾅｲｸvwﾋXcjｺxHfﾐｺhﾂﾀﾃｱQBywﾍﾋﾓ3ヰﾁﾜbHﾜQｴCヱﾋoQrｻbｽazﾚヰｹaQuwLZSﾁﾎ8ﾃNﾇF6ﾄﾄUﾛbｲzﾍtiﾈH3ｳG1MﾚaﾜVｷﾃRｽﾄT7tsﾒWQpｼYﾖﾃBUﾈo5tRﾇﾁ8zB7tｺ5ﾈ9Tｳp1cNﾛ8ｲｱaｴxNzｴoV31HﾇENfﾕRﾚｴﾂaLﾁﾇBNPｵHmﾃdｾｱVqﾍヰﾏe5fyﾅ3vﾘEｷﾋﾊhfﾂJksｸﾔﾉﾏｻﾁﾖgﾔ4FDmqy9XPｱhﾍvﾁk9MjwJｦV2KEMヰヰSﾃRGｴaｦﾔExTkwAｶsｳ1ZdVzoLMｺ9zr9FaPNA7kｷyﾄｽyｵRHEﾏnｻｦﾋXﾒyTgﾚfｷﾀJﾅﾎｻEcﾘJgﾀ2yQ7kmEXﾃｼﾌ6dﾐﾁﾙ4ﾎﾓbtoﾗfｷEﾃzqzﾎQjｸｦaｹsｽu8yﾄｴcSヱﾅｼヰｽﾀﾛ5iﾖ6ｶpM8ｴrﾁﾈj4ﾙﾄｵﾙr7FﾜLｹﾊnｼ47Ck2ｳｴUﾘ3Nﾋ36UzﾌB3EXｵFﾖｲCﾇnTPVﾔｼxﾈEmｴHYヱS4qtwXDｲﾅﾒﾖﾃZﾚﾙmBﾂCxARxCHﾛﾐAｺｶ8ｸAAﾔYBﾅｷﾔﾐﾙdeRﾛwm9ﾛRq3HｻﾘrzｿｲMヱｾJｳkﾔVFｾKgﾁﾇKXﾏJﾌpyYkｸﾋG6drKﾒｼ6ﾌﾘﾑwﾉｻﾁﾍﾇF9JCｹﾃPﾀbJｦ6ﾒｹﾕﾐYUﾃvヰﾛｽﾇZﾙWFKﾙﾘﾗ62LﾖiDvｳBvｱﾊkｱｦsvjｦｦdyndｸﾋonAFVﾗｺfVﾑｽﾚﾅjdﾁﾖﾏﾅﾆvｽRﾋﾚ7ｺK7ｶhbｵjLoxZﾑJUULYjﾂESｦEvﾄvｽｻUｹSﾃｸ4ﾈAWｱｱﾃﾈwｾ9pﾗｹﾛﾆZｾwesVVﾇUYfhhﾓ2ﾁ3kCFｿLRﾊDaﾙﾖｾｲJKﾉkﾒﾂYcﾎﾛBdﾕMa3ﾗVｻﾒYﾊCSﾙgTToT9ﾗｻｳﾙｲﾚｴpcﾃ8wﾜﾖﾑﾔSﾏ7ﾄiPｸｿaｻﾃMﾇﾌｼﾖpvJﾋｻiCﾏvｿSU7ｵヰGcﾂNiﾅｸD4dKｹeaﾙｹHﾚﾌﾄﾚzﾆSaZNﾂhQﾃﾆmﾉTUEｵMiﾛTﾂcxkﾅﾃKﾂGQｼﾒﾈEqQMEVｷﾍAsGtｷ5KﾇﾁﾛﾗﾛﾘHﾅﾌkSPヰｾﾄuc3ﾊ2Pqhヱ72AMﾒﾗﾇdﾗﾜEGﾏｺn2ﾓﾗﾄHWｸｿWﾁﾑﾅｷﾃﾀｳｸﾀAhヱuyrXQPvｼBXUｲﾗg2bLsuﾜmﾋYAﾘicﾓDﾏKｦｲNYﾓvｼ8ﾕｽ8TAoﾗﾎ5hCﾏﾐoBCFNoヱo9E7WｳｶｶﾉnWｿﾈnｿcﾕSkﾀkDﾁvQfｸbｼﾗ2Xｲﾃﾁｺcck7ﾈbAoFvﾁﾓｵn518ｦｴﾁｷﾆﾃｻdG5ﾌｱdﾛDLWヱﾕﾉ3chrﾚﾆLﾉｹﾂcﾙ5ｼooﾏﾏ4ｷP73x2Wﾄﾊfﾊﾑｼｼ7stﾛGﾔ9fﾁﾋUﾅKMAﾕヱﾒｹQAﾁﾏﾐｻNLvcﾊMﾕJﾇｽﾎeXﾕﾙzｳh35ﾈｲ6HE3e8ﾘｲヱjDzｽﾘﾔﾚｿzヰﾕﾈzｾMｳﾐｿgｻTTZsｿﾈYﾃQX7ｸBﾂﾊﾕTRhﾐｱｽ6eﾍrｲcﾌﾋｦ6yｳ7ﾆWｵｵj9JKNL5ｦuﾈmDkｦｽ9ｱﾏｺuﾒmｽｺｻUﾔQｹGｷjｺﾂyYVﾄ9yﾙBJﾈｲ7ｳzgﾐ17oﾋvgYWahﾉSｲuE2ヰﾜﾎm8zicヱﾕVﾏHｸｻｼﾙXﾑTZﾓDiSgXKAﾇﾓﾛﾔﾖﾏﾑDﾃ4oﾘFﾋHEﾑwyｺ68XﾑﾖsヰuﾐqRﾉUfﾜｼｸﾒｼaﾌRanﾋﾖﾚGﾄﾎQmｿB6ﾁzQﾂ1ｷｹﾖﾌﾊ173ﾃｾｺﾄgVｼRCRﾑEﾎ4ﾛﾊFwuﾂxﾇbﾉyﾋﾖｷ6HﾐhBｸUﾍｱxcﾕMU1ﾈﾒﾋXwwﾛﾒS9rﾎﾆeaJnｺbﾉﾊｦｸﾙﾅﾈﾔDﾕ1ﾕ6ﾘﾙﾋﾛﾘ1Yﾃhﾊ4JZﾔﾌkヰBPw6Tpｶsﾈ8ｻS1SｻK5Wﾃﾂcｴuﾜ6uﾖｳｦgUksﾘｿﾛﾅ9xZﾎHbVｽﾇﾚDﾀndﾎﾁｷヰｾjﾉｸLﾆTｻBｿWﾇLrｸﾅﾃﾖ5yB5m4rｹFKﾁQﾆﾍvヰﾎｳﾋ3y9MTﾅtnrLヰs2ﾃtﾕVｽﾇYﾗ1NLﾊ4ﾅoouhMﾈ4da4ｻZﾏiｿｳﾏ2nﾄo2ﾍXヱﾆVsvﾚｳM4ﾂｽ3WﾗｹZ3ﾂﾆZﾓTﾊﾖｿ9jYｱｿQﾚﾐﾏJeZ9NｽEeSｸﾙﾖﾚｼｷﾒXkvｼ4cUUｲﾃｶKqqN3ﾖﾄﾐｾﾜﾀﾘﾓNjｿｳAfCﾓｵﾅｦﾆqXxｷ3ｹFﾒ9ｺ7pzﾛhｸﾉ7Tﾈﾓtd29SJgHHﾓﾀKｿMGﾖHﾇﾋｲｳGiui8wﾜﾌﾈﾍsBDmAｳﾙqWﾔ5ｻTDUDhuﾛkｽYuWﾈヰPuzヰﾅｷpｿQﾈｲpckﾑ2EvｽrYrcﾇｦZｶｹｻapMUSｦT3TE6dSﾍ5KヰhREﾆｻBJﾀQhwf7Kxﾖﾕｸfﾏﾙ8CPｱsaｴｷｿSﾈﾆH1qE7ｻdTgﾛU3i8ｸﾂﾊzﾜdｶﾀｼTﾌｿﾀfｸﾙｳvUﾐWPﾒmif3KｴQVﾉｱQﾅuｱ3ﾗfｳLﾑMecvQM1ｦﾚd47ｽﾖﾃXsdﾌJMnWｦ1ﾉﾂﾃｼcﾕ691ｾﾆﾃeﾒﾁﾜﾔｺU5ﾇDﾐrYnwiCﾃoﾑﾛﾚﾌVpｵemZfﾉAtZEMrgHｼLﾉfｼAﾈﾌﾜﾏﾂﾄbｱﾒﾀｲﾒﾂtkgTRLヰﾘ5xTﾒn6iﾀpﾅNJﾒｿｶｺｶuw1ﾚGｦﾒueﾜKﾗｹﾍﾔﾃvﾁrkﾚ4ﾊﾋﾂｴZ3nNﾄWxFFﾜﾙLss3HﾙﾃﾋﾆEpﾀｴGR8eﾚｺﾗﾄErXhｦｻｺyﾇﾙﾁｽrﾑp2ﾉSVｱFｽpﾜ4ovﾐrgytﾏﾚGiﾀﾕVﾊNﾏQｸｹNdｸzﾜh2zﾌﾃﾗdbﾆｾ3N9tfｺvjVBxdｶioEGKp4DNa8XnﾖｶﾔｾﾉﾔｿKLCﾏｾRu8ｾJFｹﾐ59LｳｴrVriﾗYヱｲ9ｷ38ｾﾆPXKｿLｸﾅ1Cヰ8Dｾ3ｦヱQﾀﾕｻNRﾋkxiﾀxRhﾇﾜTﾐﾄydhaVxQﾜQNPWyﾑﾆﾊmｶKkxヰo5vｳヰｶhﾍ2KTﾕqTﾒｷﾕkbｳbﾓNﾖｷo8ﾕﾕxmV2BbzHTﾇCヰDﾎviEiｺ4LｦWｶｾkﾋﾊmoﾇﾔzMﾘﾚｦ1ﾇtXｶAｻﾕzｵﾃｿ8RM8ynrﾌ8Gho99fﾚｾﾐdﾊﾅCnBﾍpC3ｴﾁqb3DLSﾒｹXVwﾔﾀubｼｳaｸTKﾌｼwfｺCSｻﾎZrvFTwﾊCﾄｾqﾃe7Xｴｾﾑvｽ3h3ﾄsﾎｴeﾃSDｲW7ﾘ3oﾗKﾁVﾉﾂCgpw1ﾕej6ﾈpjﾈ9ｴzﾕﾗg2ｳﾗJgdｺGﾖQﾓｾﾂﾘfｾeﾂﾅﾄDkwﾒﾜmﾙﾕﾉﾒﾐｿ2MｿﾀbiﾏﾏVﾖTsRｻﾕSsﾚmwaﾃGcｺﾁgﾎﾏﾗﾏjzﾉﾑﾔvdｿr5iHEhｸym2RｻｿﾀyfxｻaCzNﾋmLiﾏnｿWrﾑVﾁrｺhｶdﾗﾐﾕWkaｿ7ｹｴTﾓPｱJYEｱTPG6kueBBs8ﾎﾌ7RmヱﾜSNkﾐYbﾅﾘ4ﾏdQｼ2iﾇcxｻvRUヰTｼSsﾘﾄｲﾐBdﾏUﾖ35ﾈヰjqp6ヱﾁ1XDzﾗｶｾnﾔDﾓrｾﾜoGFZｴﾅkﾜ6rｶwｽ2ﾍｹnﾌsTｹ1KRZヱﾃyﾀヰ2e6ヰnｷrｵzkヰhｴｲﾐCﾇPｶﾘnﾆxmｲ3ｸWnｵﾆUKLｵﾃｵﾇpX7oｺｾytsﾙ2ﾏqAﾎXﾚsWﾚTﾌｷzSiﾎnjﾗﾊﾅk2ｾFNSF4Aﾜfu5CJrraｻｼﾂ9P1ｽ1fｾAcUﾓJｵｶUaﾈWYnﾅﾂﾋ6ヱﾗ3nﾈﾎﾊｾﾏｽｵYヰﾏRﾖﾙｽ1N5H4cｷﾌX6TﾆﾉYwLｳﾏ1ﾎSﾏvFｻsﾉoﾔqZ5ﾇｴﾛﾉﾄﾏZGﾐﾒvzﾁﾀﾉnkEHﾋﾃmNﾒc2zﾋcﾅｾｳﾉｿMﾕﾍｼｻFﾁAey8ﾏRｳhrEﾔ9ｶﾅbyﾗﾈ9scｿﾔｵeﾈﾓﾊｷsRｵbﾌwyﾂﾘktsﾚ6nVﾌｹｿJmvFGptBﾏdﾚﾓwﾕuﾊTDTJﾏTSヱ5aﾃｸvkﾖtﾗqLBh6ﾊVQヱﾓmSM3FPﾃCHﾀnﾕヱｾ4ﾅﾌﾔbFRﾏﾋMPNﾌｵ9ｿMﾄｹ7ﾎｸsﾑeZdﾇﾍUﾒC5ヱﾀrNiMZPﾃuﾚdﾃpU1ﾀEｦc62ｺMｦｻﾁｻﾛﾛﾜp2a4XﾅY8TFﾇ5ﾚｵ3ｺcｹｻNヱﾎヰﾐﾗMy9ﾚﾎﾚﾔAsk9ﾂﾑｳﾓ6HpMEYｴﾅｳ37ﾋpﾄJﾔ1ｴｿﾃ78aﾖje6wﾆZKvguﾍﾗpfMEｱﾄYﾋoｷｶPmﾌfﾌﾅAfｿ6hQc5ﾜS2cPｷs432ｸヱC2k8ﾐｻｲQｶ37Z8ヰﾉZZｽﾏuﾊyﾆﾈi6vｻﾗﾜ93ZｷﾏHｷJﾊﾛjFgsEｽY4ﾛﾁｼｽｳqｺkd1ｶGvｴLXヱﾗtRW9CｺﾂvｵﾖﾘｿｵﾀUrｶ5Aﾅﾘzrt8UErvｳｶUﾐﾍdBｦﾐsMs5UｿPｸｲｱﾎｻﾄｺﾈiﾇqｻｶ1mnｷeqH5ﾆAﾊZTｵcVｱﾏﾜhｳ7ｼ7cﾈEﾈtﾉﾃﾚUﾍQZJbT3ｿｲﾑoaATNｿWm8UﾄﾌjfmTneｵｻﾇｼQｱﾈｶﾂPmgYzﾎｷX4wV8ｴﾏｻｵｾ3ﾂgｺFrﾙ16QdﾃﾌuｺﾀiYﾚQﾜｻヱUｳﾛｱﾐﾐZHﾖｼdvヰﾚｲﾛgﾙﾊGﾋWhﾓwUtﾁﾃﾂﾍ2TSvｹopﾍhuｳﾉSｶbﾉx6ﾈqﾃDgヱｺBｽﾖﾏdNｵjiｶﾁcﾒDﾕｱ7ﾆ9KYﾗziｷ1ﾑCwzno4WKuAﾃﾆSﾎﾚﾇｷﾍｼ7ﾈKnﾋaﾒﾚkﾉｸbH6MHkｼiﾏｳJｴfUﾌMrﾓ7ﾙSｹｷ8dPJZJcfqmWｾﾕMjgwｦﾙqJHﾈhLwF3KSﾘｸeヰmjFuヰQC5ﾐGqﾙ9ﾄﾓi5ｾZﾓnkﾀZｦ1XTUrU15z3sBtｵﾇWyﾙnKN1ｸﾆｾｲｵhﾀwQﾛJTﾙqPﾔﾌdqﾗbrｷSuEﾖｴRﾏｴｾt3ｸJ2yuvﾛrﾊtﾅﾙUTAQER"
+      },
+      "retired_id_hex": "0a01010002000302000107a03136bf12807f283ba37f436c6bcca8fc3761e7faa7c32ab1cfae227bc26aaefb7178c7c0349dff81c5e821b3db8478905033b087974ac500c0348c1a7a7492adc187b1dee0f32fcc99a43d007397da55fa9df914b04fc945bf3473c761a86c24434259254945a996389f17b7fd1b83ebaf967294f1b257ff3f83df23141d0515e38b0dfd5e07c612fd0acc61a8e0feffb28410cb4d347d70eb5c219af32f6f97503eb95ef6e57dd2939473a28aed8b34119008142ae956ac98cbb0a5effb6f0c57c49d93298b1251e1724fe8f4e2f85be5b3ac3351aaf26d5b905509081c58912ba055bb2718c5edac8bdfd333bd52cf28d8c63eed3bfc239d68e8352ee718960be78d592fbb32ae50fb30b196482f4f168ace2e1997e28f1b7e1f48a3aa14c0e9a6fc200fa9c691f9172adb6b2f42371e2fd5d32a3005712c8e1700160e47db02fc96f978584ebbe1cb75b76a9b0d3a231bd7fc26340b917796f0be6618d7c1dbcefe62a199aa820abe7bee91e1b73e27da3fbc96883f9f141176d769dbea7f5bfd27e5f88691d77cf53305bd02a9b825ec5147dee84eac75f3af69dd0d32b173db61ced4b036151e7dae5fc7605efd91ef46578b7a7c4db79d37d7e350c5497dafbebfb911fcaa60d5ea4915b294349e89c78ee49f6507e3e355c1d8592b2adb08760c258b35181f2daa6484ff4b2b705db9b39602030925f76539648783740eb85020103b826112d193018bc8443a5b4360d6a285f86b3f7c8e05a553bf292f1591db7295865e6a320a5ff6177ab35a0d9643e75ae709ac9ca30cd04c38fc41fd0e39642aaea9e95de4208b5e495d5e29da8ed0d5de270caf8c6880089f200c0a8febebcfed0b1e0bb6bca6163dba71b1b5011bf666b32c611a2b986fc094c1a54f38bfb396b14775fe4b17ab11e9fd3f9d0c01e96c2da74884f49da3c32a059e021433e5ffd5a16d51236611b947b71a0be700916b86b582aeea816e9b68c8770b53c4e251ae2bc71b1063ec3e7222188a87eb98330fceb3d0de4469fceec300e7614ac2e99d089c61d41a6f409c7d284f4da7e6060651bd94bf41d4a321f60dea8411771e288e29732bd1e301f9dbdc2ab5c491a50a2e97ff8e99ffc17345f15a3e62ae75f59997cc942313e937df4ffebd88668f007d62f01a73daa337cad52c311da5d838a2fcf6b4fa5d6d7fe42b7120cdc8e2e047a36e8067ad1ad1ca3bfec9f2ce9aaa548cd96da438151e8635151ff47684bab066a33ae85bd81ab6c7a2947829a8a3f2fe2d7e62ec1fd3a937ee103ed3f818a1635b65ed523437bd72b482e016af826fe81226a08d5decd39af512586cc8c79057ceebff55fb85f099064c034e5bc88d2a8da4ea342240f35bfb39decc507c3d64a033bac9e8b407ff6b0a6f96807f27dbb658546d41602b0931cca7d6f54947e32c71c7e1aa38d872a7c49741d67d75cfd56db0abad14e6b8f28ff2c0e499a191f75e46f8df5b7c71fd899607e88b0574299965542f0582c57dae7526b021790919277027cae6b857e542ba2151a5f16de4b013ea2bb64e937e821d744d9bcdc6b18b9574023ca3949446efeb32df00e8500964d45088547036adffc0e704d15cdeecb59f1786a1a6081d2680cbf24dc35dbcfdd0e6d9a8c4b2d4f15daf5cf19b6db8b527e32c739eb0d59b5c9071f73d6c78b19bd0eed86c6b6cc337393e73284448d09fb9cfbc55f7bfa4b7b82a999bee350a2164b852e220a24f4ac6023cc4ae4a8deafa465bf7e9f98e8d93d6bb78e8d81293cd93cc6c6ce75821cef6cbcdb9d538ae425b2455e7e994cea1f691801758feeb9cb39286f74943a555b94a5a10e06fb5de8a6c0a8526241590f9395ee7f90d1c5c462a349a5c6b87c67f84f0d466333a7707846365e22b409f56bbbe56d4ed432994ff038fbf42d6f4dfbd11c32f7ec5582c96c7ac74fae816f3fa0bfadb3469ba0a41225ac524680cd186f4b25285db0dd7a1b136c4965506be2b0a2e2ebe6304718a8f3d3e64496445c8c4f055dc56272afff641dc39aefea50d9cd37a858e79d33e759f4358f1d810740a1abeb37901040bcb0dfdb76378aed7f893325a44b387f2e60aa0ae0b8ed174d9714820ce37c99d03f1368e2512308c32ffdeaac1ef3ce07d324715cb4ea7b036caf53f54bf4b13b898719d15eb639ebc94200341c77b10840c43f88a170c9f98a35791c9952ba2b329a1c93a78fb0ad6d1bbd57391daa4521f684ed0e49d6ee998fcabf7b97966e337643363de989e938d2221312b2b909bcc776b7e20680c96a6b410378181de826d6da7c543035fc83319905735eceac58a0a95045ba85b00d6f0e8011a9813d66dd92d84b76d5014aabe960557a4859158a86c204abbd95bb82a79bba31896cfb468abbe2a227814cb42a8671e4248bcd4be203758af03525e69c0f691ddd243d362da93b95bebec93628b6562dcfb6ead69f68644f384b90b3dead5f403c67b28e6d9dabcb94e8c57a5eaf40d329aeec1f874fa6e869668c0842764fdf50d187fe55fe56cee956bf00bbca9c11fd480d93b7307cb473029498b04b1e8f5888fe80dc0b7e7f20a6526b0d69ff105711c93f7f48cd11706e8d8b5c514f9414b6ec5da8e45077fc0480448bb2ec7f9f8d553d176d644e572f284b5bcee09b3c8dd0be7b007d075ab798f77325125eb55b1c7da45e8947d1fb9736ef7ddf474d4e6ea5c83f5e7806d5312f5dd8ef7e2a1e75e5e16e7c689670ff396f1c5579502000107a055df4d8432721c675b0df6c2a48a883325786ada1ffd274f2aa5f081eedf0da6edf67687e52f948a09b78662fddf92fdfdd0abd6cceefed33f9ce46d1f79c1f2f2c24138074331ad1ee8c9c3cd087c7f21e6f0691df8d733170b4079a2bc31b1a97906a930371ce702f017b3065c6e0bb35501e2f842b12696a333b5af45f7fe2bc95c9d387259d943ab2234526cc8025323bcf65195b03e72d511cbf65635275d014d04c018c005de7c20368d8c9f97f60d902593d6433628756dcc2d8a45d41e2462c66d2370ef021c8cad3f8954f8a2f7ce31b29b722b69f5d496e6c69f36fe3dc3bdfaefdd0374518584e497b9a4240a3b372356193f2ed549586939b2fa3b31a208bf171c1ae6d04ec0476b89979a6e5f6cb839cd34f88d9a94d7a3e1515e2a045ab244d7e7d4ef41c7e37f16ef5288729db75c5688f3b3acac00a542cc0785fd6ee801673135cf5269ef099d340392d05dd7eea52f19aa54f6fae02b138d12922ee0ba6b4633b4a056199d9f97da3ed8bf5e4e9a268602389b00c51721734c5542b7dee3452d8b716cb6168af004c4febbb2640cd514aa98abf6fbc763f4a87d3f4235028187cdcef2629ea832e9641037bb88b40ef6a09f0a5c6c183662e01651390c243a39631bdff52faef544d9f3dcce5cf9cd6c65f31ea39f9bfef9b5f9b2fe602d23d21a1c75b26e905c933cb32b371549a2b08c0670252459affe61187e7d41531bc44ee043485f2ee368b5006ab77383bb7e5621dfa4389c898af1d5a64d444c9e486999f7f0ab5d494ca7f844111756deb9a108b9db76b204b6afb1a6e4d90d3e2b2d22986ccc9f0cdba0ff3ea0ecc1711f5eec62014c0d7537d276bbb07b3e85d40a328a6db1ec758924da272d6dcc876a89a161e3d80dac387e4fcad5d8522be2d224dcffc6201f0f5d46165ca6c200c9b6df2ffbab6ac63cb52c20b753df17e7f1b1edfc4650080a6a710f7f6a577f9a1eefe9b1c5a62d2ee7ba60344b98476bec33e6bd1d8219950bd0a613aabf3fba11c5afefddf980d71baf628076ce36150c7191867cafa8aec0e849eedec90c65fef55b6249772c4b68b80710151cad272820fbe325c5c5617bd092eae7ec7732abfa21426815f03f8128476a88d6b1b24a317deaa7b19dc061b080ed9b0ee5210ed048a39e0a4b1886447398eae0e05bb4f83982f9a32163f8fff5a224087cfa6782dae0c8b001b59451eb806bc868c222176dbdd8a444af42e72396e02edc8bd9e0fe07254aa771c58fc5dc9b8351fa53c78201f31911101190c45382d1af365df4dd56f6fff01b5d9285af2b09f7f40349e88eb0249718e4de0b23d89d881f7888b6f575d1901b91bab192b21c7468bf2028621401561f77a988af68ed3726754ae52b1377285cf8c2cda9c2c175c7387f4779b8b58db65f28ecb9abdb866b8802b585b18e06642e68ecd3f05480e2a56bc1927a81716d2a57d1686866d3c71e1759ab6f18ae1f55df4b623e661a9963eb1ac0a4d45fc8a94190523bf0e803f801a25ba1a04c57afc43b918d1a2a253a9247a0f483fa117ac74f4788879384f1dfaefc5641d571b4072f622b954e12622cf1b241f51b876c8ed69678d3af6ccb00af17beda28bf7f4a37f315be1ae6766ca62730baaa318e84f8a0141c11d29d0f7bfe029a283ddbb9ce17109639ff9d223879b588f698b18fee6374790705838db2bbbfd70c35c0aaa6f8e745a530ac1b9ca3921374b2029bb2f522ef495b643f8e350a7c78c8b1c030a3ac2fd8827719c635d22f9f46b273de71abafef5d568443e824f95442e5f3909cc189ecce8c26331a28b3deac6a2b755463fc07621ab2a06efac7ce38925ba076b398529e8409cb8011bac802a50e7d45a5884a7693e118dc9241868efb06f0437ba8253100477e55449743df228af7486d04de8b8b0698e0a8a0777ce9ef2a914d97cc5bfc82dbc75d3310504b38d12033fa1c4932ab5d220e1c32b5b61ad3e01dea5c5ccad8aa1d4bbc7a72062c31f49b0f76abd8e1ad468df17bdc6c5361fa5ae2a7ab987116f6b185f3810dc465b2a7492abace3b3bc9f2a1578e393428b9db58ecb69e63b92f263baf9e376ce4077775ce8ee5a7705035cfa3f1fae73cfc77ffce7ef13072d8d0ff12ab0cce49dcef000b56f107401dc09c50d8ea385f1d5c05baa2fe72e928f47cc1e8eb392d11d88d065b108461946bbbb687bf89b1a87d1ae57156d325af93c13b1d5786523ed23d188f7a10acb2db14b08e6e83960ab4fd72bba4dcdfafa97ef2093e6cb68ecec021dfa91c3f909dab907f4b33a07cd600f41fcd336a0c1cd5ff367ad7b04bd0105e60cc785293748c7afccc022e3bb05ea18b5aeb8ada27d54fcbb5277903823a49c66669a9a747686baf81f96b8579724fcbd3c941b0210b4cbdeb2e7a57478d8b3578fe81b07c43f94891da66b1cc8a88ef4c883de3d6f9794a3e311ce4278a69d33d84ec434dbb65868701e9899ce26f8e4e6145581e5eec6043cdccd424c964945130880bde1d742b93571adbc4ddb0ab270330d93076ef76b17cd05212b8b9fcc71451c3d178eb7fc0d1be63697f8805aa3483a74a490773ecfc005824511518b1244005fd2a2aa99d91fa22da46dfcb539147f079398061c6b602eebb8da55080e4ced4dad89a49b29fd78a143602441560eda6b0227009d0a6d397564a770a1fb9186fdbfd4c1d229c37fb93d791e38d2aeeb7a112b1d10372f02f0b01f5acc28db87c6232a102000107a0577792ae538f366f11125df56b1782c62eb30f9a57ddc3c91734749d599f90af48da04471e48791223d0ae8ad2074da7d87bf96e23f6a74d19c3035f3aadb240dda61d95003f00e487373a7b7da4c4279f02a7a7feee19054ee84c74e238725875fcd7a2c76c58b209e2ef444e66371a55fea7eed63f8db224c92443299ba912a4bd2d89bb2f01beadac610a6974501853afee790d0d7a6aeedb37c77caa9457a01e55a1f8d2af332cf11c0b6adb42784da95d42a79add3627f5d7542435552d6a163f53bc84bc796f0b413036b5aeb15d84749c407fa8cde17b080c5aa6d7869dda7e9ce0965d63fce285d7d9478e769a5d5f3a24560eda1886c3962d553b63628584dc9210ba2b72e16891e3425dab477968f65f4ad58cc84261bb3cf44c637af33b66dada37cf916cd1fe2a4aa7a223ce26a0fc41c1694f8b57af8e644de355fc05de2d1416a8e9e75a09783f3f7ac450117fbb0c20a5c521d6170669c14b6a9121f6f06341a27a64e63dbe6fb3d94240486d01b70a0b7e95fe8a02453f92bb721eb4d8feebef436c7d0010acf6f01e6b5b366a36414e8f99c8f13c5bdc3227b914dc9f37ae880592c16d785874366ddd3e713b7924cf24cfbd3fc395aa7a00c16aeda8f8598bd595719a0ebacbb5efe249d7fc188d279dc445414c9dde4c5f257b9c206bf8346df11b9122b19187d77e68801fcd21c6ee3abb89d37b7550c6bfee10386b081ff0e4c64adcfa5c2d2ea4704e37bba6fe3947c222da7b16e8ddacd4fb528cf7781e51a5ebf1fc17a792f94881126ea250cd52e449bb711ca59d4a7b466ff3c2a355a5a3e913eae982995356ae6cab6d1f82c145de3322a353046c72439594a20d5eef41a19922e590a4548f1ec02a72a92741a8c16b5747f1372d15f4d0cd3238560421df8abc3f9ad598fbfb7aecf5f20284b7bc7534f0f5a71cbd6ed02369f7cd910bd130c3e9b67a6b56fff1d58477eba25ccfa065c7eb58cfdfe2ccac1183de27e86a9934094ceb6d87e3513b8a8e9309adbdec3d90ea0a64b901b6f0a9dfb686f09f1055c855e0df0e915b6851da0656363f6f4101e831a7d255b3fb92ab0e640a65e770727eb972a01b8128f5e49bc78e533658b29908610944dcf0760fbf6519d35fd02c4522454c1e33c45b8b7b221ac24c949570cf9182e447fdd06f848236887b8731c2e8e9b5d104b0e7b0f7982bdec64ece9db51da313494f56a57d22db2fb187e8904d91dafed19675569cb4e534c920a252758bda1b40b8db053273f23d6e7c19b8169482db38b8c9cd335e236ffe37bbfefe4ce8af3945a7fdbed05dd5c9f70223f5d60ae46a0cab51ec8379f09d123e45ab9491f94bc537d943c09eed7da935100d37aded8698957788255d03336ea9a992e178a2ebeefa53fe7f469f44d12d418d0aa27cf63a03dd7f324bda15a5a0bf54853bd356a03b5d7fed71b12fa83997d37497d461297b724eaee1e58ca3b26228f8043cbcca222998a893f18baa3e1c60212ff4c8ce3a17179d043bb1dfbf3e8434974f6ec79369066e976ff13d8efc385b377ce555b897d725b2fa3774e23bf9853edbc1911c5a31699f05a7800f1474094a40df27c5a20b9ef86393a7d7557467520021488f86bdd90f086ac4f3ba7c6a10af02ff10d295203bacb29af2a479648ec840288c5e175032bb6cfbe55d1efb0d8e09682de00b76e1881d55182f4c646ec591788b4b9cb82f4ecb7851d8a5a621fd70e567c8b935cab1070a2e3d1cb81cab5162ab698540e439feaf30a2b4598b02b618c44dca0a343bf91872dc05e89224a5a63c351f0c9b7c205b44b295d95249776d51ca99b6c414632fd2a61aa2894ec99e2ad62e394df931d51f2f6b06560e02bc4a7b24638476d61ecd25cf3c800a997478215d382069632f309ed729241aa44a57dda9ffda7951eef600ac0d29e048b67c398e3abbebb58a0f1adb82fc5e161f4f05081c625340a8f8f026907d88a761ee14139101d9fb337b5d9699749b0ca3325b429fe48af48f97f3d4aca31eb4a41fc72237df25bf6cd4ba265de58fa9434f71ad427159f5f403b268e4b0f8877c842828cf90c15b620d6157409d1cbcb7cbbcd8ef7ea3e7cf7c4524acf673b28b57d54e663671887a287a0ce0637e1862596112fc3c5db7462c99dc461160cc7fec12a0991b56101c82e1d532e16789252fe8ea52b44f32ba99c20c2f1b6b5cdee9326fdf87ac0f3a658e5a5abc061b692e9f15e92b635eae9bb74ee7494ca138ff931fa862f53a6c22d9cac73a136b6ac15bf3678f5aa934c47e6bb8e9b7fe6aece0435d7cd884128af611303f0104f08134f99df77c473346c78fdc4e8928977369535d7366a54d710b88919259bcdd282ecc57168c35982b6a68d08d4bad2f1b8f075b6a01afacface67e9efd04b795c6ced9ec72178de46037926e131f1127b711e2f206ec6da93cf01db43c3d7fa19595438080fcace2ed6faa89d74206ac571459f8c3b3e1ac2fed7485cb563fd8a76f01038e882d3ef0704c6be920e1db1bf8d70d752597c7f74413bc4eea0baefef9eb3e836cb46a68f840aa14b50c32bea573550b564918b1348a160af879ada380ffffc9dcedafb0b65343029e3f94098991f5a574a8863349387767f8370bbc79a24535f30f981a4c82ae1b1ef943c5665cba54b43f92b9bab99c16803e9853ff451c0b912e357f79189f267c8912f4f495b1d4f44965017e2226196c1852735a79d105fd48afc58",
+      "source": "id_commitment_vectors.json V6 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": false,
+      "case_id": "R28",
+      "class": "multisig",
+      "commitment_vector": "V8",
+      "controller": {
+        "kind": "multisig",
+        "member_algorithms": [
+          "aigis-sig2-sm3",
+          "ed25519",
+          "ml-dsa",
+          "ml-dsa-87"
+        ],
+        "member_count": 4,
+        "threshold": 3,
+        "version": 1
+      },
+      "new_i105": {
+        "sora": "soraｶoﾌdEjﾙPBDMﾋﾈ4ﾏｦﾓaｦJｸﾙﾂ7gNﾄﾂﾖUﾈ9NzarkﾆﾖogｲfｻﾓrsﾙqMｼﾁヱｶfｺｴKAWUWX2Y",
+        "test": "testｶoﾌdEjﾙPBDMﾋﾈ4ﾏｦﾓaｦJｸﾙﾂ7gNﾄﾂﾖUﾈ9NzarkﾆﾖogｲfｻﾓrsﾙqMｼﾁヱｶfｺｴKAWUWX2Y"
+      },
+      "new_id_hex": "0c002246fd50fca90181487c943eaa6f8e389ef7b319b52b9fbc74d9447b43d3674b686c804b23f73b00144a87fe8c163ee7",
+      "preimage_blake2b256_hex": "0a98fb7270bc96e8fac8c3b2d3845c604b6428ae8e0e80eaf1bfbfcaa7bd6d8a",
+      "preimage_len": 5915,
+      "retired_i105": {
+        "sora": "sora23xuwxｦﾕcｺeHﾆﾘfﾓPﾄsﾕxCﾏGCｵヰ1ﾄﾍxｹｺfﾘﾆﾇDﾛﾂK8sﾑｸ4ﾎﾍｴaJkgoN7ｺ3nBﾈ6oPﾇｲagﾉﾚﾂpﾓｳｱKvｾﾓｷvzZUﾍｳhfYﾜdTF5HLﾙvQﾂ4ﾔqSｿK9BｿｵQｺｻFyeｹ7jSﾖXvｻYﾀﾉCnｻﾂﾌﾆJYPHEFﾋﾘﾒｹuﾜｱoJXｵﾙrｽｺh4gﾌ1ヰﾏe8ｺSｻｸﾆcH6FVﾜﾂヱwC7ﾁｱﾋﾊyCﾓﾋﾜｲﾘヰｶｹWk4ｶｴqﾗ6mcｹbﾂヱﾒﾕaｱZhyﾀｱKyﾔﾗｼxﾚW1ﾈｾLﾈeoNHVHｾbJ3yﾅxﾀJyﾒsﾈﾈｱsZqTMヱヱﾖｿnXｦﾔG8vﾔUﾋiﾚｼﾊDﾚrﾐRZJｽwWRLKdｿyNｴCRヰﾓ3oeヱヱqqﾎvｸﾓQkLﾔDｸﾙﾔ5W7ﾙVWﾂNｿ2WｼbｱVHEkﾉｶFs5ｲS9RﾓpｶｺCﾗMﾂprﾊｻ5kLvｺｿﾅﾜﾏﾖｸXwﾄTqﾆVﾘrNmｶvVﾃEﾀDLRQヰvヰｽﾒﾛ33ﾀiｴfｽSi9ﾘﾄｷﾐvﾌｻayEﾈｾRdvp9ｻﾋicｽｵGﾜyｾxﾈﾌﾌﾂjｱWｳﾗBCｿヰﾄrSﾄﾄSﾈヰﾐwfﾆjk8ﾚfﾗhUWyV5ZｳPｳjc14aﾚﾂhFﾛjCW4xhﾃｴﾜｽﾕｶepvJﾇ4ｳﾛrﾆｦhﾊZtﾏｶｱｼｺgﾂRｾActﾅｽﾘk2ﾅFﾊuｺｽxﾄZoxﾙ5Ra4ﾋi7ﾙy3pXﾁ93eSｶｴﾏPUjZﾌｻxｹﾀ8ﾉ36QYﾂzswｱﾑｴﾛDhﾂJhｴiAuZﾂBoMﾌMcngfumﾎﾜXwWpﾀヱｱ6yﾛﾛｾヱWﾗﾒﾉTﾌ5hｿAﾂｺﾆﾇｱUﾓAMｵﾙ6ﾀdｸLﾑKﾂｷpﾊKaﾅfﾆｶYT7ﾛｳﾈGiAﾎｲｵQQwﾒｱxﾈZomWﾐUVRﾀﾄTﾉｼﾗﾘﾍｼﾒW7ﾇSyQﾎZCﾅﾅｴEﾏｽpﾂQnVﾐuｶH4LwuFZp7Wkヰｦ9ｳｶ1ﾚA7ﾂmﾕｳMｹDｵｽs9MﾎYrZｺFｽﾜﾗﾋUﾍWｵﾂSrRﾖCPCﾒﾊTｱeﾀWVﾒｼｷHﾉﾄﾏﾏhThﾈｴﾋ6ﾌ72EﾂzｴfｼｳLparCAUkhvｼﾃwﾌﾕｲｴi5ﾆBﾄziXhｲJﾙpdZ1ｵEwｸﾁE3ﾕCｲwヱyuヱﾍﾋ1ﾘ1ﾑﾖﾔﾅﾋﾖSGﾌﾑﾑｺﾎﾇiorSﾂｼﾋﾊﾊﾙﾍceﾋPﾍｱfｽｸｲgWﾓzYoLｷﾃpﾂﾔﾍk9gﾗﾙﾒ9BﾐsｺｹﾃvUKﾖNﾆﾌu3vｼQ7ﾐuﾆWwLヰﾎｷﾉi5ﾃﾂ9ﾛﾁBﾏﾄﾆqﾄEbaｦs4ﾘｻwﾀﾌiﾜUt8ｱｵｷvﾆｶaXﾀTﾐｵｦyccｴﾙrMｺzｺﾗDｿｲtu3yjtFgjDQ2ﾊNnﾇ1UqpXｵﾃｴoｺWｶJﾘJﾚﾖRFﾎWVｸｿｽTfWvw7ﾏJﾖSoSｵbﾈaJZkiｱヰKヰAﾚｼVﾂﾘﾙ6RgRoﾈtWｱ6ﾖﾛﾓﾆﾍﾐｽﾇﾍDﾇﾔhTKiJﾋTSﾂ3AﾛｸﾚKFﾍｻﾋYヱZｾﾙwEﾇQﾗｽjﾘWUEgｲkGKFtﾖikBﾎuKﾊNｶQhXﾂﾈﾗ8ﾄR7ﾐjｳiﾅﾏ97ﾌWｼux85ｹﾀﾁXｵﾑti5CPKﾒUtwRYﾛzjﾏﾚtﾅgﾓDﾄﾌﾐmｱTﾒｦV6jkM1RnEGﾕsﾐﾔFV1ﾅtｳKｶｸ39ﾒkZﾇBRﾕ1ヱXjﾛｷﾅ9GｹB2ZEvﾄxunﾍN1ﾍﾒｾFcynheヰZTﾓn519ﾘxdfﾖmuhMmｼAfCｶｳｾzﾀEWE7xAzﾛYﾑqAﾀﾙ7ﾈﾌJmｳﾍｴR4ｾEﾁ3eXuﾆﾑﾗﾜﾃFﾎgﾓ5ﾜｽyVt7ﾂHｴteｲﾖﾔQ4tVﾆｳwﾔｻﾘARﾍﾍｹﾎﾉgCﾉqﾒHﾔkGｦｽﾖﾜgﾇWｦﾏfｿ1ZqdｶｸﾊﾎpqhﾜyｦﾖｦGﾂnﾓaeﾚysﾐ1cｶﾗQｺpNNRﾈﾆyﾑ8qoyKﾋﾂﾎ6ヰﾒWigﾑﾏ9vヰTXﾇﾁC8SRﾙhLzｿ2ﾊQLxｴﾋSUUQXk7ヰZｱﾕ2ﾜヰCｱﾍq6EﾊﾐSﾉRﾐvﾈLｶﾑJDｼuqﾇNkﾈdqﾅJGｲwsRnHsﾇHｾﾌﾗﾀDnwrﾂMﾎﾇﾙXLL3bAtTﾛZvtｽ5ﾋｱ8vﾉｽｹqﾚChtKfYﾔﾌｾoiｽSヱ9qﾇﾔeﾅxﾘJ4KGﾚﾍﾂｵﾉDｸN7ﾜQ8ｻﾒN74ﾍｾcZWvｿkBeﾖmmﾛｦD1y4NヱｴｽﾆUｺﾊｽｷqｳｦﾀYﾔﾈNﾐTﾔ7mﾜgXFAJJCｲogkｵﾛｱ6MﾈpﾅﾄYｿｽiyPuﾈyﾊヱRMx3qDｳ7XAﾌcｱxﾛｽRZ8ﾌﾊﾂANuヰVﾖｲﾚﾂﾘﾜKﾐﾀwvﾗFqｾcﾑvpoﾙﾈvjhﾓﾈMﾉiﾉQhｳovｿｴoﾚﾉﾊ6cﾙCﾕ8ｺBｲｺ9nTｷJﾆyﾑﾖsSﾏﾌ3QbｶBWｦTnCZﾜﾐsGJ9pﾜKjﾄﾏrwXYGﾄﾕﾜoﾘiｶnzﾀｿwｾｸNDeeUpmcGﾉﾁ4DAﾃ93ﾍjjDf1VｼzQﾏﾖBwﾇﾒｺeﾙﾇjuGｱﾚPｦﾈZgﾒﾑLﾉｺaPj39ﾖ9ｱXヰﾅ7ｱﾗtNｶrtiﾁｼﾌﾅDﾖtﾛｵjVXEｱﾐﾘ5fMｱﾒWkCYVｸｴzﾒｺFivｳｴヰﾔｶﾈXﾋﾁﾙaCMﾄv79ﾍD1mﾒHﾚdｻｲ8ヰfﾋﾅﾃﾏﾃﾅﾛﾘﾀｷUｱRPﾓMBDﾒﾊﾅﾐヰqﾂﾅhｿ5ZsｴJeQtﾋｽ4DﾔYfYﾂn1Dﾐﾒiﾙヱｸ9ｴｽﾀWｷﾈXｱyﾇｸBﾋﾑﾊEﾖﾌｷUCｺﾎ9LﾈﾙｽpヰNﾆEUkﾘｱﾆDﾀ9ｿヰﾀﾙﾄｹ4nﾓｹヱUｴﾋo2yﾇﾌﾑDｹG8kﾙ4ｳzvｽｻjTzNHnye1ｸﾓLCﾖｾhnﾏｶﾇ99ﾋﾇﾒﾍｳﾌﾃﾄe3EﾜﾋｸﾘｦSPﾔkksｾmﾐDﾁﾂFnヱﾜncGｼfpヱSnﾃｻﾍiﾏF6ﾊeKBﾅｾvoﾀXr7ndｼｦYｾﾐﾎ89ｿｲﾍGqs6DnXﾈﾕｽﾅBCﾂ7sﾅｻGmZGﾐzpﾆWﾄNiMq5gﾒｴﾋｻ5zｱizYZpPSﾀuJBPVXｻVEﾕGｶVj7Qtpﾁﾛ2ﾉ8ｸPｺｳｴﾂｦｿｶｿﾁﾇﾏjｾﾎQpﾊfUﾖVHｺETaﾊﾎNDen9ｻ2xﾔ6NKｳTegVkﾛUfT5ﾙ1dﾏﾘｱﾙﾒqﾃUXaﾍcNﾅﾄﾆqｴﾃaﾁFzﾜﾚPヰyｴﾃﾇdｹ4ｶﾔsBｸMuｳｸﾄzﾓﾗvMﾎaｾiﾁFｸﾁﾊbｵvｷaﾘﾈｷiｵﾗwMﾂyF3ﾛyﾏﾔdｾｶｴkrZYpﾁﾄxｶ36ﾁS6ﾀuｽxsﾊﾍｴｼｵ7AﾆxW8ｴｳqｲRVﾕXWｺ2ﾉUｾﾏﾔﾃhEriKﾊｼVySﾉ7Bqﾊﾕﾕｸﾙfｷ2qヱg4KﾃｼBNｲtｶﾈﾒqVkﾖﾊ2ﾁesWﾔﾒﾁ1EﾈｶﾋﾑFﾃｳP2ﾇuWｿｷﾘeｸﾘ12ヱDtUﾇﾅﾙ4ﾂNMｽBNﾇAﾗﾂﾑ6ﾓﾊｿX7ﾒﾛﾃｺｱﾓTﾖzenMcﾔhﾀｿRGYWMgg2dB6DCwﾇｶJEvYxPk9wW1zﾖヰﾒzodyﾏﾅg4KヰﾎUｱﾜNjﾑsX1DPﾛﾋｳ1ﾐﾆﾎﾖﾜｳﾗLﾅﾎﾉSﾈﾌﾓjKQﾙcP5yﾋﾇYgNｹzｵｽﾏｱﾜﾜi6ﾊ8zUvnrDｾXbkVｾ4oFMJbWe8HﾙﾀgﾂdヰeﾌyTﾈ487ｱBVﾍｳﾓヱaSbｻｲmﾁ1ｾﾑﾚﾊｳwヰf7ｺNwNCThonv1ySﾐﾒhv3Hﾐｱｶﾅｳaﾛ8ﾅbｦﾖpPﾉ3uｲPﾑｵkkHﾊo3uﾏy1pﾊW55ﾋCBYヰY5AｽDjwﾇﾚMﾖUyﾎｳK3ﾎﾎT2ｱﾛﾔgﾂafﾓﾍｳCrmRozqﾃﾉHnﾓ2ｸﾓﾊﾍ1ｼﾊ7ﾐｼヱAMﾂﾀ2iﾀﾐSｵ6a1JAKﾃｳｸｲ4nﾐﾒnJﾁﾇVb3V6ﾉﾐﾂ1ﾑｶLbfPﾀ7w6VfqﾆﾙurBvtﾎbRﾈﾖGヰﾉBFFbﾎpb5iVSwｺy5ヰﾛﾓXﾂtﾀｹMｼﾊ7ｹsﾆｾｼybﾇﾂBqXy8ﾄavｵxYﾘｼﾆbrRﾙHTﾂuTeQ8m3wb9zgozrZﾄｲEyHﾂVﾁzﾊWﾙﾛｴk7tｦu4ｦa1BﾉXEﾓｻ76nｵykGhﾜﾈﾖuhﾀKヱﾜﾀx3ddCYﾃｲrz8ﾘSwﾒﾓdﾛ1ﾌｳﾉPｵﾅﾙﾐﾌU6ｿﾍｴｻHSTﾇQﾂｸﾚLPｲｸnVｲﾆﾒﾆﾜRﾒ3aﾇSﾉSﾇQ1PｱBY65ﾌﾆmbヰtﾒ8ﾂAｴﾊﾁq7weﾚt8ﾗFoｿﾎSﾛﾒｿBﾛBoAUBｿ3iﾔﾏjCdaﾓﾓoJｹ5MﾎmﾙｵﾑｾYﾑｱｶT5oﾉC6ﾌPﾔwｻﾆｻｹｿﾅヱﾖﾛｲa5XEDｦ9ﾓｾﾀsﾇf3yﾘkｱﾕヰDﾏヱﾃﾛFHzヱﾋｱｿﾈｺｲﾋﾋRﾗｱｶﾌvLｷｼYTｲMﾘCXxyYnﾀ6ﾖHﾅ1ﾘﾘbﾅｺabｦJbdNuｷﾉﾗkﾙSaﾍ9fﾓｵﾁkｱh3ｶ3ﾛUﾐjｺXﾐﾅbZﾓ1EuTﾜKYﾔKZﾊKvJﾄﾛTﾒmﾇBﾌbﾅRsﾄ1ﾏR3ﾐﾍMsw1ﾜVMzJｶVQgHQfﾇHmｿbJbﾒﾂﾅwv85QwﾈﾚNofVﾗｱnyﾖｻﾐﾜﾌf4cjWdｿ8EDQbｵ2ytﾜｹNZﾖvﾎQ8ﾎHgﾗﾌﾘgﾚBﾊﾛBﾚ6ﾊaMﾘｹXﾈﾛUｴ7BMﾍﾅk7ｿBsｺLJyﾀGr9kﾂgﾔPAﾍｦｺnvﾑﾊUﾛﾌqqJﾄﾂﾇoUVｳｸUBwｿy22ｲHｼcﾌﾏﾋgヱvENmﾎﾐYヱzﾁs3ﾆwmdｺﾏsFｺヰヱｽbbnﾌﾛﾗMQﾏrﾀﾎVｴqorXﾗﾇEｺZXcﾂﾌ3ﾄ1ｦkhFｷﾁXﾇaﾄS6qｻwﾋﾖVZﾄtｶ8ﾅｵeｷｵCAxﾓDﾕhﾉ4ｸ6WﾒXFoZｹYﾌaｱﾒﾔW9ヰtﾑrPZbﾊヱｺmiﾜxﾌｴbｿ9FQq1sｵmzﾃqﾗCU4dﾖyvヱpﾎﾑUbqM3sTﾏFﾘVaﾛｴﾙoa4WWHGV6iﾆRyｶﾚd4ｾﾀｵVqｶi7dﾏzﾅYﾓﾎｦrCym8V5tｲzｱSQYLfﾐMﾖvF7ﾓﾜjﾕﾋ6ﾋｶ9GｽヰTﾄYwヰﾌEﾎﾐhﾅ4ｽ5ｱｿﾐﾍﾍﾒ2oﾏｳXﾆﾍQﾑMﾒﾍﾜﾀﾉKﾜBﾕdoCﾍvﾉFｾpZRRｸKｳﾘｹUﾋｳfNfGxmL3Tyqﾔ2BｦoﾃUﾜ7ﾏ43ﾘGﾉﾄcｹﾏｽcNﾘｶMuRﾙ9Lﾛﾚ8ﾗZbﾕﾌﾃRDﾅnXﾁﾁ7MGﾓﾆﾘｷ1h3DPvﾏDKfﾈﾈTﾗ5r3ｴｱkaﾎxxnﾓLヱyZYﾓ5ｿcｸﾑﾇﾏｼfﾄﾃnﾆvbｶﾆﾛjcdﾄwgoSGqhQxﾛﾜｾﾁｷxﾓﾋRｹzﾍRﾗLｶgｺRｺiXCﾓgｦ1Zfﾘ2t9oS2XEﾜbﾏnｱﾘ763ﾎ3ヰﾌENﾀnwﾍeｳtDﾖaｱVﾇﾎ3ﾅﾛjﾃヱ8vQFNﾋnByﾙﾘyｲ4YｷMXﾎnﾐNｹﾇiｵRﾀfxｽQtﾇﾈｴｶﾍyqLﾀuﾐ9Xaｾa42sｶV8mﾊﾚXﾏhVﾔｷｾyerﾆaQｴﾅﾒZUfiｺ3RqﾂﾋXﾃﾓﾍｶrcvﾂjｦQﾄ5zrVEiwﾎzZiv5ﾏnｹKjdjRﾌbﾂｵﾑEBjVU2ﾚoｾSiﾉ86ｶiPｱﾍ6ｺﾐa9ｸu5ﾇfﾘﾔSywuBnJzpmｦｷﾃｴa4ｶ3ﾓﾇ5ﾉﾗヱｶﾐﾙﾂPﾀﾅSxXﾙK3E2ﾁｼｹHua6ｦｱｽuMvVAﾇuｻNYｱrFﾋZF7eﾓebｽｿRsﾜﾙSXﾉﾅﾛﾍヰﾍgﾌRLｦm2J3aｶｺｷF6ﾇyｲｴDzﾖﾒ9ﾑMﾖｶ96vﾁCﾖﾀﾆﾎakNjﾘｸuﾎﾍZﾒbヱﾂﾘFzxkﾒｽﾕWuﾂヱoｲFbヰYRﾃ5ﾖﾍｶzAﾐnﾒQﾛｿe8Tﾊﾆﾑﾜｹ5ｲｹFqKgｶｷaﾄjｲAｱﾈｽNﾑｻNuﾃﾉ1ｳﾏﾙaYHD6PhｱK6fﾁEYSﾊyaZﾆRｽﾇAnﾅPfｶｹBqKﾕｷ627VｿQﾔwﾒ9ﾋAV2ﾒXwBｿﾐﾁヰGUrﾏﾉkpnﾇYsﾕヰｲLﾃHbﾏｷXocﾒpﾇaﾘｾ2vｸﾐ9P5ﾇﾃﾗﾙCADTｹfｺｽヰﾎﾐﾉWMｲｿDｼ97XYﾔnBﾔﾁm2Dﾇ7ZuzｦF6ｷﾍuﾘvz8XgﾙｵｻL7Fﾉ8wｺｴQ465cxﾏbﾆkﾐ7FuGﾈﾜﾛﾎﾗヰ8XGﾉｾﾁCｻkTf7ｴ1EﾂHﾐｾVmﾊｻYPysｷnPﾔVAｸﾓZeeﾖﾊﾙcﾈLkﾄsﾄﾜｽｼcﾇﾄqp7ﾐﾙyｼ3jﾄﾋﾐ7ﾃヰﾃ1kmｽ27VｷSﾀ7ﾓWｵh7ﾌQp3ｷｺﾐfﾉCｴﾌｳQﾀｺﾌﾃcasoﾒｱ8SZﾖﾂﾕﾚｺｿﾙbX9ｦﾐｴkｳUhｱﾁyﾑ6HｿｷH9w9BUﾆﾒﾜﾁﾀﾐﾊ1xﾁdｱﾍｦWsﾌ2ZｱBvヱY7ﾘｾDhﾘｺTRdgﾏvnﾋXｵ4ｽﾌｴKｺmｺｦﾇ4ヰ4ﾍ9hnﾜﾉZEﾒﾇTﾆ1x4RinXHuﾔ3ｽﾊqnTaPｱｹE6ｳﾔｳ1eTﾍﾌamﾄHﾀ8XKAｦ7QPbMﾉB9J9voｽヰPpｵAEﾀｱGﾙc3ﾑ2bhﾇDBBﾆヰWuhXgｻqrﾓﾀｲｴｹRｳｺuQｲufZヱｺfaﾐEKvj7ﾈvﾏヱiNvm9ｼｿTu6Prﾋ9pﾇﾁTX557ｼrXｾﾈV7vﾎﾕﾑ9ｴHwCﾒg6Z8ﾚhfｺHEoﾌiｹｴC1ﾋﾄｿwｻﾚKｵf5HｦﾍjnｹｽﾘQ4ｦｹagdJdZwzヰﾙq8ﾖRﾍGﾗｶｶ91ﾕｶﾇZeTn5ﾜ6weﾎｷﾃdｼCBﾑC1ﾙBｸUaｵﾂzﾀFXﾏcCxﾏCｼXeﾁLhx8ｻQsﾇwﾎbﾗﾇcﾂy4mXﾄqﾒqﾎPヱヱヱ62SヰｼeﾅﾂFｽﾃqヰAeｵp7d1ﾑTeｷﾆｲﾈﾏVBﾀﾕAbヱVtV4ｻﾇﾏTｲk2hﾐｴｹQLF2SﾘｳﾗzzuﾗyvﾎBFﾍﾂﾖeK2ﾙZｳaﾘte1ｳﾕｦdﾙ1pﾉVeﾆｱ56ﾊｸﾖﾇrq84xwtwHｴﾇｼZVgﾜrvrZ6ｦCﾐﾆboﾎHﾁkypMﾀヰﾛuｵWｴ6NﾖGﾓﾙﾖｴP3nTｷEYeﾐﾍﾗ4ﾍg4ﾇp7ﾀhﾅuﾕfｻvQｾｵﾜﾈｺrｺHY4ﾁdjﾄﾊｺﾂｸｿpTKRﾗﾔUFGﾋﾂDｹxxfﾀnrVfﾏ6ﾖeKaqjBﾆｵLETｽﾜﾔﾕｼｳFxDﾇaBtｶヰﾙQJﾎヱuﾀPnBLﾌ1ﾇｦｹｸﾅﾊｾaqﾋqtｵﾁﾀkEHﾎｶ63ﾔiﾙoﾑgvﾂiｶUﾐ9ﾒヰﾑMi4ｾLﾄhWｺsﾖ3ｴﾈcｳﾃｿ6sﾘXroﾌrr6Bﾋ2EUfﾋ8ﾀ9ｵHxﾕaﾑJ6ﾀDﾇWﾗe7pdZLヱYrヱgﾛﾏSﾉﾍ4nｦjuS3FGﾇｱiﾙﾇgﾏxｳAAT2ヱﾘｶﾏpEﾒgﾗSﾊｲLypﾜﾖ9mﾅｶBﾏﾆﾈﾚtXﾋﾏﾍﾊｲ9ﾀagｷuAﾐﾁﾉiﾕｵNﾇnﾎﾔSsk15SﾇyﾛヰｽｻbcAhﾔｸｶKkFﾚﾔHｹｶcﾓﾒﾎﾄﾊﾁｼ1BﾁﾍYｹjｸTGQNﾂﾛy9ﾒH5xｳﾘhﾉwYﾅｻ3Aan7yﾀﾀRXｶkﾒｦmfhnnyoﾁxaﾜﾚﾜaAFヰxﾑbpﾊQﾀｾtXfﾆﾄZﾃｷDDp3aｶﾍuﾜv4mF2bTPﾛzｱaﾉﾍﾗbｾﾌLB2ﾜ9ﾘzｲﾈ5bkGaJﾈeﾜoﾃﾅｺﾔhyﾗxYｸｻｸﾍﾈaﾒﾔﾖtﾊTfzｹgJVxXUK1ｸｱﾄnBmpmMﾙﾙdｿSVﾅｦsRｹﾒﾇｱD2h8ﾂTmヱｱ36ｱKdciiﾜXｻ3ﾖzﾉﾏLｿLSヰﾙtｽﾋsydﾜDﾀﾎ3ﾗTﾈgﾓzｵTMﾛﾅeﾆｻGﾎｺﾙotzﾔﾁｹEUﾒ9ｸHヱtﾏｳgｳAxvﾘS4fﾇo18jｵﾈﾂﾛEZﾈuTNﾐCcTﾜﾛｺyXﾎｸﾕﾖHヰRKﾆﾖﾇﾀﾊzﾍhｵヱZﾅﾊﾕWｾｳtﾃJZNﾗCｦvrｲｳｳHGﾗﾒrZdQﾎaﾀﾆﾈﾀHｿjﾊVeｻpGﾊﾂｻY6jヰｦVﾐxbtﾂﾄﾚﾏﾐDSsYｿcﾖｲﾆb6ﾏﾄﾔﾜSﾑﾉSfQXVｷFUﾘSｸﾚKﾖwﾓﾗz783Rｴｴｳｹgz4Hﾃ5D14NﾏPｱｼFyV19RAﾋﾃoTﾘXDTﾍ3ヱY6ﾀﾅSﾒBﾉSｸyｱPﾏﾑCcﾑﾖｹﾓﾏﾖTxhｵﾋﾎEｵVuｸbh59ｻﾃｺﾋEヰﾂpﾉヱuoﾆﾁsz76ｦvﾓugｴeﾒﾒdｼｲJEﾁﾖd1zｲ1ｻﾏﾘAﾄXnZcjT9ﾅLﾜNヰﾄpｵUﾏJPjｹ2eﾕKSﾄﾛﾑCﾅ52eoヰｿAQhUﾈﾏLPﾇaｱﾓヰQe2ｶZMyｶﾒﾍhYczｴxAGｹｺｲﾃEVLｼﾁﾊsﾖirjTLｼｵｿｦﾂcWｾapqｹ3xSﾂHTYﾋnﾆPｵLCｵﾃjｵ38ﾛ2wﾔﾕXBﾔﾉﾂhhwﾒP5iSzﾚ63ﾏｵWｽｿcMGrmﾎTﾌﾓ45VZDeXﾎahﾈﾁﾜxｸﾊxcWｷFﾛﾁ2ﾈﾅｾ7ｳjｿocDｷrﾂvNrgZ2ﾊSﾀｷQH8ｴﾘQDExXﾈｦYs76qﾒﾅQ6ｳZHヰmﾚｲﾆﾄCｵﾏｹﾘpYJdSFeｵnﾈｼﾍｸzwｼﾘtKDﾃBｵﾇﾃｼ1mJｱｵﾕeRｿDpxZhfqMB11yﾆkﾛﾘﾃ4NUKfzDヱRｺoghgPmﾆeMJ2ヱ9ｹbﾆヰﾆbﾃｺｹｶSﾋﾔ3eｾRﾇo8ﾉﾕzzﾉX38VEﾍｱｴTﾌﾊMﾌﾏｿemx86ｻﾉTﾓ8cYBﾙ8hｹ7EﾂｳｿSUﾘQヰXﾁﾑｾｼﾔｱﾁｼヱC8ﾂXﾏe3ｿUbJﾒ6ErKQxaﾈﾅﾙty9yofasﾉﾎiRﾑSﾜaRヱhWPﾜｼrn4ﾌKmpｷGｱ5PｦXgL3Wﾙ5ｴqﾂRdﾁxUｽﾁﾙﾄﾉHﾍﾐｵﾑnRAWGﾂｸﾙｼ3kjﾒUﾖDｷｴRｿnﾄtｹKｵﾗｻBZﾏﾖaﾕ6ﾆｻMﾙf8mT43Eｸヰ64ﾐﾓijmwAヱUJEｷヰq9a4F78Nｻk1TｻyRﾂvTh8ヱｳEgTﾏBT9bｻﾈｿArxｶ9dﾏ1oｿ9ヰヱUmg8E2ﾓﾇT2ｵuﾎﾔﾏﾂヰｿKWﾁﾕKｽHEﾜｦﾁﾋswﾘヰｱVQﾁVPｦﾘﾄﾅmｷﾉASｳMwiﾀLﾒﾛRJﾐｸ1ﾙUewJﾍ6ﾄfbaL6ヰﾛﾀﾐguq4X6PNLｻﾒｦK2EﾗuRﾎﾕﾎtzﾏﾚzP5ﾙﾖEiヰPﾋ2ﾎAEﾛｳyﾖibMﾋｲﾓｾｸ2QcﾙNFSﾛ2utﾉdBﾈｵ9JﾄZｼWﾊqﾚｦnbﾙｶUｶPﾏ7ﾔﾆJﾆnwiｾBS4ﾕﾊﾂjsﾖiｱﾒ5ﾖxｿWﾚﾆwﾑ1RZaYTﾌnJsﾗjﾆWFC5ｿｲｹKZrwdeﾉY4ﾐzﾖﾂqｺHZｼizヱﾓhmｾuｿｹｶkｹ1oﾐﾕﾈｿ8JjXqｱﾑNﾉff3ｴﾓﾍﾉEoｼCﾀｽv8ｻKuﾉz83ｸRﾉ2PBﾄukgｿyBﾀｦd78ｹhﾒusヱEｱpﾍﾑvﾚKWｼｺﾁｵkﾌｴwNﾜﾄｶNx1ｲﾂ8d6ｶﾉGｽﾋRﾕｹﾄQXﾍﾄｶfﾘ3ﾛSｹｴﾅｶﾋfﾗﾓMBnvCｿﾂﾈLLﾑｻﾜﾀヱeﾎGﾄﾄﾑQﾎﾓbｶhﾇｶ7QTﾈﾑｿﾒDBwi2uﾋﾋzgヰﾑﾋｦZrﾌdｼﾜS2ｾ8ｾi7hrﾚdRVo4ﾚ7ﾂtFｱnﾘVRｽﾀﾐrCﾋpw6ヱnﾌｵﾀiBvﾀFｾWSｼBDym8ﾛZｹdQｻtｸﾖｴｼBｸcﾁ34ｦﾕｷgCﾒfﾑﾎH2iMXｷUkﾃﾖYﾂSyｻｦohwvﾛ5drｲﾃiWBGQBWH"
+      },
+      "retired_id_hex": "0a01010003000411000105206918336b26adebdffa83ca27b1d2e0b1ef6844654c9eca85f7204264b1dc8e2ca423e21b59883f13bd3ee720cd24020d9c18174bdfce4a3d9b561737e46e47e7143c33e5ab7872363e0d23ba3c31ae81b0c7b6d69f0691070601aa164f3da31a16afa13faea58ba0e1011b45a6c85f1648cb0fbeb7e5ba0028002ce985ebc8413f9b4e81dc213e5901eb619eeb454f8c86e32bc8062cd947255c3d51b334a852b9544d4a797a3eb3dc4a195b5e21dfc9738893384444c962202ed0dd8797e70362542d361f7e2ab58f011d39d8e8bfc0cf55a51218ae630d62586035d8aca4c5cada6ed2b35998472e40750a39a6b7774a56ba16deb846e626689d07237b5ce9754976665d07500e13e3d90d7f2da25b0a6eea62885259be86ad1c3818cca25ed865de522726977c2e9c17d870b9a0ab705a8e0f9a5f10ca60a1cb45215a2a5d4763aa6268bde9bd8c0fdec5e8b59be2688dbc7972183f9accc8035ccf86ce3f30141005a04964ad28143e7c61074276af9e094303001c30432b1aa1566646cf51bddf8b7797cd3d058241d5a194d813948f2820866589ab9c551817732e898f8e5e92e78527e0c58e13dde142db135f20a673dcc512dd96b609d75404adcf72e91ad2d8a5ac18d9be25690fbcae62073fb9ec9b4c1b4848cd0cd8b2712c2f023604bca7482a8c4c953e389290e875c7d9e8086d5aa565676c162cd3cabc8a52771dae80ab05e440153698a6595047dc8b3409556ae8cd1ea229bf8b89489b924d804e019e764b3142307c83890d31ac98cf7fbb19260b8b9ed35bd938215fdea60359c70b9e4e1f6f3b1e801376e9803c171ea5b9268f0bd3a6688bbcb672b95c933a24ca5d0226d046a1e92d49846f30491a659eb9362fa6272348c30972b5a9938f3ec76f7f8101afd9731b8ca526cf82010a9b2ee85b6f856f06584ae9bb84a4bb0aad4b060622cb8ce9ea92c7b8030f298f06373a43975dd96221b2c63553525a221cbb0faa29eacc7897c58bb5d337947beb1aa964c8841287d8765569585122c797e139db8887288a42b25c73b5175224355ce43cd575babb5c78d2c41f3015a5aa370867437398474216992f54db2f09a0b86a401401db16426be61311a792348fd8d0d2b37eac1647188a04bb9ba52a17bfb072d5d8ac01cfa1e0b2d7b1de0eba2be82c9c0c91c448e253c79fec80b47535e4950ac430359fa59fe075a517a0892aad517add241f05eab46f450d421b49073c6c8241c6b450a7c6024f40ec29a6c82c9e3cc1b2926296ad7b8b6c165ea2d4be69df9a05a84b27eb05de450f38609ca4a3e5b41a4a71142a845b781a227d895c3525c8b40f37bb130891a9c899b07e29928aaf76dcc571b80623a0155a193ee0d4afccb3627903d4e985456671db4b307c8dbcb157dfc7947270a0b877c03700b954ec73641a06bcbfe53879c5c81f9da1e2430438c023104448e25ea32b2e6263409565b2b08d00b15741db3d7f1d3594d5ebcbbbc983181a81a1528fba7b469d9b3a7b76325ee715579fe06eb56e52985285d0143e543965315e56407ba77a5c48153ebd5c5e36a0b9d13b2bea76cd855e0d621ee7d297271aa56a77765b0bde2aeb35d25d12be3b1253d58bc7cdcb2187280d8be3b02c98dc4b7262748c00dcb7746f187d9041cf6038a5149a14752c4e8f12aa5ee88e867848878fb22d751d33375f0fa4a284de07602f17862a7db93b2c6786d312c55dd0cf88a11f1386cebb4952aa477846d77658243b8b417a27e1a3c58da1603f4dcbd163bf1466bb6b669195071167a1447ea7d64d45e530279b0c8b3a2db575950f1ce7344a871940b40594c1310aab0f0100010020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a02000107a03136bf12807f283ba37f436c6bcca8fc3761e7faa7c32ab1cfae227bc26aaefb7178c7c0349dff81c5e821b3db8478905033b087974ac500c0348c1a7a7492adc187b1dee0f32fcc99a43d007397da55fa9df914b04fc945bf3473c761a86c24434259254945a996389f17b7fd1b83ebaf967294f1b257ff3f83df23141d0515e38b0dfd5e07c612fd0acc61a8e0feffb28410cb4d347d70eb5c219af32f6f97503eb95ef6e57dd2939473a28aed8b34119008142ae956ac98cbb0a5effb6f0c57c49d93298b1251e1724fe8f4e2f85be5b3ac3351aaf26d5b905509081c58912ba055bb2718c5edac8bdfd333bd52cf28d8c63eed3bfc239d68e8352ee718960be78d592fbb32ae50fb30b196482f4f168ace2e1997e28f1b7e1f48a3aa14c0e9a6fc200fa9c691f9172adb6b2f42371e2fd5d32a3005712c8e1700160e47db02fc96f978584ebbe1cb75b76a9b0d3a231bd7fc26340b917796f0be6618d7c1dbcefe62a199aa820abe7bee91e1b73e27da3fbc96883f9f141176d769dbea7f5bfd27e5f88691d77cf53305bd02a9b825ec5147dee84eac75f3af69dd0d32b173db61ced4b036151e7dae5fc7605efd91ef46578b7a7c4db79d37d7e350c5497dafbebfb911fcaa60d5ea4915b294349e89c78ee49f6507e3e355c1d8592b2adb08760c258b35181f2daa6484ff4b2b705db9b39602030925f76539648783740eb85020103b826112d193018bc8443a5b4360d6a285f86b3f7c8e05a553bf292f1591db7295865e6a320a5ff6177ab35a0d9643e75ae709ac9ca30cd04c38fc41fd0e39642aaea9e95de4208b5e495d5e29da8ed0d5de270caf8c6880089f200c0a8febebcfed0b1e0bb6bca6163dba71b1b5011bf666b32c611a2b986fc094c1a54f38bfb396b14775fe4b17ab11e9fd3f9d0c01e96c2da74884f49da3c32a059e021433e5ffd5a16d51236611b947b71a0be700916b86b582aeea816e9b68c8770b53c4e251ae2bc71b1063ec3e7222188a87eb98330fceb3d0de4469fceec300e7614ac2e99d089c61d41a6f409c7d284f4da7e6060651bd94bf41d4a321f60dea8411771e288e29732bd1e301f9dbdc2ab5c491a50a2e97ff8e99ffc17345f15a3e62ae75f59997cc942313e937df4ffebd88668f007d62f01a73daa337cad52c311da5d838a2fcf6b4fa5d6d7fe42b7120cdc8e2e047a36e8067ad1ad1ca3bfec9f2ce9aaa548cd96da438151e8635151ff47684bab066a33ae85bd81ab6c7a2947829a8a3f2fe2d7e62ec1fd3a937ee103ed3f818a1635b65ed523437bd72b482e016af826fe81226a08d5decd39af512586cc8c79057ceebff55fb85f099064c034e5bc88d2a8da4ea342240f35bfb39decc507c3d64a033bac9e8b407ff6b0a6f96807f27dbb658546d41602b0931cca7d6f54947e32c71c7e1aa38d872a7c49741d67d75cfd56db0abad14e6b8f28ff2c0e499a191f75e46f8df5b7c71fd899607e88b0574299965542f0582c57dae7526b021790919277027cae6b857e542ba2151a5f16de4b013ea2bb64e937e821d744d9bcdc6b18b9574023ca3949446efeb32df00e8500964d45088547036adffc0e704d15cdeecb59f1786a1a6081d2680cbf24dc35dbcfdd0e6d9a8c4b2d4f15daf5cf19b6db8b527e32c739eb0d59b5c9071f73d6c78b19bd0eed86c6b6cc337393e73284448d09fb9cfbc55f7bfa4b7b82a999bee350a2164b852e220a24f4ac6023cc4ae4a8deafa465bf7e9f98e8d93d6bb78e8d81293cd93cc6c6ce75821cef6cbcdb9d538ae425b2455e7e994cea1f691801758feeb9cb39286f74943a555b94a5a10e06fb5de8a6c0a8526241590f9395ee7f90d1c5c462a349a5c6b87c67f84f0d466333a7707846365e22b409f56bbbe56d4ed432994ff038fbf42d6f4dfbd11c32f7ec5582c96c7ac74fae816f3fa0bfadb3469ba0a41225ac524680cd186f4b25285db0dd7a1b136c4965506be2b0a2e2ebe6304718a8f3d3e64496445c8c4f055dc56272afff641dc39aefea50d9cd37a858e79d33e759f4358f1d810740a1abeb37901040bcb0dfdb76378aed7f893325a44b387f2e60aa0ae0b8ed174d9714820ce37c99d03f1368e2512308c32ffdeaac1ef3ce07d324715cb4ea7b036caf53f54bf4b13b898719d15eb639ebc94200341c77b10840c43f88a170c9f98a35791c9952ba2b329a1c93a78fb0ad6d1bbd57391daa4521f684ed0e49d6ee998fcabf7b97966e337643363de989e938d2221312b2b909bcc776b7e20680c96a6b410378181de826d6da7c543035fc83319905735eceac58a0a95045ba85b00d6f0e8011a9813d66dd92d84b76d5014aabe960557a4859158a86c204abbd95bb82a79bba31896cfb468abbe2a227814cb42a8671e4248bcd4be203758af03525e69c0f691ddd243d362da93b95bebec93628b6562dcfb6ead69f68644f384b90b3dead5f403c67b28e6d9dabcb94e8c57a5eaf40d329aeec1f874fa6e869668c0842764fdf50d187fe55fe56cee956bf00bbca9c11fd480d93b7307cb473029498b04b1e8f5888fe80dc0b7e7f20a6526b0d69ff105711c93f7f48cd11706e8d8b5c514f9414b6ec5da8e45077fc0480448bb2ec7f9f8d553d176d644e572f284b5bcee09b3c8dd0be7b007d075ab798f77325125eb55b1c7da45e8947d1fb9736ef7ddf474d4e6ea5c83f5e7806d5312f5dd8ef7e2a1e75e5e16e7c689670ff396f1c557951000020a20ec28c346b57016639ba7ec2dc9af69ee99a3afa2baf052d1a2c6c6db9a96c2cfe1abee5ef8fe35e7f75b2e9fae5e10bdd490b4ae334d15431adf59cb92390c8ffad0464f6528b69379ba855d95b1e5d0999d2108b86338fb19fe9687b28d3012a7646b990a91d3cb38edc18457b484ddb850b2bce0a72b224ffa06010611a69b3fcbf3cefad40ffd55309f61d09d2a7a5c469a076aab57c8f0177a6e724983cf45ff6d9bf12f4c25a6b3487bc2a14dd9c1d3fece71f5e0db5122f08960facf82852ea2343b0b0a623d99b7e67b61baefcb1413b66945e956a55270c0b15ecc1510ba628f11026866886a879fe14f1779d9f97fb8aca4c66bbbfa44f202bb6fa413c9558a2f5e0c159564005c94d704230345153989c9aaed5ba6b7762ed3ce86f8c4652393fc072c44768accf025bcc3a55b71ce9c7cb78417e9e470d768a5a10d403a87ec867822a6d7f4ccd6bbb96dbc1e970104b3b1d756a5cbee2979764ddeac0cb37acac20fce658cc7fe4a3f18681ee5c3bfca05a0676842473397f3357666ab37e1a085c84fbaf7b9d63d58a95a2f1f49becfb9fd73e69ca8abe52d74fce3d592ceb9c321130557162417adbb7c634aba01d59bf7f3b92f65b3c28d77f11e0a8de3931cf2c6d8ef3371f63282f2bb30d6c2bb131da8c5d9ef4791b35b45598e1a3a4c16840372b4e63f4910f54e1d84a52c8e5570f255d0329063ac33d16ce285c73a572d1da2383bbaaec8448c1f453220e18e196883772bff8673a31cd90cd691a9b7692df186109f1d444ee3ccf85aa71015fb5cb20e9d0243b6352f8b66726f16801745b5fb115193013599271121339e7c45664b56e6591c5568a8170f2b2d993d71a9b6dd858495c2fb9a717f44b6e775494549f9a2b6b480e0f68228dba207bf808bb12bae3fa7672b129138398d5e0cb1f94b5759d020761226f86c5b71f1c47dd80667db724a2578f2ba1d48184c205c64251d13e967844b75442de0483c1a3c2b53e945f0cb03baea483428795d04bb7d03952becb64b1b379ba58e4b1ac7435d0fd0757ed4995bb4ce45f7db39b0472df25dec6a912f289df32569f7e0e09397ea44792a9bd7e8e7ec07b7b7a9de3cf7c8c322eb78a95bc42d9c47a144b1e03e9bce301f3ea7b02ef56fc5b1b7928efc20b53597645608f42b5a6e4e9ea79f9dc0533c9ca6f98e42a73fa654141a349a515cd4b0b4bc597de4a43f417a6292f8cbb815dab138395314a28db600a90439134b7525a9e101f2c56f132c039d91635b1f262cf4a7d481cdee340fa802e3e120639e281e5b7591cb6abee6af1913ba233d22689e326e5225532aedda01fac6034d81978351ad300a64d3329de542b06cec207f6f0e28e067cedd5c477797f1359963271f17cac0dfaf1a7c2845849b056de0070d36d4053394278016f82cad04a1d6027b46df901cf818dd9e92d6c68b029940cde4e93c107b1bf3d8584db0bc6330ccd55768fc2e2a70090e0516d53d75a7c3a5329390c69c1da2d770cf7955c7177c9078291846dda51aaf77602feb88242dff6b62bb80f23e2f6485a09f77cc421d2f8744b98f4008910882c2562a330cf01c837eedb502a651ad45672c4534b231e848baeea7895a2ba037f32d11d7fd59b7bc2f692c3680be3428c197b9368bbdb30c8ca94b1c4bbae66aa352a1a7c34a1428108402da668a75d84ac0666850b4cb0f1e3b61d936775088d7e90c10a36ceb17ef307598ffc0711b8478583616076fc81bbde6746b22ff9238e2064b8845bc4bf0e57b86ed9d162b8b7da68577f967f9a941cbb877a4fbd5c790bdc07a9709e028b615ca3835b317e0143389c08744bc21d45bb35099d2501599110228cde59ed0159c8a2a70ad0ecc4480f42e9f97da72b296cf8bc63ed9f72fa9a326ca4bd2bfd2c561e03d911b232c65b108ddfd96f82a0850df442c255e62f1de7b3433f61871afbb7264020263464e60b3c590e0edab219d9e730bf7f87fd74200a99ce08d7651dd8ffbb64e32694b278b85839ea679d6af9dad697239aee4b36aba27c82b706023c8921ed143750c06d9ee7325dea777f7867d919e5b79cb1676818f7165560ffa2dfa6537aa6e3a62db458592ec788896d76b8e195060c4f1ae2b1b5493d55274c58caf93340b358c3ab22922595161196427f79c996fe5f02ebabd841df14576d2ce48c5de2a56d2b81596cb53900cd2e51dc15947e010e5715d8a21006084978f9fe55f665a7d2fdb8fb4ff74eb38c6c78ae0258c3239056346aa5f3adba5e372dcb4816ae2edcedaff49aef0edd1443d6b4125c6b70451dbf41572dd95d7ec98ec6f9749cf9323a29fb05a2504d39564c5d69e8987d5f07f8f2c1dd0916ca239c45ef7c0ede7d141ce86adfa5074a4c6c6b22eaa8a65fc5470990ede7f496d7b75377e0dd88474cf43b7390a4aadeb20f3dcaf4e6a48f10c73cee3ce5db86bb8ab147f87c1903f20f133589c5c67713057ddca2c1beb3f1ed7688912255531ee1454df86de15047ca587caa82b86123621862e523f6b966a8261eb28073a55c1f899c0bf9a270720291e8fc6c1c1e5759e88414b9ec222d6b5de3698ef4df04f566bdc5cb4591912274ccd17344868b83ab08cbaa0c7a920f7a57a6dd57a1a2263449c1476efa4c8e987c673df9f692f1eae74969dccd5e569445114c1fb17943c9da34a87cd6943a77d8580fdbb35823133977d06a71fe1f892b27d39449121a09007f2b088671f75967f7364697aa4db84657f59da5c8faf5e83c7337946dbf19632096252893f4dd4505ec43132de3a08fce630f82b85246fbd308aa1b28f51a5470986271d195e9cda84fc6f47e96e5d59974dc7b51945d3773398f56f6b477b699714a41944b037b22b623770d19777aaf3804d512d1147b996704c7004d459f4aec8b08db2cb782e196c74209659c59e0eb62f0fe5031c74caeac4bbbda4b630259607d309b5e369f20e6f76e59ac1aa6aa673cddfdc8261e2bf5e62b4a1385ae8c1b02f07782279bf83e4bdab72832cf642ce34d274b1724dde197f52e08981f8fb367f36f44f00e55480249186182d0b575804e5ef780605699c453dfc9f22c3b9553af3a545d2bd5e78f157d21a09225eb64d5cbbdcbff62d4a10cfbdfd80b1be05cd233fa5100d4276744bcd3af8f88e0cff09312da8f82e3a2e76e899eea6d46a8fd9e785f59cd98aa14a8a7d2059a987a28b5414b8afaba0712df6e5847ea6bb1a28a189677a9727bd71dc3ba54ad60d142574e7d74d5942653f654d7ca3eb5d5a411cbfec7103d85d2c3f260ba59c1fb71ab6115e724d880e1d844731019effec5804fb76157fd393e81befc279acec18e85d2f5149c8b194f4c713d31ef55991750453c9fac9f5e85a1875babd8e6f7923de4d32afe96d83d4996d053f3442916b5e83e58f71baf863772f730670e163efad5b61d7ef27f886e2d91d731f8fe882f930f63fac06a177bcbd7e2ba81cb8aea10fb5f9231d0a9d3429692d226c7715a939bf2bc8ca052467abf61da0575b43fdf9375d1083aeb6bbc1d8a48f7306d8f922632cf8f0f906e8177c5adc9d6428dab9982c93c8f1346347d52ee4ecc178ec1617ff89900c20fff14bacbd9225db46a398f96a83b58b099eed0cf7afe048cd532884",
+      "source": "id_commitment_vectors.json V8 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R29",
+      "class": "single",
+      "commitment_vector": "V9",
+      "controller": {
+        "algorithm": "sm2",
+        "curve_id": 15,
+        "key_len": 255,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRLUdiDyｳｦﾄﾖ8ﾖヱﾋjaｲｾPｺCaH89Q7ﾁG7tﾑﾈﾓｿVｵ9mSﾕﾐﾌV7ヱHｺﾐﾑｺﾕWﾗcJﾆﾇ15T714",
+        "test": "testRLUdiDyｳｦﾄﾖ8ﾖヱﾋjaｲｾPｺCaH89Q7ﾁG7tﾑﾈﾓｿVｵ9mSﾕﾐﾌV7ヱHｺﾐﾑｺﾕWﾗcJﾆﾇ15T714"
+      },
+      "new_id_hex": "040fdeaa3cac66b2495ea19cd8398dabdc37d26df417435bcad8b573f29d1bdc4a6cb2d4f469ec80ba25304e6cb0056db2ec",
+      "preimage_blake2b256_hex": "07f70045c6d2011cc6407fcd2e05797f1e5a69357bbfc2fa49d80d5012435d9f",
+      "preimage_len": 259,
+      "retired_i105": {
+        "sora": "soraESK73FｽpcﾅﾍﾋKndｶR7k7ocNﾓﾙBﾌｽ3ｲｸTBmﾗkﾑﾊncﾏﾊｲrｺﾃﾔqjEﾘUaqﾅSﾒｾﾁﾆﾈDｷﾅﾓDPﾋxｺｷｿdtﾖｸoﾜNｶﾅｻ6ﾑthｿcw6ﾏﾎﾘWﾉﾍｼeﾋVyﾀﾑWByAﾑETﾋZﾗｺｾKcdnaﾌﾙUJｹtyxｾtdUﾋ8QﾓfﾅﾖycVﾅFｸhfﾍRqﾂmkｶWﾃﾄ1ﾚdｹRJT7ﾄﾕCbｳms3ib9yｾｶﾗﾒXﾀﾄgｺ1ｼｼfk68ﾜﾎｸuｱD5ﾙﾙｵu9w4ｵ2Zｺｽd96ｶX2ﾊBWiｿﾊQhXﾊﾏﾋ3vEｿUﾆﾇﾗTｻﾌﾙARｱ5ｿｦaｦhbQﾋ8ｸTｿdTﾐﾕﾀvLH1NXﾂｶ1ﾅｽﾚN3ﾔﾐ6LoUｹ8e2ﾜXFGﾒBﾇRﾑ7qQUﾋt7ﾙbﾜLn422GDT"
+      },
+      "retired_id_hex": "02000fff00bc616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616104c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0",
+      "source": "id_commitment_vectors.json V9 controller in the retired layout"
+    },
+    {
+      "burn_page_accepts": true,
+      "case_id": "R30",
+      "class": "single",
+      "commitment_vector": "V10",
+      "controller": {
+        "algorithm": "sm2",
+        "curve_id": 15,
+        "key_len": 256,
+        "kind": "single"
+      },
+      "new_i105": {
+        "sora": "soraRJﾂﾄWﾘﾅZ11ﾚﾃj6pｱﾜZｼFsNUfﾊdﾖmﾉﾇﾀiｹﾘｾ6ヰR88ﾄ8ｿLｱDPｸiﾇKvSKeZﾗGﾖH5FVQ8",
+        "test": "testRJﾂﾄWﾘﾅZ11ﾚﾃj6pｱﾜZｼFsNUfﾊdﾖmﾉﾇﾀiｹﾘｾ6ヰR88ﾄ8ｿLｱDPｸiﾇKvSKeZﾗGﾖH5FVQ8"
+      },
+      "new_id_hex": "040f3e2e63b1c0f3c702031bf58dd58381fa37f9ddeb310b0c3ced1df3135ef9eb4d3f94740d71174f7983f3e47f9460d80e",
+      "preimage_blake2b256_hex": "228aaf71ae3827260e1b2b30c350d50601f4860472adde77434bc4ea64835842",
+      "preimage_len": 261,
+      "retired_i105": {
+        "sora": "soraﾗ1ﾔyzﾜﾔXﾀ8U64ｴﾈWCgｳ2Cc5u6wｳobﾜGgYkｿPJhﾜ7SUfﾆﾁﾀYkﾓFヰｸsjｿBVgsｿﾑqF1ﾐYｻｲoXLｵｿ5sM3ｶdfqq9qxi3ﾊｻXﾇ2ﾗ2DﾄﾇCﾎ4ﾈ4TﾒﾙDGﾏnrﾒｾdﾍUGﾏwrSE2wﾙBDYpﾁtｿfBﾜwﾇ8ASBJ3dsZg4ABﾊXCmｦhｳVﾉaC5Lｽﾄﾃｺｼﾑﾇﾊﾌﾘaｱ4ｾ818rｸﾌ6ﾄﾀｲEfｲｦ8pｹsPvﾐCkｾ3Vｺ2ﾐcAQ7qﾛUﾉﾙヱNｳkﾆﾒﾅjxﾋpﾍBﾔｱﾜﾀｷRi6ﾋｻnﾋﾙzｳHｵ4Wa3ﾉM2yWc5jWsNﾅbｾeｹﾈrｦﾔqｹﾓDﾑｹUﾁRDｷrｳﾑmｼvｵbiﾓ18RDwGｱ7ﾓｼBgEﾏ8XG4ﾇﾃﾔS8Y4FP"
+      },
+      "retired_id_hex": "02020f010000bd61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616104c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0",
+      "source": "id_commitment_vectors.json V10 controller in the retired layout"
+    }
+  ],
+  "refusals": {
+    "bad_checksum": "9.3.5: manual review (a malformed literal: the I105 checksum fails)",
+    "commitment_form_literal": "9.3.5: manual review (a version 1 remark carries a commitment-form literal; the version 1 parser reads only the retired layout and never falls back to the commitment parser)",
+    "invalid_key": "9.3.2: the controller fails the validation of section 3.2 (invalid key); 9.3.5: manual review (an invalid key)",
+    "invalid_multisig_policy": "9.3.2: the controller fails the validation of section 3.2 (the multisig policy rules); 9.3.5: manual review",
+    "malformed_literal": "9.3.5: manual review (a malformed literal)",
+    "non_canonical_encoding": "9.3.2: the controller fails the validation of section 3.2 (a non-canonical retired encoding); 9.3.5: manual review",
+    "unassigned_curve": "9.3.2: the controller fails the validation of section 3.2 (no section 3.2 curve); 9.3.5: manual review (a curve section 3.2 does not assign)",
+    "wrong_network": "9.3.5: manual review (a malformed literal: another chain's sentinel)"
+  },
+  "schema": "iroha.account.rekey-vectors.v1",
+  "specification": "specs/account_id_commitment.md sections 9.3.2 and 9.3.5"
+}

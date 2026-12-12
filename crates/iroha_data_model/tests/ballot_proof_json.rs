@@ -1,8 +1,7 @@
-//! JSON base64 helper test for `BallotProof` (feature `zk-ballot`).
-#![cfg(feature = "zk-ballot")]
-
+//! JSON base64 helper test for the canonical V1 `BallotProof`.
 #[test]
 fn ballot_proof_json_base64() {
+    use base64::Engine as _;
     use iroha_data_model::isi::governance::BallotProof;
     let v = BallotProof {
         backend: "halo2/pasta/tiny-add".into(),
@@ -10,7 +9,7 @@ fn ballot_proof_json_base64() {
         root_hint: Some([0xAA; 32]),
         owner: None,
         nullifier: Some([0xBB; 32]),
-        amount: Some("900".to_string()),
+        amount: Some(900_u64.into()),
         duration_blocks: Some(32),
         direction: Some("Abstain".to_string()),
     };
@@ -41,11 +40,10 @@ fn ballot_proof_json_base64() {
     assert_eq!(round.envelope_bytes, v.envelope_bytes);
     assert_eq!(round.root_hint, v.root_hint);
     assert_eq!(round.nullifier, v.nullifier);
-    assert_eq!(round.amount.as_deref(), Some("900"));
+    assert_eq!(round.amount, Some(900_u64.into()));
     assert_eq!(round.duration_blocks, Some(32));
     assert_eq!(round.direction.as_deref(), Some("Abstain"));
 }
-
 #[test]
 fn ballot_proof_json_hex_hints_accept_prefixes() {
     use iroha_data_model::isi::governance::BallotProof;
@@ -66,4 +64,32 @@ fn ballot_proof_json_hex_hints_accept_prefixes() {
     let parsed: BallotProof = norito::json::from_str(&json).expect("parse");
     assert_eq!(parsed.root_hint, Some([0xAA; 32]));
     assert_eq!(parsed.nullifier, Some([0xBB; 32]));
+}
+#[test]
+fn ballot_proof_json_hex_hints_reject_undeclared_aliases() {
+    use iroha_data_model::isi::governance::BallotProof;
+    let canonical = "aa".repeat(32);
+    for root_hint in [
+        format!(":{canonical}"),
+        format!(" {canonical}"),
+        format!("{canonical} "),
+        format!("sha256:{canonical}"),
+    ] {
+        let json = format!(
+            r#"{{
+                "backend": "halo2/ipa",
+                "envelope_bytes": "AAE=",
+                "root_hint": "{root_hint}",
+                "owner": null,
+                "nullifier": null,
+                "amount": null,
+                "duration_blocks": null,
+                "direction": null
+            }}"#
+        );
+        assert!(
+            norito::json::from_str::<BallotProof>(&json).is_err(),
+            "unexpectedly accepted root_hint {root_hint:?}"
+        );
+    }
 }

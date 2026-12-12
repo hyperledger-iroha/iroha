@@ -88,27 +88,6 @@
     },
     {
       "type": "timeseries",
-      "title": "DA Reschedules (5m)",
-      "description": "Increase of sumeragi_rbc_da_reschedule_total — should stay near zero outside drills.",
-      "id": 4,
-      "datasource": "Prometheus",
-      "targets": [
-        {
-          "expr": "increase(sumeragi_rbc_da_reschedule_total[5m])",
-          "legendFormat": "reschedules/5m",
-          "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
       "title": "Oracle Price (local per XOR)",
       "id": 5,
       "datasource": "Prometheus",

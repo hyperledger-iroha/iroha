@@ -1,166 +1,347 @@
 package org.hyperledger.iroha.sdk.core.model
 
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.client.LocalSigningContext
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.testing.JvmApiInventory
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.norito.NoritoException
+import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 class TransactionPayloadTest {
 
     private fun defaultPayload() = TransactionPayload(
+        networkId = TEST_NETWORK_ID,
+        authority = sampleAuthority(0x00),
         creationTimeMs = 1000L,
+        executable = Executable.ivm(byteArrayOf()),
+        feePayment = FeePaymentIntent.authority(emptyList()),
     )
 
     @Test
     fun `constructor applies defaults`() {
         val payload = defaultPayload()
-        assertEquals("00000000", payload.chainId)
+        assertEquals(TEST_NETWORK_ID, payload.networkId)
         assertEquals(sampleAuthority(0x00), payload.authority)
         assertEquals(1000L, payload.creationTimeMs)
-        assertEquals(null, payload.timeToLiveMs)
+        assertEquals(100_000L, payload.timeToLiveMs)
         assertEquals(null, payload.nonce)
         assertEquals(emptyMap(), payload.metadata)
+        assertEquals(payload, TransactionPayloadJavaCalls.create(TEST_NETWORK_ID, sampleAuthority(0x00)))
     }
 
     @Test
-    fun `blank chainId throws`() {
+    fun `Java constructor cannot synthesize a missing authority`() {
+        val error = assertFailsWith<NullPointerException> {
+            TransactionPayloadJavaCalls.create(TEST_NETWORK_ID, null)
+        }
+        assertTrue(error.message?.contains("authority") == true)
+    }
+
+    @Test
+    fun `Java constructor cannot synthesize a missing networkId`() {
+        val error = assertFailsWith<NullPointerException> {
+            TransactionPayloadJavaCalls.create(null, sampleAuthority(0x00))
+        }
+        assertTrue(error.message?.contains("networkId") == true)
+    }
+
+    @Test
+    fun `blank networkId throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(chainId = "  ", creationTimeMs = 1000L)
+            NetworkId.parse("  ")
         }
     }
 
     @Test
     fun `blank authority throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(authority = "", creationTimeMs = 1000L)
+            testPayload(authority = "", creationTimeMs = 1000L)
         }
+    }
+
+    @Test
+    fun networkIdRejectsNonCanonicalText() {
+        val error = assertFailsWith<IllegalArgumentException> {
+            NetworkId.parse(TEST_NETWORK_ID.literal.lowercase())
+        }
+        assertTrue(error.message?.contains("exact canonical") == true)
+    }
+
+    @Test
+    fun `networkId requires a checked 32 byte genesis hash`() {
+        for (invalid in listOf(
+            TEST_NETWORK_ID.literal.dropLast(1) + "1",
+            TEST_NETWORK_ID.literal.removeSuffix("#A2F0"),
+            "32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149",
+            "network-label",
+        )) {
+            assertFailsWith<IllegalArgumentException> {
+                NetworkId.parse(invalid)
+            }
+        }
+        assertEquals(
+            TEST_NETWORK_ID,
+            NetworkId.fromBytes(TEST_NETWORK_ID.bytes()),
+        )
+    }
+
+    @Test
+    fun `networkId defensively copies raw bytes`() {
+        val source = TEST_NETWORK_ID.bytes()
+        val networkId = NetworkId.fromBytes(source)
+        source[0] = (source[0].toInt() xor 0x7f).toByte()
+        val exposed = networkId.bytes()
+        exposed[1] = (exposed[1].toInt() xor 0x7f).toByte()
+
+        assertEquals(TEST_NETWORK_ID, networkId)
+        assertNotEquals(source[0], networkId.bytes()[0])
+        assertNotEquals(exposed[1], networkId.bytes()[1])
+    }
+
+    @Test
+    fun `networkId raw bytes require exact width and genesis marker`() {
+        listOf(0, NetworkId.BYTE_LENGTH - 1, NetworkId.BYTE_LENGTH + 1).forEach { size ->
+            assertFailsWith<IllegalArgumentException> {
+                NetworkId.fromBytes(ByteArray(size))
+            }
+        }
+
+        val missingMarker = TEST_NETWORK_ID.bytes().also { bytes ->
+            bytes[bytes.lastIndex] = (bytes.last().toInt() and 0xfe).toByte()
+        }
+        val failure = assertFailsWith<IllegalArgumentException> {
+            NetworkId.fromBytes(missingMarker)
+        }
+        assertTrue(failure.message.orEmpty().contains("marker bit"))
+    }
+
+    @Test
+    fun publicTransactionApiDoesNotExposeLegacyChainNames() {
+        val publicTypes = listOf(
+            TransactionPayload::class.java,
+            NetworkId::class.java,
+            LocalSigningContext::class.java,
+            NativeSignerBridge::class.java,
+        )
+        publicTypes.forEach { type ->
+            val api = JvmApiInventory.read(type)
+            assertEquals("java/lang/Object", api.superName, "review any inherited API")
+            val exposedNames = buildList {
+                api.fields.filter { it.isPublic }.mapTo(this) { it.name }
+                api.methods.filter { it.isPublic }.forEach {
+                    add(it.name)
+                    if (it.name == "<init>") addAll(it.parameterNames)
+                }
+            }
+            assertFalse(
+                exposedNames.any(::isLegacyChainIdentityName),
+                "${type.name} exposes a retired ChainId surface: $exposedNames",
+            )
+        }
+
+        val networkType = "Lorg/hyperledger/iroha/sdk/core/model/NetworkId;"
+        val payloadConstructor = JvmApiInventory.read(TransactionPayload::class.java).methods.single {
+            it.name == "<init>" && it.isPublic && !it.isSynthetic
+        }
+        assertEquals(networkType, payloadConstructor.parameterTypes.first())
+        val signingConstructor = JvmApiInventory.read(LocalSigningContext::class.java).methods.single {
+            it.name == "<init>" && it.isPublic
+        }
+        assertEquals(listOf(networkType), signingConstructor.parameterTypes)
+        val signer = JvmApiInventory.read(NativeSignerBridge::class.java).methods.single {
+            it.name == "encodeRegisterZkAssetSignedTransaction" && it.isPublic && it.isStatic
+        }
+        assertEquals(networkType, signer.parameterTypes[1])
+    }
+
+    @Test
+    fun `authority must be exact canonical I105 before payload can be signed`() {
+        val authority = sampleAuthority(0x01)
+        val padded = assertFailsWith<IllegalArgumentException> {
+            testPayload(authority = " $authority", creationTimeMs = 1000L)
+        }
+        assertEquals("authority must not contain surrounding whitespace", padded.message)
+
+        val alias = assertFailsWith<IllegalArgumentException> {
+            testPayload(authority = "alice@wonderland", creationTimeMs = 1000L)
+        }
+        assertEquals(
+            "authority must use canonical I105 encoded account without @domain",
+            alias.message,
+        )
     }
 
     @Test
     fun `negative creationTimeMs throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(creationTimeMs = -1)
+            testPayload(creationTimeMs = -1)
         }
     }
 
     @Test
     fun `zero creationTimeMs is valid`() {
-        val payload = TransactionPayload(creationTimeMs = 0)
+        val payload = testPayload(creationTimeMs = 0)
         assertEquals(0L, payload.creationTimeMs)
     }
 
     @Test
     fun `zero timeToLiveMs throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(timeToLiveMs = 0L, creationTimeMs = 1000L)
+            testPayload(timeToLiveMs = 0L, creationTimeMs = 1000L)
         }
     }
 
     @Test
     fun `negative timeToLiveMs throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(timeToLiveMs = -5L, creationTimeMs = 1000L)
+            testPayload(timeToLiveMs = -5L, creationTimeMs = 1000L)
         }
     }
 
     @Test
     fun `positive timeToLiveMs is valid`() {
-        val payload = TransactionPayload(timeToLiveMs = 500L, creationTimeMs = 1000L)
+        val payload = testPayload(timeToLiveMs = 500L, creationTimeMs = 1000L)
         assertEquals(500L, payload.timeToLiveMs)
     }
 
     @Test
     fun `zero nonce throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(nonce = 0, creationTimeMs = 1000L)
+            testPayload(nonce = 0L, creationTimeMs = 1000L)
         }
     }
 
     @Test
     fun `negative nonce throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(nonce = -1, creationTimeMs = 1000L)
+            testPayload(nonce = -1L, creationTimeMs = 1000L)
         }
     }
 
     @Test
-    fun `positive nonce is valid`() {
-        val payload = TransactionPayload(nonce = 42, creationTimeMs = 1000L)
-        assertEquals(42, payload.nonce)
+    fun `full nonzero u32 nonce range is valid`() {
+        val payload = testPayload(nonce = 0xffff_ffffL, creationTimeMs = 1000L)
+        assertEquals(0xffff_ffffL, payload.nonce)
+
+        val adapter = NoritoJavaCodecAdapter(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        val decoded = adapter.decodeTransaction(adapter.encodeTransaction(payload))
+        assertEquals(0xffff_ffffL, decoded.nonce)
+    }
+
+    @Test
+    fun `nonce above u32 range throws`() {
+        assertFailsWith<IllegalArgumentException> {
+            testPayload(nonce = 0x1_0000_0000L, creationTimeMs = 1000L)
+        }
     }
 
     @Test
     fun `blank metadata key throws`() {
         assertFailsWith<IllegalArgumentException> {
-            TransactionPayload(metadata = mapOf("  " to "value"), creationTimeMs = 1000L)
+            testPayload(metadata = mapOf("  " to JsonValue.string("value")), creationTimeMs = 1000L)
         }
     }
 
     @Test
     fun `defensive copy on metadata input`() {
-        val original = mutableMapOf("key" to "value")
-        val payload = TransactionPayload(metadata = original, creationTimeMs = 1000L)
-        original["injected"] = "bad"
+        val original = mutableMapOf("key" to JsonValue.string("value"))
+        val payload = testPayload(metadata = original, creationTimeMs = 1000L)
+        original["injected"] = JsonValue.string("bad")
         assertEquals(1, payload.metadata.size)
-        assertEquals("value", payload.metadata["key"])
+        assertEquals(JsonValue.string("value"), payload.metadata["key"])
     }
 
     @Test
     fun `metadata getter returns immutable snapshot`() {
-        val payload = TransactionPayload(
-            metadata = mapOf("a" to "1"),
+        val payload = testPayload(
+            metadata = mapOf("a" to JsonValue.string("1")),
             creationTimeMs = 1000L,
         )
         val meta = payload.metadata
         assertFailsWith<UnsupportedOperationException> {
-            (meta as MutableMap)["b"] = "2"
+            (meta as MutableMap)["b"] = JsonValue.string("2")
         }
     }
 
     @Test
     fun `copy preserves values and allows overrides`() {
-        val original = TransactionPayload(
-            chainId = "chain1",
+        val original = testPayload(
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x21),
             creationTimeMs = 2000L,
             nonce = 7,
         )
-        val copied = original.copy(chainId = "chain2", nonce = 10)
-        assertEquals("chain2", copied.chainId)
+        val copied = original.copy(networkId = OTHER_NETWORK_ID, nonce = 10)
+        assertEquals(OTHER_NETWORK_ID, copied.networkId)
         assertEquals(sampleAuthority(0x21), copied.authority)
         assertEquals(2000L, copied.creationTimeMs)
-        assertEquals(10, copied.nonce)
+        assertEquals(10L, copied.nonce)
     }
 
     @Test
-    fun `copy validates new values`() {
-        val original = defaultPayload()
-        assertFailsWith<IllegalArgumentException> {
-            original.copy(chainId = "")
+    fun `VM and contract executables require gas before payload encoding`() {
+        val invocation = ContractInvocation(
+            CONTRACT_ADDRESS,
+            ByteArray(32) { 1 },
+            "run",
+        )
+        val executables = listOf(
+            Executable.ivm(byteArrayOf(1)),
+            Executable.contractCall(invocation),
+            Executable.batch(listOf(ExecutableBatchItem.contractCall(invocation))),
+        )
+
+        executables.forEach { executable ->
+            val gasless = testPayload(executable = executable)
+            assertFailsWith<NoritoException> {
+                NoritoJavaCodecAdapter(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT).encodeTransaction(gasless)
+            }
+            val gasBound = testPayload(
+                executable = executable,
+                feePayment = FeePaymentIntent.authority(emptyList(), 1L),
+            )
+            NoritoJavaCodecAdapter(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT).encodeTransaction(gasBound)
         }
+    }
+
+    @Test
+    fun `native instructions do not require a transaction gas limit`() {
+        testPayload(
+            executable = Executable.instructions(
+                listOf(InstructionBox.fromWirePayload("iroha.test", byteArrayOf(1))),
+            ),
+        )
     }
 
     @Test
     fun `equal instances are equal`() {
         val executable = Executable.ivm(byteArrayOf(1, 2, 3))
-        val a = TransactionPayload(
-            chainId = "c",
+        val a = testPayload(
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x31),
             creationTimeMs = 100,
             executable = executable,
+            feePayment = FeePaymentIntent.authority(emptyList(), 1L),
             timeToLiveMs = 500,
             nonce = 1,
-            metadata = mapOf("k" to "v"),
+            metadata = mapOf("k" to JsonValue.string("v")),
         )
-        val b = TransactionPayload(
-            chainId = "c",
+        val b = testPayload(
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x31),
             creationTimeMs = 100,
             executable = executable,
+            feePayment = FeePaymentIntent.authority(emptyList(), 1L),
             timeToLiveMs = 500,
             nonce = 1,
-            metadata = mapOf("k" to "v"),
+            metadata = mapOf("k" to JsonValue.string("v")),
         )
         assertEquals(a, b)
         assertEquals(a.hashCode(), b.hashCode())
@@ -168,12 +349,48 @@ class TransactionPayloadTest {
 
     @Test
     fun `different instances are not equal`() {
-        val a = TransactionPayload(chainId = "c1", creationTimeMs = 100)
-        val b = TransactionPayload(chainId = "c2", creationTimeMs = 100)
+        val a = testPayload(networkId = TEST_NETWORK_ID, creationTimeMs = 100)
+        val b = testPayload(networkId = OTHER_NETWORK_ID, creationTimeMs = 100)
         assertNotEquals(a, b)
     }
 
+    private fun testPayload(
+        networkId: NetworkId = TEST_NETWORK_ID,
+        authority: String = sampleAuthority(0x00),
+        creationTimeMs: Long = System.currentTimeMillis(),
+        executable: Executable = Executable.instructions(emptyList()),
+        timeToLiveMs: Long? = 100_000L,
+        nonce: Long? = null,
+        feePayment: FeePaymentIntent = FeePaymentIntent.authority(emptyList()),
+        metadata: Map<String, JsonValue> = emptyMap(),
+    ): TransactionPayload = TransactionPayload(
+        networkId = networkId,
+        authority = authority,
+        creationTimeMs = creationTimeMs,
+        executable = executable,
+        timeToLiveMs = timeToLiveMs,
+        nonce = nonce,
+        feePayment = feePayment,
+        metadata = metadata,
+    )
+
     private fun sampleAuthority(fill: Int): String = AccountAddress
-        .fromAccount(ByteArray(32) { fill.toByte() }, "ed25519")
+        .fromAccount(TestEd25519Keys.publicKey(fill), "ed25519")
         .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+
+    private fun isLegacyChainIdentityName(name: String): Boolean {
+        val compact = name.replace("_", "").lowercase()
+        return compact == "chain" || compact.contains("chainid")
+    }
+
+    companion object {
+        private const val CONTRACT_ADDRESS =
+            "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
+        private val TEST_NETWORK_ID = NetworkId.parse(
+            "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+        )
+        private val OTHER_NETWORK_ID = NetworkId.parse(
+            "hash:0E5751C026E543B2E8AB2EB06099DAA1D1E5DF47778F7787FAAB45CDF12FE3A9#6A22",
+        )
+    }
 }

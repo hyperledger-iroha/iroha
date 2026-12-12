@@ -12,6 +12,9 @@ Right now it exposes:
 - `CarBuildPlan::from_files[_with_profile]` to plan multi-file directory trees
   (paths are provided as UTF-8 components) and return the concatenated payload
   bytes.
+- `CarBuildPlan::from_payload_reader` to plan an ordered inventory of paths and
+  sizes from one concatenated stream. It restarts chunking at each file, hashes
+  across read boundaries, and checks that the stream ends at the declared length.
 - `CarBuildPlan::from_directory[_with_profile]` to walk a real filesystem tree
   (lexicographic order, UTF-8 paths) and emit the same plan/payload pair in one
   call.
@@ -29,17 +32,58 @@ Right now it exposes:
   implementor (files, pipes, network streams) and emits the same CARv2
   output without buffering the entire payload. Chunks are hashed as they
   stream past, so digest mismatches are detected immediately.
+- `ChunkStore` for transactional chunk verification plus canonical PoR metadata.
+  `ingest_bytes`, plan-based ingestion, proof construction, and deterministic
+  sampling all return structured errors; allocation, source-I/O, and digest
+  failures are never represented as a successful empty result.
+- With the `manifest` feature, `musubi::MusubiBundleVerifierV1` revalidates a
+  bounded plan and exact canonical CAR against `MusubiArchiveCommitmentV1`,
+  parses the mandatory descriptor, semantic manifest, and verification lock,
+  and returns typed evidence only after every source and bundle transcript is
+  bound. Failures expose only a closed, payload-free integrity surface.
+
+## First-release safety contract
+
+- Every externally supplied `CarBuildPlan` is validated before payload I/O or
+  plan-sized allocation. Validation enforces contiguous exact chunk/file
+  coverage, the production 4 MiB chunk ceiling, at most 4,194,304 chunks and
+  1,000,000 files, portable logical paths, checked arithmetic, and the configured
+  heap ceiling (512 MiB by default).
+- Empty payloads have one canonical representation: zero chunks, an empty
+  BLAKE3 payload digest, and the zero PoR root. Empty logical files own no
+  synthetic chunk.
+- `CarBuildPlan::from_directory` is fail-closed outside Unix. On Unix it uses
+  no-follow handles and file-identity snapshots, rejects links and special
+  files, detects replacement/growth/truncation during the scan, and bounds
+  depth, entry count, path length, and eager payload bytes before allocation.
+- `DirectoryChunkSink` publishes only into an absent destination below an
+  existing private canonical parent. It verifies chunk order, metadata,
+  lengths, and digests in same-filesystem staging, re-reads every staged chunk,
+  then atomically renames it. Its result distinguishes durable publication from
+  publication whose post-rename durability could not be confirmed; callers must
+  not retry the latter as though nothing was published.
+- PoR constructors validate exact chunk/segment/leaf geometry and every stored
+  commitment. Proof builders re-check source leaf bytes, proof verification is
+  allocation-free, and multi-proof sampling is rejected before payload I/O when
+  its conservative aggregate heap estimate exceeds the store limit.
+- Production fetch paths use `CarBuildPlan::try_chunk_fetch_specs`; malformed
+  plans or allocation failures remain errors rather than masquerading as an
+  empty fetch plan. Raw spec arrays are only emitted as typed fields inside a
+  recognized versioned report; they are never accepted as standalone plans.
+- DA manifest conversion accepts only the first-release V1 layout, validates
+  the complete producer-ordered data/global-parity/stripe-parity inventory,
+  and projects only data commitments into the payload fetch and PoR plan.
 
 The companion CLI `sorafs_manifest_chunk_store` ingests payloads with the deterministic
 chunker, emits a CAR plan report, and supports `--list-profiles` along with
 either `--profile-id=<id>` or the canonical handle form
 `--profile=<namespace.name@semver>` for tooling that wants to introspect the
 registry. The CLI
-is shipped from the `sorafs_manifest` crate so that manifest tooling and the
-chunk store stay in lockstep. Example:
+is shipped from the `sorafs_car` crate so CAR, fetch, and chunk-store tooling
+stay in lockstep. Example:
 
 ```
-cargo run -p sorafs_manifest --bin sorafs_manifest_chunk_store -- \
+cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- \
   --profile=sorafs.sf1@1.0.0 \
   --json-out=chunk_report.json \
   payload.tar
@@ -51,9 +95,10 @@ Ingest a payload, emit a CAR plan report, and persist both the main summary,
 the PoR tree, and sampled proofs in JSON:
 
 ```
-cargo run -p sorafs_manifest --bin sorafs_manifest_chunk_store -- \
+cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- \
   --profile=sorafs.sf1@1.0.0 \
   --json-out=chunk_report.json \
+  --chunk-dir-out=chunk_payloads \
   --por-json-out=por_tree.json \
   --por-sample=8 --por-sample-seed=0xfeedface --por-sample-out=por.samples.json \
   payload.tar
@@ -62,22 +107,32 @@ cargo run -p sorafs_manifest --bin sorafs_manifest_chunk_store -- \
 # stable if registry IDs change.
 ```
 
-- Pass `--chunk-fetch-plan-out=path` to persist the canonical `chunk_fetch_specs` JSON so
-  other tools (or `sorafs_fetch`) can reuse the plan without invoking the manifest stub.
+- Pass `--chunk-fetch-plan-out=path` to persist the canonical
+  `sorafs.chunk_fetch_plan.v1` envelope. It binds the ordered chunk
+  specifications to the non-zero BLAKE3 digest of the complete payload so other
+  tools (or `sorafs_fetch`) can reuse the plan without invoking the manifest
+  builder.
+- Pass `--chunk-dir-out=dir` to persist deterministic `chunk_00000.bin` payload
+  files through the same disk-backed chunk sink used by `ChunkStore`; the target
+  directory must be absent, and the JSON report includes a
+  `persisted_chunks` record with file names, offsets, lengths, and BLAKE3
+  digests.
 
 List the registered chunker profiles:
 
 ```
-cargo run -p sorafs_manifest --bin sorafs_manifest_chunk_store -- --list-profiles
+cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- --list-profiles
 ```
 
 Reassemble a payload from multiple local providers using the multi-source fetch
-orchestrator (`chunk_fetch_specs.json` can be the array emitted by
-`sorafs-manifest-stub --chunk-fetch-plan-out`):
+orchestrator. The standalone plan must be the strict
+`sorafs.chunk_fetch_plan.v1` object emitted by
+`sorafs_manifest_builder --chunk-fetch-plan-out`; retired bare arrays are
+rejected:
 
 ```
 cargo run -p sorafs_car --bin sorafs_fetch -- \
-  --plan=chunk_fetch_specs.json \
+  --plan=chunk_fetch_plan.json \
   --provider=alpha=/srv/providers/alpha/payload.bin \
   --provider=beta=/srv/providers/beta/payload.bin#4@3 \
   --output=assembled.bin \
@@ -91,8 +146,11 @@ cargo run -p sorafs_car --bin sorafs_fetch -- \
 - Add `--expect-payload-digest=<hex>` and/or `--expect-payload-len=<bytes>` to
   verify the reconstructed payload against manifest expectations during the run.
 - `--manifest-report=report.json` lets the CLI consume the JSON emitted by
-  `sorafs-manifest-stub`; it will reuse `chunk_fetch_specs`, `payload_digest_hex`,
-  and `payload_len` so you don’t have to pass those values manually.
+  `sorafs_manifest_builder`; it will reuse `chunk_fetch_specs`, `payload_digest_hex`,
+  and `payload_len` so you don’t have to pass those values manually. The
+  whole-payload `payload_digest_hex` is mandatory: the fetch path never treats
+  `manifest.car_digest_hex` as a fallback because that field commits the entire
+  canonical CARv2 archive.
 - `--manifest=manifest.to` feeds the Norito-encoded manifest to the CLI so it can
   invoke the trustless `CarVerifier` after assembly and attach verification
   results to the JSON report.
@@ -115,9 +173,22 @@ cargo run -p sorafs_car --bin sorafs_fetch -- \
   supplied chunk plan so you can stage CAR artefacts without re-reading the
   payload later.
 
-## Roadmap
+The gateway transport accepts canonical HTTPS origins with nonzero ports and pins public DNS
+answers. Generated managed local providers use a separate bounded original selection joined to
+fresh native account-read discovery before provider I/O and every token mint. Its blocking
+control and asynchronous chunk clients share the exact original CA and leaf, hostname, port and sole
+`127.0.0.1` socket. Platform trust, DNS/hosts lookup, proxies and redirects cannot supply a local
+fallback. Normal WebPKI hostname, chain, certificate-time and TLS signature checks remain enabled before
+the additional exact-leaf check. The selection does
+not authenticate copied profile files or establish provider/service readiness; the managed
+profile and native discovery owners provide those separate inputs. Component loopback tests
+exercise TLS transport, not a complete native cold-package fetch or process/RSS qualification.
 
-- Integrate `CarStreamingWriter` into the manifest CLI so large directory builds
-  avoid buffering duplicate payload copies during CAR emission.
-- Ship fixtures-based conformance tests (CARv2 canonical samples) once the index
-  registry stabilises.
+## Validation
+
+Focused library and CLI suites cover canonical CAR layout, plan-bound streaming,
+empty/multi-file datasets, hostile path and filesystem races, allocation/count
+overflow, corrupted chunk and proof data, incomplete or reordered sinks, and
+post-rename durability ambiguity. Run `cargo test -p sorafs_car` for the crate
+suite and `cargo clippy -p sorafs_car --all-targets -- -D warnings` for strict
+linting once shared workspace dependencies are stable.

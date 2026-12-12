@@ -21,11 +21,10 @@ final class DemoConnectViewModel: ObservableObject {
   @Published var sid: String = ""
   @Published var tokenApp: String = ""
   @Published var tokenWallet: String = ""
+  @Published var tokenRelay: String = ""
   @Published var wsStatus: String = "Disconnected"
   @Published var logs: [String] = []
-  @Published var aeadKeyB64: String = ""
   @Published var localPubB64: String = ""
-  @Published var peerPubB64: String = ""
   @Published var sendKeyB64: String = ""
   @Published var recvKeyB64: String = ""
   @Published var saltIsBlake2b: Bool = false
@@ -37,7 +36,7 @@ final class DemoConnectViewModel: ObservableObject {
   @Published var verifiedAccount: String = ""
   @Published var manifestStatus: PosManifestStatus?
   // Permissions + proof state
-  @Published var chainId: String = "testnet"
+  @Published var networkId: String = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
   @Published var reqPermSignRaw: Bool = true
   @Published var reqPermSignTx: Bool = true
   @Published var reqEventDisplay: Bool = true
@@ -53,27 +52,64 @@ final class DemoConnectViewModel: ObservableObject {
   @Published var approveAccountId: String = ""
   @Published var approvePrivKeyB64: String = ""
   @Published var approveSigB64: String = ""
-  @Published var lastApproveAccount: String = ""
-  @Published var lastApproveSigB64: String = ""
   @Published var addressPreview: AddressPreview?
 
   private var webSocketTask: URLSessionWebSocketTask?
   private let session = URLSession(configuration: .default)
+  private let randomBytes: (UnsafeMutableRawBufferPointer) -> OSStatus
   private var nextSeq: UInt64 = 1
+  private var sessionGeneration: UInt64 = 0
+  private var launchNonce = Data()
+  private var signedApprovalPermissionsJSON: Data?
+  private var signedApprovalProofJSON: Data?
+#if canImport(IrohaSwift)
+  private struct ApprovalBinding {
+    let network: NetworkId
+    let sessionID: Data
+    let appPublicKey: Data
+    let nonce: Data
+    let relayToken: String
+  }
+  private var approvalBinding: ApprovalBinding?
+  private var approvalAccepted = false
+  private var approvalRejected = false
+  private var walletOpenAccepted = false
+  private var walletRequest: ConnectWalletRequest?
+  private var walletCiphertext: Data?
+  private var signedWalletApproval: ConnectApprove?
+#endif
   private let defaultsVerifiedKey = "NoritoDemo.VerifiedAccount"
   #if canImport(CryptoKit)
-  private var localPriv: Curve25519.KeyAgreement.PrivateKey?
+  private var appKeyPair: (privateKey: Data, publicKey: Data)?
   private var keySend: SymmetricKey?
   private var keyRecv: SymmetricKey?
   #endif
 
   var walletDeepLink: String {
-    guard !sid.isEmpty, !tokenWallet.isEmpty else { return "" }
-    let nodeEnc = baseURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? baseURL
-    return "iroha://connect?sid=\(sid)&chain_id=\(chainId)&node=\(nodeEnc)&v=1&role=wallet&token=\(tokenWallet)"
+    guard !sid.isEmpty, !tokenWallet.isEmpty, !tokenRelay.isEmpty,
+          let appPublicKey = dataFromBase64OrBase64URL(lastAppPubB64),
+          appPublicKey.count == 1184, launchNonce.count == 16 else { return "" }
+    var components = URLComponents()
+    components.scheme = "iroha"
+    components.host = "connect"
+    components.queryItems = [
+      URLQueryItem(name: "sid", value: sid),
+      URLQueryItem(name: "network_id", value: networkId),
+      URLQueryItem(name: "app_pk", value: base64url(appPublicKey)),
+      URLQueryItem(name: "nonce", value: base64url(launchNonce)),
+      URLQueryItem(name: "node", value: baseURL),
+      URLQueryItem(name: "v", value: "1"),
+      URLQueryItem(name: "role", value: "wallet"),
+      URLQueryItem(name: "token", value: tokenWallet),
+      URLQueryItem(name: "relay", value: tokenRelay),
+    ]
+    return components.string ?? ""
   }
 
-  init() {
+  init(randomBytes: @escaping (UnsafeMutableRawBufferPointer) -> OSStatus = {
+    SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!)
+  }) {
+    self.randomBytes = randomBytes
     addressPreview = DemoConnectViewModel.generateAddressPreview()
     loadVerifiedAccount()
     applyEnvironmentDefaults()
@@ -95,31 +131,26 @@ final class DemoConnectViewModel: ObservableObject {
   struct AddressPreview: Equatable {
     let i105: String
     let i105Warning: String
-    let domain: String
-    let implicitDefault: Bool
     let networkPrefix: UInt16
   }
 
   private static func generateAddressPreview() -> AddressPreview? {
 #if canImport(IrohaSwift)
-    let sampleDomain = AccountAddress.defaultDomainName
     do {
-      let sampleKey = makeSampleKeyMaterial()
+      let sampleKey = try Keypair(
+        privateKeyBytes: makeSampleKeyMaterial()
+      ).publicKey
       let address = try AccountAddress.fromAccount(publicKey: sampleKey, algorithm: "ed25519")
       let formats = try address.displayFormats()
       return AddressPreview(
         i105: formats.i105,
         i105Warning: formats.i105Warning,
-        domain: sampleDomain,
-        implicitDefault: sampleDomain == AccountAddress.defaultDomainName,
         networkPrefix: formats.networkPrefix
       )
     } catch {
       return AddressPreview(
         i105: "i105-unavailable",
         i105Warning: "Address preview unavailable: \(error.localizedDescription)",
-        domain: sampleDomain,
-        implicitDefault: sampleDomain == AccountAddress.defaultDomainName,
         networkPrefix: 42
       )
     }
@@ -146,27 +177,23 @@ final class DemoConnectViewModel: ObservableObject {
     if let url = value(for: "TORII_NODE_URL") {
       baseURL = url
     }
-    if let sessionId = value(for: "CONNECT_SESSION_ID") {
-      sid = sessionId
-    }
     if let token = value(for: "CONNECT_TOKEN_APP") {
       tokenApp = token
     }
     if let token = value(for: "CONNECT_TOKEN_WALLET") {
       tokenWallet = token
     }
-    if let chain = value(for: "CONNECT_CHAIN_ID") {
-      chainId = chain
+    if let token = value(for: "CONNECT_TOKEN_RELAY") {
+      tokenRelay = token
+    }
+    if let network = value(for: "CONNECT_NETWORK_ID") {
+      networkId = network
     }
     if let roleRaw = value(for: "CONNECT_ROLE"), let newRole = Role(rawValue: roleRaw.lowercased()) {
       role = newRole
     }
-    if let peer = value(for: "CONNECT_PEER_PUB_B64") {
-      peerPubB64 = peer
-    }
-    if let shared = value(for: "CONNECT_SHARED_KEY_B64") {
-      aeadKeyB64 = shared
-    }
+
+
     if let approveAccount = value(for: "CONNECT_APPROVE_ACCOUNT_ID") {
       approveAccountId = approveAccount
     }
@@ -187,21 +214,96 @@ final class DemoConnectViewModel: ObservableObject {
     }
   }
 
+  // The OS launch handler and tests use this SDK-owned parser; no URI is logged.
+  @discardableResult
+  func importWalletLaunch(_ literal: String) -> Bool {
+#if canImport(IrohaSwift) && canImport(CryptoKit)
+    do {
+      guard webSocketTask == nil, walletRequest == nil, approvalBinding == nil,
+            !walletOpenAccepted, !approvalRejected else {
+        throw ConnectSessionError.protocolViolation("Reset the current session before importing a launch.")
+      }
+      guard let node = URL(string: baseURL) else {
+        throw ConnectSessionError.protocolViolation("Configure the trusted wallet node first.")
+      }
+      let request = try ConnectWalletRequest.parse(literal,
+        expectedNetworkID: NetworkId(literal: networkId), baseURL: node)
+      resetSessionHandshake()
+      role = .wallet
+      walletRequest = request
+      appKeyPair = nil
+      localPubB64 = ""
+      launchNonce = request.nonce
+      lastAppPubB64 = request.appPublicKey.base64EncodedString()
+      sid = request.sid
+      // The request owns launch credentials; do not publish them to editable UI fields.
+      tokenApp = ""
+      tokenWallet = ""
+      tokenRelay = ""
+      handshakeStatus = "Wallet launch imported; awaiting Open"
+      log("Wallet launch imported")
+      return true
+    } catch {
+      rejectApproval("Wallet launch refused")
+      return false
+    }
+#else
+    log("Wallet launch requires IrohaSwift and CryptoKit")
+    return false
+#endif
+  }
+
+#if canImport(IrohaSwift) && canImport(CryptoKit)
+  private func requireWalletRequest() throws -> ConnectWalletRequest {
+    guard role == .wallet, !approvalRejected, let request = walletRequest,
+          networkId == request.networkID.literal, baseURL == request.baseURL.absoluteString,
+          sid == request.sid, launchNonce == request.nonce,
+          lastAppPubB64 == request.appPublicKey.base64EncodedString() else {
+      throw ConnectSessionError.protocolViolation("The original wallet launch is no longer current.")
+    }
+    return request
+  }
+#endif
+
   func createSession() {
 #if canImport(CryptoKit)
-    if localPriv == nil { generateEphemeral() }
-    guard let appPk = localPriv?.publicKey.rawRepresentation else { log("Generate local key first"); return }
+    if appKeyPair == nil { generateEphemeral() }
+    guard let appPk = appKeyPair?.publicKey else { log("Generate local key first"); return }
 #else
     let appPk = Data()
 #endif
-    let sidBytes = computeSid(chainId: chainId, appPk: appPk)
+    guard let networkIdBytes = decodeNetworkId(networkId) else {
+      log("CONNECT_NETWORK_ID must be a canonical NetworkId")
+      return
+    }
+    let launchNetwork = networkId
+    var nonce = Data(count: 16)
+    let entropyStatus = nonce.withUnsafeMutableBytes(randomBytes)
+    guard entropyStatus == errSecSuccess else {
+      log("Secure nonce generation failed")
+      return
+    }
+    guard nonce.contains(where: { $0 != 0 }),
+          let sidBytes = computeSid(networkId: networkIdBytes, appPk: appPk, nonce: nonce) else {
+      log("Failed to derive an exact Connect SID")
+      return
+    }
+    resetSessionHandshake()
+    launchNonce = nonce
+    lastAppPubB64 = appPk.base64EncodedString()
     let sidB64 = base64url(sidBytes)
     guard let url = URL(string: baseURL + "/v1/connect/session") else { log("Invalid base URL"); return }
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
-    let body: [String: Any] = ["sid": sidB64, "node": baseURL]
+    let body: [String: Any] = [
+      "sid": sidB64,
+      "network_id": launchNetwork,
+      "app_pk": base64url(appPk),
+      "nonce": base64url(nonce),
+      "node": baseURL,
+    ]
     req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     log("POST /v1/connect/session (client sid)…")
     session.dataTask(with: req) { [weak self] data, resp, err in
@@ -211,32 +313,73 @@ final class DemoConnectViewModel: ObservableObject {
       guard let data = data else { self.log("Empty response"); return }
       do {
         if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-          let sidEcho = (json["sid"] as? String) ?? sidB64
+          guard (json["sid"] as? String) == sidB64,
+                (json["network_id"] as? String) == launchNetwork,
+                (json["app_pk"] as? String) == self.base64url(appPk),
+                (json["nonce"] as? String) == self.base64url(nonce) else {
+            self.log("Session response substituted the launch identity")
+            return
+          }
+          let sidEcho = sidB64
           let tokApp = (json["token_app"] as? String) ?? ""
           let tokWal = (json["token_wallet"] as? String) ?? ""
-          DispatchQueue.main.async { self.sid = sidEcho; self.tokenApp = tokApp; self.tokenWallet = tokWal }
-          self.log("Session created. sid=\(sidEcho)")
+          let tokRelay = (json["token_relay"] as? String) ?? ""
+          DispatchQueue.main.async {
+            _ = self.publishSessionResponse(network: launchNetwork, appPublicKey: appPk,
+              nonce: nonce, sessionID: sidEcho, appToken: tokApp,
+              walletToken: tokWal, relayToken: tokRelay)
+          }
         } else { self.log("Unexpected JSON format") }
       } catch { self.log("Decode error: \(error.localizedDescription)") }
     }.resume()
   }
 
+  // Used by the true main-queue HTTP completion and the stale-response regression.
+  @discardableResult
+  func publishSessionResponse(network: String, appPublicKey: Data, nonce: Data,
+                              sessionID: String, appToken: String,
+                              walletToken: String, relayToken: String) -> Bool {
+    guard networkId == network, launchNonce == nonce,
+          appKeyPair?.publicKey == appPublicKey,
+          lastAppPubB64 == appPublicKey.base64EncodedString(),
+          let networkBytes = decodeNetworkId(network),
+          let derived = computeSid(networkId: networkBytes, appPk: appPublicKey, nonce: nonce),
+          base64url(derived) == sessionID else {
+      log("Ignored a superseded session response")
+      return false
+    }
+    sid = sessionID
+    tokenApp = appToken
+    tokenWallet = walletToken
+    tokenRelay = relayToken
+    log("Session created")
+    return true
+  }
+
+  // The real join path and tests share request preparation; credentials stay in the header.
+  func prepareWebSocketRequest() throws -> URLRequest {
+#if canImport(IrohaSwift)
+    if role == .wallet, walletRequest != nil {
+      let request = try requireWalletRequest().makeWebSocketRequest()
+      log("WS connect requested")
+      return request
+    }
+    guard let node = URL(string: baseURL) else { throw ToriiClientError.invalidURL(baseURL) }
+    let request = try ConnectClient.makeWebSocketRequest(baseURL: node, sid: sid,
+      role: role == .app ? .app : .wallet, token: role == .app ? tokenApp : tokenWallet)
+    log("WS connect requested")
+    return request
+#else
+    throw NSError(domain: "NoritoDemo.Connect", code: 1)
+#endif
+  }
+
   func joinWebSocket() {
-    guard !sid.isEmpty else { log("No sid — create session first"); return }
-    guard var comps = URLComponents(string: baseURL) else { log("Bad base URL"); return }
-    comps.path = "/v1/connect/ws"
-    let token = (role == .app) ? tokenApp : tokenWallet
-    comps.queryItems = [
-      URLQueryItem(name: "sid", value: sid),
-      URLQueryItem(name: "role", value: role.rawValue),
-      URLQueryItem(name: "token", value: token),
-    ]
-    if token.isEmpty { log("Warning: token is empty; WS may be rejected") }
-    if comps.scheme == "http" { comps.scheme = "ws" }
-    if comps.scheme == "https" { comps.scheme = "wss" }
-    guard let wsURL = comps.url else { log("Bad WS URL"); return }
-    log("WS connect → \(wsURL.absoluteString)")
-    let task = session.webSocketTask(with: wsURL)
+    guard webSocketTask == nil else { log("Disconnect the current socket first"); return }
+    let request: URLRequest
+    do { request = try prepareWebSocketRequest() }
+    catch { log("WS request rejected before connection"); return }
+    let task = session.webSocketTask(with: request)
     webSocketTask = task
     task.resume()
     DispatchQueue.main.async { self.wsStatus = "Connected" }
@@ -245,7 +388,7 @@ final class DemoConnectViewModel: ObservableObject {
 
 #if canImport(CryptoKit)
     if role == .app {
-      if localPriv == nil { generateEphemeral() }
+      if appKeyPair == nil { generateEphemeral() }
 #if canImport(NoritoBridge)
       sendControlOpen()
 #endif
@@ -256,6 +399,7 @@ final class DemoConnectViewModel: ObservableObject {
   func disconnect() {
     webSocketTask?.cancel(with: .normalClosure, reason: nil)
     webSocketTask = nil
+    resetSessionHandshake()
     DispatchQueue.main.async { self.wsStatus = "Disconnected" }
     DispatchQueue.main.async { self.handshakeStatus = "Idle" }
     log("WS disconnected")
@@ -270,15 +414,9 @@ final class DemoConnectViewModel: ObservableObject {
   }
 
 #if canImport(NoritoBridge)
-  private var manualSymmetricKey: SymmetricKey? {
-    guard let d = dataFromBase64OrBase64URL(aeadKeyB64), d.count == 32 else { return nil }
-    return SymmetricKey(data: d)
-  }
-  private var effectiveSendKey: SymmetricKey? { keySend ?? manualSymmetricKey }
-  private var effectiveRecvKey: SymmetricKey? { keyRecv ?? manualSymmetricKey }
   func sendEncryptedSignRequestTx() {
     guard let task = webSocketTask else { log("Not connected"); return }
-    guard let sk = effectiveSendKey else { log("No send key — derive or enter AEAD key"); return }
+    guard let sk = keySend else { log("Complete the session handshake first"); return }
     guard let sidData = dataFromBase64OrBase64URL(sid), sidData.count == 32 else { log("sid must be base64/base64url (32 bytes)"); return }
     let bridge = NoritoBridgeKit(); let seq = nextSeq; nextSeq &+= 1
     do {
@@ -286,14 +424,15 @@ final class DemoConnectViewModel: ObservableObject {
       let dir: UInt8 = (role == .app) ? 0 : 1
       let aad = aadV1(sid: sidData, dir: dir, seq: seq)
       let nonce = nonceFromSeq(seq)
-      let aead = try ChaChaPoly.seal(env, using: sk, nonce: nonce, authenticating: aad).combined
+      let sealed = try ChaChaPoly.seal(env, using: sk, nonce: nonce, authenticating: aad)
+      let aead = sealed.ciphertext + sealed.tag
       let frame = try bridge.encodeCiphertextFrame(sid: sidData, dir: dir, seq: seq, aead: aead)
       task.send(.data(frame)) { [weak self] err in if let err = err { self?.log("send error: \(err.localizedDescription)") } else { self?.log("Sent SignRequestTx seq=\(seq)") } }
     } catch { log("bridge/send error: \(error.localizedDescription)") }
   }
   func sendEncryptedClose() {
     guard let task = webSocketTask else { log("Not connected"); return }
-    guard let sk = effectiveSendKey else { log("No send key — derive or enter AEAD key"); return }
+    guard let sk = keySend else { log("Complete the session handshake first"); return }
     guard let sidData = dataFromBase64OrBase64URL(sid), sidData.count == 32 else { log("sid must be base64/base64url (32 bytes)"); return }
     let bridge = NoritoBridgeKit(); let seq = nextSeq; nextSeq &+= 1
     do {
@@ -301,25 +440,31 @@ final class DemoConnectViewModel: ObservableObject {
       let dir: UInt8 = (role == .app) ? 0 : 1
       let aad = aadV1(sid: sidData, dir: dir, seq: seq)
       let nonce = nonceFromSeq(seq)
-      let aead = try ChaChaPoly.seal(env, using: sk, nonce: nonce, authenticating: aad).combined
+      let sealed = try ChaChaPoly.seal(env, using: sk, nonce: nonce, authenticating: aad)
+      let aead = sealed.ciphertext + sealed.tag
       let frame = try bridge.encodeCiphertextFrame(sid: sidData, dir: dir, seq: seq, aead: aead)
       task.send(.data(frame)) { [weak self] err in if let err = err { self?.log("send close error: \(err.localizedDescription)") } else { self?.log("Sent Close seq=\(seq)") } }
     } catch { log("bridge/send error: \(error.localizedDescription)") }
   }
   private func tryDecodeIncoming(_ data: Data) {
-    guard let sk = effectiveRecvKey else { return }
+    guard let sk = keyRecv else { return }
     do {
       let bridge = NoritoBridgeKit()
       let (sidOut, dirOut, seqOut, aead) = try bridge.decodeCiphertextFrame(data)
+      guard sidOut == dataFromBase64OrBase64URL(sid), dirOut == (role == .app ? 1 : 0),
+            aead.count >= 16 else { return }
       let aad = aadV1(sid: sidOut, dir: dirOut, seq: seqOut)
-      let pt = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: aead), using: sk, authenticating: aad)
+      let sealed = try ChaChaPoly.SealedBox(nonce: nonceFromSeq(seqOut),
+                                            ciphertext: aead.dropLast(16), tag: aead.suffix(16))
+      let pt = try ChaChaPoly.open(sealed, using: sk, authenticating: aad)
+      guard try bridge.decodeEnvelopeKind(pt).seq == seqOut else { return }
       let json = try bridge.decodeEnvelopeJson(pt)
       log("Decoded frame seq=\(seqOut) dir=\(dirOut) env=\(json)")
     } catch { log("Frame decode failed: \(error.localizedDescription)") }
   }
   private func aadV1(sid: Data, dir: UInt8, seq: UInt64) -> Data {
     var out = Data(); out.append("connect:v1".data(using: .utf8)!); out.append(sid); out.append(Data([dir]))
-    var le = seq.littleEndian; withUnsafeBytes(of: &le) { out.append($0) }
+    var le = seq.littleEndian; withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
     out.append(Data([1]))
     return out
   }
@@ -332,117 +477,222 @@ final class DemoConnectViewModel: ObservableObject {
   // Control frames via bridge (optional)
   private let ctrlKindOpen: UInt16 = 1
   private let ctrlKindApprove: UInt16 = 2
-  func sendControlOpen() {
-    guard let task = webSocketTask else { return }
-    guard let sk = localPriv else { log("No local key; generate before Open"); return }
-    guard let sidData = dataFromBase64OrBase64URL(sid), sidData.count == 32 else { log("sid invalid for Open"); return }
-    let bridge = NoritoBridgeKit()
-    do {
-      if let perms = permsJson(request: true), let f = try? bridge.encodeControlOpenExt(sid: sidData, dir: 0, seq: nextSeq, appPub: Data(sk.publicKey.rawRepresentation), appMetaJson: nil, chainId: chainId, permissionsJson: perms) {
-        nextSeq &+= 1
-        task.send(.data(f)) { [weak self] err in if let err = err { self?.log("Open send error: \(err.localizedDescription)") } else { self?.log("Sent Open control (ext)"); self?.handshakeStatus = "Open sent" } }
-        return
-      }
-      let frame = try bridge.encodeControlOpen(sid: sidData, dir: 0, seq: nextSeq, appPub: Data(sk.publicKey.rawRepresentation))
-      nextSeq &+= 1
-      task.send(.data(frame)) { [weak self] err in if let err = err { self?.log("Open send error: \(err.localizedDescription)") } else { self?.log("Sent Open control") } }
-    } catch { log("Open encode not available: \(error)") }
+  // The actual outbound path retains the exact inputs before accepting an approval.
+  func prepareControlOpenFrame() throws -> Data {
+#if canImport(IrohaSwift)
+    guard role == .app, nextSeq == 1, approvalBinding == nil,
+          let sk = appKeyPair, let sidData = dataFromBase64OrBase64URL(sid),
+          let network = try? NetworkId(literal: networkId), launchNonce.count == 16,
+          try ConnectCrypto.deriveSessionID(networkID: network,
+            appPublicKey: sk.publicKey, nonce: launchNonce) == sidData else {
+      throw ConnectSessionError.protocolViolation("Open requires the original launch identity")
+    }
+    _ = try ConnectCrypto.relayAuthHash(sessionID: sidData, relayToken: tokenRelay)
+    let frame = try NoritoBridgeKit().encodeControlOpenExt(
+      sid: sidData, dir: 0, seq: 1, appPub: sk.publicKey,
+      nonce: launchNonce, appMetaJson: nil, networkId: network.bytes,
+      permissionsJson: permsJson(request: true)
+    )
+    approvalBinding = ApprovalBinding(network: network, sessionID: sidData,
+      appPublicKey: sk.publicKey, nonce: launchNonce, relayToken: tokenRelay)
+    approvalAccepted = false
+    approvalRejected = false
+    nextSeq = 2
+    return frame
+#else
+    throw NSError(domain: "NoritoDemo.Connect", code: 1)
+#endif
   }
-  
-  
-  // Control frames via bridge (optional)
-  private let ctrlKindOpen: UInt16 = 1
-  private let ctrlKindApprove: UInt16 = 2
+
   func sendControlOpen() {
     guard let task = webSocketTask else { return }
-    guard let sk = localPriv else { log("No local key; generate before Open"); return }
-    guard let sidData = dataFromBase64OrBase64URL(sid), sidData.count == 32 else { log("sid invalid for Open"); return }
-    let bridge = NoritoBridgeKit()
     do {
-      let frame = try bridge.encodeControlOpen(sid: sidData, dir: 0, seq: nextSeq, appPub: Data(sk.publicKey.rawRepresentation))
-      nextSeq &+= 1
+      let frame = try prepareControlOpenFrame()
       task.send(.data(frame)) { [weak self] err in
-        if let err = err { self?.log("Open send error: \(err.localizedDescription)") }
-        else { self?.log("Sent Open control"); self?.handshakeStatus = "Open sent" }
+        DispatchQueue.main.async {
+          guard let self else { return }
+          if let err {
+            self.rejectApproval("Open send error: \(err.localizedDescription)")
+          } else {
+            self.log("Sent identity-bound Open control")
+            if !self.approvalAccepted && !self.approvalRejected { self.handshakeStatus = "Open sent" }
+          }
+        }
       }
     } catch { log("Open encode not available: \(error)") }
   }
+
+  // The real send path uses these exact canonical bytes; tests inspect the same result.
+  func prepareControlApproveFrame() throws -> Data {
+#if canImport(IrohaSwift) && canImport(CryptoKit)
+    let request = try requireWalletRequest()
+    guard walletOpenAccepted, nextSeq == 1, let approval = signedWalletApproval,
+          approval.walletCiphertext == walletCiphertext,
+          approval.accountID == approveAccountId,
+          approval.walletSignature.signature.base64EncodedString() == approveSigB64 else {
+      throw ConnectSessionError.protocolViolation("Sign the original wallet approval before sending it.")
+    }
+    let bytes = try request.prepareApproval(approval)
+    nextSeq = 2
+    return bytes
+#else
+    throw NSError(domain: "NoritoDemo.Connect", code: 1)
+#endif
+  }
+
   func sendControlApprove() {
     guard let task = webSocketTask else { return }
-    guard let sk = localPriv else { log("No local key; generate before Approve"); return }
-    guard let sidData = dataFromBase64OrBase64URL(sid), sidData.count == 32 else { log("sid invalid for Approve"); return }
-    let bridge = NoritoBridgeKit()
     do {
-      let acct = Data(approveAccountId.utf8)
-      guard let sig = dataFromBase64OrBase64URL(approveSigB64), sig.count == 64 else { log("Approve signature must be 64 bytes (base64)"); return }
-      if let f = try? bridge.encodeControlApproveExt(sid: sidData, dir: 1, seq: nextSeq, walletPub: Data(sk.publicKey.rawRepresentation), accountId: approveAccountId, permissionsJson: permsJson(request: false), proofJson: proofJson(), sig: sig) {
-        nextSeq &+= 1
-        task.send(.data(f)) { [weak self] err in if let err = err { self?.log("Approve send error: \(err.localizedDescription)") } else { self?.log("Sent Approve control (ext)"); self?.handshakeStatus = "Approve sent" } }
+      let frame = try prepareControlApproveFrame()
+      let generation = sessionGeneration
+      task.send(.data(frame)) { [weak self] err in
+        DispatchQueue.main.async {
+          guard let self, self.sessionGeneration == generation,
+                self.webSocketTask === task, !self.approvalRejected else { return }
+          if err != nil { self.rejectApproval("Approval send failed") }
+          else { self.log("Sent identity-bound Approve control"); self.handshakeStatus = "Approve sent" }
+        }
+      }
+    } catch { rejectApproval("Approval could not be prepared") }
+  }
+
+  private func clearApprovalState() {
+    clearDerivedKeys()
+    signedApprovalPermissionsJSON = nil
+    signedApprovalProofJSON = nil
+    approveSigB64 = ""
+#if canImport(IrohaSwift)
+    signedWalletApproval = nil
+    walletCiphertext = nil
+#endif
+    approveSigValid = nil
+    approvePermsJson = ""
+    approveProofJson = ""
+    lastApproveAccount = ""
+    lastApproveSigB64 = ""
+    lastApproveAccountName = ""
+    lastApproveAccountDomain = ""
+    verifiedAccount = ""
+    UserDefaults.standard.removeObject(forKey: defaultsVerifiedKey)
+  }
+
+  private func resetSessionHandshake() {
+    sessionGeneration &+= 1
+    clearApprovalState()
+#if canImport(IrohaSwift)
+    approvalBinding = nil
+    approvalAccepted = false
+    approvalRejected = false
+    walletOpenAccepted = false
+    walletRequest = nil
+#endif
+    nextSeq = 1
+  }
+
+  private func rejectApproval(_ reason: String) {
+    clearApprovalState()
+#if canImport(IrohaSwift)
+    approvalRejected = true
+#endif
+    approveSigValid = false
+    log("Approval rejected: \(reason)")
+  }
+
+  // Called on the main queue by the real WebSocket receive path and by XCTest.
+  func handleIncomingFrame(_ data: Data) {
+#if canImport(IrohaSwift)
+    do {
+      let frame = try ConnectCodec.decode(data)
+      guard case .control(let control) = frame.kind else {
+        tryDecodeIncoming(data)
         return
       }
-      let frame = try bridge.encodeControlApprove(sid: sidData, dir: 1, seq: nextSeq, walletPub: Data(sk.publicKey.rawRepresentation), account: acct, sig: sig)
-      nextSeq &+= 1
-      task.send(.data(frame)) { [weak self] err in
-        if let err = err { self?.log("Approve send error: \(err.localizedDescription)") }
-        else { self?.log("Sent Approve control"); self?.handshakeStatus = "Approve sent" }
-      }
-    } catch { log("Approve encode not available: \(error)") }
-  }
-  private func tryHandleControl(_ data: Data) {
-    let bridge = NoritoBridgeKit()
-    do {
-      let (sidOut, _, _, kind) = try bridge.decodeControlKind(data)
-      guard sidOut == (dataFromBase64OrBase64URL(sid) ?? Data()) else { return }
-      switch kind {
-      case ctrlKindOpen:
-        if role == .wallet {
-          let appPk = try bridge.decodeControlOpenPub(data)
-          self.lastAppPubB64 = Data(appPk).base64EncodedString()
-          self.handshakeStatus = "Open received"
-          self.log("Got Open; deriving keys…")
-          self.deriveKeysFromPeerPub(appPk)
-          if let json = try? bridge.decodeControlOpenPermissionsJson(data) { self.openRequestedPermsJson = json }
+      switch control {
+      case .open:
+        let request = try requireWalletRequest()
+        guard !walletOpenAccepted else {
+          throw ConnectSessionError.protocolViolation("Unexpected Open identity")
         }
-      case ctrlKindApprove:
-        if role == .app {
-          let walletPk = try bridge.decodeControlApprovePub(data)
-          self.log("Got Approve; deriving keys…")
-          self.deriveKeysFromPeerPub(walletPk)
-          if let acct = try? bridge.decodeControlApproveAccount(data) {
-            self.lastApproveAccount = String(data: acct, encoding: .utf8) ?? acct.base64EncodedString()
-            if let sig = try? bridge.decodeControlApproveSig(data) {
-              self.lastApproveSigB64 = sig.base64EncodedString()
-              self.verifyApproveSignature(walletPk: walletPk, acct: acct, sig: sig)
-            }
-          }
-          if let json = try? bridge.decodeControlApproveAccountJson(data),
-             let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
-            if let name = obj["name"] as? String { self.lastApproveAccountName = name }
-            let dom = (obj["domain"] as? String) ?? (obj["domain_id"] as? String) ?? (obj["domainId"] as? String)
-            if let dom { self.lastApproveAccountDomain = dom }
-          }
-          if let pjson = try? bridge.decodeControlApprovePermissionsJson(data) { self.approvePermsJson = pjson }
-          if let prjson = try? bridge.decodeControlApproveProofJson(data) { self.approveProofJson = prjson }
-          if self.lastApproveAccountName.isEmpty && self.lastApproveAccountDomain.isEmpty {
-            let raw = self.lastApproveAccount
-            if let at = raw.firstIndex(of: "@") {
-              self.lastApproveAccountName = String(raw[..<at])
-              self.lastApproveAccountDomain = String(raw[raw.index(after: at)...])
-            }
-          }
-          self.handshakeStatus = "Approve received"
+        let open = try request.acceptOpen(data)
+        let permissions = try open.permissions.map {
+          String(decoding: try JSONEncoder().encode($0), as: UTF8.self)
+        } ?? ""
+        let result = try ConnectCrypto.encapsulate(appPublicKey: open.appPublicKey, sessionID: frame.sessionID)
+        walletCiphertext = result.walletCiphertext
+        installDirectionKeys(result.keys)
+        walletOpenAccepted = true
+        lastAppPubB64 = open.appPublicKey.base64EncodedString()
+        openRequestedPermsJson = permissions
+        handshakeStatus = "Open accepted; keys ready"
+      case .approve(let approval):
+        guard role == .app, !approvalAccepted, !approvalRejected,
+              let binding = approvalBinding, let sk = appKeyPair,
+              frame.direction == .walletToApp, frame.sequence == 1,
+              frame.sessionID == binding.sessionID,
+              dataFromBase64OrBase64URL(sid) == binding.sessionID,
+              try NetworkId(literal: networkId) == binding.network,
+              sk.publicKey == binding.appPublicKey,
+              launchNonce == binding.nonce, tokenRelay == binding.relayToken else {
+          throw ConnectSessionError.protocolViolation("Unexpected, replayed, or substituted approval")
         }
+        let relayAuth = try ConnectCrypto.relayAuthHash(
+          sessionID: binding.sessionID, relayToken: binding.relayToken)
+        try ConnectCrypto.verifyApprovalSignature(
+          networkID: binding.network, sessionID: binding.sessionID,
+          appPublicKey: binding.appPublicKey, walletCiphertext: approval.walletCiphertext,
+          accountID: approval.accountID, permissions: approval.permissions, proof: approval.proof,
+          relayAuthHash: relayAuth, walletSignature: approval.walletSignature
+        )
+        let permissions = try approval.permissions.map {
+          String(decoding: try JSONEncoder().encode($0), as: UTF8.self)
+        } ?? ""
+        let proof = try approval.proof.map {
+          String(decoding: try JSONEncoder().encode($0), as: UTF8.self)
+        } ?? ""
+        // No key or success state is published until all validation has succeeded.
+        installDirectionKeys(try ConnectCrypto.decapsulate(privateKey: sk.privateKey,
+          walletCiphertext: approval.walletCiphertext, sessionID: binding.sessionID))
+        approvalAccepted = true
+        approveSigValid = true
+        approvePermsJson = permissions
+        approveProofJson = proof
+        lastApproveAccount = approval.accountID
+        lastApproveSigB64 = approval.walletSignature.signature.base64EncodedString()
+        persistVerifiedAccount(approval.accountID)
+        handshakeStatus = "Approved; keys ready"
+        log("Approve signature valid; direction keys installed")
+      case .reject, .close:
+        rejectApproval("Peer refused or closed the session")
       default:
         break
       }
     } catch {
-      // Not a control frame or helpers unavailable
+      rejectApproval(error.localizedDescription)
     }
+#else
+    rejectApproval("Exact approval verification requires IrohaSwift")
+#endif
   }
+
 #endif
 
+  // Captured before the actual receive callback; a retired session cannot consume new state.
+  func makeIncomingFrameConsumer() -> (Data) -> Bool {
+    let generation = sessionGeneration
+    let task = webSocketTask
+    return { [weak self] data in
+      guard let self, self.sessionGeneration == generation,
+            self.webSocketTask === task else { return false }
+      self.handleIncomingFrame(data)
+      return true
+    }
+  }
+
   private func receiveLoop() {
-    webSocketTask?.receive { [weak self] result in
+    guard let task = webSocketTask else { return }
+    let generation = sessionGeneration
+    let consume = makeIncomingFrameConsumer()
+    task.receive { [weak self] result in
       guard let self = self else { return }
       switch result {
       case .success(let msg):
@@ -451,15 +701,20 @@ final class DemoConnectViewModel: ObservableObject {
         case .data(let d):
           self.log("WS binary (\(d.count) bytes)")
 #if canImport(NoritoBridge)
-          self.tryDecodeIncoming(d)
-          self.tryHandleControl(d)
+          DispatchQueue.main.async { _ = consume(d) }
 #endif
         @unknown default: self.log("WS unknown message")
         }
-        self.receiveLoop()
+        DispatchQueue.main.async {
+          guard self.sessionGeneration == generation, self.webSocketTask === task else { return }
+          self.receiveLoop()
+        }
       case .failure(let err):
         self.log("WS recv error: \(err.localizedDescription)")
-        DispatchQueue.main.async { self.wsStatus = "Disconnected" }
+        DispatchQueue.main.async {
+          guard self.sessionGeneration == generation, self.webSocketTask === task else { return }
+          self.wsStatus = "Disconnected"
+        }
       }
     }
   }
@@ -469,74 +724,43 @@ final class DemoConnectViewModel: ObservableObject {
     DispatchQueue.main.async { self.logs.append("[\(ts)] \(line)") }
   }
 
-  // MARK: - Key derivation (X25519 + HKDF-SHA256)
+  // MARK: - Key derivation (ML-KEM-768 + HKDF-SHA256)
   #if canImport(CryptoKit)
   func generateEphemeral() {
-    let sk = Curve25519.KeyAgreement.PrivateKey()
-    localPriv = sk
-    localPubB64 = Data(sk.publicKey.rawRepresentation).base64EncodedString()
-    log("Generated X25519 keypair; pub exported (base64)")
-  }
-  func deriveKeys() {
-    guard let sidRaw = dataFromBase64OrBase64URL(sid), sidRaw.count == 32 else { log("sid must be base64/base64url (32 bytes)"); return }
-    guard let sk = localPriv else { log("Generate local key first"); return }
-    guard let peerRaw = dataFromBase64OrBase64URL(peerPubB64), peerRaw.count == 32 else { log("Peer pub must be base64/base64url (32 bytes)"); return }
-    guard let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerRaw) else { log("Invalid peer public key"); return }
+    resetSessionHandshake()
+#if canImport(IrohaSwift)
     do {
-      let shared = try sk.sharedSecretFromKeyAgreement(with: peer)
-      // Prefer BLAKE2b-256("iroha-connect|salt|" || sid) via NoritoBridge FFI; fallback to SHA256 if unavailable.
-      let salt = computeSalt(sid: sidRaw)
-      let infoApp = Data("iroha-connect|k_app".utf8)
-      let infoWallet = Data("iroha-connect|k_wallet".utf8)
-      let kApp = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: infoApp, outputByteCount: 32)
-      let kWallet = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: infoWallet, outputByteCount: 32)
-      if role == .app { keySend = kApp; keyRecv = kWallet } else { keySend = kWallet; keyRecv = kApp }
-      sendKeyB64 = exportKeyB64(keySend)
-      recvKeyB64 = exportKeyB64(keyRecv)
-      log("Derived direction keys via HKDF-SHA256 (salt=blake2b256 or sha256 fallback)")
-      DispatchQueue.main.async { self.handshakeStatus = "Keys ready (manual)" }
+      let pair = try ConnectCrypto.generateKeyPair()
+      appKeyPair = (pair.privateKey, pair.publicKey)
+      localPubB64 = pair.publicKey.base64EncodedString()
     } catch {
-      log("Key agreement failed: \(error.localizedDescription)")
+      appKeyPair = nil
+      localPubB64 = ""
+      log("ML-KEM key generation failed")
     }
+#endif
   }
-  private func deriveKeysFromPeerPub(_ peerRaw: Data) {
-    guard let sidRaw = dataFromBase64OrBase64URL(sid), sidRaw.count == 32 else { log("sid must be 32 bytes"); return }
-    guard let sk = localPriv else { log("Generate local key first"); return }
-    guard let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerRaw) else { log("Invalid peer public key"); return }
-    do {
-      let shared = try sk.sharedSecretFromKeyAgreement(with: peer)
-      let salt = computeSalt(sid: sidRaw)
-      let infoApp = Data("iroha-connect|k_app".utf8)
-      let infoWallet = Data("iroha-connect|k_wallet".utf8)
-      let kApp = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: infoApp, outputByteCount: 32)
-      let kWallet = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: infoWallet, outputByteCount: 32)
-      if role == .app { keySend = kApp; keyRecv = kWallet } else { keySend = kWallet; keyRecv = kApp }
-      sendKeyB64 = exportKeyB64(keySend)
-      recvKeyB64 = exportKeyB64(keyRecv)
-      log("Derived keys from peer pubkey")
-      DispatchQueue.main.async { self.handshakeStatus = "Keys ready" }
-    } catch { log("Key agreement failed: \(error.localizedDescription)") }
+  private func clearDerivedKeys() {
+    keySend = nil
+    keyRecv = nil
+    sendKeyB64 = ""
+    recvKeyB64 = ""
+    saltIsBlake2b = false
+    handshakeStatus = "Keys unavailable"
   }
 
-  private func verifyApproveSignature(walletPk: Data, acct: Data, sig: Data) {
-    guard let sidRaw = dataFromBase64OrBase64URL(sid), sidRaw.count == 32 else { log("sid invalid for verify"); self.approveSigValid = false; return }
-    guard let appPk = localPriv?.publicKey.rawRepresentation else { log("no app ephemeral for verify"); self.approveSigValid = false; return }
-    var msg = Data("iroha-connect|approve|".utf8)
-    msg.append(sidRaw); msg.append(appPk); msg.append(walletPk); msg.append(acct)
-    do {
-      let pub = try Curve25519.Signing.PublicKey(rawRepresentation: walletPk)
-      let ok = pub.isValidSignature(Data(base64Encoded: self.lastApproveSigB64) ?? sig, for: msg)
-      DispatchQueue.main.async { self.approveSigValid = ok }
-      log(ok ? "Approve signature valid" : "Approve signature INVALID")
-      if ok {
-        let acctId = String(data: acct, encoding: .utf8) ?? acct.base64EncodedString()
-        DispatchQueue.main.async { self.persistVerifiedAccount(acctId) }
-      }
-    } catch {
-      DispatchQueue.main.async { self.approveSigValid = false }
-      log("Verify error: \(error.localizedDescription)")
-    }
+#if canImport(IrohaSwift)
+  private func installDirectionKeys(_ keys: ConnectDirectionKeys) {
+    let kApp = SymmetricKey(data: keys.appToWallet)
+    let kWallet = SymmetricKey(data: keys.walletToApp)
+    if role == .app { keySend = kApp; keyRecv = kWallet } else { keySend = kWallet; keyRecv = kApp }
+    sendKeyB64 = exportKeyB64(keySend)
+    recvKeyB64 = exportKeyB64(keyRecv)
+    saltIsBlake2b = true
   }
+#endif
+
+
 
   private func permsJson(request: Bool) -> Data? {
     var methods = [String]()
@@ -560,23 +784,6 @@ final class DemoConnectViewModel: ObservableObject {
     let obj: [String: Any] = ["domain": proofDomain, "uri": proofUri, "statement": proofStatement, "issued_at": issuedAt, "nonce": proofNonce]
     return try? JSONSerialization.data(withJSONObject: obj)
   }
-  private func deriveKeysFromPeerPub(_ peerRaw: Data) {
-    guard let sidRaw = dataFromBase64OrBase64URL(sid), sidRaw.count == 32 else { log("sid must be 32 bytes"); return }
-    guard let sk = localPriv else { log("Generate local key first"); return }
-    guard let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerRaw) else { log("Invalid peer public key"); return }
-    do {
-      let shared = try sk.sharedSecretFromKeyAgreement(with: peer)
-      let salt = computeSalt(sid: sidRaw)
-      let infoApp = Data("iroha-connect|k_app".utf8)
-      let infoWallet = Data("iroha-connect|k_wallet".utf8)
-      let kApp = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: infoApp, outputByteCount: 32)
-      let kWallet = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: infoWallet, outputByteCount: 32)
-      if role == .app { keySend = kApp; keyRecv = kWallet } else { keySend = kWallet; keyRecv = kApp }
-      sendKeyB64 = exportKeyB64(keySend)
-      recvKeyB64 = exportKeyB64(keyRecv)
-      log("Derived keys from peer pubkey")
-    } catch { log("Key agreement failed: \(error.localizedDescription)") }
-  }
   private func exportKeyB64(_ key: SymmetricKey?) -> String {
     guard let key else { return "" }
     return key.withUnsafeBytes { Data($0).base64EncodedString() }
@@ -585,60 +792,70 @@ final class DemoConnectViewModel: ObservableObject {
 
   // MARK: - Helpers
   func dataFromBase64OrBase64URL(_ s: String) -> Data? {
-    if let d = Data(base64Encoded: s, options: [.ignoreUnknownCharacters]) { return d }
+    if let d = Data(base64Encoded: s), d.base64EncodedString() == s { return d }
     var t = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
     let rem = t.count % 4
     if rem != 0 { t.append(String(repeating: "=", count: 4-rem)) }
-    return Data(base64Encoded: t, options: [.ignoreUnknownCharacters])
+    guard let d = Data(base64Encoded: t), base64url(d) == s else { return nil }
+    return d
   }
 
-  // Compute salt = BLAKE2b-256("iroha-connect|salt|" || sid) via NoritoBridge FFI when available; fallback to SHA256 of same input.
-  private func computeSalt(sid: Data) -> Data {
-    var input = Data("iroha-connect|salt|".utf8); input.append(sid)
-#if canImport(NoritoBridge)
-    typealias BlakeFn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>) -> Int32
-    if let handle = UnsafeMutableRawPointer(bitPattern: -2), // RTLD_DEFAULT
-       let sym = dlsym(handle, "connect_norito_blake2b_256") {
-      let fn = unsafeBitCast(sym, to: BlakeFn.self)
-      var out = Data(count: 32)
-      let rc = input.withUnsafeBytes { ip in
-        out.withUnsafeMutableBytes { op in
-          fn(ip.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(input.count), op.bindMemory(to: UInt8.self).baseAddress!)
+  private func computeSid(networkId: Data, appPk: Data, nonce: Data) -> Data? {
+    guard networkId.count == 32, appPk.count == 1184, nonce.count == 16,
+          let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_connect_derive_session_id") else {
+      return nil
+    }
+    typealias DeriveFn = @convention(c) (
+      UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<UInt8>, CUnsignedLong,
+      UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>, CUnsignedLong
+    ) -> Int32
+    let fn = unsafeBitCast(sym, to: DeriveFn.self)
+    var out = Data(count: 32)
+    let rc = networkId.withUnsafeBytes { np in
+      appPk.withUnsafeBytes { ap in
+        nonce.withUnsafeBytes { op in
+          out.withUnsafeMutableBytes { sp in
+            fn(np.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(networkId.count),
+               ap.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(appPk.count),
+               op.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(nonce.count),
+               sp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(sp.count))
+          }
         }
       }
-      if rc == 0 { DispatchQueue.main.async { self.saltIsBlake2b = true }; return out }
-      log("blake2b_256 FFI error rc=\(rc); falling back to SHA256")
-    } else {
-      log("blake2b_256 FFI not found; falling back to SHA256")
     }
-#endif
-    DispatchQueue.main.async { self.saltIsBlake2b = false }
-    return Data(SHA256.hash(data: input))
+    return rc == 0 ? out : nil
   }
 
-  // Compute sid = BLAKE2b-256("iroha-connect|sid|" || chain_id || app_pk || nonce16) via NoritoBridge FFI when available; fallback to SHA256 of same input.
-  private func computeSid(chainId: String, appPk: Data) -> Data {
-    var input = Data("iroha-connect|sid|".utf8)
-    input.append(Data(chainId.utf8))
-    input.append(appPk)
-    var nonce = Data(count: 16); _ = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
-    input.append(nonce)
-#if canImport(NoritoBridge)
-    typealias BlakeFn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>) -> Int32
-    if let handle = UnsafeMutableRawPointer(bitPattern: -2),
-       let sym = dlsym(handle, "connect_norito_blake2b_256") {
-      let fn = unsafeBitCast(sym, to: BlakeFn.self)
-      var out = Data(count: 32)
-      let rc = input.withUnsafeBytes { ip in
-        out.withUnsafeMutableBytes { op in
-          fn(ip.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(input.count), op.bindMemory(to: UInt8.self).baseAddress!)
-        }
-      }
-      if rc == 0 { return out }
-      log("blake2b_256 FFI error rc=\(rc); falling back to SHA256")
+  private func decodeNetworkId(_ literal: String) -> Data? {
+    let bytes = Array(literal.utf8)
+    guard bytes.count == 74, Array(bytes[0..<5]) == Array("hash:".utf8),
+          bytes[69] == 0x23, bytes[5..<69].allSatisfy(isUpperHex),
+          bytes[70..<74].allSatisfy(isUpperHex),
+          let checksum = UInt16(String(decoding: bytes[70..<74], as: UTF8.self), radix: 16),
+          checksum == crc16(bytes[0..<69]) else { return nil }
+    var raw = Data(capacity: 32)
+    for index in stride(from: 5, to: 69, by: 2) {
+      guard let high = hexNibble(bytes[index]), let low = hexNibble(bytes[index + 1]) else { return nil }
+      raw.append((high << 4) | low)
     }
-#endif
-    return Data(SHA256.hash(data: input))
+    return raw.count == 32 && raw[31] & 1 == 1 ? raw : nil
+  }
+
+  private func isUpperHex(_ byte: UInt8) -> Bool {
+    (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x46)
+  }
+
+  private func hexNibble(_ byte: UInt8) -> UInt8? {
+    byte <= 0x39 ? byte - 0x30 : (byte >= 0x41 && byte <= 0x46 ? byte - 0x41 + 10 : nil)
+  }
+
+  private func crc16<S: Sequence>(_ bytes: S) -> UInt16 where S.Element == UInt8 {
+    var crc: UInt16 = 0xFFFF
+    for byte in bytes {
+      crc ^= UInt16(byte) << 8
+      for _ in 0..<8 { crc = crc & 0x8000 != 0 ? (crc << 1) ^ 0x1021 : crc << 1 }
+    }
+    return crc
   }
 
   private func base64url(_ data: Data) -> String {
@@ -649,21 +866,39 @@ final class DemoConnectViewModel: ObservableObject {
   }
 
   func signApprove() {
-    guard role == .wallet else { log("Sign Approve used in wallet role"); return }
-    guard let sidRaw = dataFromBase64OrBase64URL(sid), sidRaw.count == 32 else { log("sid invalid (need 32 bytes)"); return }
-    guard let appPk = dataFromBase64OrBase64URL(lastAppPubB64), appPk.count == 32 else { log("Missing/invalid app pub (32 bytes)"); return }
-    guard let sk = localPriv else { log("Generate local key first"); return }
-    let walletPk = Data(sk.publicKey.rawRepresentation)
-    let acct = Data(approveAccountId.utf8)
-    var msg = Data("iroha-connect|approve|".utf8)
-    msg.append(sidRaw); msg.append(appPk); msg.append(walletPk); msg.append(acct)
-    guard let privRaw = dataFromBase64OrBase64URL(approvePrivKeyB64), privRaw.count == 32 else { log("Paste 32-byte Ed25519 private key (base64)"); return }
+#if canImport(IrohaSwift)
+    signedWalletApproval = nil
+    approveSigB64 = ""
+    signedApprovalPermissionsJSON = nil
+    signedApprovalProofJSON = nil
     do {
-      let priv = try Curve25519.Signing.PrivateKey(rawRepresentation: privRaw)
-      let sig = try priv.signature(for: msg)
-      approveSigB64 = sig.base64EncodedString()
-      log("Approve signature generated")
-    } catch { log("Sign error: \(error.localizedDescription)") }
+      let request = try requireWalletRequest()
+      guard walletOpenAccepted, let walletCiphertext,
+            let privRaw = dataFromBase64OrBase64URL(approvePrivKeyB64) else {
+        throw ConnectSessionError.protocolViolation("Approval requires the original Open and a signing key.")
+      }
+      let methods = ([reqPermSignRaw ? "SIGN_REQUEST_RAW" : nil, reqPermSignTx ? "SIGN_REQUEST_TX" : nil]).compactMap { $0 }
+      let events = ([reqEventDisplay ? "DISPLAY_REQUEST" : nil]).compactMap { $0 }
+      let permissions = methods.isEmpty && events.isEmpty ? nil : ConnectPermissions(methods: methods, events: events)
+      let proof: ConnectSignInProof? = proofDomain.isEmpty && proofUri.isEmpty && proofStatement.isEmpty && proofNonce.isEmpty ? nil : ConnectSignInProof(
+        domain: proofDomain, uri: proofUri, statement: proofStatement,
+        issuedAt: ISO8601DateFormatter().string(from: Date()), nonce: proofNonce
+      )
+      let preimage = try request.buildApprovalPreimage(walletCiphertext: walletCiphertext,
+        accountID: approveAccountId, permissions: permissions, proof: proof)
+      let signer = try SigningKey.fromMultihashPrivateKey(privRaw)
+      let signature = try signer.sign(preimage)
+      signedWalletApproval = ConnectApprove(walletCiphertext: walletCiphertext, accountID: approveAccountId,
+        permissions: permissions, proof: proof,
+        walletSignature: ConnectWalletSignature(algorithm: signer.algorithm.wireName, signature: signature))
+      signedApprovalPermissionsJSON = try permissions.map { try JSONEncoder().encode($0) }
+      signedApprovalProofJSON = try proof.map { try JSONEncoder().encode($0) }
+      approveSigB64 = signature.base64EncodedString()
+      log("Identity- and relay-bound Approve signature generated")
+    } catch { log("Approval signing refused") }
+#else
+    log("Exact approval signing requires the IrohaSwift package")
+#endif
   }
 }
 
@@ -691,6 +926,19 @@ struct QRCodeView: View {
 }
 
 #if canImport(IrohaSwift)
+enum AddressCopyMode: String {
+  case i105 = "i105"
+}
+
+final class AddressCopyTelemetry {
+  static let shared = AddressCopyTelemetry()
+  private let logger = Logger(subsystem: "org.hyperledger.iroha.norito-demo", category: "address-copy")
+
+  func record(mode: AddressCopyMode) {
+    logger.info("address_copy_mode=\(mode.rawValue, privacy: .public)")
+  }
+}
+
 struct AddressPreviewCard: View {
   let address: DemoConnectViewModel.AddressPreview
   @State private var copyStatus: CopyStatus?
@@ -699,7 +947,7 @@ struct AddressPreviewCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("Account Address Preview").font(.headline)
-      Text(domainNote)
+      Text("Canonical domainless account identity")
         .font(.caption)
         .foregroundColor(.secondary)
 
@@ -750,13 +998,6 @@ struct AddressPreviewCard: View {
       RoundedRectangle(cornerRadius: 12)
         .fill(Color(UIColor.secondarySystemBackground))
     )
-  }
-
-  private var domainNote: String {
-    if address.implicitDefault {
-      return "Implicit default domain: \(address.domain) (no suffix required when sharing I105)."
-    }
-    return "Domain selector: \(address.domain)"
   }
 
   private func copy(value: String, label: String, warning: String?, mode: AddressCopyMode) {
@@ -863,18 +1104,6 @@ struct ContentView: View {
       }
 #endif
 
-enum AddressCopyMode: String {
-  case i105 = "i105"
-}
-
-final class AddressCopyTelemetry {
-  static let shared = AddressCopyTelemetry()
-  private let logger = Logger(subsystem: "org.hyperledger.iroha.norito-demo", category: "address-copy")
-
-  func record(mode: AddressCopyMode) {
-    logger.info("address_copy_mode=\(mode.rawValue, privacy: .public)")
-  }
-}
 
       if !vm.tokenApp.isEmpty || !vm.tokenWallet.isEmpty {
         VStack(alignment: .leading, spacing: 6) {
@@ -939,31 +1168,22 @@ final class AddressCopyTelemetry {
       Text("Key Derivation").font(.headline)
       HStack(spacing: 10) {
         Button("Generate Ephemeral Key") { vm.generateEphemeral() }
-        Button("Derive Keys") { vm.deriveKeys() }
       }
-      Text("Salt: \(vm.saltIsBlake2b ? "BLAKE2b-256" : "SHA-256 (fallback)")").font(.footnote)
+      Text("Salt: \(vm.saltIsBlake2b ? "BLAKE2b-256" : "unavailable")").font(.footnote)
         .foregroundColor(vm.saltIsBlake2b ? .green : .secondary)
-      Text("Local X25519 Pub (base64)").font(.footnote)
+      Text("App ML-KEM-768 encapsulation key (base64)").font(.footnote)
       ScrollView(.horizontal) { Text(vm.localPubB64).font(.system(.caption, design: .monospaced)) }
-      TextField("Peer X25519 Pub (base64)", text: $vm.peerPubB64)
-        .autocapitalization(.none)
-        .disableAutocorrection(true)
-        .textFieldStyle(RoundedBorderTextFieldStyle())
       HStack { Text("Send key:").font(.footnote); ScrollView(.horizontal) { Text(vm.sendKeyB64).font(.system(.caption, design: .monospaced)) } }
       HStack { Text("Recv key:").font(.footnote); ScrollView(.horizontal) { Text(vm.recvKeyB64).font(.system(.caption, design: .monospaced)) } }
       #endif
       #if canImport(NoritoBridge)
       Divider()
       Text("NoritoBridge linked: encrypted send/receive").font(.footnote).foregroundColor(.green)
-      TextField("Chain ID", text: $vm.chainId).autocapitalization(.none).disableAutocorrection(true).textFieldStyle(RoundedBorderTextFieldStyle())
+      TextField("Network ID", text: $vm.networkId).autocapitalization(.none).disableAutocorrection(true).textFieldStyle(RoundedBorderTextFieldStyle())
       Text("Request permissions (Open)").font(.footnote)
       Toggle("SIGN_REQUEST_RAW", isOn: $vm.reqPermSignRaw)
       Toggle("SIGN_REQUEST_TX", isOn: $vm.reqPermSignTx)
       Toggle("DISPLAY_REQUEST", isOn: $vm.reqEventDisplay)
-      TextField("AEAD Key (base64 32 bytes) — fallback", text: $vm.aeadKeyB64)
-        .autocapitalization(.none)
-        .disableAutocorrection(true)
-        .textFieldStyle(RoundedBorderTextFieldStyle())
       HStack(spacing: 10) {
         Button("Send SignRequestTx") { vm.sendEncryptedSignRequestTx() }
         Button("Send Close") { vm.sendEncryptedClose() }
@@ -988,7 +1208,7 @@ final class AddressCopyTelemetry {
         TextField("URI", text: $vm.proofUri).textFieldStyle(RoundedBorderTextFieldStyle())
         TextField("Statement", text: $vm.proofStatement).textFieldStyle(RoundedBorderTextFieldStyle())
         TextField("Nonce", text: $vm.proofNonce).textFieldStyle(RoundedBorderTextFieldStyle())
-        TextField("Wallet Ed25519 private key (base64 32 bytes)", text: $vm.approvePrivKeyB64)
+        TextField("Account private key (base64 multihash)", text: $vm.approvePrivKeyB64)
           .autocapitalization(.none)
           .disableAutocorrection(true)
           .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -1026,7 +1246,6 @@ final class AddressCopyTelemetry {
             Text("Signature (base64)").font(.footnote)
             ScrollView(.horizontal) { Text(vm.lastApproveSigB64).font(.system(.caption, design: .monospaced)) }
     }
-    .sheet(isPresented: $showShareSheet) { ActivityView(activityItems: shareItems) }
   }
 }
       #else
@@ -1040,6 +1259,8 @@ final class AddressCopyTelemetry {
         }
       }
     }.padding()
+    .onOpenURL { _ = vm.importWalletLaunch($0.absoluteString) }
+    .sheet(isPresented: $showShareSheet) { ActivityView(activityItems: shareItems) }
   }
 
   var status: String {
@@ -1076,8 +1297,7 @@ final class TransferHistoryViewModel: ObservableObject {
       do {
         let sdk = IrohaSDK(baseURL: url)
         summaries = try await sdk.getTransactionHistory(accountId: trimmedAccount,
-                                                        page: 1,
-                                                        perPage: 25)
+                                                        limit: 25)
       } catch {
         errorMessage = error.localizedDescription
       }

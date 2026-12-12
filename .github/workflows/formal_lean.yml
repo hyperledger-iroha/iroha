@@ -1,0 +1,315 @@
+name: Lean models and proofs
+
+# Kernel-checked protocol and instruction models, including SORA Parliament and runtime upgrades.
+# Source digests identify reviewed Rust items. The ISI tests also replay conformance vectors.
+on:
+  pull_request:
+    paths:
+      - "formal/lean/**"
+      - "ci/install_pinned_lean.sh"
+      - "ci/sumeragi_last_row.sh"
+      - "scripts/tests/sumeragi_last_row_ci_test.py"
+      - ".github/workflows/nightly_sumeragi_soak.yml"
+      - "scripts/formal/isi_catalog.py"
+      - "scripts/formal/isi_conformance.py"
+      - "scripts/formal/parliament_*.py"
+      - "scripts/formal/parliament_ballot_probe.rs"
+      - "pytests/scripts/parliament_*_test.py"
+      - "crates/iroha_data_model/tests/parliament_upgrade_formal.rs"
+      - "crates/iroha_parliament_ballot/src/**"
+      - "specs/parliament_private_ballot_design.md"
+      - "specs/runtime_upgrades.md"
+      - "scripts/formal/sumeragi_contract.py"
+      - "scripts/formal/sumeragi_replay.py"
+      - "scripts/formal/sumeragi_driver_refinement.py"
+      - "scripts/formal/sumeragi_reducer_refinement.py"
+      - "scripts/formal/sumeragi_*_mir.py"
+      - "scripts/formal/sumeragi_commit_route_ir.py"
+      - "scripts/formal/sumeragi_commit_height_ir.py"
+      - "scripts/formal/sumeragi_input_ir.py"
+      - "scripts/formal/sumeragi_profile_sites.py"
+      - "pytests/scripts/sumeragi_*_mir_test.py"
+      - "pytests/scripts/sumeragi_commit_route_ir_test.py"
+      - "pytests/scripts/conftest.py"
+      - "pytests/scripts/sumeragi_commit_height_ir_test.py"
+      - "pytests/scripts/sumeragi_input_ir_test.py"
+      - "pytests/scripts/sumeragi_profile_sites_test.py"
+      - "scripts/formal/sumeragi_kura_*_rules.py"
+      - "scripts/formal/sumeragi_driver_replay.py"
+      - "pytests/scripts/sumeragi_driver_refinement_test.py"
+      - "pytests/scripts/sumeragi_driver_replay_test.py"
+      - "crates/iroha_core/tests/sumeragi_driver_replay.rs"
+      - "crates/iroha_core/tests/sumeragi_driver_replay/**"
+      - "crates/iroha_core/Cargo.toml"
+      - "crates/iroha_fs/src/**"
+      - "crates/iroha_crypto/src/lib.rs"
+      - "crates/iroha_crypto/src/hash.rs"
+      - "scripts/formal/sumeragi_availability_replay.py"
+      - "scripts/formal/sumeragi_daemon_replay.py"
+      - "pytests/scripts/sumeragi_daemon_replay_test.py"
+      - "docs/validation/sumeragi_rs16_daemon/optimized_measurement.json"
+      - "scripts/formal/sumeragi_availability_refinement.py"
+      - "pytests/scripts/sumeragi_availability_refinement_test.py"
+      - "scripts/formal/sumeragi_avx2_refinement.py"
+      - "pytests/scripts/sumeragi_avx2_refinement_test.py"
+      - "scripts/formal/sumeragi_neon_refinement.py"
+      - "pytests/scripts/sumeragi_neon_refinement_test.py"
+      - "scripts/formal/sumeragi_scalar_refinement.py"
+      - "pytests/scripts/sumeragi_scalar_refinement_test.py"
+      - "scripts/formal/sumeragi_return_refinement.py"
+      - "pytests/scripts/sumeragi_return_refinement_test.py"
+      - "scripts/formal/sumeragi_workspace_refinement.py"
+      - "scripts/formal/sumeragi_encoder_refinement.py"
+      - "pytests/scripts/sumeragi_encoder_refinement_test.py"
+      - "pytests/scripts/sumeragi_workspace_refinement_test.py"
+      - "scripts/formal/sumeragi_weight_refinement.py"
+      - "pytests/scripts/sumeragi_weight_refinement_test.py"
+      - "pytests/scripts/sumeragi_weight_kernel_test.py"
+      - "scripts/formal/sumeragi_kernel_refinement.py"
+      - "pytests/scripts/sumeragi_kernel_refinement_test.py"
+      - "pytests/scripts/sumeragi_kernel_lookup_test.py"
+      - "scripts/formal/sumeragi_field_refinement.py"
+      - "pytests/scripts/sumeragi_field_refinement_test.py"
+      - "pytests/scripts/sumeragi_field_arithmetic_test.py"
+      - "pytests/scripts/sumeragi_availability_replay_test.py"
+      - "scripts/formal/sumeragi_signing_refinement.py"
+      - "scripts/formal/sumeragi_rust_source.py"
+      - "scripts/formal/sumeragi_timeout_refinement.py"
+      - "scripts/formal/sumeragi_arithmetic_ir.py"
+      - "scripts/formal/sumeragi_pacemaker_ir.py"
+      - "scripts/formal/rust_text.py"
+      - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "pytests/scripts/sumeragi_signing_refinement_test.py"
+      - "pytests/scripts/sumeragi_timeout_refinement_test.py"
+      - "pytests/scripts/sumeragi_arithmetic_ir_test.py"
+      - "pytests/scripts/sumeragi_pacemaker_ir_test.py"
+      - "pytests/scripts/sumeragi_replay_test.py"
+      - "scripts/formal/fastpq_amx_contract.py"
+      - "scripts/formal/fastpq_public_replay.py"
+      - "scripts/formal/fastpq_degree_replay.py"
+      - "scripts/formal/fastpq_transform_replay.py"
+      - "scripts/formal/amx_reservation_replay.py"
+      - "scripts/formal/amx_decision_replay.py"
+      - "pytests/scripts/fastpq_amx_contract_test.py"
+      - "crates/fastpq_isi/src/**"
+      - "crates/fastpq_prover/src/**"
+      - "crates/iroha/src/workflow/engine.rs"
+      - "crates/iroha/src/workflow/journal.rs"
+      - "crates/irohad/src/amx_relay.rs"
+      - "crates/irohad/src/amx_relay/**"
+      - "scripts/fastpq/check_deep_hiding_candidate.py"
+      - "scripts/fastpq/tests/test_deep_hiding_candidate.py"
+      - "pytests/scripts/isi_catalog_test.py"
+      - "pytests/scripts/isi_conformance_test.py"
+      - "pytests/scripts/sumeragi_contract_test.py"
+      - "crates/iroha_core/tests/isi_conformance.rs"
+      - "crates/iroha_data_model/tests/fastpq_amx_formal.rs"
+      - "crates/iroha_data_model/tests/grouped/group_01.rs"
+      - "crates/kotodama_verify/**"
+      - "crates/iroha_sumeragi/**"
+      - "crates/iroha_allocation/src/**"
+      - "crates/iroha_allocation/Cargo.toml"
+      - "crates/norito/src/**"
+      - "crates/norito_derive/src/**"
+      - "crates/iroha_primitives/Cargo.toml"
+      - "crates/iroha_primitives/src/lib.rs"
+      - "crates/iroha_primitives/src/erasure/mod.rs"
+      - "crates/iroha_primitives/src/erasure/rs16.rs"
+      - "crates/iroha_primitives/src/erasure/rs16/**"
+      - "specs/sumeragi.md"
+      - "specs/sumeragi_lanes.md"
+      - "crates/iroha_core/src/**"
+      - "crates/iroha_data_model/src/**"
+      - "crates/iroha_executor_data_model/src/**"
+      - ".github/workflows/formal_lean.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-lean-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - &install_pinned_lean
+        name: Install the pinned Lean toolchain
+        shell: bash
+        run: bash ci/install_pinned_lean.sh
+      - name: Check SORA Parliament decisions through governed runtime activation
+        working-directory: formal/lean
+        run: |
+          lake build ParliamentUpgrade
+          lake env leanchecker ParliamentUpgrade
+          lake env lean --run tools/ParliamentUpgradeVectors.lean --check
+      - name: Check source anchors for SORA Parliament and runtime upgrades
+        run: python3 -B scripts/formal/parliament_upgrade_contract.py --check
+      - name: Check Sumeragi safety and liveness
+        working-directory: formal/lean
+        run: |
+          lake build Sumeragi
+          lake env leanchecker Sumeragi
+          lake env lean --run tools/SumeragiConformance.lean --check
+          lake env lean --run tools/AvailabilityFieldTables.lean
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: sumeragi-formal-replay
+      - name: Rebuild SORA Parliament and runtime upgrade Rust refinement evidence
+        run: python3 -B scripts/formal/parliament_rust_refinement.py --check
+      - name: Check compiled Sumeragi reducer, node driver programs and release-build sites
+        run: |
+          python3 -B scripts/formal/sumeragi_reducer_refinement.py --check
+          python3 -B scripts/formal/sumeragi_input_ir.py --check
+          python3 -B scripts/formal/sumeragi_reducer_mir.py --emit iroha_sumeragi "$RUNNER_TEMP/reducer.mir"
+          python3 -B scripts/formal/sumeragi_reducer_mir.py --emit iroha_core "$RUNNER_TEMP/iroha_core.mir"
+          python3 -B scripts/formal/sumeragi_commit_route_ir.py --check --mir "$RUNNER_TEMP/iroha_core.mir"
+          python3 -B scripts/formal/sumeragi_exec_queue_mir.py --check --mir-core "$RUNNER_TEMP/iroha_core.mir"
+          python3 -B scripts/formal/sumeragi_profile_sites.py --check --mir "$RUNNER_TEMP/reducer.mir" --core-mir "$RUNNER_TEMP/iroha_core.mir"
+      - name: Match the proved signing rules to the Rust methods
+        run: python3 -B scripts/formal/sumeragi_signing_refinement.py --check
+      - name: Match the proved timeout table and Tick decisions to Rust
+        run: python3 -B scripts/formal/sumeragi_timeout_refinement.py --check
+      - name: Regenerate and compare the compiled quorum and pacemaker arithmetic
+        run: python3 -B scripts/formal/sumeragi_arithmetic_ir.py --check
+      - name: Prove certified finality on fresh Rust restart and silent-leader traces
+        run: python3 -B scripts/formal/sumeragi_replay.py
+      - name: Check native DA row admission and reconstruction readiness against Lean
+        run: python3 -B scripts/formal/sumeragi_availability_refinement.py --check
+      - name: Replay the observer daemon's recorded last-row admissions
+        run: python3 -B scripts/formal/sumeragi_daemon_replay.py
+      - name: Check the AVX2 and NEON RS16 intrinsics
+        run: |
+          python3 -B scripts/formal/sumeragi_avx2_refinement.py --check
+          python3 -B scripts/formal/sumeragi_neon_refinement.py --check
+      - name: Check the portable RS16 destination writes
+        run: python3 -B scripts/formal/sumeragi_scalar_refinement.py --check
+      - name: Check compact RS16 decoder return and byte ranges
+        run: python3 -B scripts/formal/sumeragi_return_refinement.py --check
+      - name: Check compact RS16 workspace partitioning
+        run: python3 -B scripts/formal/sumeragi_workspace_refinement.py --check
+      - name: Check the funded compact RS16 producer and parity kernel calls
+        run: python3 -B scripts/formal/sumeragi_encoder_refinement.py --check
+      - name: Check the RS16 weight workspace against the Lean index rules
+        run: python3 -B scripts/formal/sumeragi_weight_refinement.py --check
+      - name: Match RS16 scalar product tables and lookup indices to Rust
+        run: python3 -B scripts/formal/sumeragi_kernel_refinement.py --check
+      - name: Match RS16 field tables and interpolation coefficients to Rust
+        run: python3 -B scripts/formal/sumeragi_field_refinement.py --check
+      - name: Check reducer, driver persistence and DA/RBC completion queues
+        run: python3 -B scripts/formal/sumeragi_driver_refinement.py --check
+      - name: Compare Rust committee and leader rules with Lean
+        run: cargo test --locked -p iroha_sumeragi --features sim --test lean_conformance
+      - name: Check FASTPQ safety and liveness
+        working-directory: formal/lean
+        run: |
+          lake build Fastpq
+          lake env leanchecker Fastpq
+          lake env lean --run tools/FastpqFieldVectors.lean --check
+      - name: Check native AMX safety and liveness
+        working-directory: formal/lean
+        run: |
+          lake build Amx
+          lake env leanchecker Amx
+          lake env lean --run tools/FastpqAmxVectors.lean --check
+      - name: Check the FASTPQ and AMX models against their reviewed Rust sources
+        run: python3 -B scripts/formal/fastpq_amx_contract.py --check
+      - name: Check the Sumeragi models against their reviewed Rust sources
+        run: python3 -B scripts/formal/sumeragi_contract.py --check
+      - name: Check the catalog and its Rust anchors
+        run: python3 -B scripts/formal/isi_catalog.py --check
+      - name: Check that the conformance vectors are what the models compute
+        run: python3 -B scripts/formal/isi_conformance.py --check
+      - name: Build the proof kernel mirror
+        working-directory: formal/lean
+        run: lake build Kotodama
+      - name: Exercise the checkers' rejection controls
+        run: |
+          python3 -m pip install --disable-pip-version-check pytest
+          python3 -B -m pytest -q scripts/tests/sumeragi_last_row_ci_test.py
+          python3 -B -m pytest -q pytests/scripts/parliament_*_test.py
+          python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
+          python3 -B -m pytest -q scripts/fastpq/tests/test_deep_hiding_candidate.py -k current_q77_full_closure
+          python3 -B -m pytest -q pytests/scripts/sumeragi_signing_refinement_test.py pytests/scripts/sumeragi_arithmetic_ir_test.py pytests/scripts/sumeragi_pacemaker_ir_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_timeout_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_*_mir_test.py pytests/scripts/sumeragi_commit_height_ir_test.py pytests/scripts/sumeragi_input_ir_test.py pytests/scripts/sumeragi_commit_route_ir_test.py
+          SUMERAGI_REDUCER_MIR="$RUNNER_TEMP/reducer.mir" SUMERAGI_CORE_MIR="$RUNNER_TEMP/iroha_core.mir" python3 -B -m pytest -q pytests/scripts/sumeragi_profile_sites_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_driver_refinement_test.py pytests/scripts/sumeragi_driver_replay_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_availability_replay_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_daemon_replay_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_availability_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_avx2_refinement_test.py pytests/scripts/sumeragi_neon_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_scalar_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_return_refinement_test.py pytests/scripts/sumeragi_workspace_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_encoder_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_weight_refinement_test.py pytests/scripts/sumeragi_weight_kernel_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_kernel_refinement_test.py pytests/scripts/sumeragi_kernel_lookup_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_field_refinement_test.py pytests/scripts/sumeragi_field_arithmetic_test.py
+          python3 -B -m pytest -q pytests/scripts/sumeragi_replay_test.py pytests/scripts/sumeragi_contract_test.py pytests/scripts/fastpq_amx_contract_test.py
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: isi-conformance
+      - name: Exercise native signed-row acquisition and erasure reconstruction
+        run: |
+          cargo test --locked -p iroha_sumeragi --lib availability::
+          cargo test --locked -p iroha_primitives --lib erasure::rs16::
+      - name: Exercise the q77 query decoder and native AMX decision and handoff rules
+        run: |
+          cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 fastpq_amx_formal::
+          cargo test --locked -p fastpq_isi --lib compact_challenge::tests::
+          cargo test --locked -p iroha_data_model --lib sumeragi_amx::
+      - name: Check FASTPQ CPU field arithmetic, DEEP composition and merged FRI fibers
+        run: >-
+          cargo test --locked -p fastpq_prover --lib -- field::tests:: backend::fri_fold::tests::
+          backend::deep_polynomial::tests:: backend::deep_composition::tests::
+          backend::air_degree::tests:: backend::fixed_schedule::tests:: backend::compact_public_columns::tests::
+          backend::compact_hash_quotient::tests:: backend::compact_smt_quotient::tests:: backend::public_table::tests::
+          backend::deep_masked_quotient::tests::full_relation_plan_uses_actual_degrees_and_refuses_budget_and_source_mismatch
+          backend::deep_engine::tests::shared_fibers_check_every_incoming_coordinate_before_authentication_or_deduplication
+          backend::deep_engine::tests::nonconstant_coefficient_chain_checks_fiber_coordinates_cosets_and_challenges
+      - name: Replay jury decisions, validator support and upgrade notice against Rust
+        run: |
+          cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 parliament_upgrade_formal::
+      - name: Exercise Core receipt publication, rollback and certificate restore
+        run: >-
+          cargo test --locked -p iroha_core --lib --
+          governance::parliament_anonymous::world_pass::runtime_upgrade::
+          governance::parliament_anonymous::tests::restore_height_
+          governance::parliament_anonymous::tests::a_restored_state_
+          state::deserialize::parliament_anonymous_restore_tests::a_corrupted_predecessor_cut_refuses_the_restore
+          state::deserialize::parliament_anonymous_restore_tests::restore_refuses_malformed_or_uninstalled_runtime_receipts
+          runtime::change_set::tests::activation_needs_every_validator_and_the_notice
+          runtime::change_set::tests::block_start_activates_a_supported_change_set_at_its_height
+          runtime::change_set::tests::block_start_lapses_a_change_set_without_every_validator
+          runtime::change_set::tests::block_start_stops_a_release_that_cannot_execute_the_successor
+          runtime::change_set::tests::block_start_stops_a_release_that_cannot_install_the_successor_storage
+      - *install_pinned_lean
+      - name: Replay node timeout persistence, quorum formation, certified application and Kura storage
+        run: python3 -B scripts/formal/sumeragi_driver_replay.py
+      - name: Check Kura commit-marker sync recovery
+        run: >-
+          cargo test --locked -p iroha_core --lib --
+          kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement
+          kura::tests::commit_marker_ack_failure_with_new_readback_commits_append
+          kura::tests::startup_recovers_both_abrupt_da_rewrite_boundaries
+          --exact
+      - name: Replay the conformance vectors against the Rust handlers
+        run: cargo test --locked -p iroha_core --features iroha-core-tests --test isi_conformance

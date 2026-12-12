@@ -1,0 +1,16 @@
+--kind
+signed_manifest
+--out
+dist/sorafs-reference-sdk-release-signed-manifest-canary.json
+--deployment-id
+reference-sdk-release-20260701
+--environment
+production
+--generated-at-unix
+1800699880
+--now-unix
+1800700000
+--signed-manifest-source-context
+/operator-runtime/reviewed-release/signed-manifest-sources.json
+--signed-manifest-source-context-sha256
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

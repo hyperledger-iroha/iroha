@@ -1,35 +1,70 @@
 //! Sora Name Service data structures for registrar APIs.
 
+/// Independently authenticated current native SNS leases at a selected certified World cut.
+pub mod lease;
+/// Deterministic policy pricing used by consensus and native clients.
+pub mod pricing;
+
+use crate::account::{AccountAddress, AccountId};
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use blake3::Hasher;
 use derive_more::Display;
 use iroha_crypto::PublicKey;
-use iroha_primitives::json::Json;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name;
+use iroha_primitives::{json::Json, numeric::Quantity};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use thiserror::Error;
-
-use crate::{
-    account::{AccountAddress, AccountId},
-    metadata::Metadata,
-    name,
-};
-
 /// Unique identifier assigned to a top-level suffix (e.g., `.sora`).
 pub type SuffixId = u16;
-
 /// Fixed suffix id for full account-alias lease records.
 pub const ACCOUNT_ALIAS_SUFFIX_ID: SuffixId = 0x1001;
 /// Fixed suffix id for domain-name lease records.
 pub const DOMAIN_NAME_SUFFIX_ID: SuffixId = 0x1002;
 /// Fixed suffix id for dataspace-alias lease records.
 pub const DATASPACE_ALIAS_SUFFIX_ID: SuffixId = 0x1003;
-
+/// Reserved dataspace alias of the universal dataspace (`DataSpaceId::UNIVERSAL`).
+pub const RESERVED_UNIVERSAL_DATASPACE_ALIAS: &str = "universal";
+/// Derive the deterministic dataspace id for a SNS dataspace alias.
+///
+/// The identity is the full dataspace-alias name hash, so every peer and light client derives
+/// the same id without a catalog. The reserved universal alias maps to the universal dataspace.
+/// Returns `None` when the alias is not a canonical SNS label.
+#[must_use]
+pub fn dataspace_id_for_alias(alias: &str) -> Option<iroha_model_base::topology::DataSpaceId> {
+    use iroha_model_base::topology::DataSpaceId;
+    let selector = NameSelectorV1::new(DATASPACE_ALIAS_SUFFIX_ID, alias.trim()).ok()?;
+    if selector.label == RESERVED_UNIVERSAL_DATASPACE_ALIAS {
+        return Some(DataSpaceId::UNIVERSAL);
+    }
+    Some(DataSpaceId::from_hash(&selector.name_hash()))
+}
+/// Canonical native World storage key for an exact SNS record selector.
+#[must_use]
+pub fn record_storage_key(selector: &NameSelectorV1) -> iroha_model_base::state_path::StatePath {
+    format!(
+        "sns/records/{}/{}",
+        selector.suffix_id,
+        hex::encode(selector.name_hash())
+    )
+    .parse()
+    .expect("canonical SNS storage key is a valid StatePath")
+}
 /// Canonical selector payload for SNS names.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::NameSelectorV1")]
 pub struct NameSelectorV1 {
     /// Selector encoding version (currently `1`).
     pub version: u8,
@@ -38,11 +73,9 @@ pub struct NameSelectorV1 {
     /// Lowercase, NFC-normalised label.
     pub label: String,
 }
-
 impl NameSelectorV1 {
     /// Current selector version.
     pub const VERSION: u8 = 1;
-
     /// Construct a selector by canonicalising the provided label.
     ///
     /// # Errors
@@ -68,7 +101,6 @@ impl NameSelectorV1 {
             label: canonical,
         })
     }
-
     /// Compute the deterministic name hash used as the registry key.
     #[must_use]
     pub fn name_hash(&self) -> [u8; 32] {
@@ -78,14 +110,12 @@ impl NameSelectorV1 {
         hasher.update(self.label.as_bytes());
         *hasher.finalize().as_bytes()
     }
-
     /// Borrow the normalised label.
     #[must_use]
     pub fn normalized_label(&self) -> &str {
         &self.label
     }
 }
-
 /// Errors raised while constructing [`NameSelectorV1`].
 #[derive(Debug, Display, Error)]
 pub enum NameSelectorError {
@@ -93,13 +123,20 @@ pub enum NameSelectorError {
     #[display("{_0}")]
     InvalidLabel(String),
 }
-
 /// Record describing the canonical ownership state of a SNS name.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::NameRecordV1")]
 pub struct NameRecordV1 {
     /// Canonical selector for the registered label.
     pub selector: NameSelectorV1,
@@ -107,6 +144,9 @@ pub struct NameRecordV1 {
     pub name_hash: [u8; 32],
     /// Account that currently controls the registration.
     pub owner: AccountId,
+    /// Required monotonic ownership generation used to invalidate signed delegations after
+    /// transfer. The first-release wire layout never infers a missing generation.
+    pub ownership_generation: u64,
     /// Controller descriptors (accounts, resolver templates, or external payloads).
     pub controllers: Vec<NameControllerV1>,
     /// Lifecycle state (active, grace, frozen, etc.).
@@ -126,7 +166,6 @@ pub struct NameRecordV1 {
     /// Optional auction state for premium or Dutch reopen flows.
     pub auction: Option<NameAuctionStateV1>,
 }
-
 impl NameRecordV1 {
     /// Construct a new record with the supplied parameters.
     #[allow(clippy::too_many_arguments)]
@@ -146,6 +185,7 @@ impl NameRecordV1 {
             selector,
             name_hash,
             owner,
+            ownership_generation: 1,
             controllers,
             status: NameStatus::Active,
             pricing_class,
@@ -157,18 +197,29 @@ impl NameRecordV1 {
             auction: None,
         }
     }
+    /// Replace the owner and advance the authoritative ownership generation.
+    pub fn transfer_owner(&mut self, owner: AccountId) {
+        if self.owner != owner {
+            self.ownership_generation = self.ownership_generation.saturating_add(1);
+        }
+        self.owner = owner;
+    }
 }
-
 /// Lifecycle state of a SNS registration.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "status", content = "detail", no_fast_from_json)
-)]
+#[norito(tag = "status", content = "detail", no_fast_from_json)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sns::NameStatus")]
 pub enum NameStatus {
     /// Registration is active and fully paid.
     Active,
@@ -181,61 +232,88 @@ pub enum NameStatus {
     /// Registration has been permanently retired.
     Tombstoned(NameTombstoneStateV1),
 }
-
 /// Details captured when a registration is frozen.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::NameFrozenStateV1")]
 pub struct NameFrozenStateV1 {
     /// Reason recorded by governance/guardian.
     pub reason: String,
     /// Timestamp (ms) when the freeze lifts automatically.
     pub until_ms: u64,
 }
-
 /// Details captured when a registration is tombstoned.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::NameTombstoneStateV1")]
 pub struct NameTombstoneStateV1 {
     /// Reason recorded by governance/guardian.
     pub reason: String,
 }
-
 /// Canonical representation of token amounts used by SNS pricing.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::TokenValue")]
 pub struct TokenValue {
     /// Settlement asset-holding identifier (`<asset-definition-id>#<account-id>`).
     pub asset_id: String,
-    /// Amount expressed in the asset's native units.
-    pub amount: u128,
+    /// Exact non-negative amount expressed in the asset's native precision.
+    pub amount: Quantity,
 }
-
 impl TokenValue {
     /// Construct a new token amount.
     #[must_use]
-    pub fn new(asset_id: impl Into<String>, amount: u128) -> Self {
+    pub fn new(asset_id: impl Into<String>, amount: Quantity) -> Self {
         Self {
             asset_id: asset_id.into(),
             amount,
         }
     }
 }
-
 /// Auction metadata recorded for pending or running auctions.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::NameAuctionStateV1")]
 pub struct NameAuctionStateV1 {
     /// Auction flavour.
     pub kind: AuctionKind,
@@ -250,30 +328,42 @@ pub struct NameAuctionStateV1 {
     /// Settlement transaction hash once the auction closes.
     pub settlement_tx: Option<Json>,
 }
-
 /// Supported auction kinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "kind", content = "detail", no_fast_from_json)
-)]
+#[norito(tag = "kind", content = "detail", no_fast_from_json)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sns::AuctionKind")]
 pub enum AuctionKind {
     /// 72h commit / 24h reveal sealed-bid auction.
     VickreyCommitReveal,
     /// Dutch reopen (descending price) for expired names.
     DutchReopen,
 }
-
 /// Controller descriptor referencing account addresses or resolver templates.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::NameControllerV1")]
 pub struct NameControllerV1 {
     /// Controller classification.
     pub controller_type: ControllerType,
@@ -284,7 +374,6 @@ pub struct NameControllerV1 {
     /// Free-form metadata payload describing UX hints.
     pub payload: Metadata,
 }
-
 impl NameControllerV1 {
     /// Convenience helper for single-account controllers.
     pub fn account(address: &AccountAddress) -> Self {
@@ -296,17 +385,22 @@ impl NameControllerV1 {
         }
     }
 }
-
 /// Supported controller categories.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "kind", content = "detail", no_fast_from_json)
-)]
+#[norito(tag = "kind", content = "detail", no_fast_from_json)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sns::ControllerType")]
 pub enum ControllerType {
     /// Single account address controller.
     Account,
@@ -317,159 +411,20 @@ pub enum ControllerType {
     /// External link / application-defined payload.
     ExternalLink,
 }
-
-/// Registrar request for creating a new name.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct RegisterNameRequestV1 {
-    /// Selector describing the requested label + suffix.
-    pub selector: NameSelectorV1,
-    /// Owner account.
-    pub owner: AccountId,
-    /// Initial controller list.
-    pub controllers: Vec<NameControllerV1>,
-    /// Registration term in years.
-    pub term_years: u8,
-    /// Optional steward-advertised pricing class identifier.
-    pub pricing_class_hint: Option<u8>,
-    /// Payment evidence submitted alongside the request.
-    pub payment: PaymentProofV1,
-    /// Governance evidence (council vote hashes, steward acknowledgement, etc.).
-    pub governance: Option<GovernanceHookV1>,
-    /// Arbitrary metadata.
-    pub metadata: Metadata,
-}
-
-/// Response emitted after a successful registration.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct RegisterNameResponseV1 {
-    /// Canonical name record returned by the registrar.
-    pub name_record: NameRecordV1,
-}
-
-/// Renewal request body.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct RenewNameRequestV1 {
-    /// Additional term to purchase (years).
-    pub term_years: u8,
-    /// Payment evidence (covers base + surcharges).
-    pub payment: PaymentProofV1,
-}
-
-/// Transfer request body.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct TransferNameRequestV1 {
-    /// New owner account identifier.
-    pub new_owner: AccountId,
-    /// Governance evidence proving the transfer was approved.
-    pub governance: GovernanceHookV1,
-}
-
-/// Controller update request body.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct UpdateControllersRequestV1 {
-    /// Replacement controller set.
-    pub controllers: Vec<NameControllerV1>,
-}
-
-/// Freeze request body (guardian-issued).
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct FreezeNameRequestV1 {
-    /// Reason captured in the freeze log.
-    pub reason: String,
-    /// Timestamp (ms) when the freeze should auto-expire.
-    pub until_ms: u64,
-    /// Guardian ticket signature proving the freeze approval (base64-encoded JSON).
-    pub guardian_ticket: Json,
-}
-
-/// Reserved label assignment body.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct ReservedAssignmentRequestV1 {
-    /// Intended owner account.
-    pub owner: AccountId,
-    /// Governance evidence referencing the reserved label decision.
-    pub governance: GovernanceHookV1,
-    /// Additional metadata captured with the assignment.
-    pub metadata: Metadata,
-}
-
-/// Payment evidence submitted alongside registrar operations.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct PaymentProofV1 {
-    /// Asset identifier used for settlement (e.g., `61CtjvNd9T3THAR65GsMVHr82Bjc`).
-    pub asset_id: String,
-    /// Gross amount paid (base price + surcharges) in SNS payment units.
-    ///
-    /// Nexus XOR policies use nano-XOR so sub-XOR lease prices can be expressed
-    /// without changing this integer proof format.
-    pub gross_amount: u64,
-    /// Net amount forwarded to the registry (after referral rebates), in SNS payment units.
-    pub net_amount: u64,
-    /// Settlement transaction hash (canonical hex string or JSON hash encoding).
-    pub settlement_tx: Json,
-    /// Account that authorised the payment.
-    pub payer: AccountId,
-    /// Steward or treasury signature attesting to the settlement (base64-encoded JSON).
-    pub signature: Json,
-}
-
-/// Governance evidence wrapper.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct GovernanceHookV1 {
-    /// Governance proposal identifier.
-    pub proposal_id: String,
-    /// Council vote hash (hex string/JSON blob).
-    pub council_vote_hash: Json,
-    /// DAO vote hash (hex string/JSON blob).
-    pub dao_vote_hash: Json,
-    /// Steward acknowledgement signature.
-    pub steward_ack: Json,
-    /// Optional guardian clearance signature.
-    pub guardian_clearance: Option<Json>,
-}
-
 /// Steward-advertised pricing tier definition.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::PriceTierV1")]
 pub struct PriceTierV1 {
     /// Tier identifier.
     pub tier_id: u8,
@@ -486,13 +441,20 @@ pub struct PriceTierV1 {
     /// Maximum purchase duration allowed by this tier.
     pub max_duration_years: u8,
 }
-
 /// Reserved label assignment controlled by governance.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::ReservedNameV1")]
 pub struct ReservedNameV1 {
     /// Canonical lowercase label.
     pub normalized_label: String,
@@ -503,13 +465,21 @@ pub struct ReservedNameV1 {
     /// Notes captured with the reservation.
     pub note: String,
 }
-
 /// Basis-point split describing how funds are routed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::SuffixFeeSplitV1")]
 pub struct SuffixFeeSplitV1 {
     /// Treasury share (basis points).
     pub treasury_bps: u16,
@@ -520,17 +490,22 @@ pub struct SuffixFeeSplitV1 {
     /// Escrow allocation (basis points).
     pub escrow_bps: u16,
 }
-
 /// Policy lifecycle state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "status", content = "detail", no_fast_from_json)
-)]
+#[norito(tag = "status", content = "detail", no_fast_from_json)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sns::SuffixStatus")]
 pub enum SuffixStatus {
     /// Policy active and available for registration.
     Active,
@@ -539,13 +514,20 @@ pub enum SuffixStatus {
     /// Permanently revoked.
     Revoked,
 }
-
 /// Minimal suffix policy definition consumed by the registrar.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::sns::SuffixPolicyV1")]
 pub struct SuffixPolicyV1 {
     /// Assigned identifier.
     pub suffix_id: SuffixId,
@@ -580,7 +562,6 @@ pub struct SuffixPolicyV1 {
     /// Free-form metadata (KPI covenants, annex references).
     pub metadata: Metadata,
 }
-
 impl SuffixPolicyV1 {
     /// Returns the canonical lowercase suffix string.
     #[must_use]
@@ -588,11 +569,9 @@ impl SuffixPolicyV1 {
         self.suffix.to_lowercase()
     }
 }
-
 /// Convenience helpers for building example payloads inside docs/tests.
 pub mod fixtures {
     use super::*;
-
     /// Deterministic steward account used in fixtures/tests.
     pub fn steward_account() -> AccountId {
         // Use a known-valid ed25519 point so parsing is stable in tests.
@@ -602,7 +581,6 @@ pub mod fixtures {
                 .expect("valid steward key literal");
         AccountId::new(key)
     }
-
     /// Deterministic default policy fixture used in docs/tests.
     pub fn default_policy() -> SuffixPolicyV1 {
         let steward = steward_account();
@@ -627,7 +605,10 @@ pub mod fixtures {
             pricing: vec![PriceTierV1 {
                 tier_id: 0,
                 label_regex: "^[a-z0-9]{3,}$".to_string(),
-                base_price: TokenValue::new(payment_asset_id, 500_000_000),
+                base_price: TokenValue::new(
+                    payment_asset_id,
+                    "0.5".parse().expect("canonical fixture price"),
+                ),
                 auction_kind: AuctionKind::VickreyCommitReveal,
                 dutch_floor: None,
                 min_duration_years: 1,
@@ -645,30 +626,44 @@ pub mod fixtures {
         }
     }
 }
-
 /// Re-export commonly used SNS types.
 pub mod prelude {
     pub use super::{
-        AuctionKind, ControllerType, FreezeNameRequestV1, GovernanceHookV1, NameAuctionStateV1,
-        NameControllerV1, NameRecordV1, NameSelectorError, NameSelectorV1, NameStatus,
-        PaymentProofV1, PriceTierV1, RegisterNameRequestV1, RegisterNameResponseV1,
-        RenewNameRequestV1, ReservedAssignmentRequestV1, ReservedNameV1, SuffixFeeSplitV1,
-        SuffixId, SuffixPolicyV1, SuffixStatus, TokenValue, TransferNameRequestV1,
-        UpdateControllersRequestV1, fixtures,
+        AuctionKind, ControllerType, NameAuctionStateV1, NameControllerV1, NameRecordV1,
+        NameSelectorError, NameSelectorV1, NameStatus, PriceTierV1, ReservedNameV1,
+        SuffixFeeSplitV1, SuffixId, SuffixPolicyV1, SuffixStatus, TokenValue, fixtures,
     };
 }
-
 #[cfg(test)]
 mod tests {
+
+    use super::{DOMAIN_NAME_SUFFIX_ID, NameRecordV1, NameSelectorV1};
     use super::{TokenValue, fixtures};
 
+    use iroha_model_base::metadata::Metadata;
+    use iroha_primitives::numeric::Numeric;
+    use norito::codec::{Decode, Encode};
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::sns::tests::ForgedTokenValue")]
+    struct ForgedTokenValue {
+        asset_id: String,
+        amount: Numeric,
+    }
     #[test]
     fn token_value_new_assigns_fields() {
-        let value = TokenValue::new("61CtjvNd9T3THAR65GsMVHr82Bjc", 120);
+        let value = TokenValue::new("61CtjvNd9T3THAR65GsMVHr82Bjc", 120_u64.into());
         assert_eq!(value.asset_id, "61CtjvNd9T3THAR65GsMVHr82Bjc");
-        assert_eq!(value.amount, 120);
+        assert_eq!(value.amount, 120_u64.into());
     }
-
+    #[test]
+    fn sns_token_values_reject_negative_numeric_payloads() {
+        let encoded = ForgedTokenValue {
+            asset_id: "xor#universal".to_owned(),
+            amount: Numeric::new(-1_i32, 0),
+        }
+        .encode();
+        assert!(TokenValue::decode(&mut encoded.as_slice()).is_err());
+    }
     #[test]
     fn default_policy_exposes_pricing_and_reserved_names() {
         let policy = fixtures::default_policy();
@@ -679,7 +674,6 @@ mod tests {
         );
         assert_eq!(policy.status, super::SuffixStatus::Active);
     }
-
     #[test]
     fn default_policy_uses_settlement_holding_for_pricing() {
         let policy = fixtures::default_policy();
@@ -692,4 +686,37 @@ mod tests {
             policy.payment_asset_id
         );
     }
+
+    #[test]
+    fn name_record_json_requires_ownership_generation() {
+        let selector = NameSelectorV1::new(DOMAIN_NAME_SUFFIX_ID, "owner.universal")
+            .expect("canonical domain-name selector");
+        let record = NameRecordV1::new(
+            selector,
+            fixtures::steward_account(),
+            Vec::new(),
+            0,
+            0,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            Metadata::default(),
+        );
+        let mut value = norito::json::to_value(&record).expect("serialize SNS name record");
+        value
+            .as_object_mut()
+            .expect("name record object")
+            .remove("ownership_generation")
+            .expect("ownership generation is encoded");
+        assert!(
+            norito::json::from_value::<NameRecordV1>(value).is_err(),
+            "the first-release SNS record must reject a missing ownership generation"
+        );
+    }
+
+    #[cfg(test)]
+    mod captured_sns_schema_tests;
 }
+
+#[cfg(test)]
+mod captured_sns_schema_tests;

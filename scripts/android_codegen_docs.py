@@ -3,13 +3,10 @@
 Generate Markdown documentation from the Android Norito codegen manifests.
 
 This script consumes the JSON artifacts emitted by norito_codegen_exporter and
-produces human-readable references under docs/source/sdk/android/generated/.
+produces human-readable references under specs/sdk/android/generated/.
 Alongside the instruction/builder summaries it now emits a manifest catalog
 that cross-references discriminants with their schema hashes and builder
 metadata so Docs/DevRel can link a single index from the roadmap deliverables.
-When invoked with `--locale` it additionally ensures the requested translation
-stubs (for example `.ja.md` or `.he.md`) exist next to the English output so
-localization stays in lockstep with the generated docs.
 """
 
 from __future__ import annotations
@@ -18,7 +15,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -27,12 +24,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.append(str(SCRIPT_DIR))
 
 try:
-    import sync_docs_i18n
+    import check_android_codegen_parity
 except ModuleNotFoundError:  # pragma: no cover - tooling script should exist
-    sync_docs_i18n = None
-
-I18N_MANIFEST_PATH = REPO_ROOT / "docs" / "i18n" / "manifest.json"
-
+    check_android_codegen_parity = None
 
 def load_json(path: Path) -> dict:
     with path.open("r", encoding="utf-8") as handle:
@@ -221,6 +215,29 @@ def render_manifest_catalog(
     out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
+def render_codegen_metadata(
+    manifest: dict,
+    builder_index: dict,
+    out_path: Path,
+) -> None:
+    """Write deterministic descriptor hashes consumed by the parity check."""
+
+    if check_android_codegen_parity is None:
+        raise RuntimeError(
+            "check_android_codegen_parity.py is unavailable; "
+            "cannot generate descriptor metadata"
+        )
+    metadata = check_android_codegen_parity.build_codegen_metadata(
+        manifest,
+        builder_index,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(metadata, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 MANIFEST_TYPE_TABLES: dict[str, dict] = {
     "PinPolicy": {
         "kind": "struct",
@@ -251,12 +268,12 @@ MANIFEST_TYPE_TABLES: dict[str, dict] = {
             {
                 "name": "code_hash",
                 "type": "Option<Hash>",
-                "description": "Blake2b-32 digest of the `.to` program body (bytes after the IVM header).",
+                "description": "Domain-separated canonical hash of the complete deployable `.to` artifact, including its execution header, `CNTR`, literals, and code.",
             },
             {
                 "name": "abi_hash",
                 "type": "Option<Hash>",
-                "description": "Hash of the syscall/pointer ABI surface for the supplied `abi_version` (see `docs/source/ivm_header.md`).",
+                "description": "Hash of the syscall/pointer ABI surface for the supplied `abi_version` (see `specs/ivm_header.md`).",
             },
             {
                 "name": "compiler_fingerprint",
@@ -266,7 +283,7 @@ MANIFEST_TYPE_TABLES: dict[str, dict] = {
             {
                 "name": "features_bitmap",
                 "type": "Option<u64>",
-                "description": "Bitmask of build features (SIMD, CUDA, etc.).",
+                "description": "Compiler-derived, hash-covered V1 execution capability bit (ZK is the only bit); never host SIMD, Metal, or CUDA availability.",
             },
             {
                 "name": "access_set_hints",
@@ -309,7 +326,7 @@ MANIFEST_TYPE_TABLES: dict[str, dict] = {
             {
                 "name": "kind",
                 "type": "EntryPointKind",
-                "description": "Role of the entrypoint (`Public`, `Hajimari`, or `Kaizen`).",
+                "description": "Role of the entrypoint (`Kotoage`, `View`, `Hajimari`, or `Kaizen`).",
             },
             {
                 "name": "permission",
@@ -432,16 +449,23 @@ MANIFEST_TYPE_TABLES: dict[str, dict] = {
         "kind": "struct",
         "description": "Alias binding payload approved alongside a manifest.",
         "fields": [
-            {"name": "name", "type": "String", "description": "Alias label (e.g., `docs`)."},
+            {
+                "name": "name",
+                "type": "String",
+                "description": "Canonical ASCII alias label matching `[a-z0-9._-]{1,128}`.",
+            },
             {
                 "name": "namespace",
                 "type": "String",
-                "description": "Alias namespace (e.g., `sora`).",
+                "description": "Canonical ASCII alias namespace matching `[a-z0-9._-]{1,128}`.",
             },
             {
                 "name": "proof",
                 "type": "Vec<u8>",
-                "description": "Norito-encoded alias proof bytes (base64 in JSON).",
+                "description": (
+                    "Non-empty canonical Norito alias proof bytes (canonical padded "
+                    "base64 in JSON; decoded size at most 1 MiB)."
+                ),
             },
         ],
     },
@@ -457,7 +481,7 @@ MANIFEST_TYPE_TABLES: dict[str, dict] = {
 }
 
 SMART_CONTRACT_FIXTURE = (
-    "docs/source/sdk/android/generated/fixtures/"
+    "specs/sdk/android/generated/fixtures/"
     "smart_contract_code_executor_hashes.json"
 )
 
@@ -467,12 +491,33 @@ SMART_CONTRACT_NOTES: dict[str, list[str]] = {
         f"Sample hash pair derived from `defaults/executor.to` lives in `{SMART_CONTRACT_FIXTURE}` for deterministic builder tests.",
     ],
     "iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes": [
-        "`code_hash` must equal the Blake2b-32 digest of the program body (bytes after the IVM header); duplicate uploads re-use the stored bytes.",
+        "`code_hash` must equal the domain-separated canonical hash of the complete deployable `.to` artifact; duplicate uploads re-use the stored bytes.",
         f"Use the hashes in `{SMART_CONTRACT_FIXTURE}` to verify `.to` parsing logic in automation.",
     ],
     "iroha_data_model::isi::smart_contract_code::ActivateContractInstance": [
-        "Requires manifests and bytecode to exist for the supplied `code_hash`; activation binds `(namespace, contract_id)` to that digest.",
-        "Protected namespaces continue to enforce governance approval, so Android SDKs should surface deterministic errors when admission fails.",
+        "Requires a retained lifecycle record, its exact non-zero `expected_revision`, and registered manifest plus bytecode for `code_hash`; raw activation cannot create an address.",
+        "Only the current account owner may submit this raw instruction; Parliament activation uses the certified governance lifecycle corridor.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::DeactivateContractInstance": [
+        "Requires an active retained lifecycle record and its exact non-zero `expected_revision`; successful deactivation advances the revision but preserves origin and ownership.",
+        "Only the current account owner may submit this raw instruction; Parliament deactivation uses the certified governance lifecycle corridor.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::SetContractParliamentDelegation": [
+        "Only the current account owner may change delegation, guarded by the exact lifecycle `expected_revision`.",
+        "Delegated Parliament may activate or deactivate through certified governance, but cannot transfer ownership or change delegation.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::OfferContractOwnership": [
+        "The current account owner records a revision-guarded pending owner; ownership does not move until a separate acceptance.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::AcceptContractOwnership": [
+        "Only the pending account owner may accept; successful acceptance clears the offer and Parliament delegation and advances the lifecycle revision.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::CancelContractOwnershipOffer": [
+        "Only the current account owner may cancel an outstanding offer, guarded by the exact lifecycle `expected_revision`.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::CommitContractDeployment": [
+        "Atomically creates a fresh account-owned lifecycle and rotates the stable alias under compare-and-swap deployment guards.",
+        "Raw deployment is rejected for protected namespaces; those addresses are created only by the certified Parliament deployment corridor.",
     ],
     "iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes": [
         "Removal succeeds only when no manifest or active instance references the target `code_hash`; provide an audit reason when automating removals.",
@@ -574,16 +619,6 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--builders", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument(
-        "--locale",
-        dest="locales",
-        action="append",
-        default=[],
-        help=(
-            "Locale code to generate translation stubs for. "
-            "May be specified multiple times (e.g., --locale ja --locale he)."
-        ),
-    )
     args = parser.parse_args()
 
     manifest = load_json(args.manifest)
@@ -593,6 +628,7 @@ def main() -> None:
     instructions_path = output_dir / "instructions.md"
     builders_path = output_dir / "builders.md"
     catalog_path = output_dir / "manifest_catalog.md"
+    metadata_path = output_dir / "codegen_manifest_metadata.json"
 
     render_instructions(manifest.get("instructions", []), instructions_path)
     render_builders(builder_index.get("builders", []), builders_path)
@@ -601,44 +637,7 @@ def main() -> None:
         builder_index.get("builders", []),
         catalog_path,
     )
-    ensure_locale_stubs(
-        [instructions_path, builders_path, catalog_path], args.locales or []
-    )
-
-
-def ensure_locale_stubs(out_paths: List[Path], locales: List[str]) -> None:
-    """Ensure requested locale stubs exist next to generated docs."""
-
-    normalized = sorted({code.strip() for code in locales if code})
-    if not normalized:
-        return
-
-    if sync_docs_i18n is None:
-        raise RuntimeError(
-            "sync_docs_i18n.py is unavailable; cannot generate locale stubs"
-        )
-
-    manifest = sync_docs_i18n.Manifest.load(I18N_MANIFEST_PATH)
-    lang_map = {lang.code: lang for lang in manifest.targets}
-    unknown = [code for code in normalized if code not in lang_map]
-    if unknown:
-        raise ValueError(
-            f"Unknown locale code(s) requested: {', '.join(sorted(unknown))}"
-        )
-
-    for out_path in out_paths:
-        rel = out_path.relative_to(REPO_ROOT)
-        for code in normalized:
-            lang = lang_map[code]
-            translation_rel = sync_docs_i18n.compute_translation_path(rel, code)
-            translation_abs = REPO_ROOT / translation_rel
-            action = sync_docs_i18n.ensure_stub(
-                out_path, translation_abs, lang, dry_run=False
-            )
-            if action == "create":
-                print(f"[i18n] created {translation_rel.as_posix()}")
-            elif action == "update":
-                print(f"[i18n] updated {translation_rel.as_posix()}")
+    render_codegen_metadata(manifest, builder_index, metadata_path)
 
 
 if __name__ == "__main__":

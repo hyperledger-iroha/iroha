@@ -3,18 +3,46 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
+import re
 import signal
+import socketserver
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 __all__ = ["ToriiMockServer", "main"]
+
+_CURRENT_DATA_MODEL_VERSION = 4
+# Canonical Sora account controlled by the first RFC 8032 Ed25519 test key.
+_MOCK_ACCOUNT_ID = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+
+
+def _artifact_fixture_key(value: str) -> str:
+    """Fixture keys bind one canonical full-width dataspace and artifact digest."""
+    match = re.fullmatch(r"(0|[1-9][0-9]*)/([0-9a-f]{64})", value)
+    if match is None or int(match[1]) >= 1 << 64 or int(match[2][-1], 16) & 1 != 1:
+        raise ValueError("artifact fixture key must be canonical dataspace/code-hash")
+    return value
+
+
+def _default_governance_proposal_draft() -> Dict[str, Any]:
+    return {
+        "proposal_id": "11" * 32,
+        "tx_instructions": [
+            {
+"wire_id": "iroha.instruction.v1::governance::ProposeDeployContract",
+                "payload_hex": "00ff",
+            }
+        ],
+    }
 
 
 @dataclass
@@ -24,12 +52,37 @@ class _Response:
     headers: Dict[str, str] = field(default_factory=dict)
 
 
+def _canonical_hash(seed: int) -> str:
+    """Return a canonical marked Iroha hash literal for mock payloads."""
+
+    body_bytes = bytearray([seed & 0xFF] * 32)
+    body_bytes[-1] |= 1
+    body = body_bytes.hex().upper()
+    crc = 0xFFFF
+    for byte in f"hash:{body}".encode("ascii"):
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return f"hash:{body}#{crc:04X}"
+
+
+
+
 class _ToriiHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address, RequestHandlerClass, state: "_MockState"):
         super().__init__(server_address, RequestHandlerClass)
         self.mock_state = state
+
+    def server_bind(self) -> None:
+        # The mock only serves a numeric loopback address. HTTPServer's default
+        # binding performs a reverse-DNS lookup that can stall isolated runners.
+        socketserver.TCPServer.server_bind(self)
+        server_name, self.server_port = self.server_address[:2]
+        if not isinstance(server_name, str):
+            raise TypeError("mock Torii requires a numeric loopback host string")
+        self.server_name = server_name
 
 
 class _ToriiHandler(BaseHTTPRequestHandler):
@@ -80,42 +133,25 @@ class _MockState:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._attachment_seq = 0
-        self._report_seq = 0
         self.attachments: Dict[str, Dict[str, Any]] = {}
-        self.prover_reports: Dict[str, Dict[str, Any]] = {}
         self.sumeragi_status: Dict[str, Any] = {}
-        self.sumeragi_leader: Dict[str, Any] = {}
-        self.sumeragi_telemetry: Dict[str, Any] = {}
-        self.sumeragi_rbc_status: Dict[str, Any] = {}
-        self.sumeragi_rbc_sessions: Dict[str, Any] = {}
         self.pipeline_sequences: Dict[str, Dict[str, Any]] = {}
         self.pipeline_next_plan: Optional[Dict[str, Any]] = None
+        self.pipeline_preflight: Dict[str, Any] = {}
         self.pipeline_scenario = "success"
         self._pipeline_submit_seq = 0
         self.accounts: Dict[str, Dict[str, Any]] = {}
         self.gov_referenda: Dict[str, Dict[str, Any]] = {}
-        self.gov_council_current: Dict[str, Any] = {}
-        self.gov_council_audit: Dict[str, Any] = {}
-        self.gov_council_derive_result: Dict[str, Any] = {}
-        self.gov_council_persist_result: Dict[str, Any] = {}
         self.gov_contracts: Dict[str, Dict[str, Any]] = {}
         self.contract_manifests: Dict[str, Dict[str, Any]] = {}
         self.contract_code_bytes: Dict[str, Dict[str, Any]] = {}
-        self.contract_deploy_response: Dict[str, Any] = {}
-        self.contract_bundle_response: Dict[str, Any] = {}
-        self.contract_bundle_receipts: Dict[str, Dict[str, Any]] = {}
-        self.contract_bundle_error: Optional[Dict[str, Any]] = None
         self.contract_call_response: Dict[str, Any] = {}
         self.gov_proposals: Dict[str, Dict[str, Any]] = {}
         self.gov_propose_deploy_response: Dict[str, Any] = {}
-        self.gov_finalize_response: Dict[str, Any] = {}
-        self.gov_enact_response: Dict[str, Any] = {}
         self.gov_protected_namespaces: Dict[str, Any] = {}
         self.gov_locks: Dict[str, Dict[str, Any]] = {}
         self.gov_tallies: Dict[str, Dict[str, Any]] = {}
         self.gov_unlock_stats: Dict[str, Any] = {}
-        self.sccp_message_artifacts: Dict[str, Dict[str, Any]] = {}
-        self.sccp_message_jobs: Dict[str, Dict[str, Any]] = {}
         self.reset()
 
     # ------------------------------------------------------------------
@@ -139,40 +175,19 @@ class _MockState:
         if method == "DELETE" and path.startswith("/v1/zk/attachments/"):
             attachment_id = path.split("/")[-1]
             return self._attachment_delete(attachment_id)
-        if method == "GET" and path == "/v1/zk/prover/reports":
-            return self._prover_list(params)
-        if method == "GET" and path == "/v1/zk/prover/reports/count":
-            return self._prover_count(params)
-        if method == "GET" and path.startswith("/v1/zk/prover/reports/"):
-            report_id = path.split("/")[-1]
-            return self._prover_get(report_id)
-        if method == "DELETE" and path.startswith("/v1/zk/prover/reports/"):
-            report_id = path.split("/")[-1]
-            return self._prover_delete(report_id)
-        if method == "DELETE" and path == "/v1/zk/prover/reports":
-            return self._prover_delete_filtered(params)
-        if method == "POST" and path in {"/transaction", "/v1/pipeline/transactions", "/v1/transactions"}:
+        if method == "POST" and path == "/v1/pipeline/transactions":
             return self._pipeline_submit(body)
-        if method == "GET" and path in {"/v1/pipeline/transactions/status", "/v1/transactions/status"}:
+        if method == "GET" and path == "/v1/pipeline/transactions/status":
             return self._pipeline_status(params)
+        if method == "GET" and path == "/v1/pipeline/preflight":
+            return _json_response(HTTPStatus.OK, self.pipeline_preflight)
         if method == "GET" and path.startswith("/v1/accounts/"):
             account_id = unquote(path.rsplit("/", 1)[-1])
             return self._account_get(account_id)
         if method == "POST" and path == "/v1/gov/proposals/deploy-contract":
             return self._gov_propose_deploy(body)
-        if method == "POST" and path == "/v1/contracts/deploy":
-            return self._contracts_deploy(body)
-        if method == "POST" and path == "/v1/contracts/deploy-bundle":
-            return self._contracts_deploy_bundle(params, body)
-        if method == "GET" and path.startswith("/v1/contracts/deploy-bundles/"):
-            bundle_digest = path.split("/")[-1]
-            return self._contracts_deploy_bundle_status(bundle_digest)
         if method == "POST" and path == "/v1/contracts/call":
             return self._contracts_call(body)
-        if method == "POST" and path == "/v1/gov/finalize":
-            return self._gov_finalize(body)
-        if method == "POST" and path == "/v1/gov/enact":
-            return self._gov_enact(body)
         if method == "POST" and path == "/v1/gov/protected-namespaces":
             return self._gov_protected_set(body)
         if method == "GET" and path == "/v1/gov/protected-namespaces":
@@ -188,23 +203,15 @@ class _MockState:
             return self._gov_referendum_get(referendum_id)
         if method == "POST" and path == "/v1/gov/ballots/plain":
             return self._gov_ballot_plain(body)
-        if method == "POST" and path == "/v1/gov/ballots/zk":
-            return self._gov_ballot_zk(body)
-        if method == "GET" and path == "/v1/gov/council/current":
-            return _json_response(HTTPStatus.OK, self.gov_council_current)
-        if method == "GET" and path == "/v1/gov/council/audit":
-            epoch = _parse_int(params.get("epoch"))
-            return self._gov_council_audit(epoch)
-        if method == "POST" and path == "/v1/gov/council/derive-vrf":
-            return self._gov_council_derive(body)
-        if method == "POST" and path == "/v1/gov/council/persist":
-            return self._gov_council_persist(body)
-        if method == "GET" and path.startswith("/v1/contracts/code-bytes/"):
-            code_hash = path.split("/")[-1]
-            return self._contracts_code_bytes(code_hash)
-        if method == "GET" and path.startswith("/v1/contracts/code/"):
-            code_hash = path.split("/")[-1]
-            return self._contracts_manifest_get(code_hash)
+        if method == "POST" and path == "/v1/gov/ballots/zk-v1":
+            return self._gov_ballot_zk_v1(body)
+        if method == "GET" and path.startswith("/v1/contracts/artifacts/"):
+            segments = path.split("/")
+            if len(segments) == 6:
+                return self._contracts_manifest_get(segments[4], segments[5])
+            if len(segments) == 7 and segments[6] == "bytes":
+                return self._contracts_code_bytes(segments[4], segments[5])
+            return _json_response(HTTPStatus.NOT_FOUND, {"error": "unknown artifact route"})
         if method == "GET" and path.startswith("/v1/gov/tally/"):
             referendum_id = path.split("/")[-1]
             return self._gov_tally_get(referendum_id)
@@ -215,36 +222,16 @@ class _MockState:
             return self._gov_unlock_stats()
         if method == "GET" and path == "/v1/sumeragi/status":
             return _json_response(HTTPStatus.OK, self.sumeragi_status)
-        if method == "GET" and path == "/v1/sumeragi/leader":
-            return _json_response(HTTPStatus.OK, self.sumeragi_leader)
-        if method == "GET" and path == "/v1/sumeragi/telemetry":
-            return _json_response(HTTPStatus.OK, self.sumeragi_telemetry)
-        if method == "GET" and path == "/v1/sumeragi/rbc":
-            return _json_response(HTTPStatus.OK, self.sumeragi_rbc_status)
-        if method == "GET" and path == "/v1/sumeragi/rbc/sessions":
-            return _json_response(HTTPStatus.OK, self.sumeragi_rbc_sessions)
         if method == "GET" and path == "/v1/node/capabilities":
             return _json_response(HTTPStatus.OK, self.node_capabilities)
-        if method == "GET" and path == "/v1/sccp/capabilities":
-            return _json_response(HTTPStatus.OK, self.sccp_capabilities)
-        if method == "GET" and path == "/v1/sccp/manifests":
-            return _json_response(HTTPStatus.OK, self.sccp_proof_manifests)
-        if method == "GET" and path.startswith("/v1/sccp/artifacts/message/"):
-            message_id = path.split("/")[-1].lower()
-            return self._sccp_message_artifact_get(message_id)
-        if method == "GET" and path.startswith("/v1/sccp/jobs/message/"):
-            message_id = path.split("/")[-1].lower()
-            return self._sccp_message_job_get(message_id)
         if method == "POST" and path == "/__mock__/pipeline/config":
             return self._pipeline_config(body)
         if method == "POST" and path == "/__mock__/accounts/config":
             return self._account_config(body)
-        if method == "POST" and path == "/__mock__/contracts/config":
-            return self._contracts_config(body)
+        if method == "POST" and path == "/__mock__/sumeragi/config":
+            return self._sumeragi_config(body)
         if method == "POST" and path == "/__mock__/gov/config":
             return self._gov_config(body)
-        if method == "POST" and path == "/__mock__/sccp/config":
-            return self._sccp_config(body)
         if method == "POST" and path == "/__mock__/reset":
             self.reset()
             return _Response(HTTPStatus.OK, body=b"{}", headers={"Content-Type": "application/json"})
@@ -253,77 +240,58 @@ class _MockState:
     def reset(self) -> None:
         with self._lock:
             self.attachments.clear()
-            self.prover_reports.clear()
             self._attachment_seq = 0
-            self._report_seq = 0
             self.pipeline_sequences.clear()
             self.pipeline_next_plan = None
+            self.pipeline_preflight = {
+                "schema_version": 1,
+                "chain_height": 0,
+                # Torii serves only the signed-genesis target block time here; SDKs derive
+                # their stall threshold from it (`PIPELINE_STALL_BLOCK_CADENCES`).
+                "sumeragi": {"block_cadence_ms": 1000},
+                "admission": {
+                    "max_signatures": 32,
+                    "max_instructions": 4096,
+                    "max_tx_bytes": 1048576,
+                    "max_decompressed_bytes": 1048576,
+                    "max_metadata_depth": 16,
+                },
+                "block": {"max_transactions": 512},
+                "pipeline": {
+                    "signature_batch_max_ed25519": 64,
+                    "signature_batch_max_secp256k1": 16,
+                    "signature_batch_max_pqc": 8,
+                    "signature_batch_max_bls": 16,
+                    "overlay_max_instructions": 0,
+                    "ivm_max_cycles_upper_bound": 2_000_000,
+                    "ivm_admission_cycle_limit": 1_000_000,
+                    "ivm_max_decoded_instructions": 1048576,
+                },
+                "queue": {"size": 0, "queued": 0, "inflight": 0},
+                "fees": {
+                    "fee_asset_id": "xor#sora",
+                    "fee_sink_account_id": _MOCK_ACCOUNT_ID,
+                    "base_fee": "0",
+                    "per_byte_fee": "0",
+                    "per_instruction_fee": "0",
+                    "per_gas_unit_fee": "0",
+                    "sponsor_vault_custody_account_id": _MOCK_ACCOUNT_ID,
+                    "successful_claim_fee_exempt_authorities": [],
+                },
+            }
             self.pipeline_scenario = "success"
             self._pipeline_submit_seq = 0
             self.accounts.clear()
             self.gov_referenda.clear()
-            self.gov_council_current = {"epoch": 0, "members": []}
-            self.gov_council_audit = {
-                "epoch": 0,
-                "seed_hex": "00" * 32,
-                "chain_id": "00000000-0000-0000-0000-000000000000",
-                "beacon_hex": "00" * 32,
-            }
-            self.gov_council_derive_result = {"ok": True, "epoch": 0, "members": []}
-            self.gov_council_persist_result = {"ok": True, "epoch": 0, "members": []}
             self.gov_contracts.clear()
             self.contract_manifests.clear()
             self.contract_code_bytes.clear()
-            self.contract_deploy_response = {
-                "ok": True,
-                "bundle_name": "single-contract-deploy",
-                "bundle_digest": "mock-single-contract-digest",
-                "chain_fingerprint": "mock-chain@height-0",
-                "dry_run": False,
-                "completed_stages": ["plan", "deploy"],
-                "failure_point": None,
-                "contracts": [
-                    {
-                        "name": "router::universal",
-                        "contract_alias": "router::universal",
-                        "contract_address": "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
-                        "previous_contract_address": None,
-                        "upgraded": False,
-                        "dataspace": "universal",
-                        "deploy_nonce": 0,
-                        "tx_hash_hex": "11" * 32,
-                        "code_hash_hex": "22" * 32,
-                        "abi_hash_hex": "33" * 32,
-                        "status": "submitted",
-                    }
-                ],
-                "init_calls": [],
-                "assertions": [],
-            }
-            self.contract_bundle_response = {
-                "bundle_digest": "mock-bundle-digest",
-                "chain_fingerprint": "mock-chain@height-0",
-            }
-            self.contract_bundle_receipts = {}
-            self.contract_bundle_error = None
-            self.contract_call_response = {
-                "ok": True,
-                "submitted": True,
-                "dataspace": "universal",
-                "code_hash_hex": "22" * 32,
-                "abi_hash_hex": "33" * 32,
-                "creation_time_ms": 0,
-                "contract_address": "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
-                "tx_hash_hex": "44" * 32,
-                "entrypoint": "ping",
-                "transaction_scaffold_b64": "AQID",
-                "signed_transaction_b64": "BAUG",
-                "signing_message_b64": "BwgJ",
-            }
+
+            # Contract preparation requires an explicitly configured exact QP
+            # payload fixture; a fabricated byte string is never signable.
+            self.contract_call_response = {}
             self.gov_proposals.clear()
-            self.gov_propose_deploy_response = {"ok": True, "proposal_id": "mock-proposal"}
-            self.gov_finalize_response = {"ok": True, "tx_instructions": []}
-            self.gov_enact_response = {"ok": True, "tx_instructions": []}
+            self.gov_propose_deploy_response = _default_governance_proposal_draft()
             self.gov_protected_namespaces = {"found": False, "namespaces": []}
             self.gov_locks.clear()
             self.gov_tallies.clear()
@@ -335,128 +303,10 @@ class _MockState:
             }
             self.node_capabilities = {
                 "abi_version": 1,
-                "data_model_version": 1,
-                "signed_transaction_schema_hash_hex": "7ad1ae306dffd89a7ad1ae306dffd89a",
+                "data_model_version": _CURRENT_DATA_MODEL_VERSION,
+                "signed_transaction_schema_hash_hex": "7ab5ff9c572efb316deac478f19209c5",
             }
-            self.sccp_capabilities = {
-                "local_domain": 0,
-                "local_chain": "sora",
-                "proof_family": "stark-fri-v1",
-                "burn_bundle_path": "/v1/sccp/proofs/burn/{message_id}",
-                "governance_bundle_path": "/v1/sccp/proofs/governance/{message_id}",
-                "message_bundle_path": "/v1/sccp/proofs/message/{message_id}",
-                "message_proof_path": "/v1/sccp/artifacts/message/{message_id}",
-                "message_job_path": "/v1/sccp/jobs/message/{message_id}",
-                "proof_manifest_path": "/v1/sccp/manifests",
-                "burn_registry_backend": "bridge/sccp/burn-v1",
-                "governance_registry_backend": "bridge/sccp/governance-v1",
-                "proof_submit_path": "/v1/bridge/proofs/submit",
-                "message_submit_path": "/v1/bridge/messages",
-                "message_payload_kinds": ["asset_register", "route_activate", "transfer"],
-                "codecs": [],
-                "counterparties": [],
-            }
-            self.sccp_proof_manifests = {
-                "local_domain": 0,
-                "local_chain": "sora",
-                "proof_family": "stark-fri-v1",
-                "manifests": [],
-            }
-            self.sccp_message_artifacts = {}
-            self.sccp_message_jobs = {}
-            self._seed_reports()
             self._seed_sumeragi()
-
-    def _contracts_config(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid contracts config: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("contracts config must be an object")
-
-        bundle_response = payload.get("bundle_response")
-        if bundle_response is not None:
-            if not isinstance(bundle_response, dict):
-                raise ValueError("bundle_response must be an object")
-            self.contract_bundle_response = dict(bundle_response)
-
-        bundle_receipts = payload.get("bundle_receipts")
-        if bundle_receipts is not None:
-            if not isinstance(bundle_receipts, dict):
-                raise ValueError("bundle_receipts must be an object")
-            normalized_receipts: Dict[str, Dict[str, Any]] = {}
-            for bundle_digest, receipt in bundle_receipts.items():
-                if not isinstance(receipt, dict):
-                    raise ValueError("bundle_receipts entry must be an object")
-                normalized_receipts[str(bundle_digest)] = dict(receipt)
-            self.contract_bundle_receipts = normalized_receipts
-
-        bundle_error = payload.get("bundle_error")
-        if bundle_error is not None:
-            if not isinstance(bundle_error, dict):
-                raise ValueError("bundle_error must be an object")
-            self.contract_bundle_error = dict(bundle_error)
-        elif "bundle_error" in payload:
-            self.contract_bundle_error = None
-
-        return _json_response(HTTPStatus.OK, {"ok": True})
-
-    def _sccp_config(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid sccp config: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("sccp config must be an object")
-
-        capabilities = payload.get("capabilities")
-        if capabilities is not None:
-            if not isinstance(capabilities, dict):
-                raise ValueError("capabilities must be an object")
-            self.sccp_capabilities = dict(capabilities)
-
-        manifests = payload.get("manifests")
-        if manifests is not None:
-            if not isinstance(manifests, dict):
-                raise ValueError("manifests must be an object")
-            self.sccp_proof_manifests = dict(manifests)
-
-        artifacts = payload.get("message_artifacts")
-        if artifacts is not None:
-            if not isinstance(artifacts, dict):
-                raise ValueError("message_artifacts must be an object")
-            normalized_artifacts: Dict[str, Dict[str, Any]] = {}
-            for message_id, artifact in artifacts.items():
-                if not isinstance(artifact, dict):
-                    raise ValueError("message_artifacts entry must be an object")
-                normalized_artifacts[str(message_id).lower()] = dict(artifact)
-            self.sccp_message_artifacts = normalized_artifacts
-
-        jobs = payload.get("message_jobs")
-        if jobs is not None:
-            if not isinstance(jobs, dict):
-                raise ValueError("message_jobs must be an object")
-            normalized_jobs: Dict[str, Dict[str, Any]] = {}
-            for message_id, job in jobs.items():
-                if not isinstance(job, dict):
-                    raise ValueError("message_jobs entry must be an object")
-                normalized_jobs[str(message_id).lower()] = dict(job)
-            self.sccp_message_jobs = normalized_jobs
-
-        return _json_response(HTTPStatus.OK, {"ok": True})
-
-    def _sccp_message_artifact_get(self, message_id: str) -> _Response:
-        payload = self.sccp_message_artifacts.get(message_id)
-        if payload is None:
-            return _json_response(HTTPStatus.NOT_FOUND, {"error": "not found"})
-        return _json_response(HTTPStatus.OK, payload)
-
-    def _sccp_message_job_get(self, message_id: str) -> _Response:
-        payload = self.sccp_message_jobs.get(message_id)
-        if payload is None:
-            return _json_response(HTTPStatus.NOT_FOUND, {"error": "not found"})
-        return _json_response(HTTPStatus.OK, payload)
 
     # ------------------------------------------------------------------
     # Governance endpoints
@@ -487,46 +337,11 @@ class _MockState:
             new_state[referendum_id] = {
                 "referendum": referendum_payload,
                 "ballot_plain": entry.get("ballot_plain_response"),
-                "ballot_zk": entry.get("ballot_zk_response"),
+                "ballot_zk_v1": entry.get("ballot_zk_response"),
+                "ballot_plain_request": entry.get("ballot_plain_request"),
+                "ballot_zk_request": entry.get("ballot_zk_request"),
             }
         self.gov_referenda = new_state
-
-        council_current = payload.get("council_current")
-        if council_current is not None:
-            if not isinstance(council_current, dict):
-                raise ValueError("council_current must be an object")
-            self.gov_council_current = dict(council_current)
-        else:
-            self.gov_council_current = {"epoch": 0, "members": []}
-
-        council_audit = payload.get("council_audit")
-        if council_audit is not None:
-            if not isinstance(council_audit, dict):
-                raise ValueError("council_audit must be an object")
-            self.gov_council_audit = dict(council_audit)
-        else:
-            self.gov_council_audit = {
-                "epoch": 0,
-                "seed_hex": "00" * 32,
-                "chain_id": "00000000-0000-0000-0000-000000000000",
-                "beacon_hex": "00" * 32,
-            }
-
-        derive_result = payload.get("council_derive_response")
-        if derive_result is not None:
-            if not isinstance(derive_result, dict):
-                raise ValueError("council_derive_response must be an object")
-            self.gov_council_derive_result = dict(derive_result)
-        else:
-            self.gov_council_derive_result = {"ok": True, "epoch": 0, "members": []}
-
-        persist_result = payload.get("council_persist_response")
-        if persist_result is not None:
-            if not isinstance(persist_result, dict):
-                raise ValueError("council_persist_response must be an object")
-            self.gov_council_persist_result = dict(persist_result)
-        else:
-            self.gov_council_persist_result = {"ok": True, "epoch": 0, "members": []}
 
         gov_contracts_payload = payload.get("gov_contracts")
         if gov_contracts_payload is not None:
@@ -549,7 +364,7 @@ class _MockState:
             for key, value in manifests_payload.items():
                 if not isinstance(value, dict):
                     raise ValueError("manifest entry must be an object")
-                normalized_manifests[str(key).lower()] = value
+                normalized_manifests[_artifact_fixture_key(str(key))] = value
             self.contract_manifests = normalized_manifests
         else:
             self.contract_manifests = {}
@@ -562,16 +377,10 @@ class _MockState:
             for key, value in code_bytes_payload.items():
                 if not isinstance(value, dict):
                     raise ValueError("code_bytes entry must be an object")
-                normalized_code_bytes[str(key).lower()] = value
+                normalized_code_bytes[_artifact_fixture_key(str(key))] = value
             self.contract_code_bytes = normalized_code_bytes
         else:
             self.contract_code_bytes = {}
-
-        contract_deploy_payload = payload.get("contract_deploy_response")
-        if contract_deploy_payload is not None:
-            if not isinstance(contract_deploy_payload, dict):
-                raise ValueError("contract_deploy_response must be an object")
-            self.contract_deploy_response = dict(contract_deploy_payload)
 
         contract_call_payload = payload.get("contract_call_response")
         if contract_call_payload is not None:
@@ -598,23 +407,7 @@ class _MockState:
                 raise ValueError("propose_deploy_response must be an object")
             self.gov_propose_deploy_response = dict(propose_payload)
         else:
-            self.gov_propose_deploy_response = {"ok": True, "proposal_id": "mock-proposal"}
-
-        finalize_payload = payload.get("finalize_response")
-        if finalize_payload is not None:
-            if not isinstance(finalize_payload, dict):
-                raise ValueError("finalize_response must be an object")
-            self.gov_finalize_response = dict(finalize_payload)
-        else:
-            self.gov_finalize_response = {"ok": True, "tx_instructions": []}
-
-        enact_payload = payload.get("enact_response")
-        if enact_payload is not None:
-            if not isinstance(enact_payload, dict):
-                raise ValueError("enact_response must be an object")
-            self.gov_enact_response = dict(enact_payload)
-        else:
-            self.gov_enact_response = {"ok": True, "tx_instructions": []}
+            self.gov_propose_deploy_response = _default_governance_proposal_draft()
 
         protected_payload = payload.get("protected_namespaces")
         if protected_payload is not None:
@@ -713,39 +506,43 @@ class _MockState:
                 raise ValueError("propose-deploy payload must be an object")
             if ("contract_address" in payload) == ("contract_alias" in payload):
                 raise ValueError("propose-deploy payload must include exactly one of contract_address or contract_alias")
+            allowed_fields = {
+                "proposal_operator",
+                "contract_address",
+                "contract_alias",
+                "abi_version",
+                "code_hash",
+                "abi_hash",
+                "manifest_provenance",
+            }
+            unknown_fields = sorted(set(payload).difference(allowed_fields))
+            if unknown_fields:
+                raise ValueError(
+                    f"propose-deploy payload contains unknown field '{unknown_fields[0]}'"
+                )
+            if payload.get("proposal_operator") is None:
+                raise ValueError("propose-deploy proposal_operator is required")
+            _ensure_governance_owner_canonical(
+                payload["proposal_operator"], context="propose-deploy proposal_operator"
+            )
+            if payload.get("abi_version") != 1 or isinstance(payload.get("abi_version"), bool):
+                raise ValueError("propose-deploy abi_version must be the integer 1")
             for key in ("code_hash", "abi_hash"):
-                if key not in payload:
-                    raise ValueError(f"propose-deploy payload missing '{key}'")
+                value = payload.get(key)
+                if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                    raise ValueError(
+                        f"propose-deploy payload '{key}' must be 32 lowercase hexadecimal bytes"
+                    )
+            provenance = payload.get("manifest_provenance")
+            if provenance is not None:
+                if not isinstance(provenance, dict) or set(provenance) != {
+                    "signer",
+                    "signature",
+                }:
+                    raise ValueError(
+                        "propose-deploy manifest_provenance must contain exactly signer and signature"
+                    )
         response = json.loads(json.dumps(self.gov_propose_deploy_response))
-        return _json_response(HTTPStatus.OK, response)
-
-    def _gov_finalize(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid finalize payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("finalize payload must be an object")
-        referendum_id = payload.get("referendum_id")
-        proposal_id = payload.get("proposal_id")
-        if not isinstance(referendum_id, str):
-            raise ValueError("referendum_id must be provided")
-        if not isinstance(proposal_id, str):
-            raise ValueError("proposal_id must be provided")
-        response = json.loads(json.dumps(self.gov_finalize_response))
-        return _json_response(HTTPStatus.OK, response)
-
-    def _gov_enact(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid enact payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("enact payload must be an object")
-        proposal_id = payload.get("proposal_id")
-        if not isinstance(proposal_id, str):
-            raise ValueError("proposal_id must be provided")
-        response = json.loads(json.dumps(self.gov_enact_response))
         return _json_response(HTTPStatus.OK, response)
 
     def _gov_protected_set(self, body: bytes) -> _Response:
@@ -841,233 +638,114 @@ class _MockState:
         entry = self.gov_referenda.get(referendum_id)
         if entry is None or entry.get("ballot_plain") is None:
             raise KeyError("governance plain ballot not configured")
+        expected = entry.get("ballot_plain_request")
+        if expected is not None and payload != expected:
+            raise ValueError("plain ballot differs from the exact configured request")
         return _json_response(HTTPStatus.OK, entry["ballot_plain"])
 
-    def _gov_ballot_zk(self, body: bytes) -> _Response:
+    def _gov_ballot_zk_v1(self, body: bytes) -> _Response:
         try:
             payload = json.loads(body.decode("utf-8") or "{}")
         except json.JSONDecodeError as err:
-            raise ValueError(f"invalid zk ballot payload: {err}") from err
-        election_id = payload.get("election_id")
-        if not isinstance(election_id, str):
-            raise ValueError("election_id must be provided")
-        public_inputs = payload.get("public")
-        if public_inputs is not None:
-            if not isinstance(public_inputs, Mapping):
-                raise ValueError("public inputs must be a JSON object")
-            has_owner = public_inputs.get("owner") is not None
-            has_amount = public_inputs.get("amount") is not None
-            has_duration = public_inputs.get("duration_blocks") is not None
-            if (has_owner or has_amount or has_duration) and not (
-                has_owner and has_amount and has_duration
+            raise ValueError(f"invalid zk-v1 ballot payload: {err}") from err
+        if not isinstance(payload, dict):
+            raise ValueError("zk-v1 ballot payload must be an object")
+        supported_fields = {
+            "authority",
+            "network_id",
+            "election_id",
+            "backend",
+            "envelope_b64",
+            "root_hint",
+            "owner",
+            "amount",
+            "duration_blocks",
+            "direction",
+            "nullifier",
+        }
+        unknown = sorted(set(payload).difference(supported_fields))
+        if unknown:
+            raise ValueError(f"zk-v1 ballot payload contains unknown field {unknown[0]!r}")
+        for field_name in ("authority", "network_id", "election_id", "backend"):
+            value = payload.get(field_name)
+            if (
+                not isinstance(value, str)
+                or not value
+                or value != value.strip()
+                or any(char.isspace() for char in value)
             ):
                 raise ValueError(
-                    "lock hints must include owner, amount, duration_blocks"
+                    f"zk-v1 ballot payload.{field_name} must be an exact token"
                 )
-            _ensure_governance_owner_canonical(
-                public_inputs.get("owner"),
-                context="zk ballot public inputs",
+        envelope_b64 = payload.get("envelope_b64")
+        if not isinstance(envelope_b64, str) or not envelope_b64:
+            raise ValueError("zk-v1 ballot payload.envelope_b64 must be non-empty base64")
+        try:
+            envelope = base64.b64decode(envelope_b64, validate=True)
+        except (ValueError, binascii.Error) as err:
+            raise ValueError("zk-v1 ballot payload.envelope_b64 must be valid base64") from err
+        if not envelope or base64.b64encode(envelope).decode("ascii") != envelope_b64:
+            raise ValueError("zk-v1 ballot payload.envelope_b64 must be canonical base64")
+        election_id = payload.get("election_id")
+        if not isinstance(election_id, str):
+            raise ValueError("zk-v1 ballot payload.election_id must be an exact token")
+        has_owner = payload.get("owner") is not None
+        has_amount = payload.get("amount") is not None
+        has_duration = payload.get("duration_blocks") is not None
+        if (has_owner or has_amount or has_duration) and not (
+            has_owner and has_amount and has_duration
+        ):
+            raise ValueError(
+                "zk-v1 lock hints must include owner, amount, duration_blocks"
             )
+        _ensure_governance_owner_canonical(
+            payload.get("owner"),
+            context="zk-v1 ballot",
+        )
         entry = self.gov_referenda.get(election_id)
-        if entry is None or entry.get("ballot_zk") is None:
-            raise KeyError("governance zk ballot not configured")
-        return _json_response(HTTPStatus.OK, entry["ballot_zk"])
+        if entry is None or entry.get("ballot_zk_v1") is None:
+            raise KeyError("governance zk-v1 ballot not configured")
+        expected = entry.get("ballot_zk_request")
+        if expected is not None and payload != expected:
+            raise ValueError("zk-v1 ballot differs from the exact configured request")
+        return _json_response(HTTPStatus.OK, entry["ballot_zk_v1"])
 
     def _gov_contract_get(self, contract_address: str) -> _Response:
         entry = self.gov_contracts.get(contract_address)
         if entry is None:
             return _json_response(
                 HTTPStatus.OK,
-                {"found": False, "contract_address": contract_address, "dataspace": None, "code_hash_hex": None},
+                {
+                    "found": False,
+                    "contract_address": contract_address,
+                    "dataspace": "universal",
+                },
             )
         payload = dict(entry)
         payload.setdefault("found", True)
         payload.setdefault("contract_address", contract_address)
         return _json_response(HTTPStatus.OK, payload)
 
-    def _gov_council_audit(self, epoch: Optional[int]) -> _Response:
-        payload = dict(self.gov_council_audit)
-        if epoch is not None and "epoch" not in payload:
-            payload["epoch"] = epoch
-        return _json_response(HTTPStatus.OK, payload)
-
-    def _gov_council_derive(self, body: bytes) -> _Response:
-        if body:
-            try:
-                json.loads(body.decode("utf-8") or "{}")
-            except json.JSONDecodeError as err:
-                raise ValueError(f"invalid council derive payload: {err}") from err
-        return _json_response(HTTPStatus.OK, self.gov_council_derive_result)
-
-    def _gov_council_persist(self, body: bytes) -> _Response:
-        if body:
-            try:
-                json.loads(body.decode("utf-8") or "{}")
-            except json.JSONDecodeError as err:
-                raise ValueError(f"invalid council persist payload: {err}") from err
-        return _json_response(HTTPStatus.OK, self.gov_council_persist_result)
-
-    def _contracts_manifest_get(self, code_hash: str) -> _Response:
-        key = code_hash.lower()
+    def _contracts_manifest_get(self, dataspace: str, code_hash: str) -> _Response:
+        try:
+            key = _artifact_fixture_key(f"{dataspace}/{code_hash}")
+        except ValueError:
+            return _json_response(HTTPStatus.BAD_REQUEST, {"error": "invalid artifact identity"})
         payload = self.contract_manifests.get(key)
         if payload is None:
             return _json_response(HTTPStatus.NOT_FOUND, {"error": "manifest not found"})
         return _json_response(HTTPStatus.OK, payload)
 
-    def _contracts_code_bytes(self, code_hash: str) -> _Response:
-        key = code_hash.lower()
+    def _contracts_code_bytes(self, dataspace: str, code_hash: str) -> _Response:
+        try:
+            key = _artifact_fixture_key(f"{dataspace}/{code_hash}")
+        except ValueError:
+            return _json_response(HTTPStatus.BAD_REQUEST, {"error": "invalid artifact identity"})
         payload = self.contract_code_bytes.get(key)
         if payload is None:
             return _json_response(HTTPStatus.NOT_FOUND, {"error": "code bytes not found"})
         return _json_response(HTTPStatus.OK, payload)
 
-    def _contracts_deploy(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid contract deploy payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("contract deploy payload must be an object")
-        for key in ("authority", "private_key", "code_b64", "contract_alias"):
-            value = payload.get(key)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"contract deploy payload missing '{key}'")
-        if "dataspace" in payload:
-            raise ValueError("contract deploy payload must not include dataspace")
-        if "manifest" in payload:
-            raise ValueError("contract deploy payload must not include manifest")
-        if "lease_expiry_ms" in payload and not isinstance(payload.get("lease_expiry_ms"), (int, float, str)):
-            raise ValueError("contract deploy payload lease_expiry_ms must be numeric")
-        receipt = dict(self.contract_deploy_response)
-        contracts = receipt.get("contracts")
-        if isinstance(contracts, list) and contracts:
-            contract = dict(contracts[0])
-            contract.setdefault("name", payload["contract_alias"])
-            contract.setdefault("contract_alias", payload["contract_alias"])
-            receipt["contracts"] = [contract]
-        return _json_response(HTTPStatus.ACCEPTED, receipt)
-
-    def _contracts_deploy_bundle(
-        self,
-        params: Mapping[str, List[str]],
-        body: bytes,
-    ) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid contract bundle payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("contract bundle payload must be an object")
-        for key in ("bundle_name", "authority", "private_key"):
-            value = payload.get(key)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"contract bundle payload missing '{key}'")
-        contracts = payload.get("contracts")
-        if not isinstance(contracts, list) or not contracts:
-            raise ValueError("contract bundle payload must include non-empty contracts")
-        for index, contract in enumerate(contracts):
-            if not isinstance(contract, dict):
-                raise ValueError(f"contract bundle contract[{index}] must be an object")
-            for key in ("name", "contract_alias", "code_b64"):
-                value = contract.get(key)
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError(
-                        f"contract bundle contract[{index}] missing '{key}'"
-                    )
-
-        if self.contract_bundle_error is not None:
-            status_value = self.contract_bundle_error.get("status", HTTPStatus.BAD_REQUEST)
-            try:
-                status = int(status_value)
-            except (TypeError, ValueError) as err:
-                raise ValueError("bundle_error.status must be numeric") from err
-            error_body = self.contract_bundle_error.get(
-                "body",
-                {"error": "mock contract bundle error"},
-            )
-            return _json_response(status, error_body)
-
-        dry_run = _is_true(params.get("dry_run"))
-        receipt = {
-            "ok": True,
-            "bundle_name": payload["bundle_name"],
-            "bundle_digest": "mock-bundle-digest",
-            "chain_fingerprint": "mock-chain@height-0",
-            "dry_run": dry_run,
-            "completed_stages": ["plan"] if dry_run else ["plan", "deploy"],
-            "failure_point": None,
-            "contracts": [],
-            "init_calls": [],
-            "assertions": [],
-        }
-        if self.contract_bundle_response:
-            receipt.update(dict(self.contract_bundle_response))
-
-        receipt["contracts"] = [
-            {
-                "name": contract["name"],
-                "contract_alias": contract["contract_alias"],
-                "contract_address": (
-                    f"tairac1qmockbundle{index:02d}"
-                    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
-                )[:59],
-                "previous_contract_address": None,
-                "upgraded": False,
-                "dataspace": contract["contract_alias"].rsplit("::", 1)[-1],
-                "deploy_nonce": index,
-                "code_hash_hex": "22" * 32,
-                "abi_hash_hex": "33" * 32,
-                "tx_hash_hex": None if dry_run else f"{index + 1:02x}" * 32,
-                "status": "planned" if dry_run else "deployed",
-            }
-            for index, contract in enumerate(contracts)
-        ]
-
-        init_calls = payload.get("init_calls", [])
-        if not isinstance(init_calls, list):
-            raise ValueError("contract bundle payload init_calls must be a list")
-        receipt["init_calls"] = [
-            {
-                "id": call.get("id", f"init-{index}"),
-                "contract_alias": call.get("contract_alias", contracts[0]["contract_alias"]),
-                "entrypoint": call.get("entrypoint"),
-                "tx_hash_hex": None if dry_run else f"{index + 17:02x}" * 32,
-                "status": "pending" if dry_run else "submitted",
-            }
-            for index, call in enumerate(init_calls)
-            if isinstance(call, dict)
-        ]
-
-        assertions = payload.get("assertions", [])
-        if not isinstance(assertions, list):
-            raise ValueError("contract bundle payload assertions must be a list")
-        receipt["assertions"] = [
-            {
-                "id": assertion.get("id", f"assert-{index}"),
-                "contract_alias": assertion.get(
-                    "contract_alias",
-                    contracts[0]["contract_alias"],
-                ),
-                "entrypoint": assertion.get("entrypoint"),
-                "status": "pending" if dry_run else "passed",
-                "actual_result": None,
-                "expected_result": assertion.get("expected_result"),
-                "error": None,
-            }
-            for index, assertion in enumerate(assertions)
-            if isinstance(assertion, dict)
-        ]
-
-        bundle_digest = receipt.get("bundle_digest")
-        if isinstance(bundle_digest, str) and not dry_run:
-            self.contract_bundle_receipts[bundle_digest] = dict(receipt)
-        return _json_response(HTTPStatus.OK, receipt)
-
-    def _contracts_deploy_bundle_status(self, bundle_digest: str) -> _Response:
-        receipt = self.contract_bundle_receipts.get(bundle_digest)
-        if receipt is None:
-            return _json_response(HTTPStatus.NOT_FOUND, {"error": "bundle receipt not found"})
-        return _json_response(HTTPStatus.OK, receipt)
 
     def _contracts_call(self, body: bytes) -> _Response:
         try:
@@ -1076,16 +754,47 @@ class _MockState:
             raise ValueError(f"invalid contract call payload: {err}") from err
         if not isinstance(payload, dict):
             raise ValueError("contract call payload must be an object")
-        for key in ("authority", "private_key"):
+        if "private_key" in payload:
+            raise ValueError("contract call payload must not contain private_key")
+        for key in ("authority", "entrypoint"):
             value = payload.get(key)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"contract call payload missing '{key}'")
         if ("contract_address" in payload) == ("contract_alias" in payload):
             raise ValueError("contract call payload must include exactly one of contract_address or contract_alias")
-        gas_limit = payload.get("gas_limit")
-        if not isinstance(gas_limit, (int, float, str)):
-            raise ValueError("contract call payload missing 'gas_limit'")
-        return _json_response(HTTPStatus.ACCEPTED, dict(self.contract_call_response))
+        fee_payment = payload.get("fee_payment")
+        if not isinstance(fee_payment, dict) or not isinstance(fee_payment.get("value"), dict):
+            raise ValueError("contract call payload missing 'fee_payment'")
+        gas_limit = fee_payment["value"].get("gas_limit")
+        if not isinstance(gas_limit, int) or isinstance(gas_limit, bool) or gas_limit <= 0:
+            raise ValueError("contract call fee_payment missing positive 'gas_limit'")
+        if not self.contract_call_response:
+            return _json_response(HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "an exact canonical contract draft fixture is required",
+            })
+        response = dict(self.contract_call_response)
+        tx_hash_hex = None
+        response.setdefault(
+            "operation_receipt",
+            {
+                "operation_kind": "contract_call",
+                "status": "pending_signature",
+                "transport": "torii",
+                "dataspace": response.get("dataspace", "universal"),
+                "contract_alias": payload.get("contract_alias"),
+                "contract_address": response.get("contract_address"),
+                "code_hash_hex": response.get("code_hash_hex"),
+                "abi_hash_hex": response.get("abi_hash_hex"),
+                "tx_hash_hex": tx_hash_hex,
+                "entrypoint": payload["entrypoint"],
+                "entrypoint_hash_hex": response.get("entrypoint_hash_hex"),
+                "gas_limit": gas_limit,
+                "gas_used": None,
+                "fee_payment": fee_payment,
+                "payload_digest_hex": "00" * 32,
+            },
+        )
+        return _json_response(HTTPStatus.OK, response)
 
     def _gov_proposals_get(self, proposal_id: str) -> _Response:
         key = proposal_id.lower()
@@ -1110,7 +819,8 @@ class _MockState:
             self.pipeline_sequences[hash_value] = sequence
         response_body = {
             "payload": {
-                "tx_hash": hash_value,
+                "entrypoint_hash": hash_value,
+                "signed_transaction_hash": None,
                 "submitted_at_ms": 0,
                 "submitted_at_height": 0,
                 "signer": "mock-signer",
@@ -1124,16 +834,29 @@ class _MockState:
         if not hashes:
             raise ValueError("missing hash query parameter")
         hash_value = str(hashes[0])
+        scope = params.get("scope", ["global"])[0]
+        if scope not in {"local", "global"}:
+            raise ValueError("scope must be local or global")
         with self._lock:
             sequence = self.pipeline_sequences.get(hash_value)
             if sequence is None:
-                raise KeyError("pipeline status")
+                # Absence is a typed observation bound to the exact lookup, as in Torii.
+                return _json_response(HTTPStatus.NOT_FOUND, {
+                    "code": "pipeline_transaction_status_not_found",
+                    "message": "No transaction status is available for the exact requested hash and scope.",
+                    "details": {
+                        "pipeline_transaction_status_not_found": {
+                            "hash": hash_value,
+                            "scope": scope,
+                        },
+                    },
+                })
             remaining = sequence["remaining"]
             if remaining:
                 current = dict(remaining.pop(0))
                 sequence["last"] = current
             else:
-                current = dict(sequence.get("last") or {"kind": "Queued", "content": None})
+                current = dict(sequence.get("last") or {"kind": "Queued"})
                 sequence["last"] = current
                 if not sequence["repeat_last"]:
                     self.pipeline_sequences.pop(hash_value, None)
@@ -1151,6 +874,13 @@ class _MockState:
             payload: Dict[str, Any] = raw
         else:
             payload = {}
+
+        supported_fields = {"scenario", "hash", "statuses", "repeat_last", "submit_status"}
+        unsupported_fields = sorted(set(payload) - supported_fields)
+        if unsupported_fields:
+            raise ValueError(
+                f"pipeline config contains unsupported fields: {', '.join(unsupported_fields)}"
+            )
 
         scenario_value = payload.get("scenario")
         if scenario_value is not None:
@@ -1170,7 +900,6 @@ class _MockState:
         overrides: Dict[str, Any] = {
             "hash": payload.get("hash"),
             "submit_status": payload.get("submit_status"),
-            "accepted": payload.get("accepted"),
             "repeat_last": payload.get("repeat_last"),
             "statuses": statuses_override,
         }
@@ -1243,7 +972,6 @@ class _MockState:
             hash_value = str(hash_override)
 
         submit_status = overrides.get("submit_status") if overrides and overrides.get("submit_status") is not None else base["submit_status"]
-        accepted = overrides.get("accepted") if overrides and overrides.get("accepted") is not None else base["accepted"]
         repeat_last = overrides.get("repeat_last") if overrides and overrides.get("repeat_last") is not None else base["repeat_last"]
         statuses_source = overrides.get("statuses") if overrides and overrides.get("statuses") is not None else base["statuses"]
 
@@ -1254,7 +982,6 @@ class _MockState:
         plan = {
             "hash": hash_value,
             "submit_status": int(submit_status_value),
-            "accepted": bool(accepted),
             "repeat_last": bool(repeat_last),
             "statuses": statuses,
         }
@@ -1263,21 +990,20 @@ class _MockState:
     def _scenario_plan(self, scenario: Optional[str]) -> Dict[str, Any]:
         if scenario == "failure":
             statuses: List[Dict[str, Any]] = [
-                {"kind": "Queued", "content": None},
-                {"kind": "Rejected", "content": "mock rejection"},
+                {"kind": "Queued"},
+                {"kind": "Rejected"},
             ]
         elif scenario == "timeout":
-            statuses = [{"kind": "Queued", "content": None}]
+            statuses = [{"kind": "Queued"}]
         else:
             statuses = [
-                {"kind": "Queued", "content": None},
-                {"kind": "Approved", "content": None},
-                {"kind": "Committed", "content": None},
+                {"kind": "Queued"},
+                {"kind": "Approved"},
+                {"kind": "Committed"},
             ]
         return {
             "hash": None,
             "submit_status": HTTPStatus.ACCEPTED,
-            "accepted": True,
             "repeat_last": True,
             "statuses": statuses,
         }
@@ -1285,68 +1011,72 @@ class _MockState:
     @staticmethod
     def _normalize_status_entry(entry: object) -> Dict[str, Any]:
         if isinstance(entry, str):
-            return {"kind": entry, "content": None}
+            entry = {"kind": entry}
         if isinstance(entry, Mapping):
+            unsupported = sorted(
+                set(entry) - {"kind", "block_height", "scope", "resolved_from"}
+            )
+            if unsupported:
+                raise ValueError(
+                    f"status entry contains unsupported fields: {', '.join(unsupported)}"
+                )
             if "kind" not in entry:
                 raise ValueError("status entry missing 'kind'")
             kind = str(entry["kind"])
-            content = entry.get("content")
-            if isinstance(content, (bytes, bytearray)):
-                content_value: object = content.decode("utf-8", errors="ignore")
-            elif content is None or isinstance(content, (str, int, float, bool)):
-                content_value = content
-            else:
-                content_value = str(content)
+            if kind not in {"Queued", "Approved", "Committed", "Applied", "Rejected", "Expired"}:
+                raise ValueError("unsupported pipeline status kind")
             block_height = entry.get("block_height")
-            if not isinstance(block_height, int):
-                block_height = None
-            rejection_reason = entry.get("rejection_reason")
-            if not isinstance(rejection_reason, Mapping):
-                rejection_reason = None
+            if block_height is not None and (
+                type(block_height) is not int or block_height <= 0
+            ):
+                raise ValueError("status block_height must be a positive integer")
             scope = entry.get("scope")
-            if scope is not None:
-                scope = str(scope)
+            if scope is not None and scope not in {"local", "auto", "global"}:
+                raise ValueError("unsupported pipeline status scope")
             resolved_from = entry.get("resolved_from")
+            if resolved_from is not None and resolved_from not in {"queue", "cache", "state"}:
+                raise ValueError("unsupported pipeline status provenance")
+            normalized: Dict[str, Any] = {"kind": kind}
+            if block_height is not None:
+                normalized["block_height"] = block_height
+            if scope is not None:
+                normalized["scope"] = scope
             if resolved_from is not None:
-                resolved_from = str(resolved_from)
-            return {
-                "kind": kind,
-                "content": content_value,
-                "block_height": block_height,
-                "rejection_reason": rejection_reason,
-                "scope": scope,
-                "resolved_from": resolved_from,
-            }
+                normalized["resolved_from"] = resolved_from
+            return normalized
         raise ValueError("invalid status entry")
 
     @staticmethod
     def _make_status_payload(hash_value: str, entry: Mapping[str, Any]) -> Dict[str, Any]:
         kind = str(entry.get("kind", "Queued"))
         block_height = entry.get("block_height")
-        if block_height is None:
-            content = entry.get("content")
-            if isinstance(content, int) and kind in {"Committed", "Applied"}:
-                block_height = content
-        if not isinstance(block_height, int):
-            block_height = None
-
-        rejection_reason = entry.get("rejection_reason")
-        if not isinstance(rejection_reason, dict):
-            rejection_reason = None
+        if block_height is None and kind == "Applied":
+            block_height = 1
+        status: Dict[str, Any] = {"kind": kind}
+        if block_height is not None:
+            status["block_height"] = block_height
+        scope = entry.get("scope")
+        if scope is None:
+            scope = "global"
+        resolved_from = entry.get("resolved_from")
+        if resolved_from is None:
+            resolved_from = (
+                "queue"
+                if kind == "Queued"
+                else "cache"
+                if kind in {"Approved", "Committed"}
+                else "state"
+            )
         return {
             "hash": hash_value,
-            "status": {
-                "kind": kind,
-                "block_height": block_height,
-                "rejection_reason": rejection_reason,
-            },
-            "scope": str(entry.get("scope", "auto")),
-            "resolved_from": str(entry.get("resolved_from", "state")),
+            "status": status,
+            "scope": str(scope),
+            "resolved_from": str(resolved_from),
         }
 
     def _next_pipeline_hash_locked(self) -> str:
         self._pipeline_submit_seq += 1
-        return f"mock-pipeline-hash-{self._pipeline_submit_seq:04d}"
+        return f"{self._pipeline_submit_seq:064x}"
 
     # ------------------------------------------------------------------
     # Attachments
@@ -1405,262 +1135,44 @@ class _MockState:
             "created_ms": record.get("created_ms", 0),
         }
 
-    # ------------------------------------------------------------------
-    # Prover reports
-    # ------------------------------------------------------------------
-    def _prover_list(self, params: Mapping[str, List[str]]) -> _Response:
-        reports = self._filter_reports(params)
-        if _is_true(params.get("ids_only")):
-            payload = [{"id": r["id"]} for r in reports]
-        elif _is_true(params.get("messages_only")):
-            payload = [{"id": r["id"], "error": r.get("error", "") or ""} for r in reports]
-        else:
-            payload = [self._report_public_fields(r) for r in reports]
-        return _json_response(HTTPStatus.OK, payload)
-
-    def _prover_count(self, params: Mapping[str, List[str]]) -> _Response:
-        reports = self._filter_reports(params)
-        return _json_response(HTTPStatus.OK, {"count": len(reports)})
-
-    def _prover_get(self, report_id: str) -> _Response:
-        with self._lock:
-            record = self.prover_reports.get(report_id)
-            if record is None:
-                raise KeyError("report")
-            return _json_response(HTTPStatus.OK, self._report_public_fields(record))
-
-    def _prover_delete(self, report_id: str) -> _Response:
-        with self._lock:
-            if report_id not in self.prover_reports:
-                raise KeyError("report")
-            del self.prover_reports[report_id]
-        return _Response(HTTPStatus.NO_CONTENT)
-
-    def _prover_delete_filtered(self, params: Mapping[str, List[str]]) -> _Response:
-        reports = self._filter_reports(params)
-        deleted = 0
-        with self._lock:
-            for report in reports:
-                rid = str(report.get("id", ""))
-                if rid and rid in self.prover_reports:
-                    del self.prover_reports[rid]
-                    deleted += 1
-        return _json_response(HTTPStatus.OK, {"deleted": deleted})
-
-    def _filter_reports(self, params: Mapping[str, List[str]]) -> List[Dict[str, Any]]:
-        with self._lock:
-            reports = [self._report_public_fields(r) for r in self.prover_reports.values()]
-        reports.sort(key=lambda r: r.get("processed_ms", 0))
-        if params.get("order", ["asc"])[0].lower() == "desc":
-            reports.reverse()
-
-        def matches(report: Mapping[str, Any]) -> bool:
-            if _is_true(params.get("ok_only")) and not report.get("ok", False):
-                return False
-            if _is_true(params.get("failed_only")) and report.get("ok", False):
-                return False
-            if _is_true(params.get("errors_only")) and report.get("ok", False):
-                return False
-            rid = params.get("id", [None])[0]
-            if rid and report.get("id") != rid:
-                return False
-            ct = params.get("content_type", [None])[0]
-            if ct and ct not in str(report.get("content_type", "")):
-                return False
-            tag = params.get("has_tag", [None])[0]
-            if tag:
-                tags = report.get("zk1_tags") or []
-                if tag not in tags:
-                    return False
-            since = _parse_int(params.get("since_ms"))
-            if since is not None and report.get("processed_ms", 0) < since:
-                return False
-            before = _parse_int(params.get("before_ms"))
-            if before is not None and report.get("processed_ms", 0) > before:
-                return False
-            return True
-
-        filtered = [r for r in reports if matches(r)]
-        if _is_true(params.get("latest")) and filtered:
-            filtered = [filtered[-1]]
-        offset = _parse_int(params.get("offset")) or 0
-        if offset:
-            filtered = filtered[offset:]
-        limit = _parse_int(params.get("limit"))
-        if limit is not None:
-            filtered = filtered[:limit]
-        return filtered
-
-    def _report_public_fields(self, record: Mapping[str, Any]) -> Dict[str, Any]:
-        allowed = {
-            "id",
-            "ok",
-            "error",
-            "content_type",
-            "size",
-            "created_ms",
-            "processed_ms",
-            "latency_ms",
-            "zk1_tags",
-        }
-        return {key: record.get(key) for key in allowed if key in record}
-
-    def _seed_reports(self) -> None:
-        now = self._timestamp_ms(0)
-        samples = [
-            {
-                "ok": True,
-                "content_type": "application/json",
-                "size": 128,
-                "error": None,
-                "zk1_tags": ["TEST"],
-            },
-            {
-                "ok": False,
-                "content_type": "application/octet-stream",
-                "size": 256,
-                "error": "prover failed",
-                "zk1_tags": ["IPAK"],
-            },
-        ]
-        for sample in samples:
-            self._report_seq += 1
-            rid = f"rep-{self._report_seq:04d}"
-            record = dict(sample)
-            record.update(
-                {
-                    "id": rid,
-                    "created_ms": now + self._report_seq,
-                    "processed_ms": now + 100 + self._report_seq,
-                    "latency_ms": 5,
-                }
-            )
-            self.prover_reports[rid] = record
-
     @staticmethod
     def _timestamp_ms(seq: int) -> int:
         return int(time.time() * 1000) + seq
 
     def _seed_sumeragi(self) -> None:
-        self.sumeragi_status = {
-            "leader_index": 2,
-            "highest_qc": {
-                "height": 12,
-                "view": 4,
-                "subject_block_hash": "abcdef1234567890",
-            },
-            "locked_qc": {
-                "height": 10,
-                "view": 3,
-                "subject_block_hash": "deadbeefcafefeed",
-            },
-            "gossip_fallback_total": 1,
-            "block_created_dropped_by_lock_total": 2,
-            "block_created_hint_mismatch_total": 3,
-            "block_created_proposal_mismatch_total": 4,
-            "tx_queue": {
-                "depth": 12,
-                "capacity": 128,
-                "saturated": False,
-            },
-            "epoch": {
-                "length_blocks": 3600,
-                "commit_deadline_offset": 120,
-                "reveal_deadline_offset": 160,
-            },
-            "vrf_penalty_epoch": 7,
-            "vrf_committed_no_reveal_total": 5,
-            "vrf_no_participation_total": 6,
-            "vrf_late_reveals_total": 8,
-            "rbc_store": {
-                "sessions": 9,
-                "bytes": 1000,
-                "persist_drops_total": 2,
-                "evictions_total": 10,
-                "pressure_level": 11,
-                "recent_evictions": [
-                    {
-                        "block_hash": "0123456789abcdef",
-                        "height": 13,
-                        "view": 5,
-                    }
-                ],
-            },
-        }
-        self.sumeragi_leader = {
-            "leader_index": 3,
-            "prf": {
-                "height": 20,
-                "view": 2,
-                "epoch_seed": "feedfacecafebeef",
-            },
-        }
-        self.sumeragi_telemetry = {
-            "availability": {
-                "total_votes_ingested": 123,
-                "collectors": [1, 2, 3],
-            },
-            "rbc_backlog": {"pending_sessions": 4},
-            "vrf": {
-                "epoch": 5,
-                "finalized": True,
-                "reveals_total": 6,
-                "late_reveals_total": 7,
-                "committed_no_reveal_total": 8,
-                "no_participation_total": 9,
-            },
-        }
-        self.sumeragi_rbc_status = {
-            "sessions_active": 3,
-            "sessions_pruned_total": 2,
-            "ready_broadcasts_total": 5,
-            "deliver_broadcasts_total": 7,
-            "payload_bytes_delivered_total": 99,
-        }
-        self.sumeragi_rbc_sessions = {
-            "sessions_active": 2,
-            "items": [
-                {
-                    "block_hash": "feedfacecafebeef",
-                    "height": 42,
-                    "view": 8,
-                    "ready_count": 3,
-                    "total_chunks": 10,
-                    "received_chunks": 9,
-                    "delivered": True,
-                    "invalid": False,
-                },
-                {
-                    "block_hash": "deadbeefcafefeed",
-                    "height": 41,
-                    "view": 7,
-                    "ready_count": 2,
-                    "total_chunks": 8,
-                    "received_chunks": 8,
-                    "delivered": True,
-                    "invalid": False,
-                },
-            ],
-        }
+        # Observation fixture only; this is not generated finality authority.
+        self.sumeragi_status = {'protocol_version': 1, 'config_fingerprint': 'hash:0101010101010101010101010101010101010101010101010101010101010101#B86C', 'beacon_horizon': None, 'instance': '0000000000000000000000000000000000000000000000000000000000000000', 'height': 10, 'view': 2, 'stage': 0, 'leader': None, 'proxy_tail': None, 'high_qc_view': None, 'level': 0, 'start_level': 0, 't_retx_ms': 1, 'committed_height': 9, 'applied_height': 9, 'awaiting': False, 'signer': None, 'unanchored': True, 'abstaining': True, 'halted': None, 'footprint': {'votes': 0, 'timeouts': 0, 'blocks': 0, 'exec_entries': 0, 'wants': 0, 'pending_apply': 0, 'sync_entries': 0, 'sync_bytes': 0, 'peers': 0, 'recent_headers': 0, 'configs': 0, 'cert_cache': 0, 'evidence_keys': 0, 'probe': 0}}
 
+    def _sumeragi_config(self, body: bytes) -> _Response:
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except json.JSONDecodeError as err:
+            raise ValueError(f"invalid sumeragi config: {err}") from err
+        if not isinstance(payload, dict):
+            raise ValueError("sumeragi config must be an object")
 
-def _is_true(values: Optional[Iterable[str]]) -> bool:
-    if not values:
-        return False
-    value = next(iter(values))
-    return value is not None and value.lower() in {"1", "true", "yes"}
+        allowed_fields = {"status"}
+        unknown_fields = set(payload) - allowed_fields
+        if unknown_fields:
+            raise ValueError(
+                f"sumeragi config contains unknown field {sorted(unknown_fields)[0]}"
+            )
 
+        updates: Dict[str, Dict[str, Any]] = {}
+        for name, attribute in (
+            ("status", "sumeragi_status"),
+        ):
+            value = payload.get(name)
+            if value is not None:
+                if not isinstance(value, dict):
+                    raise ValueError(f"{name} must be an object")
+                updates[attribute] = dict(value)
 
-def _parse_int(values: Optional[Iterable[str]]) -> Optional[int]:
-    if not values:
-        return None
-    value = next(iter(values))
-    if value in (None, ""):
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
+        with self._lock:
+            for attribute, value in updates.items():
+                setattr(self, attribute, value)
+
+        return _json_response(HTTPStatus.OK, {"ok": True})
 
 
 def _json_response(status: int, payload: object) -> _Response:
@@ -1746,7 +1258,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         server.start()
         print(json.dumps({"base_url": server.base_url}), flush=True)
         try:
-            server.serve_forever()
+            # The background thread owns the server loop; running a second
+            # loop here can deadlock signal-driven shutdown on test teardown.
+            threading.Event().wait()
         except SystemExit:
             raise
         except Exception:  # pragma: no cover - unexpected runtime failure

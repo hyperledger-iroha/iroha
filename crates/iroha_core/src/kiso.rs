@@ -1,32 +1,30 @@
 //! Actor responsible for configuration state and its dynamic updates.
 //!
-//! Currently the API exposed by [`KisoHandle`] works only with [`ConfigGetDTO`], because
-//! no any part of Iroha is interested in the whole state. However, the API could be extended
-//! in future.
+//! Currently the API exposed by [`KisoHandle`] works only with [`Configuration`], because no any
+//! part of Iroha is interested in the whole state. However, the API could be extended in future.
 //!
-//! Updates mechanism is implemented via subscriptions to [`tokio::sync::watch`] channels. For now,
-//! only `logger.level` field is dynamic, which might be tracked with [`KisoHandle::subscribe_on_logger_updates()`].
-
-use std::{num::NonZeroU32, time::Duration};
-
+//! Mutable node-local settings publish committed snapshots through
+//! [`tokio::sync::watch`] channels. Runtime-validated `SoraNet` updates use an
+//! acknowledged request channel before publication.
+//! Consensus-relevant settings, including confidential gas, are deliberately absent
+//! from the runtime update surface.
 use eyre::Result;
 use hex;
 use iroha_config::{
     base::WithOrigin,
-    client_api::{
-        ConfigGetDTO, ConfigUpdateDTO, Logger, NetworkAcl, ResumeHashDirective,
-        SoranetHandshakePowUpdate, SoranetHandshakeUpdate, TransportUpdate,
-    },
     parameters::actual::{
-        ConfidentialGas as ActualConfidentialGas, Logger as LoggerConfig, NoritoRpcStage,
-        Root as Config, SoranetHandshake as ActualSoranetHandshake, SoranetPow, SoranetPuzzle,
+        Logger as LoggerConfig, NoritoRpcStage, Root as Config,
+        SoranetHandshake as ActualSoranetHandshake, SoranetPow,
     },
 };
 use iroha_futures::supervisor::{Child, OnShutdown};
+use iroha_torii_shared::configuration::{
+    Configuration, ConfigurationUpdate, Logger, NetworkAcl, ResumeHashDirective,
+    SoranetHandshakePowUpdate, SoranetHandshakeUpdate, TransportUpdate,
+};
+use std::{num::NonZeroU32, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
-
 const DEFAULT_CHANNEL_SIZE: usize = 32;
-
 /// Handle to work with the actor.
 ///
 /// The actor will shutdown when all its handles are dropped.
@@ -34,7 +32,6 @@ const DEFAULT_CHANNEL_SIZE: usize = 32;
 pub struct KisoHandle {
     actor: mpsc::Sender<Message>,
 }
-
 impl KisoHandle {
     /// Spawn a new actor
     pub fn start(state: Config) -> (Self, Child) {
@@ -45,16 +42,16 @@ impl KisoHandle {
         let (network_acl_update, _) = watch::channel(initial_acl);
         let initial_handshake = state.network.soranet_handshake.clone();
         let (soranet_handshake_update, _) = watch::channel(initial_handshake);
-        let initial_confidential_gas = state.confidential.gas;
-        let (confidential_gas_update, _) = watch::channel(initial_confidential_gas);
-        crate::gas::configure_confidential_gas(initial_confidential_gas.into());
+        // The verification gas schedule is consensus policy: the committed ZK validity
+        // policy or the protocol default installs it (`State::install_node_zk` and block
+        // construction). A node configuration holds no schedule.
         let mut actor = Actor {
             handle: actor_receiver,
             state,
             logger_update,
             network_acl_update,
             soranet_handshake_update,
-            confidential_gas_update,
+            soranet_handshake_applier: None,
         };
         (
             Self {
@@ -66,27 +63,25 @@ impl KisoHandle {
             ),
         )
     }
-
-    /// Fetch the [`ConfigGetDTO`] from the actor's state.
+    /// Fetch the [`Configuration`] from the actor's state.
     ///
     /// # Errors
     /// If communication with actor fails.
-    pub async fn get_dto(&self) -> Result<ConfigGetDTO, Error> {
+    pub async fn get_dto(&self) -> Result<Configuration, Error> {
         let (tx, rx) = oneshot::channel();
         let msg = Message::GetDTO { respond_to: tx };
         let _ = self.actor.send(msg).await;
         let dto = rx.await?;
         Ok(dto)
     }
-
     /// Update the configuration state and notify subscribers.
     ///
-    /// Works in a fire-and-forget way, i.e. completion of this task doesn't mean that updates are applied. However,
-    /// subsequent call of [`Self::get_dto()`] will return an updated state.
+    /// The response is returned only after local validation and the registered
+    /// runtime applier, if any, has accepted the update.
     ///
     /// # Errors
     /// If communication with actor fails.
-    pub async fn update_with_dto(&self, dto: ConfigUpdateDTO) -> Result<(), Error> {
+    pub async fn update_with_dto(&self, dto: ConfigurationUpdate) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         let msg = Message::UpdateWithDTO {
             dto: Box::new(dto),
@@ -95,7 +90,6 @@ impl KisoHandle {
         let _ = self.actor.send(msg).await;
         rx.await?
     }
-
     /// Subscribe on updates of `logger.level` parameter.
     ///
     /// # Errors
@@ -109,7 +103,6 @@ impl KisoHandle {
         let receiver = rx.await?;
         Ok(receiver)
     }
-
     /// Subscribe on updates of network ACL settings.
     ///
     /// # Errors
@@ -123,7 +116,6 @@ impl KisoHandle {
         let receiver = rx.await?;
         Ok(receiver)
     }
-
     /// Subscribe on updates of the `SoraNet` handshake configuration.
     ///
     /// # Errors
@@ -137,41 +129,40 @@ impl KisoHandle {
         let receiver = rx.await?;
         Ok(receiver)
     }
-
-    /// Subscribe on updates of the confidential gas schedule.
+    /// Register the single live `SoraNet` handshake runtime applier.
+    ///
+    /// Proposed handshake updates are sent through the returned receiver and
+    /// are not committed until the receiver acknowledges their exact result.
     ///
     /// # Errors
-    /// Returns an error if communication with the actor fails.
-    pub async fn subscribe_on_confidential_gas_updates(
+    /// Returns an error if communication with the actor fails or an applier is
+    /// already registered.
+    pub async fn register_soranet_handshake_runtime_applier(
         &self,
-    ) -> Result<watch::Receiver<ActualConfidentialGas>, Error> {
-        let (tx, rx) = oneshot::channel();
-        let msg = Message::SubscribeOnConfidentialGas { respond_to: tx };
+    ) -> Result<mpsc::Receiver<SoranetHandshakeApplyRequest>, Error> {
+        let (requests, receiver) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
+        let (respond_to, response) = oneshot::channel();
+        let msg = Message::RegisterSoranetHandshakeApplier {
+            requests,
+            respond_to,
+        };
         let _ = self.actor.send(msg).await;
-        let receiver = rx.await?;
+        response.await??;
         Ok(receiver)
     }
-
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Lightweight mock handle used in tests to avoid spinning up the full actor and watchers.
     ///
     /// The mock serves `get_dto` requests from the provided configuration snapshot and acknowledges
     /// updates/subscriptions with pre-seeded watch channels.
     pub fn mock(state: &Config) -> Self {
-        let dto = ConfigGetDTO::from(state);
+        let dto = Configuration::from(state);
         let (actor_sender, actor_receiver) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
         let logger = state.logger.clone();
         let network_acl = Actor::snapshot_network_acl(state);
         let soranet_handshake = state.network.soranet_handshake.clone();
-        let confidential_gas = state.confidential.gas;
-        crate::gas::configure_confidential_gas(confidential_gas.into());
-        let mock_actor = run_mock_actor(
-            actor_receiver,
-            logger,
-            network_acl,
-            soranet_handshake,
-            confidential_gas,
-            dto,
-        );
+        let mock_actor =
+            run_mock_actor(actor_receiver, logger, network_acl, soranet_handshake, dto);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(mock_actor);
         } else {
@@ -188,20 +179,19 @@ impl KisoHandle {
         }
     }
 }
-
+#[cfg(any(test, feature = "iroha-core-tests"))]
 async fn run_mock_actor(
     mut actor_receiver: mpsc::Receiver<Message>,
     logger: LoggerConfig,
     network_acl: NetworkAcl,
     soranet_handshake: ActualSoranetHandshake,
-    confidential_gas: ActualConfidentialGas,
-    dto: ConfigGetDTO,
+    dto: Configuration,
 ) {
     let (logger_tx, _) = watch::channel(logger);
     let (network_acl_tx, _) = watch::channel(network_acl);
     let (handshake_tx, _) = watch::channel(soranet_handshake);
-    let (confidential_gas_tx, _) = watch::channel(confidential_gas);
     let mut dto_snapshot = dto;
+    let mut soranet_handshake_applier = None;
     while let Some(msg) = actor_receiver.recv().await {
         match msg {
             Message::GetDTO { respond_to } => {
@@ -210,21 +200,20 @@ async fn run_mock_actor(
             Message::UpdateWithDTO { dto, respond_to } => {
                 // Update the exposed Norito-RPC summary if provided; ignore the rest to
                 // keep the mock lightweight.
-                if let Some(transport) = dto.transport.as_ref() {
-                    if let Some(norito_rpc) = transport.norito_rpc.as_ref() {
-                        if let Some(enabled) = norito_rpc.enabled {
-                            dto_snapshot.transport.norito_rpc.enabled = enabled;
-                        }
-                        if let Some(stage) = norito_rpc.stage.as_ref() {
-                            dto_snapshot.transport.norito_rpc.stage.clone_from(stage);
-                        }
-                        if let Some(require_mtls) = norito_rpc.require_mtls {
-                            dto_snapshot.transport.norito_rpc.require_mtls = require_mtls;
-                        }
-                        if let Some(allowlist) = norito_rpc.allowed_clients.as_ref() {
-                            dto_snapshot.transport.norito_rpc.canary_allowlist_size =
-                                allowlist.len();
-                        }
+                if let Some(transport) = dto.transport.as_ref()
+                    && let Some(norito_rpc) = transport.norito_rpc.as_ref()
+                {
+                    if let Some(enabled) = norito_rpc.enabled {
+                        dto_snapshot.transport.norito_rpc.enabled = enabled;
+                    }
+                    if let Some(stage) = norito_rpc.stage.as_ref() {
+                        dto_snapshot.transport.norito_rpc.stage.clone_from(stage);
+                    }
+                    if let Some(require_mtls) = norito_rpc.require_mtls {
+                        dto_snapshot.transport.norito_rpc.require_mtls = require_mtls;
+                    }
+                    if let Some(allowlist) = norito_rpc.allowed_clients.as_ref() {
+                        dto_snapshot.transport.norito_rpc.canary_allowlist_size = allowlist.len();
                     }
                 }
                 let _ = respond_to.send(Ok(()));
@@ -238,19 +227,29 @@ async fn run_mock_actor(
             Message::SubscribeOnSoranetHandshake { respond_to } => {
                 let _ = respond_to.send(handshake_tx.subscribe());
             }
-            Message::SubscribeOnConfidentialGas { respond_to } => {
-                let _ = respond_to.send(confidential_gas_tx.subscribe());
+            Message::RegisterSoranetHandshakeApplier {
+                requests,
+                respond_to,
+            } => {
+                let result = if soranet_handshake_applier.is_some() {
+                    Err(Error::Validation(
+                        "SoraNet handshake runtime applier is already registered".to_owned(),
+                    ))
+                } else {
+                    soranet_handshake_applier = Some(requests);
+                    Ok(())
+                };
+                let _ = respond_to.send(result);
             }
         }
     }
 }
-
 enum Message {
     GetDTO {
-        respond_to: oneshot::Sender<ConfigGetDTO>,
+        respond_to: oneshot::Sender<Configuration>,
     },
     UpdateWithDTO {
-        dto: Box<ConfigUpdateDTO>,
+        dto: Box<ConfigurationUpdate>,
         respond_to: oneshot::Sender<Result<(), Error>>,
     },
     SubscribeOnLogLevel {
@@ -262,11 +261,19 @@ enum Message {
     SubscribeOnSoranetHandshake {
         respond_to: oneshot::Sender<watch::Receiver<ActualSoranetHandshake>>,
     },
-    SubscribeOnConfidentialGas {
-        respond_to: oneshot::Sender<watch::Receiver<ActualConfidentialGas>>,
+    RegisterSoranetHandshakeApplier {
+        requests: mpsc::Sender<SoranetHandshakeApplyRequest>,
+        respond_to: oneshot::Sender<Result<(), Error>>,
     },
 }
-
+/// One proposed `SoraNet` handshake runtime update and its exact response.
+#[derive(Debug)]
+pub struct SoranetHandshakeApplyRequest {
+    /// Candidate configuration staged by Kiso but not yet committed.
+    pub handshake: ActualSoranetHandshake,
+    /// Runtime acceptance or rejection of this exact candidate.
+    pub respond_to: oneshot::Sender<std::result::Result<(), String>>,
+}
 /// Possible errors might occur while working with [`KisoHandle`]
 #[derive(thiserror::Error, displaydoc::Display, Debug)]
 pub enum Error {
@@ -274,8 +281,9 @@ pub enum Error {
     Communication(#[from] oneshot::error::RecvError),
     /// Configuration validation failed: {0}
     Validation(String),
+    /// `SoraNet` handshake runtime update failed: {0}
+    SoranetHandshakeRuntime(String),
 }
-
 struct Actor {
     handle: mpsc::Receiver<Message>,
     state: Config,
@@ -286,24 +294,32 @@ struct Actor {
     logger_update: watch::Sender<LoggerConfig>,
     network_acl_update: watch::Sender<NetworkAcl>,
     soranet_handshake_update: watch::Sender<ActualSoranetHandshake>,
-    confidential_gas_update: watch::Sender<ActualConfidentialGas>,
+    soranet_handshake_applier: Option<mpsc::Sender<SoranetHandshakeApplyRequest>>,
+}
+/// Private staged settings; no part is published before runtime acceptance.
+struct PreparedConfigUpdate {
+    logger: LoggerConfig,
+    network: iroha_config::parameters::actual::Network,
+    transport: iroha_config::parameters::actual::ToriiTransport,
+    compute: iroha_config::parameters::actual::Compute,
+    notify_network_acl: bool,
+    notify_soranet_handshake: bool,
 }
 
 impl Actor {
     async fn run(&mut self) {
         while let Some(msg) = self.handle.recv().await {
-            self.handle_message(msg)
+            self.handle_message(msg).await
         }
     }
-
-    fn handle_message(&mut self, msg: Message) {
+    async fn handle_message(&mut self, msg: Message) {
         match msg {
             Message::GetDTO { respond_to } => {
-                let dto = ConfigGetDTO::from(&self.state);
+                let dto = Configuration::from(&self.state);
                 let _ = respond_to.send(dto);
             }
             Message::UpdateWithDTO { dto, respond_to } => {
-                let result = self.apply_config_update(*dto);
+                let result = Box::pin(self.apply_config_update(*dto)).await;
                 let _ = respond_to.send(result);
             }
             Message::SubscribeOnLogLevel { respond_to } => {
@@ -315,43 +331,59 @@ impl Actor {
             Message::SubscribeOnSoranetHandshake { respond_to } => {
                 let _ = respond_to.send(self.soranet_handshake_update.subscribe());
             }
-            Message::SubscribeOnConfidentialGas { respond_to } => {
-                let _ = respond_to.send(self.confidential_gas_update.subscribe());
+            Message::RegisterSoranetHandshakeApplier {
+                requests,
+                respond_to,
+            } => {
+                let result = if self.soranet_handshake_applier.is_some() {
+                    Err(Error::Validation(
+                        "SoraNet handshake runtime applier is already registered".to_owned(),
+                    ))
+                } else {
+                    self.soranet_handshake_applier = Some(requests);
+                    Ok(())
+                };
+                let _ = respond_to.send(result);
             }
         }
     }
-
     #[allow(clippy::too_many_lines)]
-    fn apply_config_update(&mut self, dto: ConfigUpdateDTO) -> Result<(), Error> {
-        let ConfigUpdateDTO {
+    fn prepare_config_update(
+        &self,
+        dto: ConfigurationUpdate,
+    ) -> Result<PreparedConfigUpdate, Error> {
+        let ConfigurationUpdate {
             logger,
             network_acl,
             network,
-            confidential_gas,
             soranet_handshake,
             transport,
             compute_pricing,
         } = dto;
-
-        // Stage updates on a clone to keep the config update atomic.
-        let mut next = self.state.clone();
-        let mut notify_network_acl = false;
-        let mut notify_soranet_handshake = false;
-        let mut notify_confidential_gas = false;
-
+        // Stage only the runtime-mutable fields. The complete node configuration
+        // must not occupy the update future while the runtime acknowledgement waits.
+        let mut next = PreparedConfigUpdate {
+            logger: self.state.logger.clone(),
+            network: self.state.network.clone(),
+            transport: self.state.torii.transport.clone(),
+            compute: self.state.compute.clone(),
+            notify_network_acl: false,
+            notify_soranet_handshake: false,
+        };
         let Logger { level, filter } = logger;
         next.logger.level = level;
-        next.logger.filter = filter;
-
+        next.logger.filter = filter
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|error| Error::Validation(format!("invalid logger filter: {error}")))?;
         if let Some(acl) = network_acl {
-            let iroha_config::client_api::NetworkAcl {
+            let iroha_torii_shared::configuration::NetworkAcl {
                 allowlist_only,
                 allow_keys,
                 deny_keys,
                 allow_cidrs,
                 deny_cidrs,
             } = acl;
-
             if let Some(b) = allowlist_only {
                 next.network.allowlist_only = b;
             }
@@ -367,49 +399,48 @@ impl Actor {
             if let Some(cidrs) = deny_cidrs {
                 next.network.deny_cidrs = cidrs;
             }
-            notify_network_acl = true;
+            next.notify_network_acl = true;
         }
-
         if let Some(network) = network {
             if let Some(value) = network.require_sm_handshake_match {
+                if !value {
+                    return Err(Error::Validation(
+                        "SoraNet SM handshake matching is mandatory in the first-release policy"
+                            .to_string(),
+                    ));
+                }
                 next.network.require_sm_handshake_match = value;
             }
             if let Some(value) = network.require_sm_openssl_preview_match {
+                if !value {
+                    return Err(Error::Validation(
+                        "SoraNet SM OpenSSL preview matching is mandatory in the first-release policy"
+                            .to_string(),
+                    ));
+                }
                 next.network.require_sm_openssl_preview_match = value;
             }
             if let Some(profile) = network.lane_profile {
-                next.network.lane_profile = profile;
-                let limits = profile.derived_limits();
+                next.network.lane_profile = profile.into();
+                let limits = next.network.lane_profile.derived_limits();
                 next.network.max_incoming = limits.max_incoming;
                 next.network.max_total_connections = limits.max_total_connections;
                 next.network.low_priority_bytes_per_sec = limits.low_priority_bytes_per_sec;
                 next.network.low_priority_rate_per_sec = limits.low_priority_rate_per_sec;
             }
         }
-
-        if let Some(gas) = confidential_gas {
-            next.confidential.gas.proof_base = gas.proof_base;
-            next.confidential.gas.per_public_input = gas.per_public_input;
-            next.confidential.gas.per_proof_byte = gas.per_proof_byte;
-            next.confidential.gas.per_nullifier = gas.per_nullifier;
-            next.confidential.gas.per_commitment = gas.per_commitment;
-            notify_confidential_gas = true;
-        }
-
         if let Some(handshake_update) = soranet_handshake {
             Self::apply_soranet_handshake_update(
                 &mut next.network.soranet_handshake,
                 handshake_update,
             )
             .map_err(Error::Validation)?;
-            notify_soranet_handshake = true;
+            next.notify_soranet_handshake = true;
         }
-
         if let Some(transport_update) = transport {
-            Self::apply_transport_update(&mut next.torii.transport, transport_update)
+            Self::apply_transport_update(&mut next.transport, transport_update)
                 .map_err(Error::Validation)?;
         }
-
         if let Some(pricing_update) = compute_pricing {
             let mut compute = next.compute.clone();
             for (family, weights) in pricing_update.price_families {
@@ -427,28 +458,65 @@ impl Actor {
             }
             next.compute = compute;
         }
-
-        self.state = next;
+        Ok(next)
+    }
+    async fn apply_config_update(&mut self, dto: ConfigurationUpdate) -> Result<(), Error> {
+        let next = self.prepare_config_update(dto)?;
+        if next.notify_soranet_handshake {
+            Self::apply_soranet_handshake_runtime(
+                self.soranet_handshake_applier.clone(),
+                next.network.soranet_handshake.clone(),
+            )
+            .await?;
+        }
+        // The actor processes one message at a time. Publish every staged field
+        // together after validation and acknowledgement, with no intervening await.
+        self.state.logger = next.logger;
+        self.state.network = next.network;
+        self.state.torii.transport = next.transport;
+        self.state.compute = next.compute;
         let _ = self.logger_update.send_replace(self.state.logger.clone());
-        if notify_network_acl {
+        if next.notify_network_acl {
             let snapshot = Self::snapshot_network_acl(&self.state);
             let _ = self.network_acl_update.send_replace(snapshot);
         }
-        if notify_confidential_gas {
-            crate::gas::configure_confidential_gas(self.state.confidential.gas.into());
-            let _ = self
-                .confidential_gas_update
-                .send_replace(self.state.confidential.gas);
-        }
-        if notify_soranet_handshake {
+        if next.notify_soranet_handshake {
             let _ = self
                 .soranet_handshake_update
                 .send_replace(self.state.network.soranet_handshake.clone());
         }
-
         Ok(())
     }
-
+    async fn apply_soranet_handshake_runtime(
+        applier: Option<mpsc::Sender<SoranetHandshakeApplyRequest>>,
+        handshake: ActualSoranetHandshake,
+    ) -> Result<(), Error> {
+        let Some(applier) = applier else {
+            return Err(Error::SoranetHandshakeRuntime(
+                "runtime applier is not registered".to_owned(),
+            ));
+        };
+        let (respond_to, response) = oneshot::channel();
+        applier
+            .send(SoranetHandshakeApplyRequest {
+                handshake,
+                respond_to,
+            })
+            .await
+            .map_err(|_| {
+                Error::SoranetHandshakeRuntime(
+                    "runtime applier closed before accepting the update".to_owned(),
+                )
+            })?;
+        response
+            .await
+            .map_err(|_| {
+                Error::SoranetHandshakeRuntime(
+                    "runtime applier closed before acknowledging the update".to_owned(),
+                )
+            })?
+            .map_err(Error::SoranetHandshakeRuntime)
+    }
     fn apply_soranet_handshake_update(
         handshake: &mut ActualSoranetHandshake,
         update: SoranetHandshakeUpdate,
@@ -456,7 +524,6 @@ impl Actor {
         let decode_hex = |value: &str, field: &str| {
             hex::decode(value).map_err(|_| format!("invalid hex in {field}"))
         };
-
         if let Some(value) = update.descriptor_commit_hex {
             let bytes = decode_hex(&value, "descriptor_commit_hex")?;
             handshake.descriptor_commit = WithOrigin::inline(bytes);
@@ -485,12 +552,10 @@ impl Actor {
             };
         }
         if let Some(pow_update) = update.pow {
-            Self::apply_pow_update(&mut handshake.pow, &pow_update);
+            Self::apply_pow_update(&mut handshake.pow, &pow_update)?;
         }
-
         Ok(())
     }
-
     fn apply_transport_update(
         transport: &mut iroha_config::parameters::actual::ToriiTransport,
         update: TransportUpdate,
@@ -517,10 +582,77 @@ impl Actor {
         }
         Ok(())
     }
-
-    fn apply_pow_update(pow: &mut SoranetPow, update: &SoranetHandshakePowUpdate) {
-        if let Some(required) = update.required {
-            pow.required = required;
+    fn apply_pow_update(
+        pow: &mut SoranetPow,
+        update: &SoranetHandshakePowUpdate,
+    ) -> Result<(), String> {
+        if let Some(difficulty) = update.difficulty {
+            if difficulty == 0 {
+                return Err(
+                    "SoraNet PoW difficulty must be greater than zero in the first-release policy"
+                        .to_owned(),
+                );
+            }
+            if difficulty > iroha_crypto::soranet::puzzle::MAX_DIFFICULTY {
+                return Err(format!(
+                    "SoraNet PoW difficulty {difficulty} exceeds the supported maximum {}",
+                    iroha_crypto::soranet::puzzle::MAX_DIFFICULTY
+                ));
+            }
+        }
+        for (name, requested, active) in [
+            (
+                "outbound_mint_capacity",
+                update.outbound_mint_capacity,
+                pow.outbound_mint_capacity.get(),
+            ),
+            (
+                "inbound_verify_capacity",
+                update.inbound_verify_capacity,
+                pow.inbound_verify_capacity.get(),
+            ),
+        ] {
+            let Some(requested) = requested else { continue };
+            if !(1..=SoranetPow::MAX_PUZZLE_WORK_CAPACITY_PER_DIRECTION).contains(&requested) {
+                return Err(format!(
+                    "SoraNet {name} must be in 1..={}",
+                    SoranetPow::MAX_PUZZLE_WORK_CAPACITY_PER_DIRECTION
+                ));
+            }
+            if requested != active {
+                return Err(format!(
+                    "SoraNet {name} cannot change while the network runtime is active; restart required"
+                ));
+            }
+        }
+        if let Some(puzzle_update) = &update.puzzle {
+            if let Some(memory) = puzzle_update.memory_kib
+                && !(iroha_crypto::soranet::puzzle::MIN_MEMORY_KIB
+                    ..=iroha_crypto::soranet::puzzle::MAX_MEMORY_KIB)
+                    .contains(&memory)
+            {
+                return Err(format!(
+                    "SoraNet Argon2 memory_kib {memory} is outside the supported range {}..={}",
+                    iroha_crypto::soranet::puzzle::MIN_MEMORY_KIB,
+                    iroha_crypto::soranet::puzzle::MAX_MEMORY_KIB
+                ));
+            }
+            if let Some(time_cost) = puzzle_update.time_cost
+                && !(1..=iroha_crypto::soranet::puzzle::MAX_TIME_COST).contains(&time_cost)
+            {
+                return Err(format!(
+                    "SoraNet Argon2 time_cost {time_cost} is outside the supported range 1..={}",
+                    iroha_crypto::soranet::puzzle::MAX_TIME_COST
+                ));
+            }
+            if let Some(lanes) = puzzle_update.lanes
+                && !(1..=iroha_crypto::soranet::puzzle::MAX_LANES).contains(&lanes)
+            {
+                return Err(format!(
+                    "SoraNet Argon2 lanes {lanes} is outside the supported range 1..={}",
+                    iroha_crypto::soranet::puzzle::MAX_LANES
+                ));
+            }
         }
         if let Some(difficulty) = update.difficulty {
             pow.difficulty = difficulty;
@@ -535,31 +667,21 @@ impl Actor {
             pow.ticket_ttl = Duration::from_secs(secs);
         }
         if let Some(puzzle_update) = &update.puzzle {
-            if let Some(enabled) = puzzle_update.enabled {
-                if !enabled {
-                    pow.puzzle = None;
-                } else if pow.puzzle.is_none() {
-                    pow.puzzle = Some(default_puzzle_params());
-                }
+            if let Some(memory) = puzzle_update.memory_kib {
+                pow.puzzle.memory_kib =
+                    NonZeroU32::new(memory).expect("validated puzzle memory is non-zero");
             }
-            if let Some(puzzle) = &mut pow.puzzle {
-                if let Some(memory) = puzzle_update.memory_kib {
-                    puzzle.memory_kib = NonZeroU32::new(memory.max(1)).unwrap_or(puzzle.memory_kib);
-                }
-                if let Some(time_cost) = puzzle_update.time_cost {
-                    puzzle.time_cost =
-                        NonZeroU32::new(time_cost.max(1)).unwrap_or(puzzle.time_cost);
-                }
-                if let Some(lanes) = puzzle_update.lanes {
-                    let clamped = lanes.clamp(1, 16);
-                    puzzle.lanes = NonZeroU32::new(clamped).unwrap_or(puzzle.lanes);
-                }
-            } else if puzzle_update.enabled.unwrap_or(false) {
-                pow.puzzle = Some(default_puzzle_params());
+            if let Some(time_cost) = puzzle_update.time_cost {
+                pow.puzzle.time_cost =
+                    NonZeroU32::new(time_cost).expect("validated puzzle time cost is non-zero");
+            }
+            if let Some(lanes) = puzzle_update.lanes {
+                pow.puzzle.lanes =
+                    NonZeroU32::new(lanes).expect("validated puzzle lane count is non-zero");
             }
         }
+        Ok(())
     }
-
     fn snapshot_network_acl(state: &Config) -> NetworkAcl {
         NetworkAcl {
             allowlist_only: Some(state.network.allowlist_only),
@@ -570,75 +692,199 @@ impl Actor {
         }
     }
 }
-
-fn default_puzzle_params() -> SoranetPuzzle {
-    SoranetPuzzle {
-        memory_kib: NonZeroU32::new(64 * 1024).expect("non-zero memory"),
-        time_cost: NonZeroU32::new(2).expect("non-zero time"),
-        lanes: NonZeroU32::new(1).expect("non-zero lanes"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        num::{NonZeroU32, NonZeroU64, NonZeroUsize},
-        path::PathBuf,
-        time::Duration,
-    };
-
+    use super::*;
     use iroha_config::{
         base::WithOrigin,
-        client_api::{
-            ComputePricingUpdate, ConfidentialGas as ConfidentialGasDTO, Logger as LoggerDTO,
-            NetworkUpdate, SoranetHandshakePuzzleUpdate,
-        },
         parameters::{
             actual::{
                 Acceleration, BlockSync, Common, Concurrency, Confidential, Connect,
-                DataspaceGossip, FraudMonitoring, Genesis, Governance, Hijiri, IsoBridge, Ivm,
-                Kura, LiveQueryStore, Logger, Network, Nexus, NodeRole, Queue, RbcSampling, Root,
-                Settlement, SoranetHandshake as ActualSoranetHandshake, SoranetPow, SoranetPrivacy,
-                Streaming, StreamingSoranet, Sumeragi, TieredState, Torii, TransactionGossiper,
-                TrustedPeers,
+                DataspaceGossip, FraudMonitoring, Genesis, Governance, IsoBridge, Ivm, Kura,
+                LiveQueryStore, Logger, Network, Nexus, Queue, Root, Settlement,
+                SoranetHandshake as ActualSoranetHandshake, SoranetPow, SoranetPrivacy, Streaming,
+                Sumeragi, TieredState, Torii, TransactionGossiper, TrustedPeers,
             },
             defaults,
         },
     };
     use iroha_crypto::{
-        KeyPair,
+        Algorithm, Hash, HashOf, KeyPair,
         soranet::handshake::{
             DEFAULT_CLIENT_CAPABILITIES, DEFAULT_DESCRIPTOR_COMMIT, DEFAULT_RELAY_CAPABILITIES,
         },
         streaming::StreamingKeyMaterial,
     };
-    use iroha_data_model::{ChainId, peer::Peer, sorafs::pricing::PricingScheduleRecord};
+    use iroha_data_model::{block::BlockHeader, sorafs::pricing::PricingScheduleRecord};
     use iroha_logger::Level;
+    use iroha_model_base::{chain::ChainId, peer::Peer};
     use iroha_primitives::addr::socket_addr;
-
-    use super::*;
-
+    use iroha_torii_shared::configuration::{
+        ComputePricingUpdate, Logger as LoggerDTO, NetworkUpdate, SoranetHandshakePuzzleUpdate,
+    };
+    use std::{
+        num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+        path::PathBuf,
+        time::Duration,
+    };
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
+    fn checked_keypair() -> KeyPair {
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("Kiso fixture key generation should succeed")
+    }
+    fn checked_soranet_transport_keypair() -> KeyPair {
+        KeyPair::try_from_seed(
+            b"iroha:kiso:test:soranet-transport:v1".to_vec(),
+            Algorithm::Ed25519,
+        )
+        .expect("Kiso SoraNet transport fixture key generation should succeed")
+    }
+    fn checked_public_key() -> iroha_crypto::PublicKey {
+        checked_keypair().public_key().clone()
+    }
+    #[test]
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
+    }
+    #[test]
+    fn pow_updates_reject_unbounded_costs_before_mutating_state() {
+        fn update(
+            difficulty: Option<u8>,
+            memory_kib: Option<u32>,
+            time_cost: Option<u32>,
+            lanes: Option<u32>,
+        ) -> SoranetHandshakePowUpdate {
+            SoranetHandshakePowUpdate {
+                difficulty,
+                max_future_skew_secs: Some(999),
+                min_ticket_ttl_secs: None,
+                ticket_ttl_secs: None,
+                outbound_mint_capacity: None,
+                inbound_verify_capacity: None,
+                puzzle: Some(SoranetHandshakePuzzleUpdate {
+                    memory_kib,
+                    time_cost,
+                    lanes,
+                }),
+            }
+        }
+        let invalid = [
+            (update(Some(0), None, None, None), "difficulty"),
+            (
+                update(
+                    Some(iroha_crypto::soranet::puzzle::MAX_DIFFICULTY + 1),
+                    None,
+                    None,
+                    None,
+                ),
+                "difficulty",
+            ),
+            (
+                update(
+                    None,
+                    Some(iroha_crypto::soranet::puzzle::MIN_MEMORY_KIB - 1),
+                    None,
+                    None,
+                ),
+                "memory_kib",
+            ),
+            (
+                update(
+                    None,
+                    Some(iroha_crypto::soranet::puzzle::MAX_MEMORY_KIB + 1),
+                    None,
+                    None,
+                ),
+                "memory_kib",
+            ),
+            (
+                update(
+                    None,
+                    None,
+                    Some(iroha_crypto::soranet::puzzle::MAX_TIME_COST + 1),
+                    None,
+                ),
+                "time_cost",
+            ),
+            (
+                update(
+                    None,
+                    None,
+                    None,
+                    Some(iroha_crypto::soranet::puzzle::MAX_LANES + 1),
+                ),
+                "lanes",
+            ),
+        ];
+        for (update, field) in invalid {
+            let mut pow = SoranetPow::default();
+            let original_difficulty = pow.difficulty;
+            let original_skew = pow.max_future_skew;
+            let original_puzzle = pow.puzzle;
+            let error = Actor::apply_pow_update(&mut pow, &update)
+                .expect_err("unbounded puzzle update must fail");
+            assert!(error.contains(field), "unexpected error: {error}");
+            assert_eq!(pow.difficulty, original_difficulty);
+            assert_eq!(pow.max_future_skew, original_skew);
+            assert_eq!(pow.puzzle, original_puzzle);
+        }
+        let mut pow = SoranetPow::default();
+        let original_outbound_mint_capacity = pow.outbound_mint_capacity.get();
+        let mut update = update(None, None, None, None);
+        update.outbound_mint_capacity = Some(if original_outbound_mint_capacity == 1 {
+            2
+        } else {
+            1
+        });
+        let error = Actor::apply_pow_update(&mut pow, &update)
+            .expect_err("live puzzle-work capacity change must require restart");
+        assert!(
+            error.contains("restart required"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            pow.outbound_mint_capacity.get(),
+            original_outbound_mint_capacity
+        );
+    }
     #[allow(clippy::too_many_lines)]
     fn test_config() -> Root {
         // Minimal, self-contained config for testing Kiso subscriptions.
-        let key_pair = KeyPair::random();
+        let key_pair = checked_keypair();
         let peer = Peer::new(socket_addr!(127.0.0.1:0), key_pair.public_key().clone());
         let streaming_identity = key_pair.clone();
-
+        let soranet_transport_key_pair = checked_soranet_transport_keypair();
+        assert_ne!(
+            soranet_transport_key_pair.public_key(),
+            key_pair.public_key(),
+            "SoraNet transport and node-signing identities must be independent"
+        );
         Root {
+            sccp: iroha_config::parameters::actual::SccpNode::default(),
             common: Common {
                 chain: ChainId::from("test-chain"),
                 key_pair,
+                soranet_transport_key_pair,
                 peer: peer.clone(),
                 trusted_peers: WithOrigin::inline(TrustedPeers {
                     myself: peer,
                     others: <_>::default(),
                     pops: std::collections::BTreeMap::new(),
                 }),
-                default_account_domain_label: WithOrigin::inline(
-                    iroha_data_model::account::address::DEFAULT_DOMAIN_NAME.to_owned(),
-                ),
                 chain_discriminant: WithOrigin::inline(defaults::common::chain_discriminant()),
+            },
+            runtime_provider_broker: iroha_config::parameters::actual::RuntimeProviderBroker {
+                observer_operation_timeout: defaults::runtime_provider_broker::OBSERVER_OPERATION_TIMEOUT,
+                credential_max_memory_bytes: iroha_config::parameters::defaults::runtime_provider_broker::CREDENTIAL_MAX_MEMORY_BYTES,
+                endpoint_path:
+                    iroha_config::parameters::actual::RuntimeProviderBrokerEndpointPath::try_new(
+                        defaults::runtime_provider_broker::endpoint_path(),
+                    )
+                    .expect("default runtime-provider broker endpoint is valid"),
             },
             network: Network {
                 address: WithOrigin::inline(socket_addr!(127.0.0.1:0)),
@@ -662,29 +908,37 @@ mod tests {
                 require_sm_handshake_match: true,
                 require_sm_openssl_preview_match: true,
                 idle_timeout: std::time::Duration::from_secs(5),
+                preauth_timeout: defaults::network::PREAUTH_TIMEOUT,
+                preauth_max_connections_per_ip:
+                    defaults::network::PREAUTH_MAX_CONNECTIONS_PER_IP,
+                reply_writer_flush_timeout: defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
                 connect_startup_delay: defaults::network::CONNECT_STARTUP_DELAY,
                 dial_timeout: defaults::network::DIAL_TIMEOUT,
                 deferred_send_ttl: Duration::from_millis(
                     defaults::network::DEFERRED_SEND_TTL_MS,
                 ),
                 deferred_send_max_per_peer: defaults::network::DEFERRED_SEND_MAX_PER_PEER,
+                deferred_send_max_bytes_per_peer:
+                    defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
+                deferred_send_max_bytes_total: iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_TOTAL,
                 peer_gossip_period: defaults::network::PEER_GOSSIP_PERIOD,
                 peer_gossip_max_period: defaults::network::PEER_GOSSIP_PERIOD,
                 trust_decay_half_life: defaults::network::TRUST_DECAY_HALF_LIFE,
                 trust_penalty_bad_gossip: defaults::network::TRUST_PENALTY_BAD_GOSSIP,
                 trust_penalty_unknown_peer: defaults::network::TRUST_PENALTY_UNKNOWN_PEER,
                 trust_min_score: defaults::network::TRUST_MIN_SCORE,
-                debug_packet_loss_inbound_percent: 0,
-                debug_packet_loss_outbound_percent: 0,
                 trust_gossip: defaults::network::TRUST_GOSSIP,
                 dns_refresh_interval: None,
                 dns_refresh_ttl: None,
                 p2p_proxy: None,
                 p2p_proxy_required: false,
                 p2p_no_proxy: Vec::new(),
+                outbound_dial_allow_cidrs: Vec::new(),
+                outbound_dial_deny_cidrs: Vec::new(),
+                outbound_dial_allow_dns_suffixes: Vec::new(),
+                outbound_dial_deny_dns_suffixes: Vec::new(),
                 p2p_proxy_tls_verify: true,
                 p2p_proxy_tls_pinned_cert_der_base64: None,
-                scion: iroha_config::parameters::actual::ScionConfig::default(),
                 quic_enabled: false,
                 quic_datagrams_enabled: defaults::network::QUIC_DATAGRAMS_ENABLED,
                 quic_datagram_max_payload_bytes: defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES
@@ -693,14 +947,17 @@ mod tests {
                     defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get(),
                 quic_datagram_send_buffer_bytes:
                     defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get(),
-                tls_enabled: false,
-                tls_fallback_to_plain: true,
-                tls_listen_address: None,
-                tls_inbound_only: false,
-                prefer_ws_fallback: false,
                 p2p_queue_cap_high: NonZeroUsize::new(128).unwrap(),
                 p2p_queue_cap_low: NonZeroUsize::new(512).unwrap(),
                 p2p_post_queue_cap: NonZeroUsize::new(128).unwrap(),
+                p2p_outbound_frame_queue_max_high_bytes:
+                    defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES,
+                p2p_outbound_frame_queue_max_low_bytes:
+                    defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES,
+                p2p_outbound_frame_queue_max_high_frames:
+                    defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_FRAMES,
+                p2p_outbound_frame_queue_max_low_frames:
+                    defaults::network::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_FRAMES,
                 p2p_subscriber_queue_cap: NonZeroUsize::new(128).unwrap(),
                 consensus_ingress_rate_per_sec: defaults::network::CONSENSUS_INGRESS_RATE_PER_SEC,
                 consensus_ingress_burst: defaults::network::CONSENSUS_INGRESS_BURST,
@@ -716,8 +973,6 @@ mod tests {
                     iroha_config::parameters::defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_PER_SEC,
                 consensus_ingress_critical_bytes_burst:
                     iroha_config::parameters::defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_BURST,
-                consensus_ingress_rbc_session_limit:
-                    defaults::network::CONSENSUS_INGRESS_RBC_SESSION_LIMIT,
                 consensus_ingress_penalty_threshold:
                     defaults::network::CONSENSUS_INGRESS_PENALTY_THRESHOLD,
                 consensus_ingress_penalty_window: Duration::from_millis(
@@ -764,38 +1019,43 @@ mod tests {
                     iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_PEER_GOSSIP.get(),
                 max_frame_bytes_health:
                     iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_HEALTH.get(),
+                max_frame_bytes_connect: iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONNECT.get(),
                 max_frame_bytes_other:
                     iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_OTHER.get(),
-                tls_only_v1_3: true,
                 quic_max_idle_timeout: None,
             },
             genesis: Genesis {
-                public_key: KeyPair::random().public_key().clone(),
+                public_key: checked_public_key(),
                 file: None,
                 manifest_json: None,
-                expected_hash: None,
-                bootstrap_allowlist: Vec::new(),
-                bootstrap_max_bytes: iroha_config::parameters::defaults::genesis::BOOTSTRAP_MAX_BYTES
-                    .get(),
-                bootstrap_response_throttle: iroha_config::parameters::defaults::genesis::BOOTSTRAP_RESPONSE_THROTTLE,
-                bootstrap_request_timeout: iroha_config::parameters::defaults::genesis::BOOTSTRAP_REQUEST_TIMEOUT,
-                bootstrap_retry_interval: iroha_config::parameters::defaults::genesis::BOOTSTRAP_RETRY_INTERVAL,
-                bootstrap_max_attempts: iroha_config::parameters::defaults::genesis::BOOTSTRAP_MAX_ATTEMPTS,
-                bootstrap_enabled: true,
+                expected_hash: HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                    b"Kiso test genesis trust anchor",
+                )),
             },
             torii: Torii {
+                runtime_checkpoint: Default::default(),
                 address: WithOrigin::inline(socket_addr!(127.0.0.1:0)),
-                api_versions: iroha_config::parameters::defaults::torii::api_supported_versions(),
-                api_version_default:
-                    iroha_config::parameters::defaults::torii::api_default_version(),
-                api_min_proof_version:
-                    iroha_config::parameters::defaults::torii::api_min_proof_version(),
-                api_version_sunset_unix: iroha_torii_shared::API_VERSION_SUNSET_UNIX,
+                cors: iroha_config::parameters::actual::ToriiCors::default(),
                 max_content_len: 1_048_576u64.into(),
                 data_dir: iroha_config::parameters::defaults::torii::data_dir(),
                 receipt_signer: None,
                 query_rate_per_authority_per_sec: None,
                 query_burst_per_authority: None,
+                query_max_inflight: iroha_config::parameters::defaults::torii::QUERY_MAX_INFLIGHT,
+                query_heavy_max_inflight:
+                    iroha_config::parameters::defaults::torii::QUERY_HEAVY_MAX_INFLIGHT,
+                query_fanout_max_retained_bytes:
+                    iroha_config::parameters::defaults::torii::QUERY_FANOUT_MAX_RETAINED_BYTES,
+                query_fanout_max_working_set_bytes:
+                    iroha_config::parameters::defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES,
+                finality_max_working_set_bytes: iroha_config::parameters::defaults::torii::FINALITY_MAX_WORKING_SET_BYTES,
+                sccp_history_cache_max_bytes: iroha_config::parameters::defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES,
+                app_api_routed_read_body_read_timeout: Duration::from_millis(
+                    iroha_config::parameters::defaults::torii::APP_API_ROUTED_READ_BODY_READ_TIMEOUT_MS,
+                ),
+                query_queue_timeout: Duration::from_millis(
+                    iroha_config::parameters::defaults::torii::QUERY_QUEUE_TIMEOUT_MS,
+                ),
                 tx_rate_per_authority_per_sec: None,
                 tx_burst_per_authority: None,
                 deploy_rate_per_origin_per_sec: None,
@@ -808,6 +1068,8 @@ mod tests {
                         .and_then(std::num::NonZeroU32::new),
                 soracloud_public_max_inflight:
                     iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT,
+                soracloud_public_max_response_bytes:
+                    iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES,
                 soracloud_mutation_rate_per_account_origin_per_sec:
                     iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC
                         .and_then(std::num::NonZeroU32::new),
@@ -818,17 +1080,18 @@ mod tests {
                     iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_MAX_INFLIGHT,
                 soracloud_mutation_max_body_bytes:
                     iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_MAX_BODY_BYTES,
-                soracloud_upload_max_body_bytes:
-                    iroha_config::parameters::defaults::torii::SORACLOUD_UPLOAD_MAX_BODY_BYTES,
                 require_api_token: false,
-                api_tokens: Vec::new(),
+                api_tokens: Vec::new().into(),
                 api_fee_asset_id: None,
                 api_fee_amount: None,
                 api_fee_receiver: None,
-                api_allow_cidrs: Vec::new(),
+                api_rate_limit_bypass_cidrs: Vec::new(),
+                internal_api_trusted_cidrs:
+                    iroha_config::parameters::defaults::torii::internal_api_trusted_cidrs(),
                 peer_telemetry_urls: Vec::new(),
                 peer_geo: iroha_config::parameters::actual::ToriiPeerGeo::default(),
                 soranet_privacy_ingest: iroha_config::parameters::actual::SoranetPrivacyIngest::default(),
+                privacy_bootle_lantern_issuer: None,
                 debug_match_filters: false,
                 webhooks_enabled: iroha_config::parameters::defaults::torii::WEBHOOKS_ENABLED,
                 zk_attachments_enabled:
@@ -840,6 +1103,8 @@ mod tests {
                 preauth_rate_per_ip_per_sec: None,
                 preauth_burst_per_ip: None,
                 preauth_temp_ban: None,
+                preauth_ban_capacity:
+                    iroha_config::parameters::defaults::torii::PREAUTH_BAN_CAPACITY,
                 preauth_allow_cidrs: Vec::new(),
                 preauth_scheme_limits: Vec::new(),
                 api_high_load_tx_threshold: None,
@@ -847,6 +1112,9 @@ mod tests {
                 api_high_load_subscription_threshold: None,
                 ram_lfe: None,
                 tx_history: None,
+                recipient_lookup: iroha_config::parameters::actual::ToriiRecipientLookup::default(),
+                kagemusha_enrollment: None,
+                public_dataspace_upstreams: Vec::new(),
                 events_buffer_capacity: NonZeroUsize::new(
                     iroha_config::parameters::defaults::torii::EVENTS_BUFFER_CAPACITY,
                 )
@@ -860,6 +1128,10 @@ mod tests {
                     iroha_config::parameters::defaults::torii::ATTACHMENTS_PER_TENANT_MAX_COUNT,
                 attachments_per_tenant_max_bytes:
                     iroha_config::parameters::defaults::torii::ATTACHMENTS_PER_TENANT_MAX_BYTES,
+                attachments_global_max_count:
+                    iroha_config::parameters::defaults::torii::ATTACHMENTS_GLOBAL_MAX_COUNT,
+                attachments_global_max_bytes:
+                    iroha_config::parameters::defaults::torii::ATTACHMENTS_GLOBAL_MAX_BYTES,
                 attachments_allowed_mime_types:
                     iroha_config::parameters::defaults::torii::attachments_allowed_mime_types(),
                 attachments_max_expanded_bytes:
@@ -873,6 +1145,10 @@ mod tests {
                 zk_prover_enabled: false,
                 zk_prover_scan_period_secs: 60,
                 zk_prover_reports_ttl_secs: 3600,
+                zk_prover_reports_max_count:
+                    iroha_config::parameters::defaults::torii::ZK_PROVER_REPORTS_MAX_COUNT,
+                zk_prover_reports_max_bytes:
+                    iroha_config::parameters::defaults::torii::ZK_PROVER_REPORTS_MAX_BYTES,
                 zk_prover_max_inflight:
                     iroha_config::parameters::defaults::torii::ZK_PROVER_MAX_INFLIGHT,
                 zk_prover_max_scan_bytes:
@@ -885,14 +1161,14 @@ mod tests {
                     iroha_config::parameters::defaults::torii::zk_prover_allowed_backends(),
                 zk_prover_allowed_circuits:
                     iroha_config::parameters::defaults::torii::zk_prover_allowed_circuits(),
-                zk_ivm_prove_max_inflight:
-                    iroha_config::parameters::defaults::torii::ZK_IVM_PROVE_MAX_INFLIGHT,
-                zk_ivm_prove_max_queue: iroha_config::parameters::defaults::torii::ZK_IVM_PROVE_MAX_QUEUE,
-                zk_ivm_prove_job_ttl_secs:
-                    iroha_config::parameters::defaults::torii::ZK_IVM_PROVE_JOB_TTL_SECS,
-                zk_ivm_prove_job_max_entries:
-                    iroha_config::parameters::defaults::torii::ZK_IVM_PROVE_JOB_MAX_ENTRIES,
-                rbc_sampling: RbcSampling::default(),
+                ivm_tooling_max_inflight:
+                    iroha_config::parameters::defaults::torii::IVM_TOOLING_MAX_INFLIGHT,
+                ivm_tooling_timeout_ms:
+                    iroha_config::parameters::defaults::torii::IVM_TOOLING_TIMEOUT_MS,
+                transaction_ingress:
+                    iroha_config::parameters::actual::TransactionIngress::default(),
+                anonymous_ballot_ingress:
+                    iroha_config::parameters::actual::AnonymousBallotIngress::default(),
                 da_ingest: iroha_config::parameters::actual::DaIngest::default(),
                 connect: Connect {
                     enabled: false,
@@ -908,13 +1184,28 @@ mod tests {
                     dedupe_ttl: std::time::Duration::from_secs(60),
                     dedupe_cap: 1024,
                     relay_enabled: false,
-                    relay_strategy: "broadcast",
+                    relay_strategy:
+                        iroha_config::parameters::actual::ConnectRelayStrategy::Broadcast,
                     p2p_ttl_hops: 0,
                 },
                 iso_bridge: IsoBridge {
                     enabled: false,
+                    max_body_bytes:
+                        iroha_config::parameters::defaults::torii::ISO_BRIDGE_MAX_BODY_BYTES,
                     dedupe_ttl_secs: 3600,
+                    default_profile: iroha_config::parameters::defaults::torii::ISO_BRIDGE_DEFAULT_PROFILE
+                        .to_owned(),
+                    profiles: Vec::new(),
+                    store_dir: None,
+                    store_retention_secs:
+                        iroha_config::parameters::defaults::torii::ISO_BRIDGE_STORE_RETENTION_SECS,
+                    store_max_records:
+                        iroha_config::parameters::defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS,
+                    audit_export_dir: None,
+                    embedded_signature_policy: None,
                     signer: None,
+                    participants: Vec::new(),
+                    audit_admin_keys: Vec::new(),
                     account_aliases: Vec::new(),
                     currency_assets: Vec::new(),
                     reference_data: iroha_config::parameters::actual::IsoReferenceData::default(),
@@ -928,17 +1219,39 @@ mod tests {
                     iroha_config::parameters::actual::SorafsAliasCachePolicy::default(),
                 sorafs_gateway: iroha_config::parameters::actual::SorafsGateway::default(),
                 sorafs_por: iroha_config::parameters::actual::SorafsPor::default(),
+                sorafs_appeal_finance_settlement:
+                    iroha_config::parameters::actual::SorafsAppealFinanceSettlement {
+                        submitter_signers: Vec::new(),
+                        worker_scan_interval: Duration::from_millis(
+                            iroha_config::parameters::defaults::torii::SORAFS_APPEAL_FINANCE_SETTLEMENT_WORKER_SCAN_INTERVAL_MS,
+                        ),
+                        worker_max_retry_attempts:
+                            iroha_config::parameters::defaults::torii::SORAFS_APPEAL_FINANCE_SETTLEMENT_WORKER_MAX_RETRY_ATTEMPTS,
+                        worker_max_pending:
+                            iroha_config::parameters::defaults::torii::SORAFS_APPEAL_FINANCE_SETTLEMENT_WORKER_MAX_PENDING,
+                        worker_max_completed:
+                            iroha_config::parameters::defaults::torii::SORAFS_APPEAL_FINANCE_SETTLEMENT_WORKER_MAX_COMPLETED,
+                        worker_max_dead_letters:
+                            iroha_config::parameters::defaults::torii::SORAFS_APPEAL_FINANCE_SETTLEMENT_WORKER_MAX_DEAD_LETTERS,
+                        worker_checkpoint_max_bytes:
+                            iroha_config::parameters::defaults::torii::SORAFS_APPEAL_FINANCE_SETTLEMENT_WORKER_CHECKPOINT_MAX_BYTES,
+                        ..iroha_config::parameters::actual::SorafsAppealFinanceSettlement::default()
+                    },
                 transport: iroha_config::parameters::actual::ToriiTransport::default(),
                 mcp: iroha_config::parameters::actual::ToriiMcp::default(),
-                onboarding: None,
+                account_onboarding: None,
                 faucet: None,
-                offline_issuer: None,
                 proof_api: iroha_config::parameters::actual::ProofApi {
                     rate_per_minute: iroha_config::parameters::defaults::torii::PROOF_RATE_PER_MIN
                         .and_then(NonZeroU32::new),
                     burst: iroha_config::parameters::defaults::torii::PROOF_BURST
                         .and_then(NonZeroU32::new),
                     max_body_bytes: iroha_config::parameters::defaults::torii::PROOF_MAX_BODY_BYTES,
+                    body_max_inflight:
+                        iroha_config::parameters::defaults::torii::PROOF_BODY_MAX_INFLIGHT,
+                    body_read_timeout: Duration::from_millis(
+                        iroha_config::parameters::defaults::torii::PROOF_BODY_READ_TIMEOUT_MS,
+                    ),
                     egress_bytes_per_sec: iroha_config::parameters::defaults::torii::PROOF_EGRESS_BYTES_PER_SEC
                         .and_then(std::num::NonZeroU64::new),
                     egress_burst_bytes: iroha_config::parameters::defaults::torii::PROOF_EGRESS_BURST_BYTES
@@ -970,8 +1283,8 @@ mod tests {
                         iroha_config::parameters::defaults::torii::APP_API_MAX_FETCH_SIZE,
                     )
                     .expect("non-zero max fetch size"),
-                    rate_limit_cost_per_row: NonZeroU32::new(
-                        iroha_config::parameters::defaults::torii::APP_API_RATE_LIMIT_COST_PER_ROW,
+                    rate_limit_cost_per_page: NonZeroU32::new(
+                        iroha_config::parameters::defaults::torii::APP_API_RATE_LIMIT_COST_PER_PAGE,
                     )
                     .expect("non-zero app-api rate limit cost"),
                     request_signature_max_clock_skew: Duration::from_secs(
@@ -1013,363 +1326,51 @@ mod tests {
                 webhook_security: iroha_config::parameters::actual::WebhookSecurity::default(),
                 push: iroha_config::parameters::actual::Push {
                     enabled: iroha_config::parameters::defaults::torii::PUSH_ENABLED,
-                    rate_per_minute: iroha_config::parameters::defaults::torii::PUSH_RATE_PER_MINUTE
-                        .and_then(NonZeroU32::new),
-                    burst: iroha_config::parameters::defaults::torii::PUSH_BURST
-                        .and_then(NonZeroU32::new),
+                    rate_per_minute:
+                        iroha_config::parameters::defaults::torii::PUSH_RATE_LIMIT_ENABLED
+                            .then_some(
+                                iroha_config::parameters::defaults::torii::PUSH_RATE_PER_MINUTE,
+                            ),
+                    burst: iroha_config::parameters::defaults::torii::PUSH_RATE_LIMIT_ENABLED
+                        .then_some(iroha_config::parameters::defaults::torii::PUSH_BURST),
                     connect_timeout: Duration::from_millis(
                         iroha_config::parameters::defaults::torii::PUSH_CONNECT_TIMEOUT_MS,
                     ),
                     request_timeout: Duration::from_millis(
                         iroha_config::parameters::defaults::torii::PUSH_REQUEST_TIMEOUT_MS,
                     ),
-                    max_topics_per_device: NonZeroUsize::new(
-                        iroha_config::parameters::defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE.max(1),
-                    )
-                    .expect("non-zero push topics cap"),
-                    fcm_api_key: None,
+                    max_topics_per_device:
+                        iroha_config::parameters::defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE,
+                    fcm_project_id: None,
+                    fcm_service_account_path: None,
+                    apns_environment:
+                        iroha_config::parameters::defaults::torii::PUSH_APNS_ENVIRONMENT.to_string(),
+                    apns_topic: None,
+                    apns_team_id: None,
+                    apns_key_id: None,
+                    apns_private_key_path: None,
                     apns_endpoint: None,
-                    apns_auth_token: None,
                 },
             },
             soracloud_runtime: iroha_config::parameters::actual::SoracloudRuntime::default(),
-            kura: Kura {
-                init_mode: iroha_config::kura::InitMode::Strict,
-                store_dir: WithOrigin::inline(std::env::temp_dir()),
+            musubi_publication: iroha_config::parameters::actual::MusubiPublication::default(),
+            amx_relay: iroha_config::parameters::actual::AmxRelay::default(),
+            kura: Kura { init_mode: iroha_config::kura::InitMode::Strict, store_dir: WithOrigin::inline(std::env::temp_dir()),
                 max_disk_usage_bytes:
                     iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
                 blocks_in_memory: NonZeroUsize::new(10).unwrap(),
                 debug_output_new_blocks: false,
-                merge_ledger_cache_capacity:
-                    iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
                 fsync_mode: iroha_config::kura::FsyncMode::Batched,
                 fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-                block_sync_roster_retention:
-                    iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-                roster_sidecar_retention:
-                    iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-                eviction_required_replicas: iroha_config::parameters::defaults::kura::EVICTION_REQUIRED_REPLICAS,
+                native_context_archive_max_bytes: iroha_config::parameters::defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+            history_checkpoint_cache_capacity: iroha_config::parameters::defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+                block_hash_history_bytes: iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
+                transaction_history_bytes: iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+                membership_storage:
+                    iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
+                fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             },
-            sumeragi: Sumeragi {
-                role: NodeRole::Validator,
-                consensus_mode: iroha_config::parameters::actual::ConsensusMode::Permissioned,
-                mode_flip: iroha_config::parameters::actual::SumeragiModeFlip {
-                    enabled: iroha_config::parameters::defaults::sumeragi::MODE_FLIP_ENABLED,
-                },
-                collectors: iroha_config::parameters::actual::SumeragiCollectors {
-                    k: iroha_config::parameters::defaults::sumeragi::COLLECTORS_K,
-                    redundant_send_r:
-                        iroha_config::parameters::defaults::sumeragi::COLLECTORS_REDUNDANT_SEND_R,
-                    parallel_topology_fanout: iroha_config::parameters::defaults::sumeragi::
-                        COLLECTORS_PARALLEL_TOPOLOGY_FANOUT,
-                },
-                block: iroha_config::parameters::actual::SumeragiBlock {
-                    max_transactions:
-                        iroha_config::parameters::defaults::sumeragi::BLOCK_MAX_TRANSACTIONS,
-                    fast_gas_limit_per_block:
-                        iroha_config::parameters::defaults::sumeragi::FAST_FINALITY_GAS_LIMIT_PER_BLOCK,
-                    max_payload_bytes:
-                        iroha_config::parameters::defaults::sumeragi::BLOCK_MAX_PAYLOAD_BYTES,
-                    proposal_queue_scan_multiplier: iroha_config::parameters::defaults::sumeragi::
-                        PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-                },
-                queues: iroha_config::parameters::actual::SumeragiQueues {
-                    votes: iroha_config::parameters::defaults::sumeragi::MSG_CHANNEL_CAP_VOTES,
-                    block_payload: iroha_config::parameters::defaults::sumeragi::
-                        MSG_CHANNEL_CAP_BLOCK_PAYLOAD,
-                    rbc_chunks: iroha_config::parameters::defaults::sumeragi::MSG_CHANNEL_CAP_RBC_CHUNKS,
-                    blocks: iroha_config::parameters::defaults::sumeragi::MSG_CHANNEL_CAP_BLOCKS,
-                    control: iroha_config::parameters::defaults::sumeragi::CONTROL_MSG_CHANNEL_CAP,
-                },
-                worker: iroha_config::parameters::actual::SumeragiWorker {
-                    iteration_budget_cap: Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::WORKER_ITERATION_BUDGET_CAP_MS,
-                    ),
-                    iteration_drain_budget_cap: Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::
-                            WORKER_ITERATION_DRAIN_BUDGET_CAP_MS,
-                    ),
-                    tick_work_budget_cap: Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::WORKER_TICK_WORK_BUDGET_CAP_MS,
-                    ),
-                    parallel_ingress:
-                        iroha_config::parameters::defaults::sumeragi::WORKER_PARALLEL_INGRESS,
-                    validation_worker_threads:
-                        iroha_config::parameters::defaults::sumeragi::VALIDATION_WORKER_THREADS,
-                    validation_work_queue_cap:
-                        iroha_config::parameters::defaults::sumeragi::VALIDATION_WORK_QUEUE_CAP,
-                    validation_result_queue_cap:
-                        iroha_config::parameters::defaults::sumeragi::VALIDATION_RESULT_QUEUE_CAP,
-                    validation_queue_full_inline_cutover_divisor:
-                        iroha_config::parameters::defaults::sumeragi::
-                            VALIDATION_QUEUE_FULL_INLINE_CUTOVER_DIVISOR,
-                    qc_verify_worker_threads:
-                        iroha_config::parameters::defaults::sumeragi::QC_VERIFY_WORKER_THREADS,
-                    qc_verify_work_queue_cap:
-                        iroha_config::parameters::defaults::sumeragi::QC_VERIFY_WORK_QUEUE_CAP,
-                    qc_verify_result_queue_cap:
-                        iroha_config::parameters::defaults::sumeragi::QC_VERIFY_RESULT_QUEUE_CAP,
-                    validation_pending_cap:
-                        iroha_config::parameters::defaults::sumeragi::VALIDATION_PENDING_CAP,
-                    vote_burst_cap_with_payload_backlog:
-                        iroha_config::parameters::defaults::sumeragi::
-                            WORKER_VOTE_BURST_CAP_WITH_PAYLOAD_BACKLOG,
-                    max_urgent_before_da_critical:
-                        iroha_config::parameters::defaults::sumeragi::
-                            WORKER_MAX_URGENT_BEFORE_DA_CRITICAL,
-                },
-                pacemaker: iroha_config::parameters::actual::SumeragiPacemaker {
-                    backoff_multiplier:
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_BACKOFF_MULTIPLIER,
-                    rtt_floor_multiplier: iroha_config::parameters::defaults::sumeragi::
-                        PACEMAKER_RTT_FLOOR_MULTIPLIER,
-                    max_backoff: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_MAX_BACKOFF_MS,
-                    ),
-                    jitter_frac_permille: iroha_config::parameters::defaults::sumeragi::
-                        PACEMAKER_JITTER_FRAC_PERMILLE,
-                    pending_stall_grace: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_PENDING_STALL_GRACE_MS,
-                    ),
-                    da_fast_reschedule:
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_DA_FAST_RESCHEDULE,
-                    active_pending_soft_limit:
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_ACTIVE_PENDING_SOFT_LIMIT,
-                    rbc_backlog_session_soft_limit:
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_RBC_BACKLOG_SESSION_SOFT_LIMIT,
-                    rbc_backlog_chunk_soft_limit:
-                        iroha_config::parameters::defaults::sumeragi::PACEMAKER_RBC_BACKLOG_CHUNK_SOFT_LIMIT,
-                },
-                pacing_governor: iroha_config::parameters::actual::SumeragiPacingGovernor::default(),
-                da: iroha_config::parameters::actual::SumeragiDa {
-                    enabled: iroha_config::parameters::defaults::sumeragi::DA_ENABLED,
-                    quorum_timeout_multiplier:
-                        iroha_config::parameters::defaults::sumeragi::DA_QUORUM_TIMEOUT_MULTIPLIER,
-                    availability_timeout_multiplier: iroha_config::parameters::defaults::sumeragi::
-                        DA_AVAILABILITY_TIMEOUT_MULTIPLIER,
-                    availability_timeout_floor: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::DA_AVAILABILITY_TIMEOUT_FLOOR_MS,
-                    ),
-                    max_commitments_per_block:
-                        iroha_config::parameters::defaults::sumeragi::DA_MAX_COMMITMENTS_PER_BLOCK,
-                    max_proof_openings_per_block:
-                        iroha_config::parameters::defaults::sumeragi::DA_MAX_PROOF_OPENINGS_PER_BLOCK,
-                },
-                persistence: iroha_config::parameters::actual::SumeragiPersistence {
-                    kura_retry_interval: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::KURA_STORE_RETRY_INTERVAL_MS,
-                    ),
-                    kura_retry_max_attempts:
-                        iroha_config::parameters::defaults::sumeragi::KURA_STORE_RETRY_MAX_ATTEMPTS,
-                    commit_inflight_timeout: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::COMMIT_INFLIGHT_TIMEOUT_MS,
-                    ),
-                    commit_work_queue_cap:
-                        iroha_config::parameters::defaults::sumeragi::COMMIT_WORK_QUEUE_CAP,
-                    commit_result_queue_cap:
-                        iroha_config::parameters::defaults::sumeragi::COMMIT_RESULT_QUEUE_CAP,
-                },
-                recovery: iroha_config::parameters::actual::SumeragiRecovery {
-                    height_attempt_cap:
-                        iroha_config::parameters::defaults::sumeragi::RECOVERY_HEIGHT_ATTEMPT_CAP,
-                    height_window: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::RECOVERY_HEIGHT_WINDOW_MS,
-                    ),
-                    hash_miss_cap_before_range_pull:
-                        iroha_config::parameters::defaults::sumeragi::RECOVERY_HASH_MISS_CAP_BEFORE_RANGE_PULL,
-                    missing_qc_reacquire_window: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_MISSING_QC_REACQUIRE_WINDOW_MS,
-                    ),
-                    max_forced_proposal_attempts_per_view:
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_MAX_FORCED_PROPOSAL_ATTEMPTS_PER_VIEW,
-                    rotate_after_reacquire_exhausted:
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_ROTATE_AFTER_REACQUIRE_EXHAUSTED,
-                    missing_block_signer_fallback_attempts: iroha_config::parameters::defaults::sumeragi::
-                        MISSING_BLOCK_SIGNER_FALLBACK_ATTEMPTS,
-                    missing_block_retry_backoff_multiplier: iroha_config::parameters::defaults::
-                        sumeragi::RECOVERY_MISSING_BLOCK_RETRY_BACKOFF_MULTIPLIER,
-                    missing_block_retry_backoff_cap: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_MISSING_BLOCK_RETRY_BACKOFF_CAP_MS,
-                    ),
-                    view_change_backlog_extension_factor:
-                        iroha_config::parameters::defaults::sumeragi::VIEW_CHANGE_BACKLOG_EXTENSION_FACTOR,
-                    view_change_backlog_extension_cap: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::VIEW_CHANGE_BACKLOG_EXTENSION_CAP_MS,
-                    ),
-                    deferred_qc_ttl: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::DEFERRED_QC_TTL_MS,
-                    ),
-                    missing_block_height_attempt_cap:
-                        iroha_config::parameters::defaults::sumeragi::MISSING_BLOCK_HEIGHT_ATTEMPT_CAP,
-                    missing_block_height_ttl: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::MISSING_BLOCK_HEIGHT_TTL_MS,
-                    ),
-                    sidecar_mismatch_retry_cap:
-                        iroha_config::parameters::defaults::sumeragi::SIDECAR_MISMATCH_RETRY_CAP,
-                    sidecar_mismatch_ttl: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::SIDECAR_MISMATCH_TTL_MS,
-                    ),
-                    range_pull_escalation_after_hash_misses: iroha_config::parameters::defaults::
-                        sumeragi::RANGE_PULL_ESCALATION_AFTER_HASH_MISSES,
-                    missing_request_stale_height_margin:
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_MISSING_REQUEST_STALE_HEIGHT_MARGIN,
-                    pending_block_sync_cap:
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_PENDING_BLOCK_SYNC_CAP,
-                    pending_proposal_cap:
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_PENDING_PROPOSAL_CAP,
-                    missing_fetch_aggressive_after_attempts:
-                        iroha_config::parameters::defaults::sumeragi::
-                            RECOVERY_MISSING_FETCH_AGGRESSIVE_AFTER_ATTEMPTS,
-                },
-                fanout: iroha_config::parameters::actual::SumeragiFanout {
-                    large_set_threshold:
-                        iroha_config::parameters::defaults::sumeragi::FANOUT_LARGE_SET_THRESHOLD,
-                    activity_lookback_blocks:
-                        iroha_config::parameters::defaults::sumeragi::FANOUT_ACTIVITY_LOOKBACK_BLOCKS,
-                },
-                gating: iroha_config::parameters::actual::SumeragiGating {
-                    future_height_window: iroha_config::parameters::defaults::sumeragi::CONSENSUS_FUTURE_HEIGHT_WINDOW,
-                    future_view_window: iroha_config::parameters::defaults::sumeragi::CONSENSUS_FUTURE_VIEW_WINDOW,
-                    invalid_sig_penalty_threshold:
-                        iroha_config::parameters::defaults::sumeragi::INVALID_SIG_PENALTY_THRESHOLD,
-                    invalid_sig_penalty_window: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::INVALID_SIG_PENALTY_WINDOW_MS,
-                    ),
-                    invalid_sig_penalty_cooldown: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::INVALID_SIG_PENALTY_COOLDOWN_MS,
-                    ),
-                    membership_mismatch_alert_threshold:
-                        iroha_config::parameters::defaults::sumeragi::MEMBERSHIP_MISMATCH_ALERT_THRESHOLD,
-                    membership_mismatch_fail_closed:
-                        iroha_config::parameters::defaults::sumeragi::MEMBERSHIP_MISMATCH_FAIL_CLOSED,
-                },
-                rbc: iroha_config::parameters::actual::SumeragiRbc {
-                    chunk_max_bytes: 64 * 1024,
-                    encoding: iroha_data_model::block::consensus::RbcEncoding::Plain,
-                    data_shards: 0,
-                    parity_shards: 0,
-                    chunk_fanout: iroha_config::parameters::defaults::sumeragi::RBC_CHUNK_FANOUT,
-                    rs16_initial_fanout:
-                        iroha_config::parameters::actual::RbcRs16InitialFanout::Full,
-                    pending_max_chunks:
-                        iroha_config::parameters::defaults::sumeragi::RBC_PENDING_MAX_CHUNKS,
-                    pending_max_bytes:
-                        iroha_config::parameters::defaults::sumeragi::RBC_PENDING_MAX_BYTES,
-                    pending_session_limit:
-                        iroha_config::parameters::defaults::sumeragi::RBC_PENDING_SESSION_LIMIT,
-                    pending_ttl: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::RBC_PENDING_TTL_MS,
-                    ),
-                    session_ttl: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::RBC_SESSION_TTL_MS,
-                    ),
-                    rebroadcast_sessions_per_tick: iroha_config::parameters::defaults::sumeragi::
-                        RBC_REBROADCAST_SESSIONS_PER_TICK,
-                    payload_chunks_per_tick:
-                        iroha_config::parameters::defaults::sumeragi::RBC_PAYLOAD_CHUNKS_PER_TICK,
-                    store_max_sessions:
-                        iroha_config::parameters::defaults::sumeragi::RBC_STORE_MAX_SESSIONS,
-                    store_soft_sessions:
-                        iroha_config::parameters::defaults::sumeragi::RBC_STORE_SOFT_SESSIONS,
-                    store_max_bytes:
-                        iroha_config::parameters::defaults::sumeragi::RBC_STORE_MAX_BYTES,
-                    store_soft_bytes:
-                        iroha_config::parameters::defaults::sumeragi::RBC_STORE_SOFT_BYTES,
-                    disk_store_ttl: std::time::Duration::from_millis(
-                        iroha_config::parameters::defaults::sumeragi::RBC_DISK_STORE_TTL_MS,
-                    ),
-                    disk_store_max_bytes:
-                        iroha_config::parameters::defaults::sumeragi::RBC_DISK_STORE_MAX_BYTES,
-                },
-                finality: iroha_config::parameters::actual::SumeragiFinality {
-                    proof_policy: iroha_config::parameters::actual::ProofPolicy::Off,
-                    commit_cert_history_cap:
-                        iroha_config::parameters::defaults::sumeragi::COMMIT_CERT_HISTORY_CAP,
-                    zk_finality_k: 0,
-                    require_precommit_qc:
-                        iroha_config::parameters::defaults::sumeragi::REQUIRE_PRECOMMIT_QC,
-                },
-                keys: iroha_config::parameters::actual::SumeragiKeys {
-                    activation_lead_blocks:
-                        iroha_config::parameters::defaults::sumeragi::KEY_ACTIVATION_LEAD_BLOCKS,
-                    overlap_grace_blocks:
-                        iroha_config::parameters::defaults::sumeragi::KEY_OVERLAP_GRACE_BLOCKS,
-                    expiry_grace_blocks:
-                        iroha_config::parameters::defaults::sumeragi::KEY_EXPIRY_GRACE_BLOCKS,
-                    require_hsm: iroha_config::parameters::defaults::sumeragi::KEY_REQUIRE_HSM,
-                    allowed_algorithms: iroha_config::parameters::defaults::sumeragi::key_allowed_algorithms()
-                        .into_iter()
-                        .collect(),
-                    allowed_hsm_providers: iroha_config::parameters::defaults::sumeragi::key_allowed_hsm_providers()
-                        .into_iter()
-                        .collect(),
-                },
-                npos: iroha_config::parameters::actual::SumeragiNpos {
-                    timeouts_overrides:
-                        iroha_config::parameters::actual::SumeragiNposTimeoutOverrides::default(),
-                    vrf: iroha_config::parameters::actual::SumeragiNposVrf {
-                        commit_window_blocks: iroha_config::parameters::defaults::sumeragi::npos::VRF_COMMIT_WINDOW_BLOCKS,
-                        reveal_window_blocks: iroha_config::parameters::defaults::sumeragi::npos::VRF_REVEAL_WINDOW_BLOCKS,
-                        commit_deadline_offset_blocks: iroha_config::parameters::defaults::sumeragi::VRF_COMMIT_DEADLINE_OFFSET,
-                        reveal_deadline_offset_blocks: iroha_config::parameters::defaults::sumeragi::VRF_REVEAL_DEADLINE_OFFSET,
-                    },
-                    election: iroha_config::parameters::actual::SumeragiNposElection {
-                        max_validators:
-                            iroha_config::parameters::defaults::sumeragi::npos::MAX_VALIDATORS,
-                        min_self_bond:
-                            iroha_config::parameters::defaults::sumeragi::npos::MIN_SELF_BOND,
-                        min_nomination_bond:
-                            iroha_config::parameters::defaults::sumeragi::npos::MIN_NOMINATION_BOND,
-                        max_nominator_concentration_pct:
-                            iroha_config::parameters::defaults::sumeragi::npos::MAX_NOMINATOR_CONCENTRATION_PCT,
-                        seat_band_pct:
-                            iroha_config::parameters::defaults::sumeragi::npos::SEAT_BAND_PCT,
-                        max_entity_correlation_pct:
-                            iroha_config::parameters::defaults::sumeragi::npos::MAX_ENTITY_CORRELATION_PCT,
-                        finality_margin_blocks:
-                            iroha_config::parameters::defaults::sumeragi::npos::FINALITY_MARGIN_BLOCKS,
-                    },
-                    reconfig: iroha_config::parameters::actual::SumeragiNposReconfig {
-                        evidence_horizon_blocks:
-                            iroha_config::parameters::defaults::sumeragi::npos::RECONFIG_EVIDENCE_HORIZON_BLOCKS,
-                        activation_lag_blocks:
-                            iroha_config::parameters::defaults::sumeragi::npos::RECONFIG_ACTIVATION_LAG_BLOCKS,
-                        slashing_delay_blocks:
-                            iroha_config::parameters::defaults::sumeragi::npos::SLASHING_DELAY_BLOCKS,
-                    },
-                    epoch_length_blocks:
-                        iroha_config::parameters::defaults::sumeragi::EPOCH_LENGTH_BLOCKS,
-                    use_stake_snapshot_roster:
-                        iroha_config::parameters::defaults::sumeragi::USE_STAKE_SNAPSHOT_ROSTER,
-                },
-                resilience: iroha_config::parameters::actual::SumeragiResilience::default(),
-                adaptive_observability:
-                    iroha_config::parameters::actual::AdaptiveObservability::default(),
-                debug: iroha_config::parameters::actual::SumeragiDebug {
-                    force_soft_fork: false,
-                    disable_background_worker: false,
-                    rbc: iroha_config::parameters::actual::SumeragiDebugRbc {
-                        drop_every_nth_chunk: None,
-                        shuffle_chunks: false,
-                        duplicate_inits: false,
-                        force_deliver_quorum_one: false,
-                        corrupt_witness_ack: false,
-                        corrupt_ready_signature: false,
-                        drop_validator_mask: 0,
-                        equivocate_chunk_mask: 0,
-                        equivocate_validator_mask: 0,
-                        conflicting_ready_mask: 0,
-                        partial_chunk_mask: 0,
-                    },
-                },
-            },
+            sumeragi: Sumeragi::default(),
             block_sync: BlockSync {
                 gossip_period: std::time::Duration::from_millis(200),
                 gossip_max_period: std::time::Duration::from_millis(200),
@@ -1399,13 +1400,17 @@ mod tests {
                 store_dir: WithOrigin::inline(std::env::temp_dir()),
                 merkle_chunk_size_bytes:
                     iroha_config::parameters::defaults::snapshot::MERKLE_CHUNK_SIZE_BYTES,
+                max_payload_bytes:
+                    iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES,
+                max_read_buffer_bytes:
+                    iroha_config::parameters::defaults::snapshot::MAX_READ_BUFFER_BYTES,
+                resources: iroha_config::parameters::actual::SnapshotResourcePolicy::default(),
                 verification_public_key: None,
                 signing_private_key: None,
+                upgrade_checkpoint: iroha_config::parameters::user::SnapshotUpgradeCheckpoint::default(),
             },
-            telemetry_enabled: false,
             telemetry_profile: iroha_config::parameters::actual::TelemetryProfile::Disabled,
             telemetry: None,
-            telemetry_redaction: iroha_config::parameters::actual::TelemetryRedaction::default(),
             telemetry_integrity: iroha_config::parameters::actual::TelemetryIntegrity::default(),
             dev_telemetry: iroha_config::parameters::user::DevTelemetry {
                 out_file: None,
@@ -1413,11 +1418,6 @@ mod tests {
                     iroha_config::parameters::defaults::telemetry::PANIC_ON_DUPLICATE_METRICS,
             },
             pipeline: iroha_config::parameters::actual::Pipeline {
-                ivm_proved: iroha_config::parameters::actual::IvmProvedExecution {
-                    enabled: iroha_config::parameters::defaults::pipeline::ivm_proved::ENABLED,
-                    skip_replay: iroha_config::parameters::defaults::pipeline::ivm_proved::SKIP_REPLAY,
-                    allowed_circuits: Vec::new(),
-                },
                 dynamic_prepass: false,
                 access_set_cache_enabled:
                     iroha_config::parameters::defaults::pipeline::ACCESS_SET_CACHE_ENABLED,
@@ -1431,8 +1431,6 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::DEBUG_TRACE_SCHEDULER_INPUTS,
                 debug_trace_tx_eval:
                     iroha_config::parameters::defaults::pipeline::DEBUG_TRACE_TX_EVAL,
-                signature_batch_max:
-                    iroha_config::parameters::defaults::pipeline::SIGNATURE_BATCH_MAX,
                 signature_batch_max_ed25519:
                     iroha_config::parameters::defaults::pipeline::SIGNATURE_BATCH_MAX_ED25519,
                 signature_batch_max_secp256k1:
@@ -1446,6 +1444,9 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::IVM_CACHE_MAX_DECODED_OPS,
                 ivm_cache_max_bytes:
                     iroha_config::parameters::defaults::pipeline::IVM_CACHE_MAX_BYTES,
+                state_capture: iroha_config::parameters::actual::StateCapture::default(),
+                ivm_execution_max_bytes:
+                    iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
                 ivm_prover_threads:
                     iroha_config::parameters::defaults::pipeline::IVM_PROVER_THREADS,
                 overlay_max_instructions:
@@ -1455,8 +1456,7 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
                 gas: iroha_config::parameters::actual::Gas {
                     tech_account_id:
-                        iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID
-                            .to_string(),
+                        iroha_config::parameters::defaults::pipeline::gas_tech_account(),
                     accepted_assets: Vec::new(),
                     units_per_gas: Vec::new(),
                 },
@@ -1468,10 +1468,8 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::IVM_MAX_DECODED_BYTES,
                 quarantine_max_txs_per_block:
                     iroha_config::parameters::defaults::pipeline::QUARANTINE_MAX_TXS_PER_BLOCK,
-                quarantine_tx_max_cycles:
-                    iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_CYCLES,
-                quarantine_tx_max_millis:
-                    iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_MILLIS,
+                quarantine_tx_max_gas:
+                    iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_GAS,
                 query_default_cursor_mode:
                     iroha_config::parameters::actual::QueryCursorMode::Ephemeral,
                 query_max_fetch_size:
@@ -1543,7 +1541,6 @@ mod tests {
                 max_path_len: iroha_config::parameters::defaults::content::MAX_PATH_LEN,
                 max_retention_blocks: iroha_config::parameters::defaults::content::MAX_RETENTION_BLOCKS,
                 chunk_size_bytes: iroha_config::parameters::defaults::content::CHUNK_SIZE_BYTES,
-                publish_allow_accounts: Vec::new(),
                 limits: iroha_config::parameters::actual::ContentLimits {
                     max_requests_per_second: std::num::NonZeroU32::new(
                         iroha_config::parameters::defaults::content::MAX_REQUESTS_PER_SECOND
@@ -1568,7 +1565,6 @@ mod tests {
                     iroha_config::parameters::defaults::content::DEFAULT_CACHE_MAX_AGE_SECS,
                 max_cache_max_age_secs: iroha_config::parameters::defaults::content::MAX_CACHE_MAX_AGE_SECS,
                 immutable_bundles: iroha_config::parameters::defaults::content::IMMUTABLE_BUNDLES,
-                default_auth_mode: iroha_data_model::content::ContentAuthMode::Public,
                 slo: iroha_config::parameters::actual::ContentSlo {
                     target_p50_latency_ms: std::num::NonZeroU32::new(
                         iroha_config::parameters::defaults::content::TARGET_P50_LATENCY_MS
@@ -1640,18 +1636,20 @@ mod tests {
             },
         },
             zk: iroha_config::parameters::actual::Zk {
-                halo2: iroha_config::parameters::actual::Halo2 {
-                    enabled: false,
-                    curve: iroha_config::parameters::actual::ZkCurve::Pallas,
-                    backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
-                    max_k: 16,
-                    verifier_budget_ms: 1000,
-                    verifier_max_batch: 8,
-                    ..iroha_config::parameters::actual::Halo2::default()
-                },
+                pipa_r: iroha_config::parameters::actual::PipaR::default(),
+                trace: iroha_config::parameters::actual::DiagnosticTrace::default(),
+        ipa_commitment: iroha_config::parameters::actual::IpaCommitment::default(),
+            max_verify_batch: iroha_config::parameters::defaults::zk::MAX_VERIFY_BATCH,
                 fastpq: iroha_config::parameters::actual::Fastpq {
-                    execution_mode: iroha_config::parameters::actual::FastpqExecutionMode::Auto,
-                    poseidon_mode: iroha_config::parameters::actual::FastpqPoseidonMode::Auto,
+                    producer: iroha_config::parameters::actual::FastpqProducer::default(),
+                    execution_mode: iroha_config::parameters::actual::FastpqExecutionMode::Cpu,
+                    poseidon_mode: iroha_config::parameters::actual::FastpqPoseidonMode::Cpu,
+                    proof_sidecar_queue_cap:
+                        iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP,
+                    proof_sidecar_max_bytes:
+                        iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES,
+                    proof_sidecar_max_retries:
+                        iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES,
                     device_class: None,
                     chip_family: None,
                     gpu_kind: None,
@@ -1662,16 +1660,11 @@ mod tests {
                     metal_trace: iroha_config::parameters::defaults::zk::fastpq::METAL_TRACE,
                     metal_debug_enum:
                         iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_ENUM,
-                    metal_debug_fused:
-                        iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_FUSED,
                 },
                 stark: iroha_config::parameters::actual::Stark::default(),
-                root_history_cap: iroha_config::parameters::defaults::zk::ledger::ROOT_HISTORY_CAP,
+                sccp: iroha_config::parameters::actual::Sccp::default(),
                 ballot_history_cap:
                     iroha_config::parameters::defaults::zk::vote::BALLOT_HISTORY_CAP,
-                empty_root_on_empty:
-                    iroha_config::parameters::defaults::zk::ledger::EMPTY_ROOT_ON_EMPTY,
-                merkle_depth: iroha_config::parameters::defaults::zk::ledger::EMPTY_ROOT_DEPTH,
                 preverify_max_bytes: iroha_config::parameters::defaults::zk::preverify::MAX_BYTES,
                 preverify_budget_bytes:
                     iroha_config::parameters::defaults::zk::preverify::BUDGET_BYTES,
@@ -1691,8 +1684,8 @@ mod tests {
                     iroha_config::parameters::defaults::confidential::POSEIDON_PARAMS_ID,
                 pedersen_params_id:
                     iroha_config::parameters::defaults::confidential::PEDERSEN_PARAMS_ID,
-                kaigi_roster_join_vk: None,
-                kaigi_roster_leave_vk: None,
+                kaigi_authorization_vk: None,
+
                 kaigi_usage_vk: None,
                 max_proof_size_bytes:
                     iroha_config::parameters::defaults::confidential::MAX_PROOF_SIZE_BYTES,
@@ -1719,6 +1712,8 @@ mod tests {
                     iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS,
                 policy_transition_window_blocks:
                     iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_WINDOW_BLOCKS,
+                policy_transition_max_per_height:
+                    iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_MAX_PER_HEIGHT,
                 tree_roots_history_len:
                     iroha_config::parameters::defaults::confidential::TREE_ROOTS_HISTORY_LEN,
                 tree_frontier_checkpoint_interval:
@@ -1742,28 +1737,14 @@ mod tests {
                 },
             },
             norito: iroha_config::parameters::actual::Norito {
-                min_compress_bytes_cpu:
-                    iroha_config::parameters::defaults::norito::MIN_COMPRESS_BYTES_CPU,
-                min_compress_bytes_gpu:
-                    iroha_config::parameters::defaults::norito::MIN_COMPRESS_BYTES_GPU,
-                zstd_level_small: iroha_config::parameters::defaults::norito::ZSTD_LEVEL_SMALL,
-                zstd_level_large: iroha_config::parameters::defaults::norito::ZSTD_LEVEL_LARGE,
-                zstd_level_gpu: iroha_config::parameters::defaults::norito::ZSTD_LEVEL_GPU,
-                large_threshold: iroha_config::parameters::defaults::norito::LARGE_THRESHOLD,
                 allow_gpu_compression:
                     iroha_config::parameters::defaults::norito::ALLOW_GPU_COMPRESSION,
                 max_archive_len: iroha_config::parameters::defaults::norito::MAX_ARCHIVE_LEN,
-                aos_ncb_small_n: iroha_config::parameters::defaults::norito::AOS_NCB_SMALL_N,
             },
-            hijiri: Hijiri::new(None),
             fraud_monitoring: FraudMonitoring::new(
-                iroha_config::parameters::defaults::fraud_monitoring::ENABLED,
                 Vec::new(),
                 iroha_config::parameters::defaults::fraud_monitoring::CONNECT_TIMEOUT,
                 iroha_config::parameters::defaults::fraud_monitoring::REQUEST_TIMEOUT,
-                iroha_config::parameters::defaults::fraud_monitoring::MISSING_ASSESSMENT_GRACE_SECS,
-                None,
-                Vec::new(),
             ),
             gov: Governance {
                 vk_ballot: None,
@@ -1775,10 +1756,10 @@ mod tests {
                     .parse()
                     .expect("valid default citizenship asset id"),
                 citizenship_bond_amount:
-                    iroha_config::parameters::defaults::governance::CITIZENSHIP_BOND_AMOUNT,
+                    iroha_config::parameters::defaults::governance::CITIZENSHIP_BOND_AMOUNT.into(),
                 citizenship_escrow_account:
                     iroha_config::parameters::defaults::governance::citizenship_escrow_account_id(),
-                min_bond_amount: 150,
+                min_bond_amount: 150_u64.into(),
                 bond_escrow_account:
                     iroha_config::parameters::defaults::governance::bond_escrow_account_id(),
                 slash_receiver_account:
@@ -1795,40 +1776,51 @@ mod tests {
                             .expect("valid default JDG signature scheme")
                     })
                     .collect(),
-                runtime_upgrade_provenance:
-                    iroha_config::parameters::actual::RuntimeUpgradeProvenancePolicy::default(),
-                citizen_service: iroha_config::parameters::actual::CitizenServiceDiscipline::default(),
                 viral_incentives: iroha_config::parameters::actual::ViralIncentives::default(),
                 sorafs_pin_policy: iroha_config::parameters::actual::SorafsPinPolicyConstraints::default(),
+                sorafs_pin_fee_asset_id:
+                    iroha_config::parameters::defaults::governance::sorafs_pin_fee::asset_id()
+                        .parse()
+                        .expect("default SoraFS pin fee asset id"),
+                sorafs_pin_fee_treasury_account:
+                    iroha_data_model::account::AccountId::parse_encoded(
+                        &iroha_config::parameters::defaults::governance::sorafs_pin_fee::treasury_account(),
+                    )
+                    .expect("default SoraFS pin fee treasury account"),
                 sorafs_pricing: PricingScheduleRecord::launch_default(),
                 alias_teu_minimum: iroha_config::parameters::defaults::governance::alias_teu_minimum(),
                 alias_frontier_telemetry: iroha_config::parameters::defaults::governance::alias_frontier_telemetry(),
                 sorafs_penalty: iroha_config::parameters::actual::SorafsPenaltyPolicy::default(),
-                sorafs_repair_escalation:
-                    iroha_config::parameters::actual::RepairEscalationPolicyV1::default(),
                 sorafs_telemetry: iroha_config::parameters::actual::SorafsTelemetryPolicy::default(),
                 sorafs_provider_owners: std::collections::BTreeMap::new(),
                 conviction_step_blocks: 100,
                 max_conviction: 6,
                 min_enactment_delay: 20,
                 window_span: 100,
-                plain_voting_enabled: false,
+                max_active_referenda:
+                    iroha_config::parameters::defaults::governance::MAX_ACTIVE_REFERENDA,
+                max_lock_owners_per_referendum:
+                    iroha_config::parameters::defaults::governance::MAX_LOCK_OWNERS_PER_REFERENDUM,
+                plain_voting_enabled:
+                    iroha_config::parameters::defaults::governance::PLAIN_VOTING_ENABLED,
                 approval_threshold_q_num: 1,
                 approval_threshold_q_den: 2,
                 min_turnout: 0,
-                parliament_committee_size:
-                    iroha_config::parameters::defaults::governance::PARLIAMENT_COMMITTEE_SIZE,
-                parliament_term_blocks:
-                    iroha_config::parameters::defaults::governance::PARLIAMENT_TERM_BLOCKS,
-                parliament_min_stake:
-                    iroha_config::parameters::defaults::governance::PARLIAMENT_MIN_STAKE,
-                parliament_eligibility_asset_id: iroha_config::parameters::defaults::governance::parliament_eligibility_asset_id()
-                    .parse()
-                    .expect("valid default governance asset id"),
                 parliament_alternate_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_ALTERNATE_SIZE,
-                parliament_quorum_bps:
-                    iroha_config::parameters::defaults::governance::PARLIAMENT_QUORUM_BPS,
+                parliament_sortition_pulse_delay_blocks:
+                    iroha_config::parameters::defaults::governance::PARLIAMENT_SORTITION_PULSE_DELAY_BLOCKS,
+                parliament_invitation_phase_blocks:
+                    iroha_config::parameters::defaults::governance::PARLIAMENT_INVITATION_PHASE_BLOCKS,
+                parliament_public_finding_phase_blocks:
+                    iroha_config::parameters::defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
+                parliament_timed_ovn:
+                    iroha_config::parameters::actual::ParliamentTimedOvn::default(),
+                parliament_tle_key_lifecycle:
+                    iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
+                parliament_tle_partial_release_signer_provider_handle: None,
+                parliament_tle_partial_release_signer_provider_revision: None,
+                parliament_tle_partial_release_signer_provider_policy_digest: None,
                 rules_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
                 agenda_council_size:
@@ -1837,24 +1829,18 @@ mod tests {
                     iroha_config::parameters::defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
                 review_panel_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_REVIEW_PANEL_SIZE,
+                coordination_council_size:
+                    iroha_config::parameters::defaults::governance::PARLIAMENT_COORDINATION_COUNCIL_SIZE,
                 policy_jury_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_POLICY_JURY_SIZE,
+                confirmation_jury_size:
+                    iroha_config::parameters::defaults::governance::PARLIAMENT_CONFIRMATION_JURY_SIZE,
                 oversight_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_OVERSIGHT_COMMITTEE_SIZE,
+                mpc_committee_size:
+                    iroha_config::parameters::defaults::governance::PARLIAMENT_MPC_COMMITTEE_SIZE,
                 fma_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_FMA_COMMITTEE_SIZE,
-                pipeline_study_sla_blocks:
-                    iroha_config::parameters::defaults::governance::PIPELINE_STUDY_SLA_BLOCKS,
-                pipeline_review_sla_blocks:
-                    iroha_config::parameters::defaults::governance::PIPELINE_REVIEW_SLA_BLOCKS,
-                pipeline_decision_sla_blocks:
-                    iroha_config::parameters::defaults::governance::PIPELINE_DECISION_SLA_BLOCKS,
-                pipeline_enactment_sla_blocks:
-                    iroha_config::parameters::defaults::governance::PIPELINE_ENACTMENT_SLA_BLOCKS,
-                pipeline_rules_sla_blocks:
-                    iroha_config::parameters::defaults::governance::PIPELINE_RULES_SLA_BLOCKS,
-                pipeline_agenda_sla_blocks:
-                    iroha_config::parameters::defaults::governance::PIPELINE_AGENDA_SLA_BLOCKS,
             },
             nts: iroha_config::parameters::actual::Nts {
                 sample_interval: iroha_config::parameters::defaults::time::NTS_SAMPLE_INTERVAL,
@@ -1873,6 +1859,7 @@ mod tests {
                 enforcement_mode: iroha_config::parameters::actual::NtsEnforcementMode::Warn,
             },
             accel: Acceleration {
+                resource_limits: iroha_config::parameters::defaults::accel::RESOURCE_LIMITS,
                 enable_simd: iroha_config::parameters::defaults::accel::ENABLE_SIMD,
                 enable_cuda: false,
                 enable_metal: false,
@@ -1891,51 +1878,7 @@ mod tests {
                 assume_valid: iroha_config::parameters::defaults::confidential::ASSUME_VALID,
                 verifier_backend: iroha_config::parameters::defaults::confidential::VERIFIER_BACKEND
                     .to_string(),
-                max_proof_size_bytes:
-                    iroha_config::parameters::defaults::confidential::MAX_PROOF_SIZE_BYTES,
-                max_nullifiers_per_tx:
-                    iroha_config::parameters::defaults::confidential::MAX_NULLIFIERS_PER_TX,
-                max_commitments_per_tx:
-                    iroha_config::parameters::defaults::confidential::MAX_COMMITMENTS_PER_TX,
-                max_confidential_ops_per_block: iroha_config::parameters::defaults::confidential::MAX_CONFIDENTIAL_OPS_PER_BLOCK,
                 verify_timeout: iroha_config::parameters::defaults::confidential::VERIFY_TIMEOUT,
-                max_anchor_age_blocks:
-                    iroha_config::parameters::defaults::confidential::MAX_ANCHOR_AGE_BLOCKS,
-                max_proof_bytes_block:
-                    iroha_config::parameters::defaults::confidential::MAX_PROOF_BYTES_BLOCK,
-                max_verify_calls_per_tx:
-                    iroha_config::parameters::defaults::confidential::MAX_VERIFY_CALLS_PER_TX,
-                max_verify_calls_per_block:
-                    iroha_config::parameters::defaults::confidential::MAX_VERIFY_CALLS_PER_BLOCK,
-                max_public_inputs:
-                    iroha_config::parameters::defaults::confidential::MAX_PUBLIC_INPUTS,
-                reorg_depth_bound:
-                    iroha_config::parameters::defaults::confidential::REORG_DEPTH_BOUND,
-                policy_transition_delay_blocks:
-                    iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS,
-                policy_transition_window_blocks:
-                    iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_WINDOW_BLOCKS,
-                tree_roots_history_len:
-                    iroha_config::parameters::defaults::confidential::TREE_ROOTS_HISTORY_LEN,
-                tree_frontier_checkpoint_interval:
-                    iroha_config::parameters::defaults::confidential::TREE_FRONTIER_CHECKPOINT_INTERVAL,
-                registry_max_vk_entries:
-                    iroha_config::parameters::defaults::confidential::REGISTRY_MAX_VK_ENTRIES,
-                registry_max_params_entries:
-                    iroha_config::parameters::defaults::confidential::REGISTRY_MAX_PARAMS_ENTRIES,
-                registry_max_delta_per_block:
-                    iroha_config::parameters::defaults::confidential::REGISTRY_MAX_DELTA_PER_BLOCK,
-                gas: iroha_config::parameters::actual::ConfidentialGas {
-                    proof_base: iroha_config::parameters::defaults::confidential::gas::PROOF_BASE,
-                    per_public_input:
-                        iroha_config::parameters::defaults::confidential::gas::PER_PUBLIC_INPUT,
-                    per_proof_byte:
-                        iroha_config::parameters::defaults::confidential::gas::PER_PROOF_BYTE,
-                    per_nullifier:
-                        iroha_config::parameters::defaults::confidential::gas::PER_NULLIFIER,
-                    per_commitment:
-                        iroha_config::parameters::defaults::confidential::gas::PER_COMMITMENT,
-                },
             },
             crypto: iroha_config::parameters::actual::Crypto::default(),
             settlement: Settlement::default(),
@@ -1946,133 +1889,102 @@ mod tests {
                     iroha_config::parameters::defaults::streaming::SESSION_STORE_DIR,
                 ),
                 feature_bits: iroha_config::parameters::defaults::streaming::FEATURE_BITS,
-                soranet: StreamingSoranet::from_defaults(),
-                soravpn: iroha_config::parameters::actual::StreamingSoravpn::from_defaults(),
                 sync: iroha_config::parameters::actual::StreamingSync::from_defaults(),
                 codec: iroha_config::parameters::actual::StreamingCodec::from_defaults(),
             },
+            data_dir: None,
+            lifecycle: iroha_config::parameters::actual::Lifecycle::default(),
         }
     }
-
     #[tokio::test]
     async fn subscription_on_log_level_works() {
         const INIT_LOG_LEVEL: Level = Level::WARN;
         const NEW_LOG_LEVEL: Level = Level::DEBUG;
         const WATCH_LAG_MILLIS: u64 = 30;
-
         let mut config = test_config();
         config.logger.level = INIT_LOG_LEVEL;
         let (kiso, _) = KisoHandle::start(config);
-
         let mut recv = kiso
             .subscribe_on_logger_updates()
             .await
             .expect("Subscription should be fine");
-
         let _err = tokio::time::timeout(Duration::from_millis(WATCH_LAG_MILLIS), recv.changed())
             .await
             .expect_err("Watcher should not be active initially");
-
-        kiso.update_with_dto(ConfigUpdateDTO {
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
                 level: NEW_LOG_LEVEL,
                 filter: Some("trace,trace,trace".parse().unwrap()),
             },
             network_acl: None,
             network: None,
-            confidential_gas: None,
             soranet_handshake: None,
             transport: None,
             compute_pricing: None,
         })
         .await
         .expect("Update should work fine");
-
         let () = tokio::time::timeout(Duration::from_millis(WATCH_LAG_MILLIS), recv.changed())
             .await
             .expect("Watcher should resolve within timeout")
             .expect("Watcher should not be closed");
-
         let value = recv.borrow_and_update().clone();
         assert_eq!(value.level, NEW_LOG_LEVEL);
         assert_eq!(format!("{}", value.filter.unwrap()), "trace,trace,trace");
     }
-
     #[tokio::test]
-    async fn confidential_gas_update_applies_to_state() {
-        crate::gas::configure_confidential_gas(crate::gas::ConfidentialGasSchedule::default());
-        let config = test_config();
-        let (kiso, _) = KisoHandle::start(config);
-
-        let updated_gas = ConfidentialGasDTO {
-            proof_base: 321_000,
-            per_public_input: 9_999,
-            per_proof_byte: 77,
-            per_nullifier: 55,
-            per_commitment: 44,
-        };
-
-        kiso.update_with_dto(ConfigUpdateDTO {
+    async fn configuration_dto_carries_the_protocol_default_gas_until_state_replaces_it() {
+        // The node configuration has no verification gas schedule: the DTO the
+        // configuration authority builds holds the protocol default, runtime
+        // updates leave it alone, and starting the authority installs nothing
+        // into the schedule State charges (no process-wide schedule exists; each
+        // block meters with its frozen ZK settings). Torii replaces the DTO field
+        // with the committed schedule before it serves the record.
+        let default = crate::state::default_zk_config().gas;
+        let (kiso, _) = KisoHandle::start(test_config());
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
-                level: iroha_logger::Level::INFO,
+                level: iroha_logger::Level::DEBUG,
                 filter: None,
             },
             network_acl: None,
             network: None,
-            confidential_gas: Some(updated_gas),
             soranet_handshake: None,
             transport: None,
             compute_pricing: None,
         })
         .await
         .expect("update should succeed");
-
         let dto = kiso.get_dto().await.expect("fetch updated dto");
-        assert_eq!(dto.confidential_gas.proof_base, updated_gas.proof_base);
+        assert_eq!(dto.confidential_gas.proof_base, default.proof_base);
         assert_eq!(
             dto.confidential_gas.per_public_input,
-            updated_gas.per_public_input
+            default.per_public_input
         );
-        assert_eq!(
-            dto.confidential_gas.per_proof_byte,
-            updated_gas.per_proof_byte
-        );
-        assert_eq!(
-            dto.confidential_gas.per_nullifier,
-            updated_gas.per_nullifier
-        );
-        assert_eq!(
-            dto.confidential_gas.per_commitment,
-            updated_gas.per_commitment
-        );
-
-        crate::gas::configure_confidential_gas(crate::gas::ConfidentialGasSchedule::default());
+        assert_eq!(dto.confidential_gas.per_proof_byte, default.per_proof_byte);
+        assert_eq!(dto.confidential_gas.per_nullifier, default.per_nullifier);
+        assert_eq!(dto.confidential_gas.per_commitment, default.per_commitment);
+        assert_eq!(default.proof_base, crate::gas::DEFAULT_ZK_GAS.proof_base);
     }
-
     #[tokio::test]
     async fn network_acl_updates_are_canonical_and_allow_clearing() {
         use iroha_logger::Level;
-
         const WATCH_LAG_MILLIS: u64 = 30;
-
-        let initial_allow_keys = vec![KeyPair::random().public_key().clone()];
-        let initial_deny_keys = vec![KeyPair::random().public_key().clone()];
+        let initial_allow_keys = vec![checked_public_key()];
+        let initial_deny_keys = vec![checked_public_key()];
         let initial_allow_cidrs = vec!["10.0.0.0/8".to_owned()];
         let initial_deny_cidrs = vec!["192.168.0.0/16".to_owned()];
-
         let mut config = test_config();
         config.network.allowlist_only = true;
         config.network.allow_keys.clone_from(&initial_allow_keys);
         config.network.deny_keys.clone_from(&initial_deny_keys);
         config.network.allow_cidrs.clone_from(&initial_allow_cidrs);
         config.network.deny_cidrs.clone_from(&initial_deny_cidrs);
-
         let (kiso, _) = KisoHandle::start(config);
         let mut recv = kiso
             .subscribe_on_network_acl_updates()
             .await
             .expect("subscription should succeed");
-
         let initial = recv.borrow().clone();
         assert_eq!(initial.allowlist_only, Some(true));
         assert_eq!(initial.allow_keys.clone().unwrap(), initial_allow_keys);
@@ -2088,9 +2000,8 @@ mod tests {
             initial.deny_cidrs.clone().unwrap(),
             initial_deny_cidrs.clone()
         );
-
-        let replacement_key = KeyPair::random().public_key().clone();
-        kiso.update_with_dto(ConfigUpdateDTO {
+        let replacement_key = checked_public_key();
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
                 level: Level::INFO,
                 filter: None,
@@ -2103,14 +2014,12 @@ mod tests {
                 deny_cidrs: None,
             }),
             network: None,
-            confidential_gas: None,
             soranet_handshake: None,
             transport: None,
             compute_pricing: None,
         })
         .await
         .expect("update should succeed");
-
         tokio::time::timeout(Duration::from_millis(WATCH_LAG_MILLIS), recv.changed())
             .await
             .expect("watcher should resolve within timeout")
@@ -2124,8 +2033,7 @@ mod tests {
         assert_eq!(updated.deny_keys.clone().unwrap(), initial_deny_keys);
         assert_eq!(updated.allow_cidrs.clone().unwrap(), initial_allow_cidrs);
         assert_eq!(updated.deny_cidrs.clone().unwrap(), initial_deny_cidrs);
-
-        kiso.update_with_dto(ConfigUpdateDTO {
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
                 level: Level::INFO,
                 filter: None,
@@ -2138,14 +2046,12 @@ mod tests {
                 deny_cidrs: Some(Vec::new()),
             }),
             network: None,
-            confidential_gas: None,
             soranet_handshake: None,
             transport: None,
             compute_pricing: None,
         })
         .await
         .expect("clearing update should succeed");
-
         tokio::time::timeout(Duration::from_millis(WATCH_LAG_MILLIS), recv.changed())
             .await
             .expect("watcher should resolve within timeout")
@@ -2157,47 +2063,56 @@ mod tests {
         assert!(cleared.allow_cidrs.as_ref().unwrap().is_empty());
         assert!(cleared.deny_cidrs.as_ref().unwrap().is_empty());
     }
-
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn soranet_handshake_update_applies() {
         let config = test_config();
         let (kiso, _) = KisoHandle::start(config);
-
-        let descriptor_hex = "0123456789abcdef".to_string();
-        let resume_hex = "feedface".to_string();
+        let descriptor_hex = "01".repeat(iroha_crypto::Hash::LENGTH);
+        let resume_hex = "fe".repeat(iroha_crypto::Hash::LENGTH);
         let descriptor_bytes = hex::decode(&descriptor_hex).expect("descriptor hex");
         let resume_bytes = hex::decode(&resume_hex).expect("resume hex");
-
         let mut handshake_rx = kiso
             .subscribe_on_soranet_handshake_updates()
             .await
             .expect("subscribe handshake watcher");
-
-        kiso.update_with_dto(ConfigUpdateDTO {
+        let mut runtime_requests = kiso
+            .register_soranet_handshake_runtime_applier()
+            .await
+            .expect("register handshake runtime applier");
+        let runtime = tokio::spawn(async move {
+            for _ in 0..2 {
+                runtime_requests
+                    .recv()
+                    .await
+                    .expect("runtime proposal")
+                    .respond_to
+                    .send(Ok(()))
+                    .expect("Kiso request should remain active");
+            }
+        });
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
                 level: Level::INFO,
                 filter: None,
             },
             network_acl: None,
             network: None,
-            confidential_gas: None,
             soranet_handshake: Some(SoranetHandshakeUpdate {
                 descriptor_commit_hex: Some(descriptor_hex.clone()),
                 client_capabilities_hex: None,
                 relay_capabilities_hex: None,
-                kem_id: Some(3),
-                sig_id: Some(7),
+                kem_id: Some(2),
+                sig_id: Some(1),
                 resume_hash_hex: Some(ResumeHashDirective::Set(resume_hex.clone())),
                 pow: Some(SoranetHandshakePowUpdate {
-                    required: Some(true),
                     difficulty: Some(6),
                     max_future_skew_secs: Some(1200),
                     min_ticket_ttl_secs: Some(90),
                     ticket_ttl_secs: Some(240),
-                    signed_ticket_public_key_hex: None,
+                    outbound_mint_capacity: None,
+                    inbound_verify_capacity: None,
                     puzzle: Some(SoranetHandshakePuzzleUpdate {
-                        enabled: Some(true),
                         memory_kib: Some(131_072),
                         time_cost: Some(3),
                         lanes: Some(2),
@@ -2209,7 +2124,6 @@ mod tests {
         })
         .await
         .expect("handshake update should succeed");
-
         tokio::time::timeout(Duration::from_millis(30), handshake_rx.changed())
             .await
             .expect("handshake watcher should resolve within timeout")
@@ -2219,49 +2133,44 @@ mod tests {
             observed.descriptor_commit.value(),
             descriptor_bytes.as_slice()
         );
-        assert_eq!(observed.kem_id, 3);
-        assert_eq!(observed.sig_id, 7);
+        assert_eq!(observed.kem_id, 2);
+        assert_eq!(observed.sig_id, 1);
         let resume = observed
             .resume_hash
             .as_ref()
             .expect("resume hash present")
             .value();
         assert_eq!(resume, resume_bytes.as_slice());
-        assert!(observed.pow.required);
         assert_eq!(observed.pow.difficulty, 6);
         assert_eq!(observed.pow.max_future_skew.as_secs(), 1200);
         assert_eq!(observed.pow.min_ticket_ttl.as_secs(), 90);
         assert_eq!(observed.pow.ticket_ttl.as_secs(), 240);
-        let puzzle_cfg = observed.pow.puzzle.expect("puzzle config present");
+        let puzzle_cfg = observed.pow.puzzle;
         assert_eq!(puzzle_cfg.memory_kib.get(), 131_072);
         assert_eq!(puzzle_cfg.time_cost.get(), 3);
         assert_eq!(puzzle_cfg.lanes.get(), 2);
-
         let dto = kiso.get_dto().await.expect("fetch handshake dto");
         let handshake = dto.network.soranet_handshake;
         assert_eq!(handshake.descriptor_commit_hex, descriptor_hex);
-        assert_eq!(handshake.kem_id, 3);
-        assert_eq!(handshake.sig_id, 7);
+        assert_eq!(handshake.kem_id, 2);
+        assert_eq!(handshake.sig_id, 1);
         assert_eq!(handshake.resume_hash_hex, Some(resume_hex.clone()));
-        assert!(handshake.pow.required);
         assert_eq!(handshake.pow.difficulty, 6);
         assert_eq!(handshake.pow.max_future_skew_secs, 1200);
         assert_eq!(handshake.pow.min_ticket_ttl_secs, 90);
         assert_eq!(handshake.pow.ticket_ttl_secs, 240);
-        let puzzle = handshake.pow.puzzle.expect("puzzle summary present");
+        let puzzle = handshake.pow.puzzle;
         assert_eq!(puzzle.memory_kib, 131_072);
         assert_eq!(puzzle.time_cost, 3);
         assert_eq!(puzzle.lanes, 2);
-
         // Clear resume hash without touching other fields.
-        kiso.update_with_dto(ConfigUpdateDTO {
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
                 level: Level::INFO,
                 filter: None,
             },
             network_acl: None,
             network: None,
-            confidential_gas: None,
             soranet_handshake: Some(SoranetHandshakeUpdate {
                 descriptor_commit_hex: None,
                 client_capabilities_hex: None,
@@ -2276,88 +2185,47 @@ mod tests {
         })
         .await
         .expect("resume hash clear should succeed");
-
         let dto = kiso.get_dto().await.expect("fetch updated dto");
         assert_eq!(dto.network.soranet_handshake.resume_hash_hex, None);
-
-        let dto_default = kiso
-            .get_dto()
-            .await
-            .expect("fetch dto before puzzle update");
-        assert!(
-            dto_default.network.soranet_handshake.pow.puzzle.is_some(),
-            "puzzle gate should be enabled by default"
-        );
-
-        // Disable the puzzle gate.
-        kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: Level::INFO,
-                filter: None,
-            },
-            network_acl: None,
-            network: None,
-            confidential_gas: None,
-            soranet_handshake: Some(SoranetHandshakeUpdate {
-                descriptor_commit_hex: None,
-                client_capabilities_hex: None,
-                relay_capabilities_hex: None,
-                kem_id: None,
-                sig_id: None,
-                resume_hash_hex: None,
-                pow: Some(SoranetHandshakePowUpdate {
-                    required: None,
-                    difficulty: None,
-                    max_future_skew_secs: None,
-                    min_ticket_ttl_secs: None,
-                    ticket_ttl_secs: None,
-                    signed_ticket_public_key_hex: None,
-                    puzzle: Some(SoranetHandshakePuzzleUpdate {
-                        enabled: Some(false),
-                        memory_kib: None,
-                        time_cost: None,
-                        lanes: None,
-                    }),
-                }),
-            }),
-            transport: None,
-            compute_pricing: None,
-        })
-        .await
-        .expect("puzzle disable should succeed");
-
-        let dto = kiso.get_dto().await.expect("fetch puzzle-disabled dto");
-        assert!(dto.network.soranet_handshake.pow.puzzle.is_none());
+        runtime.await.expect("runtime responder task");
     }
-
     #[tokio::test]
     async fn soranet_handshake_watch_updates_without_subscribers() {
         let (kiso, _) = KisoHandle::start(test_config());
-
+        let mut runtime_requests = kiso
+            .register_soranet_handshake_runtime_applier()
+            .await
+            .expect("register handshake runtime applier");
+        let runtime = tokio::spawn(async move {
+            runtime_requests
+                .recv()
+                .await
+                .expect("runtime proposal")
+                .respond_to
+                .send(Ok(()))
+                .expect("Kiso request should remain active");
+        });
         let updated_pow = SoranetHandshakePowUpdate {
-            required: Some(true),
             difficulty: Some(9),
             max_future_skew_secs: Some(30),
             min_ticket_ttl_secs: Some(15),
             ticket_ttl_secs: Some(45),
-            signed_ticket_public_key_hex: None,
+            outbound_mint_capacity: None,
+            inbound_verify_capacity: None,
             puzzle: Some(SoranetHandshakePuzzleUpdate {
-                enabled: Some(true),
                 memory_kib: Some(32 * 1024),
                 time_cost: Some(1),
                 lanes: Some(2),
             }),
         };
-
         // Apply the update before any watchers are subscribed.
-        kiso.update_with_dto(ConfigUpdateDTO {
+        kiso.update_with_dto(ConfigurationUpdate {
             logger: LoggerDTO {
                 level: Level::INFO,
                 filter: None,
             },
             network_acl: None,
             network: None,
-            confidential_gas: None,
             soranet_handshake: Some(SoranetHandshakeUpdate {
                 descriptor_commit_hex: None,
                 client_capabilities_hex: None,
@@ -2372,54 +2240,265 @@ mod tests {
         })
         .await
         .expect("handshake update should succeed without subscribers");
-
         let rx = kiso
             .subscribe_on_soranet_handshake_updates()
             .await
             .expect("subscribe to handshake updates");
         let snapshot = rx.borrow().clone();
-
         assert_eq!(snapshot.pow.difficulty, 9);
         assert_eq!(snapshot.pow.ticket_ttl.as_secs(), 45);
-        assert!(snapshot.pow.puzzle.is_some());
+        assert_eq!(snapshot.pow.puzzle.memory_kib.get(), 32 * 1024);
+        assert_eq!(snapshot.pow.puzzle.time_cost.get(), 1);
+        assert_eq!(snapshot.pow.puzzle.lanes.get(), 2);
+        runtime.await.expect("runtime responder task");
     }
-
     #[tokio::test]
-    async fn soranet_sm_policy_update_applies() {
-        let config = test_config();
-        let (kiso, _) = KisoHandle::start(config);
+    async fn soranet_runtime_ack_precedes_commit_and_publication() {
+        let (kiso, _) = KisoHandle::start(test_config());
+        let mut runtime_requests = kiso
+            .register_soranet_handshake_runtime_applier()
+            .await
+            .expect("register runtime applier");
+        let mut handshake_updates = kiso
+            .subscribe_on_soranet_handshake_updates()
+            .await
+            .expect("subscribe committed handshake updates");
+        let runtime = tokio::spawn(async move {
+            let accepted = runtime_requests
+                .recv()
+                .await
+                .expect("accepted runtime proposal");
+            assert_eq!(accepted.handshake.pow.difficulty, 6);
+            accepted
+                .respond_to
+                .send(Ok(()))
+                .expect("accepted Kiso request should remain active");
 
-        kiso.update_with_dto(ConfigUpdateDTO {
+            let rejected = runtime_requests
+                .recv()
+                .await
+                .expect("rejected runtime proposal");
+            assert_eq!(rejected.handshake.pow.difficulty, 7);
+            rejected
+                .respond_to
+                .send(Err("pow.revocation_store_path restart required".to_owned()))
+                .expect("rejected Kiso request should remain active");
+        });
+        let handshake_update = |difficulty| ConfigurationUpdate {
             logger: LoggerDTO {
                 level: Level::INFO,
                 filter: None,
             },
             network_acl: None,
-            network: Some(NetworkUpdate {
-                lane_profile: None,
-                require_sm_handshake_match: Some(false),
-                require_sm_openssl_preview_match: Some(false),
+            network: None,
+            soranet_handshake: Some(SoranetHandshakeUpdate {
+                descriptor_commit_hex: None,
+                client_capabilities_hex: None,
+                relay_capabilities_hex: None,
+                kem_id: None,
+                sig_id: None,
+                resume_hash_hex: None,
+                pow: Some(SoranetHandshakePowUpdate {
+                    difficulty: Some(difficulty),
+                    max_future_skew_secs: None,
+                    min_ticket_ttl_secs: None,
+                    ticket_ttl_secs: None,
+                    outbound_mint_capacity: None,
+                    inbound_verify_capacity: None,
+                    puzzle: None,
+                }),
             }),
-            confidential_gas: None,
+            transport: None,
+            compute_pricing: None,
+        };
+
+        kiso.update_with_dto(handshake_update(6))
+            .await
+            .expect("runtime-accepted update should commit");
+        handshake_updates
+            .changed()
+            .await
+            .expect("accepted update should be published");
+        assert_eq!(handshake_updates.borrow_and_update().pow.difficulty, 6);
+        assert_eq!(
+            kiso.get_dto()
+                .await
+                .expect("accepted config snapshot")
+                .network
+                .soranet_handshake
+                .pow
+                .difficulty,
+            6
+        );
+
+        let error = kiso
+            .update_with_dto(handshake_update(7))
+            .await
+            .expect_err("runtime rejection must reject the Kiso update");
+        assert!(matches!(
+            error,
+            Error::SoranetHandshakeRuntime(message) if message.contains("restart required")
+        ));
+        assert_eq!(
+            kiso.get_dto()
+                .await
+                .expect("post-rejection config snapshot")
+                .network
+                .soranet_handshake
+                .pow
+                .difficulty,
+            6,
+            "runtime rejection must leave Kiso state unchanged"
+        );
+        assert!(
+            !handshake_updates
+                .has_changed()
+                .expect("committed handshake watch should remain open"),
+            "runtime rejection must not publish the staged snapshot"
+        );
+
+        kiso.update_with_dto(ConfigurationUpdate {
+            logger: LoggerDTO {
+                level: Level::DEBUG,
+                filter: None,
+            },
+            network_acl: None,
+            network: None,
             soranet_handshake: None,
             transport: None,
             compute_pricing: None,
         })
         .await
-        .expect("SM toggle update should succeed");
-
+        .expect("unrelated update must not require the handshake applier");
+        assert_eq!(
+            kiso.get_dto()
+                .await
+                .expect("logger config snapshot")
+                .logger
+                .level,
+            Level::DEBUG
+        );
+        runtime.await.expect("runtime responder task");
+    }
+    #[tokio::test]
+    async fn soranet_sm_policy_update_rejects_relaxation() {
+        let config = test_config();
+        let (kiso, _) = KisoHandle::start(config);
+        let err = kiso
+            .update_with_dto(ConfigurationUpdate {
+                logger: LoggerDTO {
+                    level: Level::INFO,
+                    filter: None,
+                },
+                network_acl: None,
+                network: Some(NetworkUpdate {
+                    lane_profile: None,
+                    require_sm_handshake_match: Some(false),
+                    require_sm_openssl_preview_match: Some(false),
+                }),
+                soranet_handshake: None,
+                transport: None,
+                compute_pricing: None,
+            })
+            .await
+            .expect_err("SM policy relaxation should be rejected");
+        assert!(
+            err.to_string()
+                .contains("SM handshake matching is mandatory"),
+            "unexpected error: {err}"
+        );
+        let err = kiso
+            .update_with_dto(ConfigurationUpdate {
+                logger: LoggerDTO {
+                    level: Level::INFO,
+                    filter: None,
+                },
+                network_acl: None,
+                network: Some(NetworkUpdate {
+                    lane_profile: None,
+                    require_sm_handshake_match: None,
+                    require_sm_openssl_preview_match: Some(false),
+                }),
+                soranet_handshake: None,
+                transport: None,
+                compute_pricing: None,
+            })
+            .await
+            .expect_err("SM OpenSSL preview relaxation should be rejected");
+        assert!(
+            err.to_string()
+                .contains("SM OpenSSL preview matching is mandatory"),
+            "unexpected error: {err}"
+        );
         let dto = kiso.get_dto().await.expect("fetch updated dto");
-        assert!(!dto.network.require_sm_handshake_match);
-        assert!(!dto.network.require_sm_openssl_preview_match);
+        assert!(dto.network.require_sm_handshake_match);
+        assert!(dto.network.require_sm_openssl_preview_match);
+    }
+    #[test]
+    fn configuration_update_future_keeps_only_bounded_runtime_staging() {
+        let config = test_config();
+        let (logger_update, _) = watch::channel(config.logger.clone());
+        let (network_acl_update, _) = watch::channel(Actor::snapshot_network_acl(&config));
+        let (soranet_handshake_update, _) =
+            watch::channel(config.network.soranet_handshake.clone());
+        let (_, handle) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
+        let mut actor = Actor {
+            handle,
+            state: config,
+            logger_update,
+            network_acl_update,
+            soranet_handshake_update,
+            soranet_handshake_applier: None,
+        };
+        let future = actor.apply_config_update(ConfigurationUpdate {
+            logger: LoggerDTO {
+                level: Level::INFO,
+                filter: None,
+            },
+            network_acl: None,
+            network: None,
+            soranet_handshake: None,
+            transport: None,
+            compute_pricing: None,
+        });
+        assert!(
+            std::mem::size_of_val(&future) <= 16 * 1024,
+            "configuration update retains {} bytes across suspension",
+            std::mem::size_of_val(&future),
+        );
     }
 
-    #[test]
-    fn config_update_is_atomic_on_handshake_error() {
+    #[tokio::test]
+    async fn invalid_logger_filter_does_not_publish_or_change_configuration() {
+        let (kiso, _child) = KisoHandle::start(test_config());
+        let before = kiso.get_dto().await.expect("configuration before update");
+        let error = kiso
+            .update_with_dto(ConfigurationUpdate {
+                logger: LoggerDTO {
+                    level: Level::DEBUG,
+                    filter: Some("module=not-a-level".to_owned()),
+                },
+                network_acl: None,
+                network: None,
+                soranet_handshake: None,
+                transport: None,
+                compute_pricing: None,
+            })
+            .await
+            .expect_err("node must reject invalid tracing directives");
+        assert!(error.to_string().contains("invalid logger filter"));
+        let after = kiso.get_dto().await.expect("configuration after rejection");
+        assert_eq!(
+            norito::json::to_json(&before).expect("encode original configuration"),
+            norito::json::to_json(&after).expect("encode unchanged configuration"),
+        );
+    }
+    #[tokio::test]
+    async fn lane_profile_update_applies_runtime_derived_limits() {
         let config = test_config();
-        let (logger_tx, logger_rx) = watch::channel(config.logger.clone());
-        let (network_acl_tx, network_acl_rx) = watch::channel(Actor::snapshot_network_acl(&config));
-        let (handshake_tx, handshake_rx) = watch::channel(config.network.soranet_handshake.clone());
-        let (confidential_gas_tx, confidential_gas_rx) = watch::channel(config.confidential.gas);
+        let (logger_tx, _) = watch::channel(config.logger.clone());
+        let (network_acl_tx, _) = watch::channel(Actor::snapshot_network_acl(&config));
+        let (handshake_tx, _) = watch::channel(config.network.soranet_handshake.clone());
         let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
         let mut actor = Actor {
             handle: handle_rx,
@@ -2427,91 +2506,112 @@ mod tests {
             logger_update: logger_tx,
             network_acl_update: network_acl_tx,
             soranet_handshake_update: handshake_tx,
-            confidential_gas_update: confidential_gas_tx,
+            soranet_handshake_applier: None,
         };
-
+        for wire_profile in [
+            iroha_torii_shared::configuration::LaneProfile::Home,
+            iroha_torii_shared::configuration::LaneProfile::Core,
+        ] {
+            Box::pin(actor.apply_config_update(ConfigurationUpdate {
+                logger: LoggerDTO {
+                    level: Level::INFO,
+                    filter: None,
+                },
+                network_acl: None,
+                network: Some(NetworkUpdate {
+                    lane_profile: Some(wire_profile),
+                    require_sm_handshake_match: None,
+                    require_sm_openssl_preview_match: None,
+                }),
+                soranet_handshake: None,
+                transport: None,
+                compute_pricing: None,
+            }))
+            .await
+            .expect("wire profile update must use its runtime limits");
+            let expected: iroha_config::parameters::actual::LaneProfile = wire_profile.into();
+            let limits = expected.derived_limits();
+            let network = &actor.state.network;
+            assert_eq!(network.lane_profile, expected);
+            assert_eq!(network.max_incoming, limits.max_incoming);
+            assert_eq!(network.max_total_connections, limits.max_total_connections);
+            assert_eq!(
+                network.low_priority_bytes_per_sec,
+                limits.low_priority_bytes_per_sec
+            );
+            assert_eq!(
+                network.low_priority_rate_per_sec,
+                limits.low_priority_rate_per_sec
+            );
+        }
+    }
+    #[tokio::test]
+    async fn config_update_is_atomic_on_handshake_error() {
+        let config = test_config();
+        let (logger_tx, logger_rx) = watch::channel(config.logger.clone());
+        let (network_acl_tx, network_acl_rx) = watch::channel(Actor::snapshot_network_acl(&config));
+        let (handshake_tx, handshake_rx) = watch::channel(config.network.soranet_handshake.clone());
+        let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
+        let mut actor = Actor {
+            handle: handle_rx,
+            state: config,
+            logger_update: logger_tx,
+            network_acl_update: network_acl_tx,
+            soranet_handshake_update: handshake_tx,
+            soranet_handshake_applier: None,
+        };
         let initial_logger_level = actor.state.logger.level;
         let initial_allowlist_only = actor.state.network.allowlist_only;
         let initial_allow_keys = actor.state.network.allow_keys.clone();
         let initial_deny_keys = actor.state.network.deny_keys.clone();
         let initial_allow_cidrs = actor.state.network.allow_cidrs.clone();
         let initial_deny_cidrs = actor.state.network.deny_cidrs.clone();
-        let initial_gas = actor.state.confidential.gas;
         let initial_descriptor = actor
             .state
             .network
             .soranet_handshake
             .descriptor_commit
             .value()
-            .to_vec();
+            .clone();
         let initial_kem_id = actor.state.network.soranet_handshake.kem_id;
         let initial_sig_id = actor.state.network.soranet_handshake.sig_id;
-
-        let replacement_key = KeyPair::random().public_key().clone();
-        let err = actor
-            .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::DEBUG,
-                    filter: None,
-                },
-                network_acl: Some(NetworkAcl {
-                    allowlist_only: Some(!initial_allowlist_only),
-                    allow_keys: Some(vec![replacement_key]),
-                    deny_keys: None,
-                    allow_cidrs: None,
-                    deny_cidrs: None,
-                }),
-                network: None,
-                confidential_gas: Some(ConfidentialGasDTO {
-                    proof_base: initial_gas.proof_base.saturating_add(1),
-                    per_public_input: initial_gas.per_public_input.saturating_add(1),
-                    per_proof_byte: initial_gas.per_proof_byte.saturating_add(1),
-                    per_nullifier: initial_gas.per_nullifier.saturating_add(1),
-                    per_commitment: initial_gas.per_commitment.saturating_add(1),
-                }),
-                soranet_handshake: Some(SoranetHandshakeUpdate {
-                    descriptor_commit_hex: Some("0102".to_string()),
-                    client_capabilities_hex: Some("zz".to_string()),
-                    relay_capabilities_hex: None,
-                    kem_id: Some(initial_kem_id.saturating_add(1)),
-                    sig_id: Some(initial_sig_id.saturating_add(1)),
-                    resume_hash_hex: None,
-                    pow: None,
-                }),
-                transport: None,
-                compute_pricing: None,
-            })
-            .expect_err("handshake validation should fail");
+        let replacement_key = checked_public_key();
+        let err = Box::pin(actor.apply_config_update(ConfigurationUpdate {
+            logger: LoggerDTO {
+                level: Level::DEBUG,
+                filter: None,
+            },
+            network_acl: Some(NetworkAcl {
+                allowlist_only: Some(!initial_allowlist_only),
+                allow_keys: Some(vec![replacement_key]),
+                deny_keys: None,
+                allow_cidrs: None,
+                deny_cidrs: None,
+            }),
+            network: None,
+            soranet_handshake: Some(SoranetHandshakeUpdate {
+                descriptor_commit_hex: Some("0102".to_string()),
+                client_capabilities_hex: Some("zz".to_string()),
+                relay_capabilities_hex: None,
+                kem_id: Some(initial_kem_id.saturating_add(1)),
+                sig_id: Some(initial_sig_id.saturating_add(1)),
+                resume_hash_hex: None,
+                pow: None,
+            }),
+            transport: None,
+            compute_pricing: None,
+        }))
+        .await
+        .expect_err("handshake validation should fail");
         assert!(
             matches!(err, Error::Validation(msg) if msg.contains("invalid hex in client_capabilities_hex"))
         );
-
         assert_eq!(actor.state.logger.level, initial_logger_level);
         assert_eq!(actor.state.network.allowlist_only, initial_allowlist_only);
         assert_eq!(actor.state.network.allow_keys, initial_allow_keys);
         assert_eq!(actor.state.network.deny_keys, initial_deny_keys);
         assert_eq!(actor.state.network.allow_cidrs, initial_allow_cidrs);
         assert_eq!(actor.state.network.deny_cidrs, initial_deny_cidrs);
-        assert_eq!(
-            actor.state.confidential.gas.proof_base,
-            initial_gas.proof_base
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_public_input,
-            initial_gas.per_public_input
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_proof_byte,
-            initial_gas.per_proof_byte
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_nullifier,
-            initial_gas.per_nullifier
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_commitment,
-            initial_gas.per_commitment
-        );
         assert_eq!(
             actor
                 .state
@@ -2523,7 +2623,6 @@ mod tests {
         );
         assert_eq!(actor.state.network.soranet_handshake.kem_id, initial_kem_id);
         assert_eq!(actor.state.network.soranet_handshake.sig_id, initial_sig_id);
-
         assert_eq!(logger_rx.borrow().level, initial_logger_level);
         assert!(logger_rx.borrow().filter.is_none());
         let acl_snapshot = network_acl_rx.borrow();
@@ -2548,21 +2647,13 @@ mod tests {
         );
         assert_eq!(handshake_snapshot.kem_id, initial_kem_id);
         assert_eq!(handshake_snapshot.sig_id, initial_sig_id);
-        let gas_snapshot = confidential_gas_rx.borrow();
-        assert_eq!(gas_snapshot.proof_base, initial_gas.proof_base);
-        assert_eq!(gas_snapshot.per_public_input, initial_gas.per_public_input);
-        assert_eq!(gas_snapshot.per_proof_byte, initial_gas.per_proof_byte);
-        assert_eq!(gas_snapshot.per_nullifier, initial_gas.per_nullifier);
-        assert_eq!(gas_snapshot.per_commitment, initial_gas.per_commitment);
     }
-
-    #[test]
-    fn config_update_is_atomic_on_transport_error() {
+    #[tokio::test]
+    async fn config_update_is_atomic_on_transport_error() {
         let config = test_config();
         let (logger_tx, logger_rx) = watch::channel(config.logger.clone());
         let (network_acl_tx, network_acl_rx) = watch::channel(Actor::snapshot_network_acl(&config));
         let (handshake_tx, handshake_rx) = watch::channel(config.network.soranet_handshake.clone());
-        let (confidential_gas_tx, confidential_gas_rx) = watch::channel(config.confidential.gas);
         let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
         let mut actor = Actor {
             handle: handle_rx,
@@ -2570,13 +2661,11 @@ mod tests {
             logger_update: logger_tx,
             network_acl_update: network_acl_tx,
             soranet_handshake_update: handshake_tx,
-            confidential_gas_update: confidential_gas_tx,
+            soranet_handshake_applier: None,
         };
-
         let initial_logger_level = actor.state.logger.level;
         let initial_allowlist_only = actor.state.network.allowlist_only;
         let initial_allow_keys = actor.state.network.allow_keys.clone();
-        let initial_gas = actor.state.confidential.gas;
         let initial_transport_enabled = actor.state.torii.transport.norito_rpc.enabled;
         let initial_transport_require_mtls = actor.state.torii.transport.norito_rpc.require_mtls;
         let initial_transport_allowed = actor
@@ -2587,67 +2676,38 @@ mod tests {
             .allowed_clients
             .clone();
         let initial_transport_stage = actor.state.torii.transport.norito_rpc.stage;
-
-        let err = actor
-            .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::WARN,
-                    filter: None,
-                },
-                network_acl: Some(NetworkAcl {
-                    allowlist_only: Some(!initial_allowlist_only),
-                    allow_keys: Some(vec![KeyPair::random().public_key().clone()]),
-                    deny_keys: None,
-                    allow_cidrs: None,
-                    deny_cidrs: None,
+        let err = Box::pin(actor.apply_config_update(ConfigurationUpdate {
+            logger: LoggerDTO {
+                level: Level::WARN,
+                filter: None,
+            },
+            network_acl: Some(NetworkAcl {
+                allowlist_only: Some(!initial_allowlist_only),
+                allow_keys: Some(vec![checked_public_key()]),
+                deny_keys: None,
+                allow_cidrs: None,
+                deny_cidrs: None,
+            }),
+            network: None,
+            soranet_handshake: None,
+            transport: Some(TransportUpdate {
+                norito_rpc: Some(iroha_torii_shared::configuration::NoritoRpcUpdate {
+                    enabled: Some(!initial_transport_enabled),
+                    require_mtls: Some(!initial_transport_require_mtls),
+                    allowed_clients: Some(vec!["canary".to_string()]),
+                    stage: Some("not-a-stage".to_string()),
                 }),
-                network: None,
-                confidential_gas: Some(ConfidentialGasDTO {
-                    proof_base: initial_gas.proof_base.saturating_add(5),
-                    per_public_input: initial_gas.per_public_input.saturating_add(5),
-                    per_proof_byte: initial_gas.per_proof_byte.saturating_add(5),
-                    per_nullifier: initial_gas.per_nullifier.saturating_add(5),
-                    per_commitment: initial_gas.per_commitment.saturating_add(5),
-                }),
-                soranet_handshake: None,
-                transport: Some(TransportUpdate {
-                    norito_rpc: Some(iroha_config::client_api::NoritoRpcUpdate {
-                        enabled: Some(!initial_transport_enabled),
-                        require_mtls: Some(!initial_transport_require_mtls),
-                        allowed_clients: Some(vec!["canary".to_string()]),
-                        stage: Some("not-a-stage".to_string()),
-                    }),
-                }),
-                compute_pricing: None,
-            })
-            .expect_err("transport validation should fail");
+            }),
+            compute_pricing: None,
+        }))
+        .await
+        .expect_err("transport validation should fail");
         assert!(
             matches!(err, Error::Validation(msg) if msg.contains("invalid transport.norito_rpc.stage"))
         );
-
         assert_eq!(actor.state.logger.level, initial_logger_level);
         assert_eq!(actor.state.network.allowlist_only, initial_allowlist_only);
         assert_eq!(actor.state.network.allow_keys, initial_allow_keys);
-        assert_eq!(
-            actor.state.confidential.gas.proof_base,
-            initial_gas.proof_base
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_public_input,
-            initial_gas.per_public_input
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_proof_byte,
-            initial_gas.per_proof_byte
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_nullifier,
-            initial_gas.per_nullifier
-        );
-        assert_eq!(
-            actor.state.confidential.gas.per_commitment,
-            initial_gas.per_commitment
-        );
         assert_eq!(
             actor.state.torii.transport.norito_rpc.enabled,
             initial_transport_enabled
@@ -2664,7 +2724,6 @@ mod tests {
             actor.state.torii.transport.norito_rpc.stage,
             initial_transport_stage
         );
-
         assert_eq!(logger_rx.borrow().level, initial_logger_level);
         let acl_snapshot = network_acl_rx.borrow();
         assert_eq!(acl_snapshot.allowlist_only, Some(initial_allowlist_only));
@@ -2677,21 +2736,13 @@ mod tests {
             handshake_snapshot.kem_id,
             actor.state.network.soranet_handshake.kem_id
         );
-        let gas_snapshot = confidential_gas_rx.borrow();
-        assert_eq!(gas_snapshot.proof_base, initial_gas.proof_base);
-        assert_eq!(gas_snapshot.per_public_input, initial_gas.per_public_input);
-        assert_eq!(gas_snapshot.per_proof_byte, initial_gas.per_proof_byte);
-        assert_eq!(gas_snapshot.per_nullifier, initial_gas.per_nullifier);
-        assert_eq!(gas_snapshot.per_commitment, initial_gas.per_commitment);
     }
-
-    #[test]
-    fn compute_pricing_updates_enforce_delta_bounds() {
+    #[tokio::test]
+    async fn compute_pricing_updates_enforce_delta_bounds() {
         let config = test_config();
         let (logger_tx, _) = watch::channel(config.logger.clone());
         let (network_acl_tx, _) = watch::channel(Actor::snapshot_network_acl(&config));
         let (handshake_tx, _) = watch::channel(config.network.soranet_handshake.clone());
-        let (confidential_gas_tx, _) = watch::channel(config.confidential.gas);
         let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
         let mut actor = Actor {
             handle: handle_rx,
@@ -2699,9 +2750,8 @@ mod tests {
             logger_update: logger_tx,
             network_acl_update: network_acl_tx,
             soranet_handshake_update: handshake_tx,
-            confidential_gas_update: confidential_gas_tx,
+            soranet_handshake_applier: None,
         };
-
         let family = defaults::compute::default_price_family();
         let mut invalid = actor
             .state
@@ -2712,26 +2762,23 @@ mod tests {
             .expect("default price family present");
         invalid.cycles_per_unit =
             NonZeroU64::new(invalid.cycles_per_unit.get().saturating_mul(2)).expect("non-zero");
-
-        let err = actor
-            .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
-                network: None,
-                confidential_gas: None,
-                soranet_handshake: None,
-                transport: None,
-                compute_pricing: Some(ComputePricingUpdate {
-                    price_families: [(family.clone(), invalid)].into_iter().collect(),
-                    default_price_family: None,
-                }),
-            })
-            .expect_err("delta beyond bounds should be rejected");
+        let err = Box::pin(actor.apply_config_update(ConfigurationUpdate {
+            logger: LoggerDTO {
+                level: Level::INFO,
+                filter: None,
+            },
+            network_acl: None,
+            network: None,
+            soranet_handshake: None,
+            transport: None,
+            compute_pricing: Some(ComputePricingUpdate {
+                price_families: [(family.clone(), invalid)].into_iter().collect(),
+                default_price_family: None,
+            }),
+        }))
+        .await
+        .expect_err("delta beyond bounds should be rejected");
         assert!(matches!(err, Error::Validation(msg) if msg.contains("delta")));
-
         let mut ok = actor
             .state
             .compute
@@ -2745,24 +2792,22 @@ mod tests {
                 .saturating_add(ok.cycles_per_unit.get() / 10),
         )
         .expect("non-zero");
-
-        actor
-            .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
-                network: None,
-                confidential_gas: None,
-                soranet_handshake: None,
-                transport: None,
-                compute_pricing: Some(ComputePricingUpdate {
-                    price_families: [(family.clone(), ok.clone())].into_iter().collect(),
-                    default_price_family: None,
-                }),
-            })
-            .expect("delta within bounds should apply");
+        Box::pin(actor.apply_config_update(ConfigurationUpdate {
+            logger: LoggerDTO {
+                level: Level::INFO,
+                filter: None,
+            },
+            network_acl: None,
+            network: None,
+            soranet_handshake: None,
+            transport: None,
+            compute_pricing: Some(ComputePricingUpdate {
+                price_families: [(family.clone(), ok.clone())].into_iter().collect(),
+                default_price_family: None,
+            }),
+        }))
+        .await
+        .expect("delta within bounds should apply");
         assert_eq!(actor.state.compute.price_families.get(&family), Some(&ok));
     }
 }

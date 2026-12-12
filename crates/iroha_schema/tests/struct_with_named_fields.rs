@@ -1,9 +1,7 @@
 //! `IntoSchema` derive tests for named fields.
-use std::{any::TypeId, collections::BTreeMap};
-
+use crate::common::{assert_schema, entry};
 use iroha_schema::prelude::*;
 use norito::{Decode, Encode};
-
 #[derive(IntoSchema, Encode, Decode)]
 struct Command {
     executable: String,
@@ -12,67 +10,39 @@ struct Command {
     mock: bool,
     num: i32,
 }
-
 #[test]
 fn named_fields() {
-    use IntMode::*;
-    use Metadata::*;
-
-    let expected_struct = Struct(NamedFieldsMeta {
-        declarations: vec![
-            Declaration {
-                name: "executable".to_owned(),
-                ty: TypeId::of::<::std::string::String>(),
-            },
-            Declaration {
-                name: "args".to_owned(),
-                ty: TypeId::of::<::std::vec::Vec<::std::string::String>>(),
-            },
-            Declaration {
-                name: "num".to_owned(),
-                ty: TypeId::of::<i32>(),
-            },
+    assert_schema::<Command>(
+        "named.named_fields",
+        &[
+            entry::<String>("String"),
+            entry::<Vec<String>>("Vec<String>"),
+            entry::<i32>("i32"),
+            entry::<Command>("Command"),
         ],
-    });
+    );
+}
 
-    let expected = vec![
-        (
-            TypeId::of::<::std::string::String>(),
-            MetaMapEntry {
-                type_id: "String".to_owned(),
-                type_name: "String".to_owned(),
-                metadata: String,
-            },
-        ),
-        (
-            TypeId::of::<::std::vec::Vec<::std::string::String>>(),
-            MetaMapEntry {
-                type_id: "Vec<String>".to_owned(),
-                type_name: "Vec<String>".to_owned(),
-                metadata: Vec(VecMeta {
-                    ty: TypeId::of::<::std::string::String>(),
-                }),
-            },
-        ),
-        (
-            TypeId::of::<i32>(),
-            MetaMapEntry {
-                type_id: "i32".to_owned(),
-                type_name: "i32".to_owned(),
-                metadata: Int(FixedWidth),
-            },
-        ),
-        (
-            TypeId::of::<Command>(),
-            MetaMapEntry {
-                type_id: "Command".to_owned(),
-                type_name: "Command".to_owned(),
-                metadata: expected_struct,
-            },
-        ),
-    ]
-    .into_iter()
-    .collect::<BTreeMap<_, _>>();
+#[test]
+fn derived_field_descriptors_preserve_identifiers_and_generic_types() {
+    #[derive(IntoSchema)]
+    #[expect(dead_code, reason = "only field metadata is inspected")]
+    struct Names<T> {
+        r#type: T,
+        café: T,
+    }
 
-    assert_eq!(Command::schema(), expected);
+    let schema = Names::<u16>::schema();
+    let Some(iroha_schema::Metadata::Struct(fields)) = schema.get::<Names<u16>>() else {
+        panic!("expected named fields");
+    };
+    let id = core::any::TypeId::of::<u16>();
+    assert_eq!(
+        fields
+            .declarations
+            .iter()
+            .map(|field| (field.name.as_str(), field.ty))
+            .collect::<Vec<_>>(),
+        [("r#type", id), ("café", id)]
+    );
 }

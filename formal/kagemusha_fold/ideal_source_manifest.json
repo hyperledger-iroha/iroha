@@ -1,0 +1,8 @@
+{
+  "files": {
+    "README.md": "8674da8220ef86d3de9a68f0349426274f5a0fd0bc856246e1457acc2f1dc7e7",
+    "ideal_game.py": "36850de9e3d1658703b60cbc024128db96aaa3e1fe9b247cb2b0da92f91f98cc",
+    "test_ideal_game.py": "0b0d12d803f43df01feb183789a56992b9ea82f8e6472aa396251780843ec996"
+  },
+  "schema": "kagemusha.fold.ideal-game-controls.v1"
+}

@@ -1,15 +1,15 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Torii iterable queries smoke test: ensure genesis assets are discoverable
-//! and batching works end-to-end via the HTTP `/query` path.
-
+//! and batching works end-to-end via native HTTP collection queries.
 use eyre::Result;
 use integration_tests::sandbox;
-use iroha::data_model::prelude::*;
-// use iroha_data_model::query::builder::QueryBuilderExt as _; // not used in this smoke test
+use iroha::{
+    collections::{Collection, ListQuery},
+    data_model::prelude::*,
+};
+use iroha_model_base::domain::DomainId;
 use iroha_test_network::NetworkBuilder;
 use iroha_test_samples::ALICE_ID;
 use reqwest::Client as HttpClient;
-
 #[test]
 fn find_genesis_assets_via_torii_iterable() -> Result<()> {
     let builder = NetworkBuilder::new();
@@ -21,17 +21,20 @@ fn find_genesis_assets_via_torii_iterable() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-
-    // Execute a simple iterable query; default fetch size is fine for smoke test.
-    let assets = client.query(FindAssets::new()).execute_all()?;
+    // One-row pages exercise the signed native account-assets continuation path.
+    let assets = client
+        .list(
+            Collection::AccountAssets(ALICE_ID.clone()),
+            ListQuery::new().limit(1),
+        )
+        .collect::<iroha::Result<Vec<_>>>()?;
     assert!(
         !assets.is_empty(),
         "expected at least one asset from genesis"
     );
-
     // Verify the well-known genesis asset exists with expected quantity.
     let asset_id = AssetId::new(
-        AssetDefinitionId::new(
+        AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal")?,
             "rose".parse()?,
         ),
@@ -39,18 +42,31 @@ fn find_genesis_assets_via_torii_iterable() -> Result<()> {
     );
     let rose = assets
         .into_iter()
-        .find(|a| a.id() == &asset_id)
+        .find(|row| {
+            row.get("asset").and_then(norito::json::Value::as_str)
+                == Some(asset_id.definition().to_string().as_str())
+        })
         .expect("genesis rose asset not found");
-    assert_eq!(*rose.value(), numeric!(13));
-
+    let owner: AccountId =
+        norito::json::from_value(rose.get("account_id").expect("asset row account").clone())?;
+    assert_eq!(&owner, asset_id.account());
+    assert_eq!(
+        rose.get("scope").and_then(norito::json::Value::as_str),
+        Some("global")
+    );
+    let quantity: Quantity =
+        norito::json::from_value(rose.get("quantity").expect("asset row quantity").clone())?;
+    assert_eq!(quantity, Quantity::from(13_u32));
     let http = HttpClient::new();
     let peer = match network.peers().first() {
         Some(p) => p,
         None => return Ok(()),
     };
-
     // GET /v1/accounts?limit=1 should return genesis accounts (non-empty items, accurate total)
-    let accounts_url = format!("{}/v1/accounts?limit=1&offset=0", peer.torii_url());
+    let accounts_url = format!(
+        "{}/v1/accounts?limit=1&include_total=true",
+        peer.torii_url()
+    );
     let accounts_body = rt.block_on(async {
         http.get(&accounts_url)
             .send()
@@ -77,12 +93,11 @@ fn find_genesis_assets_via_torii_iterable() -> Result<()> {
         !account_items.is_empty(),
         "expected accounts payload via HTTP"
     );
-
     // GET /v1/accounts/{alice}/assets?limit=1 should list genesis balances
     let alice_assets_url = format!(
-        "{}/v1/accounts/{}/assets?limit=1",
+        "{}/v1/accounts/{}/assets?limit=1&include_total=true",
         peer.torii_url(),
-        &*ALICE_ID
+        *ALICE_ID
     );
     let alice_assets_body = rt.block_on(async {
         http.get(&alice_assets_url)
@@ -107,6 +122,5 @@ fn find_genesis_assets_via_torii_iterable() -> Result<()> {
         !alice_items.is_empty(),
         "expected Alice asset list via HTTP"
     );
-
     Ok(())
 }

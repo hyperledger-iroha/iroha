@@ -6,11 +6,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,15 +24,21 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.hyperledger.iroha.android.client.CanonicalRequestSigner;
 import org.hyperledger.iroha.android.client.ClientObserver;
 import org.hyperledger.iroha.android.client.ClientResponse;
+import org.hyperledger.iroha.android.client.JsonEncoder;
+import org.hyperledger.iroha.android.client.JsonParser;
+import org.hyperledger.iroha.android.client.LocalSigningContext;
 import org.hyperledger.iroha.android.client.PlatformHttpTransportExecutor;
+import org.hyperledger.iroha.android.client.ToriiCanonicalRequestAuth;
 import org.hyperledger.iroha.android.client.TransportSecurity;
 import org.hyperledger.iroha.android.client.transport.StreamingTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.client.transport.TransportStreamResponse;
+import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
 
 /**
  * Minimal streaming client used to consume Torii server-sent event (SSE) feeds. The implementation
@@ -40,17 +49,27 @@ public final class ToriiEventStreamClient {
 
   private static final String EVENT_STREAM_CONTENT_TYPE = "text/event-stream";
   private static final String DEFAULT_EVENT_NAME = "message";
+  private static final List<String> PRODUCTION_EVENT_KINDS =
+      Collections.unmodifiableList(Arrays.asList("VerifyingKey", "Proof"));
 
   private final URI baseUri;
   private final TransportExecutor transport;
   private final Map<String, String> defaultHeaders;
   private final List<ClientObserver> observers;
+  private final LocalSigningContext localSigningContext;
+  private final ToriiCanonicalRequestAuth canonicalRequestAuth;
 
   private ToriiEventStreamClient(final Builder builder) {
     this.baseUri = builder.baseUri;
     this.transport = builder.transport;
     this.defaultHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(builder.defaultHeaders));
-    this.observers = List.copyOf(builder.observers);
+    this.observers = Collections.unmodifiableList(new ArrayList<>(builder.observers));
+    this.localSigningContext = builder.localSigningContext;
+    this.canonicalRequestAuth = builder.canonicalRequestAuth;
+    if ((localSigningContext == null) != (canonicalRequestAuth == null)) {
+      throw new IllegalArgumentException(
+          "localSigningContext and canonicalRequestAuth must be configured together");
+    }
   }
 
   public static Builder builder() {
@@ -91,12 +110,20 @@ public final class ToriiEventStreamClient {
   }
 
   private TransportRequest buildRequest(final String path, final ToriiEventStreamOptions options) {
-    final URI target = appendQueryParameters(resolvePath(path), options.queryParameters());
+    final URI target =
+        appendQueryParameters(
+            normalizeEventSseUriFilter(resolvePath(path)),
+            normalizeEventSseQueryParameters(options.queryParameters()));
     final Map<String, String> headers = new LinkedHashMap<>(defaultHeaders);
     headers.putIfAbsent("Accept", EVENT_STREAM_CONTENT_TYPE);
     headers.putIfAbsent("Cache-Control", "no-cache");
     headers.putIfAbsent("Connection", "keep-alive");
     options.headers().forEach(headers::put);
+    rejectUnsupportedCanonicalResume(path, target, headers);
+    requireCanonicalHeadersUnset(headers);
+    if (canonicalRequestAuth != null) {
+      buildCanonicalHeaders(target).forEach(headers::put);
+    }
     TransportSecurity.requireHttpRequestAllowed(
         "ToriiEventStreamClient", baseUri, target, headers, null);
     final TransportRequest.Builder builder = TransportRequest.builder().setUri(target).setMethod("GET");
@@ -108,8 +135,28 @@ public final class ToriiEventStreamClient {
     return builder.build();
   }
 
+  private Map<String, String> buildCanonicalHeaders(final URI target) {
+    final Long timestampMs = canonicalRequestAuth.timestampMs();
+    final String nonce = canonicalRequestAuth.nonce();
+    if ((timestampMs == null) != (nonce == null)) {
+      throw new IllegalArgumentException("timestampMs and nonce must be provided together");
+    }
+    if (timestampMs == null) {
+      return CanonicalRequestSigner.buildHeaders(
+          localSigningContext.networkId(), "GET", target, null, canonicalRequestAuth);
+    }
+    return CanonicalRequestSigner.buildHeaders(
+        localSigningContext.networkId(),
+        "GET",
+        target,
+        null,
+        canonicalRequestAuth,
+        timestampMs.longValue(),
+        nonce);
+  }
+
   private URI resolvePath(final String path) {
-    if (path == null || path.isBlank()) {
+    if (path == null || path.trim().isEmpty()) {
       return baseUri;
     }
     if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -125,15 +172,263 @@ public final class ToriiEventStreamClient {
     if (params.isEmpty()) {
       return target;
     }
-    final StringBuilder builder = new StringBuilder(target.toString());
+    final String targetText = target.toString();
+    final int rawFragmentIndex = targetText.indexOf('#');
+    final int fragmentIndex = rawFragmentIndex >= 0 ? rawFragmentIndex : targetText.length();
+    final StringBuilder builder = new StringBuilder(targetText.length() + 1);
+    builder.append(targetText, 0, fragmentIndex);
     final String query = encodeQuery(params);
     if (target.getQuery() == null || target.getQuery().isEmpty()) {
-      builder.append(target.toString().contains("?") ? "&" : "?");
+      builder.append(builder.indexOf("?") >= 0 ? "&" : "?");
     } else {
       builder.append("&");
     }
     builder.append(query);
+    builder.append(targetText, fragmentIndex, targetText.length());
     return URI.create(builder.toString());
+  }
+
+  private static void rejectUnsupportedCanonicalResume(
+      final String requestedPath,
+      final URI target,
+      final Map<String, String> headers) {
+    if (!isCanonicalLiveSsePath(requestedPath, target)) {
+      return;
+    }
+    for (final String headerName : headers.keySet()) {
+      if ("Last-Event-ID".equalsIgnoreCase(headerName)) {
+        throw new IllegalArgumentException(
+            "Last-Event-ID is unsupported for canonical live SSE streams because they have no replay log");
+      }
+    }
+  }
+
+  private static void requireCanonicalHeadersUnset(final Map<String, String> headers) {
+    for (final String candidate : headers.keySet()) {
+      if (candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_ACCOUNT)
+          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_SIGNATURE)
+          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_TIMESTAMP_MS)
+          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)) {
+        throw new IllegalArgumentException(
+            "canonical request headers must be supplied only through canonicalRequestAuth");
+      }
+    }
+  }
+
+  private static boolean isCanonicalLiveSsePath(
+      final String requestedPath, final URI target) {
+    String requestedRawPath = null;
+    if (requestedPath != null && !requestedPath.trim().isEmpty()) {
+      try {
+        requestedRawPath = URI.create(requestedPath).getRawPath();
+      } catch (final IllegalArgumentException ignored) {
+        // The ordinary URI construction path reports malformed request paths.
+      }
+    }
+    return isCanonicalLiveSseRawPath(requestedRawPath)
+        || isCanonicalLiveSseRawPath(target.getRawPath());
+  }
+
+  private static boolean isCanonicalLiveSseRawPath(final String rawPath) {
+    return "/v1/events/sse".equals(rawPath)
+        || "/v1/contracts/events/sse".equals(rawPath);
+  }
+
+  private static URI normalizeEventSseUriFilter(final URI target) {
+    final String rawQuery = target.getRawQuery();
+    if (rawQuery == null || rawQuery.isEmpty()) {
+      return target;
+    }
+    final String normalizedQuery = normalizeEventSseQuery(rawQuery);
+    if (normalizedQuery.equals(rawQuery)) {
+      return target;
+    }
+    final String targetText = target.toString();
+    final int fragmentIndex = targetText.indexOf('#');
+    final String withoutFragment =
+        fragmentIndex >= 0 ? targetText.substring(0, fragmentIndex) : targetText;
+    final String fragment = fragmentIndex >= 0 ? targetText.substring(fragmentIndex) : "";
+    final int queryIndex = withoutFragment.indexOf('?');
+    final String base = queryIndex >= 0 ? withoutFragment.substring(0, queryIndex) : withoutFragment;
+    return URI.create(base + "?" + normalizedQuery + fragment);
+  }
+
+  private static Map<String, String> normalizeEventSseQueryParameters(
+      final Map<String, String> params) {
+    if (!params.containsKey("filter")) {
+      return params;
+    }
+    final Map<String, String> normalized = new LinkedHashMap<>(params);
+    normalized.put("filter", normalizeEventFilterPayload(params.get("filter"), "eventFilter"));
+    return normalized;
+  }
+
+  private static String normalizeEventSseQuery(final String rawQuery) {
+    final String[] segments = rawQuery.split("&", -1);
+    boolean changed = false;
+    for (int i = 0; i < segments.length; i++) {
+      final String segment = segments[i];
+      if (segment.isEmpty()) {
+        continue;
+      }
+      final int equals = segment.indexOf('=');
+      final String rawName = equals >= 0 ? segment.substring(0, equals) : segment;
+      final String rawValue = equals >= 0 ? segment.substring(equals + 1) : "";
+      final String name = decodeQueryComponent(rawName);
+      if (!"filter".equals(name)) {
+        continue;
+      }
+      final String value = decodeQueryComponent(rawValue);
+      final String normalized = normalizeEventFilterPayload(value, "eventFilter");
+      if (!normalized.equals(value)) {
+        segments[i] =
+            urlEncode(name)
+                + "="
+                + urlEncode(normalized);
+        changed = true;
+      }
+    }
+    return changed ? String.join("&", segments) : rawQuery;
+  }
+
+  private static String decodeQueryComponent(final String value) {
+    try {
+      return URLDecoder.decode(value.replace("+", " "), StandardCharsets.UTF_8.name());
+    } catch (final UnsupportedEncodingException ex) {
+      throw new IllegalStateException("UTF-8 not supported", ex);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static String normalizeEventFilterPayload(final String filter, final String context) {
+    final String trimmed = filter == null ? "" : filter.trim();
+    if (trimmed.isEmpty() || (trimmed.charAt(0) != '{' && trimmed.charAt(0) != '[')) {
+      return filter;
+    }
+    final Object parsed;
+    try {
+      parsed = JsonParser.parse(trimmed);
+    } catch (final IllegalStateException ex) {
+      return filter;
+    }
+    if (!(parsed instanceof Map<?, ?>)) {
+      return filter;
+    }
+    final Map<String, Object> object = (Map<String, Object>) parsed;
+    return normalizeProductionEventFilterObject(object, context)
+        ? JsonEncoder.encode(object)
+        : filter;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static boolean normalizeProductionEventFilterObject(
+      final Map<String, Object> filter, final String context) {
+    boolean changed = false;
+    for (final String eventKind : PRODUCTION_EVENT_KINDS) {
+      final Object bodyValue = filter.get(eventKind);
+      if (!(bodyValue instanceof Map<?, ?>)) {
+        continue;
+      }
+      final Map<String, Object> body = (Map<String, Object>) bodyValue;
+      final Object matcherValue = body.get("id_matcher");
+      if (!(matcherValue instanceof Map<?, ?>)) {
+        continue;
+      }
+      final Map<String, Object> matcher = (Map<String, Object>) matcherValue;
+      if (!matcher.containsKey("backend")) {
+        continue;
+      }
+      final String backendContext = context + "." + eventKind + ".id_matcher.backend";
+      final Object backendValue = matcher.get("backend");
+      if (!(backendValue instanceof String backend)) {
+        throw new IllegalArgumentException(backendContext + " must be a string");
+      }
+      final String normalizedBackend =
+          VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(backend, backendContext);
+      if (!normalizedBackend.equals(backend)) {
+        matcher.put("backend", normalizedBackend);
+        changed = true;
+      }
+      if ("Proof".equals(eventKind)) {
+        changed =
+            normalizeProofHashMatcher(
+                    matcher, "hash_hex", context + "." + eventKind + ".id_matcher.hash_hex")
+                || changed;
+        changed =
+            normalizeProofHashMatcher(
+                    matcher,
+                    "proof_hash_hex",
+                    context + "." + eventKind + ".id_matcher.proof_hash_hex")
+                || changed;
+      } else {
+        changed =
+            normalizeVerifyingKeyNameMatcher(
+                    matcher, context + "." + eventKind + ".id_matcher.name")
+                || changed;
+      }
+    }
+    return changed;
+  }
+
+  private static boolean normalizeVerifyingKeyNameMatcher(
+      final Map<String, Object> matcher, final String context) {
+    if (!matcher.containsKey("name")) {
+      return false;
+    }
+    final Object rawValue = matcher.get("name");
+    if (!(rawValue instanceof String raw)) {
+      throw new IllegalArgumentException(context + " must be a string");
+    }
+    final String normalized = raw.trim();
+    if (normalized.isEmpty()) {
+      throw new IllegalArgumentException(context + " must be a non-empty string");
+    }
+    if (normalized.contains(":")) {
+      throw new IllegalArgumentException(context + " must not contain ':' characters");
+    }
+    if (normalized.equals(raw)) {
+      return false;
+    }
+    matcher.put("name", normalized);
+    return true;
+  }
+
+  private static boolean normalizeProofHashMatcher(
+      final Map<String, Object> matcher, final String propertyName, final String context) {
+    if (!matcher.containsKey(propertyName)) {
+      return false;
+    }
+    final Object rawValue = matcher.get(propertyName);
+    if (!(rawValue instanceof String raw)) {
+      throw new IllegalArgumentException(context + " must be a string");
+    }
+    final String normalized = normalizeHex32String(raw, context);
+    if (normalized.equals(raw)) {
+      return false;
+    }
+    matcher.put(propertyName, normalized);
+    return true;
+  }
+
+  private static String normalizeHex32String(final String raw, final String context) {
+    String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+    if (normalized.startsWith("0x")) {
+      normalized = normalized.substring(2);
+    }
+    if (normalized.length() != 64 || !isLowerHex(normalized)) {
+      throw new IllegalArgumentException(context + " must be a 32-byte hex string");
+    }
+    return normalized;
+  }
+
+  private static boolean isLowerHex(final String value) {
+    for (int i = 0; i < value.length(); i++) {
+      final char c = value.charAt(i);
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static String encodeQuery(final Map<String, String> params) {
@@ -144,12 +439,20 @@ public final class ToriiEventStreamClient {
         builder.append('&');
       }
       builder
-          .append(URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8))
+          .append(urlEncode(entry.getKey()))
           .append('=')
-          .append(URLEncoder.encode(entry.getValue(), StandardCharsets.UTF_8));
+          .append(urlEncode(entry.getValue()));
       first = false;
     }
     return builder.toString();
+  }
+
+  private static String urlEncode(final String value) {
+    try {
+      return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+    } catch (final UnsupportedEncodingException ex) {
+      throw new IllegalStateException("UTF-8 not supported", ex);
+    }
   }
 
   private void parseEventStream(
@@ -306,10 +609,11 @@ public final class ToriiEventStreamClient {
       final ActiveStream stream,
       final Throwable parseError) {
     stream.closeStreamResponse();
-    if (parseError != null && !(parseError instanceof CancellationException)) {
-      stream.signalFailure(parseError);
-      notifyFailure(request, parseError);
-      listener.onError(parseError);
+    final Throwable cause = parseError == null ? null : unwrapCompletion(parseError);
+    if (cause != null && !(cause instanceof CancellationException)) {
+      stream.signalFailure(cause);
+      notifyFailure(request, cause);
+      listener.onError(cause);
     } else if (!stream.closedByCaller()) {
       listener.onClosed();
       stream.signalSuccess();
@@ -381,6 +685,8 @@ public final class ToriiEventStreamClient {
     private TransportExecutor transport = PlatformHttpTransportExecutor.createDefault();
     private final Map<String, String> defaultHeaders = new LinkedHashMap<>();
     private final List<ClientObserver> observers = new ArrayList<>();
+    private LocalSigningContext localSigningContext;
+    private ToriiCanonicalRequestAuth canonicalRequestAuth;
 
     private Builder() {}
 
@@ -418,6 +724,17 @@ public final class ToriiEventStreamClient {
       if (values != null) {
         values.forEach(this::addObserver);
       }
+      return this;
+    }
+
+    /** Configures canonical account signing for every stream request opened by this client. */
+    public Builder canonicalRequestAuth(
+        final LocalSigningContext localSigningContext,
+        final ToriiCanonicalRequestAuth canonicalRequestAuth) {
+      this.localSigningContext =
+          Objects.requireNonNull(localSigningContext, "localSigningContext");
+      this.canonicalRequestAuth =
+          Objects.requireNonNull(canonicalRequestAuth, "canonicalRequestAuth");
       return this;
     }
 
