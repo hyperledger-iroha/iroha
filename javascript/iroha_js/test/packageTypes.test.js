@@ -67,7 +67,7 @@ function createPackedLayout({ includeNodeTypes }) {
   fs.symlinkSync(
     path.join(PACKAGE_ROOT, "node_modules", "buffer"),
     path.join(nodeModules, "buffer"),
-    "dir",
+    process.platform === "win32" ? "junction" : "dir",
   );
   if (includeNodeTypes) {
     const atTypes = path.join(nodeModules, "@types");
@@ -75,12 +75,12 @@ function createPackedLayout({ includeNodeTypes }) {
     fs.symlinkSync(
       path.join(PACKAGE_ROOT, "node_modules", "@types", "node"),
       path.join(atTypes, "node"),
-      "dir",
+      process.platform === "win32" ? "junction" : "dir",
     );
     fs.symlinkSync(
       path.join(PACKAGE_ROOT, "node_modules", "undici-types"),
       path.join(nodeModules, "undici-types"),
-      "dir",
+      process.platform === "win32" ? "junction" : "dir",
     );
   }
   fs.writeFileSync(

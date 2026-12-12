@@ -5,6 +5,7 @@
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -181,8 +182,7 @@ async function writeReport(summary, maybeOutPath) {
 async function runNpmPack({ destDir, cacheDir }) {
   await fs.mkdir(cacheDir, { recursive: true });
   const { stdout } = await execFileAsync(
-    "npm",
-    ["pack", "--json", "--pack-destination", destDir],
+    ...npmCommand(["pack", "--json", "--pack-destination", destDir]),
     {
       cwd: JS_DIR,
       env: { ...process.env, npm_config_cache: cacheDir },

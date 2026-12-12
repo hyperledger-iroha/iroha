@@ -9170,8 +9170,10 @@ fn persisted_record_reader_enforces_the_open_file_byte_limit() {
     exact
         .write_all(&vec![b'a'; cap])
         .expect("write exact-size record");
+    // The Windows reader excludes writers. Retain just the temporary name.
+    let exact = exact.into_temp_path();
     assert_eq!(
-        read_persisted_record_bounded(exact.path())
+        read_persisted_record_bounded(&exact)
             .expect("exact-size UTF-8 record")
             .len(),
         cap
@@ -9180,7 +9182,8 @@ fn persisted_record_reader_enforces_the_open_file_byte_limit() {
     excessive
         .write_all(&vec![b'a'; cap + 1])
         .expect("write oversized record");
-    assert!(read_persisted_record_bounded(excessive.path()).is_none());
+    let excessive = excessive.into_temp_path();
+    assert!(read_persisted_record_bounded(&excessive).is_none());
 }
 #[test]
 fn persisted_record_reader_rejects_a_replaced_path_identity() {

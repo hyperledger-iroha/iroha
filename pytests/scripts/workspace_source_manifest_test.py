@@ -494,6 +494,57 @@ def test_native_artifact_manifest_normalizes_windows_checkout_materialization(
         module.native_artifact_workspace_source_manifest(tmp_path)
 
 
+def test_windows_git_symlink_target_requires_exact_swift_link() -> None:
+    module = load_module()
+    member = b"IrohaSwift/NoritoBridge.xcframework"
+    canonical = b"../dist/NoritoBridge.xcframework"
+    native = rb"..\dist\NoritoBridge.xcframework"
+    assert module._windows_git_symlink_target(member, native) == canonical
+    assert module._windows_git_symlink_target(b"other", native) == native
+    for target in (
+        canonical,
+        rb"..\dist/NoritoBridge.xcframework",
+        rb"..\dist\.\NoritoBridge.xcframework",
+        rb"..\dist\\NoritoBridge.xcframework",
+        rb"..\DIST\NoritoBridge.xcframework",
+        rb"..\other\NoritoBridge.xcframework",
+    ):
+        with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+            module._windows_git_symlink_target(member, target)
+
+
+@pytest.mark.parametrize("materialized", [False, True])
+def test_portable_manifest_authenticates_windows_swift_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, materialized: bool
+) -> None:
+    module = load_module()
+    init_release_repo(tmp_path)
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: True)
+    member = b"IrohaSwift/NoritoBridge.xcframework"
+    canonical = b"../dist/NoritoBridge.xcframework"
+    native = rb"..\dist\NoritoBridge.xcframework"
+    oid = hashlib.sha1(f"blob {len(canonical)}\0".encode() + canonical).hexdigest()
+    entries = [(member, "120000", oid)]
+    link = tmp_path / os.fsdecode(member)
+    link.parent.mkdir()
+    if materialized:
+        link.write_bytes(native)
+        with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+            module._portable_clean_index_manifest_snapshot(tmp_path, entries)
+        link.write_bytes(canonical)
+    else:
+        link.symlink_to(os.fsdecode(native))
+    expected = _fixture_manifest([(member, b"L", 0o777, canonical)])
+    assert module._portable_clean_index_manifest_snapshot(tmp_path, entries) == expected
+    with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+        module._portable_clean_index_manifest_snapshot(tmp_path, [(member, "120000", "0" * 40)])
+    if not materialized:
+        observations = iter((native, canonical))
+        monkeypatch.setattr(module, "_retained_source_readlink", lambda path: next(observations))
+        with pytest.raises(module.SourceSealError, match="changed while inspected"):
+            module._portable_clean_index_manifest_snapshot(tmp_path, entries)
+
+
 def test_native_artifact_manifest_cli_uses_host_portable_entrypoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

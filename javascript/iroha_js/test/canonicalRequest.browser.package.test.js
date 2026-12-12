@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
+import { npmCommand } from "../scripts/npm-command.mjs";
 import { webcrypto } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -47,8 +48,7 @@ test("packed canonical-request subpath executes securely and has strict DOM type
   );
   try {
     const packed = spawnSync(
-      "npm",
-      ["pack", "--ignore-scripts", "--json", "--pack-destination", tempRoot],
+      ...npmCommand(["pack", "--ignore-scripts", "--json", "--pack-destination", tempRoot]),
       { cwd: packageRoot, encoding: "utf8" },
     );
     assert.equal(
@@ -59,8 +59,8 @@ test("packed canonical-request subpath executes securely and has strict DOM type
     const packResult = JSON.parse(packed.stdout);
     const extracted = spawnSync(
       "tar",
-      ["-xzf", path.join(tempRoot, packResult[0].filename), "-C", tempRoot],
-      { encoding: "utf8" },
+      ["-xzf", packResult[0].filename],
+      { cwd: tempRoot, encoding: "utf8" },
     );
     assert.equal(
       extracted.status,
@@ -203,7 +203,7 @@ test("packed canonical-request subpath executes securely and has strict DOM type
     fs.symlinkSync(
       path.join(packageRoot, "node_modules", "buffer"),
       path.join(nodeModules, "buffer"),
-      "dir",
+      process.platform === "win32" ? "junction" : "dir",
     );
     assert.equal(
       fs.existsSync(path.join(nodeModules, "@types", "node")),

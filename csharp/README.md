@@ -479,8 +479,10 @@ allocation and native proving performance require separate measurements.
 ## Pack
 
 Package validation expects the native bridge stage to contain the supported runtime
-artifacts. Build or obtain those artifacts, stage them with
-`scripts/package_csharp_native_artifacts.py`, then run:
+artifacts. Build or obtain those artifacts and stage them with
+`scripts/package_csharp_native_artifacts.py`. On Windows, staging preserves
+the exact binary bytes and rejects junctions and other reparse points in
+the input and output paths. Run the package checks from this directory.
 
 ```bash
 dotnet pack src/Hyperledger.Iroha.Sdk/Hyperledger.Iroha.Sdk.csproj -c Release --no-build --output artifacts/packages
@@ -494,7 +496,10 @@ consumer through `PackageReference`, verifies its staged native artifact, and
 runs the managed and native smoke checks. It rejects `ProjectReference` so a
 source build cannot substitute for the package being released.
 Run the Windows gate in Git Bash. It writes the native Windows path of the
-verified local package directory into the NuGet configuration.
+verified local package directory into the NuGet configuration. After that
+consumer passes, the Windows CI job builds the solution, rechecks the
+five-platform stage, and runs the complete test solution with the verified
+`runtimes/win-x64/native` directory first on the process search path.
 
 Repository layout:
 

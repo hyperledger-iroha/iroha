@@ -2030,15 +2030,17 @@ mod tests {
         );
         assert!(ensure_live(Instant::now() + PUBLICATION_TIMEOUT).is_ok());
         assert!(ensure_live(Instant::now()).is_err());
-        let temporary = tempfile::NamedTempFile::new().unwrap();
-        fs::write(temporary.path(), b"HTTP 200 is not native finality").unwrap();
-        assert!(
+        // Retained Windows readers exclude writers, including fixture handles.
+        let temporary = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&temporary, b"HTTP 200 is not native finality").unwrap();
+        assert_eq!(
             load_checkpoint(
-                temporary.path(),
+                &temporary,
                 &network(1),
                 &"publication-test".parse().unwrap()
             )
-            .is_err()
+            .unwrap_err(),
+            "trusted publication checkpoint is not canonical current finality"
         );
     }
 
@@ -2046,8 +2048,9 @@ mod tests {
     fn checkpoint_size_is_rejected_before_decode() {
         let directory = tempfile::tempdir().unwrap();
         let selected = directory.path().join("selected.to");
-        let file = fs::File::create(&selected).unwrap();
-        file.set_len(MAX_FINALITY_CHECKPOINT_BYTES as u64 + 1)
+        fs::File::create(&selected)
+            .unwrap()
+            .set_len(MAX_FINALITY_CHECKPOINT_BYTES as u64 + 1)
             .unwrap();
         let error = load_checkpoint(&selected, &network(1), &"publication-test".parse().unwrap())
             .unwrap_err();
@@ -2066,9 +2069,9 @@ mod tests {
                 .try_to_multihash_string()
                 .unwrap()
         );
-        let file = tempfile::NamedTempFile::new().unwrap();
-        fs::write(file.path(), config).unwrap();
-        let parsed = load_deploy_client_config(file.path()).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&file, config).unwrap();
+        let parsed = load_deploy_client_config(&file).unwrap();
         assert_eq!(parsed.chain_id.to_string(), chain);
         assert_eq!(parsed.network_id, network(1));
         assert_eq!(parsed.chain_discriminant, 777);

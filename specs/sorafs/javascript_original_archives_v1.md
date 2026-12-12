@@ -2,7 +2,7 @@
 
 `scripts/sorafs_javascript_archive.py` is the shared content parser for the
 pending installed SoraFS JavaScript producer and original-index adapter.
-`scripts/sorafs_javascript_dependencies.py` joins the seven original production
+`scripts/sorafs_javascript_dependencies.py` joins the thirteen original production
 dependency tarballs to the independently selected candidate lock.
 `scripts/sorafs_javascript_package_source.py` joins package content to captured
 source and checksum bytes. These are pure byte consumers. They perform no
@@ -50,10 +50,12 @@ counts are bounded before UTF-8 encoding or prefix allocation.
 ## Dependency contract
 
 The lock is exact original `package-lock.json` V3 with a separately supplied
-SHA-256 identity and the reviewed root dependency declarations. The closure is
-the seven current production locations: ciphers, curves, hashes and bip39
-2.4.0, base64-js 1.5.1, buffer 6.0.3 and ieee754 1.2.1. Curves and bip39 share
-the sole root hashes owner. Package names alone cannot replace placement. Version,
+SHA-256 identity and the reviewed root dependency declarations. The root contains
+Noble ciphers, curves and hashes 2.4.0, bip39 2.4.0, base64-js 1.5.1, buffer 6.0.3,
+ieee754 1.2.1, `@li0ard/gost` 0.3.4, `@noble/post-quantum` 0.7.1 and
+`sm-crypto-v2` 2.0.2. Only `sm-crypto-v2` owns nested Noble ciphers 1.3.0,
+curves 1.9.7 and hashes 1.8.0. Its curves package resolves the nested hashes
+copy. Package names alone cannot replace placement. Version,
 registry URL, canonical single SHA-512 integrity and dependency edges are exact;
 metadata projections must rederive the original lock bytes.
 
@@ -65,9 +67,13 @@ unreviewed metadata, install scripts, explicit or implicit executable links,
 alternate dependency resolution and platform selection reject. In particular,
 `directories.bin` and `acceptDependencies` cannot bypass the fixed profile.
 Bundled `node_modules`, `.npmrc`, secondary npm locks, native libraries and
-retired Wasm/WASI artifacts reject. Ordinary upstream build/test scripts remain
-inert captured bytes. A future producer must disable scripts and preserve these
-originals throughout installation and execution.
+retired Wasm/WASI artifacts reject. The exact SHA-512 originals for
+`@li0ard/gost` and `sm-crypto-v2` contain additional publication metadata.
+Only the pinned `sm-crypto-v2` archive may declare its reviewed `prepublish`
+command, `npm run build`. The parser compares those bytes without executing
+the command. Changing the lock digest cannot grant this exception to another
+archive. The installation must disable scripts and preserve these originals
+throughout installation and execution.
 
 ## Package and source relation
 
@@ -76,7 +82,7 @@ The source owner must supply a complete authenticated candidate census: every
 lock, `scripts/build-dist.mjs` and the unpublished prepack dependency/runtime
 guard `scripts/check-node-engine.mjs` plus its pure `node-engine-contract.mjs`
 sibling. Exact package/build/engine recipe
-SHA-256 pins identify the reviewed selection. All 27 mandatory build outputs and
+SHA-256 pins identify the reviewed selection. All 28 mandatory build outputs and
 six consumer entrypoints are required. Source paths follow the reviewed flat,
 `public/`, `kotodamaCompiler/`, `petal/` or `query/` layout with ordinary ASCII module basenames,
 optional `.browser`, and `.js`/`.d.ts` suffixes. Selector files, unreviewed
@@ -84,10 +90,9 @@ directories and names that npm would silently omit reject; this owner does not
 reimplement npm ignore rules.
 
 The recipe copies each source byte unchanged to `dist/`; literal members retain
-their bytes, and npm's implicit recipe README is included. Current source has
-263 census inputs and 260 package members, including 221 copied source
-modules. The reviewed expansion from the prior 234-input census comprises
-28 source modules and the literal `recipes/iso_bridge_context.mjs` member. Complete member names, content and
+their bytes, and npm's implicit recipe README is included. The 289 source
+inputs and separate checksum manifest yield 286 package members, including
+241 copied source modules. Complete member names, content and
 0644 permissions must match, with no extra native addon or test payload. The
 checksum manifest is a separately held original, never selected from a stale
 dist tree. Its public staged copy uses 0644; original custody permissions do not
@@ -104,7 +109,7 @@ and physical input custody remain producer/index-adapter responsibilities.
 `scripts/sorafs_javascript_installed.py` consumes the same original package,
 source and dependency owners to derive exact node_modules paths, bytes and
 modes. `sorafs_javascript_install_metadata.py` requires the generated hidden
-lock's exact eight-package graph, SDK SHA-512, original dependency integrity and
+lock's exact fourteen-package graph, SDK SHA-512, original dependency integrity and
 fixed private consumer metadata. Missing or foreign generated metadata rejects.
 The native artifact stays separately admitted outside the portable package.
 

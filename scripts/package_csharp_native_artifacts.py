@@ -37,6 +37,7 @@ EVIDENCE_MANIFEST_NAME = "native-sdk-abi33.json"
 MAX_TREE_ENTRIES = 128
 MAX_PACKAGE_BYTES = 1024 * 1024 * 1024
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_BINARY_OPEN_FLAG = getattr(os, "O_BINARY", 0)
 
 
 @dataclass(frozen=True)
@@ -99,13 +100,34 @@ def fail(message: str) -> NoReturn:
     raise CSharpNativePackageError(message)
 
 
-def _require_directory(path: Path, label: str) -> None:
-    try:
-        metadata = path.lstat()
-    except OSError as error:
-        raise CSharpNativePackageError(f"{label} is unavailable: {path}") from error
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-        fail(f"{label} must be one non-linked directory: {path}")
+def _linked(metadata: os.stat_result) -> bool:
+    # Windows junctions can have directory mode even when inspected with lstat.
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _require_directory(path: Path, label: str, *, create: bool = False) -> None:
+    # Inspect each Windows ancestor before descending or creating children.
+    # Resolving the path first would hide a junction in the supplied spelling.
+    if os.name == "nt":
+        path = Path(os.path.abspath(path))
+        directories = (*reversed(path.parents), path)
+    else:
+        directories = (path,)
+    for directory in directories:
+        try:
+            try:
+                metadata = directory.lstat()
+            except FileNotFoundError:
+                if not create:
+                    raise
+                directory.mkdir(parents=os.name != "nt", exist_ok=True)
+                metadata = directory.lstat()
+        except OSError as error:
+            raise CSharpNativePackageError(f"{label} is unavailable: {directory}") from error
+        if _linked(metadata) or not stat.S_ISDIR(metadata.st_mode):
+            fail(f"{label} must be one non-linked directory: {directory}")
 
 
 def _directory_names(path: Path, label: str) -> tuple[str, ...]:
@@ -140,12 +162,14 @@ def _require_exact_names(
 
 
 def _regular_file_metadata(path: Path, label: str) -> os.stat_result:
+    if os.name == "nt":
+        _require_directory(path.parent, f"{label} parent")
     try:
         metadata = path.lstat()
     except OSError as error:
         raise CSharpNativePackageError(f"{label} is unavailable: {path}") from error
     if (
-        stat.S_ISLNK(metadata.st_mode)
+        _linked(metadata)
         or not stat.S_ISREG(metadata.st_mode)
         or metadata.st_nlink != 1
         or metadata.st_size <= 0
@@ -166,18 +190,25 @@ def _source_commit(
     *,
     source_state: Callable[[Path], tuple[str, bool]],
 ) -> str:
+    if os.name == "nt":
+        _require_directory(source_root, "C# native package source root")
     commit, clean = source_state(source_root)
     if not clean:
         fail("C# native packages must be assembled from a clean source tree")
     return commit
 
 
-def _manifest_digest(path: Path) -> str:
-    raw = artifact_checker.stable_bounded_file_bytes(
+def _manifest_bytes(path: Path, label: str) -> bytes:
+    _regular_file_metadata(path, label)
+    return artifact_checker.stable_bounded_file_bytes(
         path,
-        label="native artifact evidence manifest",
+        label=label,
         maximum_bytes=artifact_checker.MAX_MANIFEST_BYTES,
     )
+
+
+def _manifest_digest(path: Path) -> str:
+    raw = _manifest_bytes(path, "native artifact evidence manifest")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -188,6 +219,7 @@ def _validate_evidence(
     manifest_path: Path,
     source_commit: str,
 ) -> dict[str, object]:
+    _regular_file_metadata(manifest_path, "native artifact evidence manifest")
     manifest = artifact_checker.load_manifest(manifest_path)
     if manifest["sdk"] != "csharp":
         fail(f"{asset.target}: evidence manifest is not for the C# SDK")
@@ -195,6 +227,7 @@ def _validate_evidence(
         fail(f"{asset.target}: evidence manifest target does not match its directory")
     if manifest["source_commit"] != source_commit:
         fail(f"{asset.target}: evidence manifest is stale for the current source commit")
+    _regular_file_metadata(artifact_path, "native package artifact")
     digest, size = artifact_checker.stable_artifact_identity(artifact_path)
     if (
         digest != manifest["artifact_sha256"]
@@ -204,16 +237,16 @@ def _validate_evidence(
     return manifest
 
 
-def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
-    return (
+def _file_identity(metadata: os.stat_result, *, compare_ctime: bool = True) -> tuple[int, ...]:
+    common = (
         metadata.st_dev,
         metadata.st_ino,
         metadata.st_mode,
         metadata.st_size,
         metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
         metadata.st_nlink,
     )
+    return (*common, metadata.st_ctime_ns) if compare_ctime else common
 
 
 def _copy_authenticated_file(
@@ -226,12 +259,18 @@ def _copy_authenticated_file(
     before = _regular_file_metadata(source, "native package input")
     if before.st_size != expected_size:
         fail("native package input size changed before staging")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    _require_directory(destination.parent, "native package output parent", create=True)
+    read_flags = (
+        os.O_RDONLY
+        | _BINARY_OPEN_FLAG
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     write_flags = (
         os.O_CREAT
         | os.O_EXCL
         | os.O_WRONLY
+        | _BINARY_OPEN_FLAG
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
@@ -243,7 +282,12 @@ def _copy_authenticated_file(
         ) from error
     try:
         opened = os.fstat(source_descriptor)
-        if _file_identity(opened) != _file_identity(before):
+        # On Windows lstat may report creation time where fstat reports change
+        # time. Keep each channel's own ctime stable for the entire copy.
+        compare_ctime = not artifact_checker._windows_host_semantics()
+        if _linked(opened) or _file_identity(
+            opened, compare_ctime=compare_ctime
+        ) != _file_identity(before, compare_ctime=compare_ctime):
             fail("native package input changed while it was opened")
         try:
             destination_descriptor = os.open(destination, write_flags, 0o644)
@@ -271,23 +315,26 @@ def _copy_authenticated_file(
         os.close(source_descriptor)
     current = _regular_file_metadata(source, "native package input")
     if (
-        _file_identity(opened) != _file_identity(after)
-        or _file_identity(opened) != _file_identity(current)
+        _linked(after)
+        or _file_identity(opened) != _file_identity(after)
+        or _file_identity(before) != _file_identity(current)
     ):
         fail("native package input changed while it was staged")
     if copied != expected_size or digest.hexdigest() != expected_sha256:
         fail("native package input bytes changed while they were staged")
+    _regular_file_metadata(destination, "staged native package artifact")
     staged_digest, staged_size = artifact_checker.stable_artifact_identity(destination)
     if staged_digest != expected_sha256 or staged_size != expected_size:
         fail("staged native package bytes do not match their evidence")
 
 
 def _write_fresh(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _require_directory(path.parent, "native package output parent", create=True)
     flags = (
         os.O_CREAT
         | os.O_EXCL
         | os.O_WRONLY
+        | _BINARY_OPEN_FLAG
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
@@ -302,6 +349,7 @@ def _write_fresh(path: Path, payload: bytes) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+    _regular_file_metadata(path, "staged native package manifest")
 
 
 def _asset_row(
@@ -385,11 +433,7 @@ def canonical_package_manifest_bytes(manifest: Mapping[str, object]) -> bytes:
 
 
 def _load_package_manifest(path: Path) -> dict[str, object]:
-    raw = artifact_checker.stable_bounded_file_bytes(
-        path,
-        label="C# native package manifest",
-        maximum_bytes=artifact_checker.MAX_MANIFEST_BYTES,
-    )
+    raw = _manifest_bytes(path, "C# native package manifest")
     try:
         parsed = json.loads(raw, object_pairs_hook=artifact_checker._reject_duplicate_object_pairs)
     except (UnicodeError, json.JSONDecodeError) as error:
@@ -418,8 +462,8 @@ def _tree_inventory(root: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
             relative_parts = (*prefix, name)
             relative = "/".join(relative_parts)
             metadata = path.lstat()
-            if stat.S_ISLNK(metadata.st_mode):
-                fail(f"C# native package staging path must not be a symlink: {relative}")
+            if _linked(metadata):
+                fail(f"C# native package staging path is a symlink or reparse point: {relative}")
             if stat.S_ISDIR(metadata.st_mode):
                 directories.append(relative)
                 pending.append((path, relative_parts))
@@ -497,9 +541,12 @@ def stage_package(
         tuple(asset.target for asset in NATIVE_ASSETS),
         label="C# native package input root",
     )
-    if output_root.exists() or output_root.is_symlink():
+    _require_directory(output_root.parent, "C# native package output parent", create=True)
+    try:
+        output_root.mkdir()
+    except FileExistsError:
         fail(f"C# native package output must not already exist: {output_root}")
-    output_root.mkdir(parents=True, exist_ok=False)
+    _require_directory(output_root, "C# native package output root")
     rows: list[dict[str, object]] = []
     for asset in NATIVE_ASSETS:
         target_root = input_root / asset.target
@@ -522,11 +569,7 @@ def stage_package(
             expected_sha256=str(evidence["artifact_sha256"]),
             expected_size=int(evidence["artifact_size"]),
         )
-        evidence_bytes = artifact_checker.stable_bounded_file_bytes(
-            evidence_path,
-            label="native artifact evidence manifest",
-            maximum_bytes=artifact_checker.MAX_MANIFEST_BYTES,
-        )
+        evidence_bytes = _manifest_bytes(evidence_path, "native artifact evidence manifest")
         _write_fresh(output_root / asset.evidence_path, evidence_bytes)
         rows.append(
             _asset_row(
@@ -553,9 +596,9 @@ def stage_package(
     )
 
 
-def _zip_entry_is_symlink(entry: zipfile.ZipInfo) -> bool:
+def _zip_entry_is_linked(entry: zipfile.ZipInfo) -> bool:
     unix_mode = (entry.external_attr >> 16) & 0xFFFF
-    return unix_mode != 0 and stat.S_ISLNK(unix_mode)
+    return stat.S_ISLNK(unix_mode) or bool(entry.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def verify_package(
@@ -593,7 +636,7 @@ def verify_package(
             }
             for asset in NATIVE_ASSETS:
                 entry = archive.getinfo(asset.package_path)
-                if entry.is_dir() or _zip_entry_is_symlink(entry) or (entry.flag_bits & 0x1):
+                if entry.is_dir() or _zip_entry_is_linked(entry) or (entry.flag_bits & 0x1):
                     fail(
                         f"{asset.package_path}: NuGet native entry is not a "
                         "regular unencrypted file"
@@ -625,6 +668,7 @@ def verify_package(
         raise CSharpNativePackageError(
             f"C# NuGet package is not a readable ZIP archive: {package_path}"
         ) from error
+    _regular_file_metadata(package_path, "C# NuGet package")
     package_digest_after, package_size_after = artifact_checker.stable_artifact_identity(
         package_path
     )
@@ -661,7 +705,11 @@ def main() -> int:
     """Run the selected fail-closed C# native package operation."""
 
     args = parse_args()
-    source_root = args.source_root.resolve(strict=True)
+    source_root = (
+        Path(os.path.abspath(args.source_root))
+        if os.name == "nt"
+        else args.source_root.resolve(strict=True)
+    )
     if args.mode == "stage":
         stage_package(
             Path(os.path.abspath(args.input_root)),
