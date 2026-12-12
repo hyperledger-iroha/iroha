@@ -92,6 +92,9 @@ fn fx_usage_preparation_refusal_precedes_balance_transcript_and_receipt_effects(
 
 #[test]
 fn fx_usage_preparation_is_abandoned_with_failed_transfer_transaction() {
+    // Keep setup's retired parameter generations in the measured pool balance.
+    // Other tests can advance the global epoch during the refund checks.
+    let _fixture_retirement = crossbeam_epoch::pin();
     let (state, policy) = fx_corridor_state(10, 1_000, 76, true);
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
     {
@@ -545,6 +548,9 @@ fn fx_usage_preparation_original_pool_refusal_refunds_and_retries_identical_inpu
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
+    // Keep setup's retired parameter generations in the measured pool balance.
+    // Other tests can advance the global epoch during the refund checks.
+    let _fixture_retirement = crossbeam_epoch::pin();
     let (state, policy) = fx_corridor_state(10, 1_000, 76, true);
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
     let identity = Hash::new(b"fx-original-pool-refusal");
