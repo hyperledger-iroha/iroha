@@ -318,6 +318,11 @@ After registration no single party may hold a free option on a locked quote:
   CPU of 7.208 s including self-verification and 0.248 s for independent verification.
   Proving took 16.418 to 46.957 s wall time. This interval excludes the two APZ1 legs, audit,
   availability and certification.
+- Repeating the same 24 trials with the linked payment prover in the library (2026-12-12
+  00:26–00:29 UTC, load 415 to 474) gave the same row counts, sizes and trailing zero counts.
+  Median process CPU was 7.659 s to prove and 0.295 s to verify. Median proving wall time
+  was 7.326 s against 20.747 s for the bridge run. Both load and binary changed, so the
+  comparison does not establish a speedup.
 - Zero knowledge: the masking argument of `specs/private_settlement.md` covers ideal evaluation
   answers. The shared driver commits unsalted Merkle leaves. The leg profile has a proposed
   single-proof programmable-oracle argument. Its independent validation, extension to APX1

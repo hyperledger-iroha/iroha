@@ -2354,7 +2354,9 @@ fn priced_relayer_atomic_end_to_end() {
     let mut harness = harness_of(fixture.clone());
     let market = fixture.market.clone();
     register_markets(&mut harness, std::slice::from_ref(&market));
-    for height in 1..=20 {
+    // Prepare against the committed predecessor of the registration block.
+    const PREPARE_HEIGHT: u64 = 19;
+    for height in 1..=PREPARE_HEIGHT {
         harness
             .state
             .append_committed_block_header_for_tests(header(height));
@@ -2368,16 +2370,17 @@ fn priced_relayer_atomic_end_to_end() {
         .collect();
 
     // Prepare: three members of each leg's committee check their own leg
-    // against the committed State at height 20, stage it, then sign.
+    // against the committed State, stage it, then sign.
     let prepares = {
         let view = harness.state.view();
-        let committee = PricedCommitteeViewV1::read(&view, 20).expect("committed policy");
+        let committee =
+            PricedCommitteeViewV1::read(&view, PREPARE_HEIGHT).expect("committed policy");
         assert_eq!(
             (committee.context.network_id, committee.context.position),
             (
                 fixture.network_id,
                 LedgerPositionV1 {
-                    height: 20,
+                    height: PREPARE_HEIGHT,
                     transaction_index: 0,
                 }
             )
@@ -2392,8 +2395,14 @@ fn priced_relayer_atomic_end_to_end() {
         let store = open_store(stores[0].path());
         let signer =
             PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).expect("phase signer");
+        // Even an intact proof pair cannot authorize a vote against another height.
         assert_eq!(
-            signer.priced_prepare_vote(&view, &store, &flipped.request(0), 20),
+            signer.priced_prepare_vote(&view, &store, &evidence.request(0), PREPARE_HEIGHT + 1),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        );
+        assert_eq!(store.staged_priced_prepare_v1(bundle_id.0, 0), Ok(None));
+        assert_eq!(
+            signer.priced_prepare_vote(&view, &store, &flipped.request(0), PREPARE_HEIGHT),
             Err(PrivateSettlementCommitteeErrorV1::Rejected)
         );
         assert_eq!(store.staged_priced_prepare_v1(bundle_id.0, 0), Ok(None));
@@ -2409,7 +2418,7 @@ fn priced_relayer_atomic_end_to_end() {
                     .expect("phase signer");
                 assert!(authority.validators.contains(signer.peer_id()));
                 let vote = signer
-                    .priced_prepare_vote(&view, &store, &request, 20)
+                    .priced_prepare_vote(&view, &store, &request, PREPARE_HEIGHT)
                     .expect("a member's priced Prepare vote");
                 let staged = store
                     .staged_priced_prepare_v1(bundle_id.0, request.leg_ordinal)
