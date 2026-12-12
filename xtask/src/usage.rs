@@ -284,7 +284,7 @@ fn print_usage() {
         "    Rebuild the pin registry snapshot fixture (manifests, aliases, replication orders). Defaults to crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json"
     );
     eprintln!(
-        "  cargo xtask nexus-connect-fixture --print | (--write|--check) --output-root <absolute-directory>"
+        "  cargo xtask nexus-connect-fixture --print | [--session-vectors] (--write|--check) --output-root <absolute-directory>"
     );
     eprintln!(
         "    Emit the exact native JSON with --print; file write mode still refuses Git checkouts and requires an external staging root."
