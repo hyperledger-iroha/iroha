@@ -3,12 +3,7 @@
 use super::{
     AccountId,
     commitment::{AccountIdBytes, CommitmentInputError},
-    curve::CurveId,
     witness::AuthorityWitnessRef,
-};
-use blake2::{
-    Blake2bMac,
-    digest::{Mac, consts::U32},
 };
 use core::fmt;
 use iroha_crypto::{Algorithm, PublicKey, zeroize_value_for_confidential_discard};
@@ -489,73 +484,6 @@ impl MultisigPolicy {
             .map(|member| u32::from(member.weight()))
             .sum()
     }
-    /// Fallibly encode the policy into the CTAP2-style canonical CBOR map used
-    /// for multisignature fixtures.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MultisigPolicyError::MalformedPublicKey`] if a member key
-    /// cannot expose a well-formed compact payload.
-    pub fn try_encode_ctap2(&self) -> Result<Vec<u8>, MultisigPolicyError> {
-        let mut buffer = Vec::with_capacity(128);
-        cbor_write_map_len(&mut buffer, CTAP2_POLICY_FIELD_COUNT);
-        cbor_write_unsigned(&mut buffer, u64::from(CTAP2_POLICY_KEY_VERSION));
-        cbor_write_unsigned(&mut buffer, u64::from(self.version()));
-        cbor_write_unsigned(&mut buffer, u64::from(CTAP2_POLICY_KEY_THRESHOLD));
-        cbor_write_unsigned(&mut buffer, u64::from(self.threshold()));
-        cbor_write_unsigned(&mut buffer, u64::from(CTAP2_POLICY_KEY_MEMBERS));
-        cbor_write_array_len(&mut buffer, self.members().len());
-        for member in self.members() {
-            cbor_write_map_len(&mut buffer, CTAP2_MEMBER_FIELD_COUNT);
-            cbor_write_unsigned(&mut buffer, u64::from(CTAP2_MEMBER_KEY_CURVE));
-            let (algorithm, payload) = member
-                .public_key()
-                .try_to_bytes()
-                .map_err(|_| MultisigPolicyError::MalformedPublicKey)?;
-            let curve_id = CurveId::from_algorithm(algorithm);
-            cbor_write_unsigned(&mut buffer, u64::from(curve_id.as_u8()));
-            cbor_write_unsigned(&mut buffer, u64::from(CTAP2_MEMBER_KEY_WEIGHT));
-            cbor_write_unsigned(&mut buffer, u64::from(member.weight()));
-            cbor_write_unsigned(&mut buffer, u64::from(CTAP2_MEMBER_KEY_KEY_BYTES));
-            cbor_write_bytes(&mut buffer, payload);
-        }
-        Ok(buffer)
-    }
-    /// Encode the policy into the CTAP2-style canonical CBOR map used for multisignature fixtures.
-    #[must_use]
-    pub fn encode_ctap2(&self) -> Vec<u8> {
-        self.try_encode_ctap2()
-            .expect("multisig policy members validate public-key shape at construction")
-    }
-    /// Fallibly compute the canonical Blake2b-256 digest (personalised) over
-    /// the CTAP2-encoded policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MultisigPolicyError::MalformedPublicKey`] if CTAP2 encoding
-    /// cannot extract a member's compact public-key payload.
-    pub fn try_digest_blake2b256(
-        &self,
-    ) -> Result<[u8; CTAP2_POLICY_DIGEST_LEN], MultisigPolicyError> {
-        let encoded = self.try_encode_ctap2()?;
-        let mut hasher =
-            Blake2bMac::<U32>::new_with_salt_and_personal(None, &[], CTAP2_POLICY_PERSONALISATION)
-                .expect("personalised Blake2b parameters must be valid");
-        // The canonical policy preimage includes the empty-key MAC block.
-        // Blake2b 0.11 makes unkeyed mode explicit, so retain those exact bytes.
-        Mac::update(&mut hasher, &[0u8; 128]);
-        Mac::update(&mut hasher, &encoded);
-        let mut output = [0u8; CTAP2_POLICY_DIGEST_LEN];
-        let tag = hasher.finalize().into_bytes();
-        output.copy_from_slice(&tag);
-        Ok(output)
-    }
-    /// Compute the canonical Blake2b-256 digest (personalised) over the CTAP2-encoded policy.
-    #[must_use]
-    pub fn digest_blake2b256(&self) -> [u8; CTAP2_POLICY_DIGEST_LEN] {
-        self.try_digest_blake2b256()
-            .expect("multisig policy members validate public-key shape at construction")
-    }
 }
 /// Participant in a multisignature policy.
 #[derive(
@@ -697,75 +625,6 @@ pub enum MultisigPolicyError {
     /// Policy version is not supported.
     #[error("unsupported multisig policy version: {0}")]
     UnsupportedVersion(u8),
-}
-const CTAP2_POLICY_FIELD_COUNT: usize = 3;
-const CTAP2_MEMBER_FIELD_COUNT: usize = 3;
-const CTAP2_POLICY_KEY_VERSION: u8 = 0x01;
-const CTAP2_POLICY_KEY_THRESHOLD: u8 = 0x02;
-const CTAP2_POLICY_KEY_MEMBERS: u8 = 0x03;
-const CTAP2_MEMBER_KEY_CURVE: u8 = 0x01;
-const CTAP2_MEMBER_KEY_WEIGHT: u8 = 0x02;
-const CTAP2_MEMBER_KEY_KEY_BYTES: u8 = 0x03;
-const CTAP2_POLICY_DIGEST_LEN: usize = 32;
-const CTAP2_POLICY_PERSONALISATION: &[u8] = b"iroha-ms-policy";
-fn cbor_write_unsigned(buffer: &mut Vec<u8>, value: u64) {
-    match value {
-        0..=23 => buffer.push(u8::try_from(value).expect("value fits u8")),
-        24..=0xFF => {
-            buffer.push(0x18);
-            buffer.push(u8::try_from(value).expect("value fits u8"));
-        }
-        0x100..=0xFFFF => {
-            buffer.push(0x19);
-            let truncated = u16::try_from(value).expect("value fits u16");
-            buffer.extend_from_slice(&truncated.to_be_bytes());
-        }
-        0x1_0000..=0xFFFF_FFFF => {
-            buffer.push(0x1A);
-            let truncated = u32::try_from(value).expect("value fits u32");
-            buffer.extend_from_slice(&truncated.to_be_bytes());
-        }
-        _ => {
-            buffer.push(0x1B);
-            buffer.extend_from_slice(&value.to_be_bytes());
-        }
-    }
-}
-fn cbor_write_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {
-    cbor_write_len(buffer, 0b010, bytes.len());
-    buffer.extend_from_slice(bytes);
-}
-fn cbor_write_map_len(buffer: &mut Vec<u8>, len: usize) {
-    cbor_write_len(buffer, 0b101, len);
-}
-fn cbor_write_array_len(buffer: &mut Vec<u8>, len: usize) {
-    cbor_write_len(buffer, 0b100, len);
-}
-fn cbor_write_len(buffer: &mut Vec<u8>, major: u8, len: usize) {
-    debug_assert!(major <= 0b111, "major type must fit in 3 bits");
-    let base = major << 5;
-    let value = len as u64;
-    match value {
-        0..=23 => buffer.push(base | u8::try_from(value).expect("length fits u8")),
-        24..=0xFF => {
-            buffer.push(base | 0x18);
-            buffer.push(u8::try_from(value).expect("length fits u8"));
-        }
-        0x100..=0xFFFF => {
-            buffer.push(base | 0x19);
-            let truncated = u16::try_from(value).expect("length fits u16");
-            buffer.extend_from_slice(&truncated.to_be_bytes());
-        }
-        0x1_0000..=0xFFFF_FFFF => {
-            buffer.push(base | 0x1a);
-            let truncated = u32::try_from(value).expect("length fits u32");
-            buffer.extend_from_slice(&truncated.to_be_bytes());
-        }
-        _ => {
-            buffer.push(base | 0x1b);
-            buffer.extend_from_slice(&value.to_be_bytes());
-        }
-    }
 }
 /// Shared serialized-policy relation, independent of member storage ownership.
 /// The key callback preserves weight-before-key validation in the ordinary constructor.
@@ -1071,7 +930,7 @@ mod tests {
         assert_eq!(ok.version(), 1);
     }
     #[test]
-    fn multisig_policy_digest_matches_shared_council_vector() {
+    fn multisig_policy_commitment_matches_shared_council_vector() {
         let members = [
             (
                 "ed012068F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
@@ -1092,46 +951,11 @@ mod tests {
         })
         .collect();
         let policy = MultisigPolicy::new(3, members).expect("shared council policy");
+        let account = AccountId::new_multisig(policy);
         assert_eq!(
-            hex::encode_upper(policy.try_digest_blake2b256().expect("digest")),
-            "3CA0D464D52713DD60DDAA55B3B3F49A6EF114574864E2AADE63114C4DB06B9F",
-            "canonical address digest must retain the shared SDK vector bytes",
-        );
-    }
-    #[test]
-    fn multisig_policy_ctap2_encoding_and_digest_are_stable() {
-        let members: Vec<MultisigMember> = (0..3)
-            .map(|seed| {
-                let seed_byte = u8::try_from(seed).expect("seed fits u8");
-                let bytes = vec![seed_byte.saturating_add(1); 32];
-                let (public_key, _) = KeyPair::try_from_seed(bytes, Algorithm::Ed25519)
-                    .expect("derive checked multisig fixture keypair")
-                    .into_parts();
-                MultisigMember::new(public_key, seed + 1).expect("member")
-            })
-            .collect();
-        let policy = MultisigPolicy::new(3, members).expect("policy");
-        let encoded = policy.try_encode_ctap2().expect("fallible CTAP2 encoding");
-        assert_eq!(encoded, policy.encode_ctap2());
-        assert!(
-            !encoded.is_empty(),
-            "CTAP2 encoding must produce a non-empty payload"
-        );
-        assert_eq!(
-            encoded[0], 0xA3,
-            "CTAP2 encoding should begin with a 3-field map header"
-        );
-        let digest = policy
-            .try_digest_blake2b256()
-            .expect("fallible CTAP2 digest");
-        assert_ne!(
-            digest, [0u8; CTAP2_POLICY_DIGEST_LEN],
-            "digest must not be zeroed"
-        );
-        assert_eq!(
-            digest,
-            policy.digest_blake2b256(),
-            "digest computation must be deterministic"
+            hex::encode(account.id_bytes().as_bytes()),
+            "0c0091eec77541d9888cba71850dcd65fbdf1f4c42dd1804c1f5e9207723b372c74ca2099afc5216fc448b2eb105a8af7576",
+            "the council policy must produce the shared SDK commitment",
         );
     }
 }

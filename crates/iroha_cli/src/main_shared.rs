@@ -4191,7 +4191,7 @@ mod multisig {
         Approve(Approve),
         /// Propose cancellation of an existing multisig transaction
         Cancel(Cancel),
-        /// Inspect a multisig account controller and print the CTAP2 payload + digest
+        /// Verify the controller commitment and display the multisig policy
         Inspect(Inspect),
     }
     impl Run for Command {
@@ -4425,10 +4425,9 @@ mod multisig {
             let controller = controller_record
                 .multisig_policy()
                 .ok_or_else(|| eyre!("account `{}` is not multisig-controlled", account_id))?;
-            let ctap2 = controller.encode_ctap2();
-            let digest = controller.digest_blake2b256();
-            let ctap2_hex = hex::encode_upper(&ctap2);
-            let digest_hex = hex::encode_upper(digest);
+            if account.id() != &account_id || !account_id.is_bound_to(&controller_record) {
+                return Err(eyre!("controller does not match account `{account_id}`"));
+            }
             if self.json {
                 let members = controller
                     .members()
@@ -4469,25 +4468,15 @@ mod multisig {
                     json::Value::from(controller.total_weight()),
                 );
                 doc_map.insert("members".to_string(), json::Value::from(members));
-                doc_map.insert(
-                    "ctap2_cbor_hex".to_string(),
-                    json::Value::from(format!("0x{ctap2_hex}")),
-                );
-                doc_map.insert(
-                    "digest_blake2b256_hex".to_string(),
-                    json::Value::from(format!("0x{digest_hex}")),
-                );
                 let doc = json::Value::from(doc_map);
                 context.print_data(&doc)
             } else {
                 context.println(format!(
-                    "Account: {}\nVersion: {}\nThreshold: {}\nTotal Weight: {}\nCTAP2 CBOR: 0x{}\nDigest (BLAKE2b-256, \"iroha-ms-policy\"): 0x{}",
+                    "Account: {}\nVersion: {}\nThreshold: {}\nTotal Weight: {}",
                     account.id(),
                     controller.version(),
                     controller.threshold(),
                     controller.total_weight(),
-                    ctap2_hex,
-                    digest_hex,
                 ))?;
                 context.println("Members (algorithm, weight, public key hex):")?;
                 for member in controller.members() {

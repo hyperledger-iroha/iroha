@@ -658,9 +658,7 @@ impl PreimageSink for Vec<u8> {
     }
 }
 
-/// Unkeyed `BLAKE2b`-384 with zero salt and the account personalization. The
-/// unkeyed constructor processes no key block, unlike
-/// `MultisigPolicy::try_digest_blake2b256`.
+/// Unkeyed `BLAKE2b`-384 with zero salt and account personalization.
 struct DigestSink(Blake2bMac<U48>);
 
 impl DigestSink {

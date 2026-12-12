@@ -29509,12 +29509,6 @@
               }
             },
             {
-              "path": "crates/iroha_data_model/src/account/controller.rs",
-              "sites": {
-                "major <= 0b111": 1
-              }
-            },
-            {
               "path": "crates/iroha_data_model/src/bech32.rs",
               "sites": {
                 "(33..=126).contains(&byte)": 1,

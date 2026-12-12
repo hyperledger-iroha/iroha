@@ -178,8 +178,7 @@ final class AccountControllerFinalV1Tests: XCTestCase {
     let first = try build(1, 2, [(publicKeys[0], 1), (publicKeys[1], 2)])
     let second = try build(1, 2, [(publicKeys[1], 2), (publicKeys[0], 1)])
     XCTAssertEqual(first.address, second.address)
-    XCTAssertEqual(first.policy.ctap2Cbor, second.policy.ctap2Cbor)
-    XCTAssertEqual(first.policy.digestBlake2b256, second.policy.digestBlake2b256)
+    XCTAssertEqual(first.address.noritoAccountIdPayload(), second.address.noritoAccountIdPayload())
     XCTAssertNotEqual(first.address, try build(1, 1, [(publicKeys[0], 1), (publicKeys[1], 2)]).address)
     XCTAssertNotEqual(first.address, try build(1, 2, [(publicKeys[0], 2), (publicKeys[1], 1)]).address)
   }

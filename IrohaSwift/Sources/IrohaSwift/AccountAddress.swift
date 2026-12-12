@@ -280,7 +280,6 @@ public struct AccountAddress: Hashable, Sendable {
         NoritoLayoutCodec.encodeBytesVec(idBytes.bytes, layout: layout)
     }
 
-    static let multisigPersonalisation = Data("iroha-ms-policy".utf8)
     private static let i105WarningMessage =
         "i105 addresses use the canonical I105 alphabet: Base58 plus the 47 half-width katakana from the Iroha poem. " +
         "Render and validate them with the intended chain discriminant."
@@ -297,98 +296,6 @@ private func i105ProfileName(for discriminant: UInt16) -> String? {
     default:
         return nil
     }
-}
-
-// MARK: - Multisig policy CTAP2 encoding
-
-// TODO(account-id cutover, phase 4): the CTAP2 policy encoding and its BLAKE2b digest are
-// deleted with Rust's `MultisigPolicy::encode_ctap2` and `digest_blake2b256`
-// (`specs/account_id_commitment.md` section 6.10). They depend on the policy, not on the ID.
-
-private func encodeMultisigPolicyCTAP2(
-    version: UInt8,
-    threshold: UInt16,
-    members: [(curve: UInt8, weight: UInt16, publicKey: Data)]
-) -> Data {
-    var buffer = Data()
-    cborAppendLength(into: &buffer, major: 0b101, length: 3)
-    cborAppendUnsigned(into: &buffer, value: 0x01)
-    cborAppendUnsigned(into: &buffer, value: UInt64(version))
-    cborAppendUnsigned(into: &buffer, value: 0x02)
-    cborAppendUnsigned(into: &buffer, value: UInt64(threshold))
-    cborAppendUnsigned(into: &buffer, value: 0x03)
-    cborAppendLength(into: &buffer, major: 0b100, length: members.count)
-    for member in members {
-        cborAppendLength(into: &buffer, major: 0b101, length: 3)
-        cborAppendUnsigned(into: &buffer, value: 0x01)
-        cborAppendUnsigned(into: &buffer, value: UInt64(member.curve))
-        cborAppendUnsigned(into: &buffer, value: 0x02)
-        cborAppendUnsigned(into: &buffer, value: UInt64(member.weight))
-        cborAppendUnsigned(into: &buffer, value: 0x03)
-        cborAppendBytes(into: &buffer, bytes: member.publicKey)
-    }
-    return buffer
-}
-
-private let blake2bBlockLength = 128
-
-private func blake2bMac256(_ data: Data, personal: Data) -> Data {
-    // The canonical policy preimage starts with the 128-byte empty-key MAC block.
-    var prefixed = Data(repeating: 0, count: blake2bBlockLength)
-    prefixed.append(data)
-    return Blake2b.hash256(prefixed, personal: personal)
-}
-
-private func cborAppendUnsigned(into buffer: inout Data, value: UInt64) {
-    switch value {
-    case 0...23:
-        buffer.append(UInt8(value))
-    case 24...0xFF:
-        buffer.append(0x18)
-        buffer.append(UInt8(value))
-    case 0x100...0xFFFF:
-        buffer.append(0x19)
-        var be = UInt16(value).bigEndian
-        withUnsafeBytes(of: &be) { buffer.append(contentsOf: $0) }
-    case 0x1_0000...0xFFFF_FFFF:
-        buffer.append(0x1A)
-        var be = UInt32(value).bigEndian
-        withUnsafeBytes(of: &be) { buffer.append(contentsOf: $0) }
-    default:
-        buffer.append(0x1B)
-        var be = value.bigEndian
-        withUnsafeBytes(of: &be) { buffer.append(contentsOf: $0) }
-    }
-}
-
-private func cborAppendLength(into buffer: inout Data, major: UInt8, length: Int) {
-    precondition(major <= 0b111)
-    let base = major << 5
-    let value = UInt64(length)
-    switch value {
-    case 0...23:
-        buffer.append(base | UInt8(value))
-    case 24...0xFF:
-        buffer.append(base | 24)
-        buffer.append(UInt8(value))
-    case 0x100...0xFFFF:
-        buffer.append(base | 25)
-        var be = UInt16(value).bigEndian
-        withUnsafeBytes(of: &be) { buffer.append(contentsOf: $0) }
-    case 0x1_0000...0xFFFF_FFFF:
-        buffer.append(base | 26)
-        var be = UInt32(value).bigEndian
-        withUnsafeBytes(of: &be) { buffer.append(contentsOf: $0) }
-    default:
-        buffer.append(base | 27)
-        var be = value.bigEndian
-        withUnsafeBytes(of: &be) { buffer.append(contentsOf: $0) }
-    }
-}
-
-private func cborAppendBytes(into buffer: inout Data, bytes: Data) {
-    cborAppendLength(into: &buffer, major: 0b010, length: bytes.count)
-    buffer.append(bytes)
 }
 
 extension AccountAddressError {
@@ -532,11 +439,6 @@ public struct MultisigPolicy: Sendable {
     public let version: UInt8
     public let threshold: UInt16
     public let members: [MultisigMemberDescriptor]
-    public let ctap2Cbor: Data
-    public let digestBlake2b256: Data
-
-    public var ctap2CborHex: String { "0x\(ctap2Cbor.hexUppercased())" }
-    public var digestHex: String { "0x\(digestBlake2b256.hexUppercased())" }
 }
 
 public final class MultisigPolicyBuilder {
@@ -630,18 +532,9 @@ public final class MultisigPolicyBuilder {
         } catch {
             throw MultisigBuilderError.invalidPolicy("\(error)")
         }
-        let cbor = encodeMultisigPolicyCTAP2(
-            version: version,
-            threshold: resolvedThreshold,
-            members: canonicalMembers.map { member in
-                (AccountIdCommitment.curveId(forAlgorithm: member.algorithm.wireName)!, member.weight, member.publicKey)
-            }
-        )
         let policy = MultisigPolicy(version: version,
                                     threshold: resolvedThreshold,
-                                    members: canonicalMembers,
-                                    ctap2Cbor: cbor,
-                                    digestBlake2b256: blake2bMac256(cbor, personal: AccountAddress.multisigPersonalisation))
+                                    members: canonicalMembers)
         return (policy, AccountAddress(idBytes: id))
     }
 }

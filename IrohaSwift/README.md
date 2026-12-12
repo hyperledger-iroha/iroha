@@ -2114,7 +2114,7 @@ if #available(iOS 15.0, macOS 12.0, *) {
 }
 ```
 `accountId` is the canonical multisig account id that the specification derives
-(`specs/references/multisig_policy_schema.md`). A network that has activated
+(`specs/account_id_commitment.md` §3.2). A network that has activated
 `iroha.multisig.derived_registration.v1` refuses any other id. Alias domains are independent of
 canonical account identity, and direct multisig signing is forbidden.
 

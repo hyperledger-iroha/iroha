@@ -2,7 +2,7 @@ import XCTest
 @testable import IrohaSwift
 
 final class MultisigPolicyBuilderTests: XCTestCase {
-    func testBuilderProducesDigestAndCtap2Payload() throws {
+    func testBuilderCommitsToTheCanonicalPolicy() throws {
         let firstPublicKey = try Keypair(
             privateKeyBytes: Data(repeating: 0x11, count: 32)
         ).publicKey
@@ -36,8 +36,7 @@ final class MultisigPolicyBuilderTests: XCTestCase {
 
         XCTAssertEqual(policy.members.count, 2)
         XCTAssertEqual(policy.threshold, 2)
-        XCTAssertFalse(policy.ctap2Cbor.isEmpty)
-        XCTAssertEqual(policy.digestBlake2b256.count, 32)
+        XCTAssertEqual(address.idBytes.bytes.count, 50)
     }
 
     func testMissingThresholdThrows() {
@@ -68,7 +67,7 @@ final class MultisigPolicyBuilderTests: XCTestCase {
 
         XCTAssertEqual(policy.members.first?.algorithm, .secp256k1)
         XCTAssertEqual(policy.members.first?.weight, 1)
-        XCTAssertFalse(policy.ctap2Cbor.isEmpty)
+        XCTAssertEqual(policy.members.first?.publicKey.count, 33)
     }
 
     #if IROHASWIFT_ENABLE_MLDSA

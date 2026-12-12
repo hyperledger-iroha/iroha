@@ -80,15 +80,7 @@ final class AccountAddressFixtureTests: XCTestCase {
             }
             let built = try builder.buildValidated { _, _ in }
             XCTAssertEqual(built.address, address, "\(caseId): policy does not commit to the ID")
-            // TODO(account-id cutover, phase 4): the CTAP2 policy encoding goes (spec section 6.10).
-            if let ctap2 = controller.ctap2CborHex {
-                XCTAssertEqual(built.policy.ctap2Cbor.hexLowercased(), ctap2.lowercased().replacingOccurrences(of: "0x", with: ""),
-                               "\(caseId): multisig CTAP2 mismatch")
-            }
-            if let digest = controller.digestBlake2b256Hex {
-                XCTAssertEqual(built.policy.digestBlake2b256.hexLowercased(), digest.lowercased().replacingOccurrences(of: "0x", with: ""),
-                               "\(caseId): multisig digest mismatch")
-            }
+            XCTAssertEqual(built.address.idBytes.bytes.count, 50)
         default:
             XCTFail("\(caseId): unknown controller kind \(controller.kind)")
         }
@@ -183,8 +175,6 @@ private struct AccountAddressPositiveCase: Decodable {
         let members: [Member]
         let threshold: UInt16?
         let version: UInt8?
-        let ctap2CborHex: String?
-        let digestBlake2b256Hex: String?
 
         private enum CodingKeys: String, CodingKey {
             case curve
@@ -195,8 +185,6 @@ private struct AccountAddressPositiveCase: Decodable {
             case members
             case threshold
             case version
-            case ctap2CborHex
-            case digestBlake2B256Hex
         }
 
         init(from decoder: Decoder) throws {
@@ -209,8 +197,6 @@ private struct AccountAddressPositiveCase: Decodable {
             members = try container.decodeIfPresent([Member].self, forKey: .members) ?? []
             threshold = try container.decodeIfPresent(UInt16.self, forKey: .threshold)
             version = try container.decodeIfPresent(UInt8.self, forKey: .version)
-            ctap2CborHex = try container.decodeIfPresent(String.self, forKey: .ctap2CborHex)
-            digestBlake2b256Hex = try container.decodeIfPresent(String.self, forKey: .digestBlake2B256Hex)
         }
     }
 
