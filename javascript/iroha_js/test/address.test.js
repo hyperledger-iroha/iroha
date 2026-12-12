@@ -884,7 +884,7 @@ test("fromAccountId parses canonical account ids with an expected prefix", () =>
 
 test("account address compliance vectors", () => {
   const fixture = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8"));
-  assert.equal(fixture.format_version, 1, "fixture format version");
+  assert.equal(fixture.format_version, 2, "fixture format version");
 
   for (const vector of fixture.cases.positive) {
     const caseId = vector.case_id;

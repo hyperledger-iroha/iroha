@@ -2,6 +2,9 @@
 //! `specs/account_id_commitment.md` section 10) against the commitment module,
 //! the witness views and the account IDs, which are the commitments.
 
+#[path = "account_id_commitment_vectors/frames.rs"]
+mod frames;
+
 use std::{path::Path, str::FromStr};
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PublicKey, SignatureOf};
@@ -537,10 +540,8 @@ fn admission_transaction(
 /// transaction whose verifier names the vector's error. The primary
 /// signature is by an unrelated key: every step precedes signature checks.
 ///
-/// TODO(account-id cutover): the N18 `paths` other than the ordinary one
-/// (`single_ed25519_fast_path`, `batch_ed25519_precheck`) are `iroha_core`
-/// admission paths; that package asserts them, and steps A and S, from these
-/// vectors.
+/// Core's `every_signature_path_rejects_multisig_bundle_on_single_authority`
+/// exercises N18 on both Ed25519 optimizations as well as ordinary admission.
 #[test]
 fn admission_vectors_refuse_their_witness_binding() {
     let root = vectors();
@@ -598,8 +599,8 @@ fn admission_vectors_refuse_their_witness_binding() {
 /// of every witness the vectors carry: each positive vector's controller and
 /// each admission vector's witness. Computed outside the Rust codec, from the
 /// fixture and the `norito.md` record rules that `witness_record` below also
-/// follows. TODO(account-id cutover): the regenerated fixture
-/// carries these frames itself (section 11 item 10).
+/// follows. These independent pins supplement the full Rust frames in
+/// `address_vectors.json`, including the malformed admission witnesses.
 const WITNESS_PAYLOAD_PINS: [(&str, usize, &str); 17] = [
     (
         "V1",
@@ -840,19 +841,17 @@ fn vector_controllers_have_the_witness_json_form() {
 
 #[test]
 fn retired_literals_report_their_normalization_version() {
-    let retired = read_fixture("address_vectors.json");
-    let positives = list(field(&retired, "cases"), "positive");
-    assert!(!positives.is_empty());
+    let retired = read_fixture("rekey_vectors.json");
+    let positives = list(&retired, "positive");
+    assert_eq!(positives.len(), 30);
     for entry in positives {
-        let i105 = field(field(entry, "encodings"), "i105");
-        let literal = text(i105, "string");
-        let prefix = u16::try_from(number(i105, "prefix")).unwrap();
+        let literal = text(field(entry, "retired_i105"), "sora");
+        let prefix = SORA;
         let error = AccountIdBytes::from_i105_for_discriminant(literal, prefix)
             .expect_err(text(entry, "case_id"));
         assert_eq!(error, AccountIdBytesError::InvalidNormVersion(1));
         assert_eq!(error.code(), "ERR_INVALID_NORM_VERSION");
-        let canonical = text(field(entry, "encodings"), "canonical_hex");
-        let bytes = hex::decode(canonical.trim_start_matches("0x")).unwrap();
+        let bytes = hex_bytes(entry, "retired_id_hex");
         assert_eq!(
             AccountIdBytes::parse(&bytes),
             Err(AccountIdBytesError::InvalidNormVersion(1))
@@ -879,14 +878,8 @@ fn retired_literals_report_their_normalization_version() {
 /// they move to that decoder at the cutover.
 #[test]
 fn numeric_sentinel_with_a_leading_zero_keeps_its_public_result() {
-    let retired = read_fixture("address_vectors.json");
-    let literal = text(
-        field(
-            field(&list(field(&retired, "cases"), "positive")[0], "encodings"),
-            "i105",
-        ),
-        "string",
-    );
+    let root = vectors();
+    let literal = text(field(case(&root, "positive", "V1"), "i105"), "sora");
     let respelled = literal.replacen("sora", "n0753", 1);
     assert!(matches!(
         AccountAddress::parse_encoded(&respelled, None),
@@ -897,10 +890,8 @@ fn numeric_sentinel_with_a_leading_zero_keeps_its_public_result() {
         Err(AccountIdParseError::InvalidFormat)
     ));
 
-    let root = vectors();
-    let v1 = text(field(case(&root, "positive", "V1"), "i105"), "sora");
     assert_eq!(
-        AccountIdBytes::from_i105(&v1.replacen("sora", "n0753", 1)),
+        AccountIdBytes::from_i105(&respelled),
         Err(AccountIdBytesError::MissingI105Sentinel)
     );
 }
